@@ -1,19 +1,38 @@
 use super::tasks::Threads;
-use fx::{effect_blocking, effect_cpu, effect_future, effect_scope, effect_try_cpu};
 use fx::effect;
 use fx::{
     Cancellation, Effect, Exit, HasBlockingExecutor, HasCancellation, HasCpuExecutor,
     HasTaskSpawner,
 };
+use fx::{effect_blocking, effect_cpu, effect_future, effect_scope, effect_try_cpu};
 use std::{cell::Cell, sync::Arc};
 
-#[derive(Default)]
+#[path = "scope_memory.rs"]
+#[allow(
+    dead_code,
+    reason = "the job fixtures use only part of the shared scope memory helper"
+)]
+/// Caller-selected scope backing shared by job composition scenarios.
+pub mod scope_memory;
+
 struct Environment {
     tasks: Threads,
     cpu: Threads,
     blocking: Threads,
     cancellation: Cancellation,
 }
+impl Environment {
+    /// Create fresh runtime capabilities for the shared native job scenarios.
+    pub fn try_default() -> Result<Self, fx::memory::MemoryError> {
+        Ok(Self {
+            tasks: Threads::default(),
+            cpu: Threads::default(),
+            blocking: Threads::default(),
+            cancellation: Cancellation::try_new()?,
+        })
+    }
+}
+
 impl HasTaskSpawner for Environment {
     type Tasks = Threads;
     fn task_spawner(&self) -> &Threads {
@@ -40,9 +59,35 @@ impl HasCancellation for Environment {
 #[derive(Debug, PartialEq, Eq)]
 struct Data(Cell<usize>); // Neither Clone nor Sync.
 
-pub async fn job_cases() {
-    let env = Arc::new(Environment::default());
+#[allow(
+    dead_code,
+    reason = "standalone consumers supply their selected process backing"
+)]
+/// Run shared CPU, blocking, and async job scenarios using local fixture backing.
+pub async fn job_cases() -> Result<(), fx::memory::MemoryError> {
+    exercise(scope_memory::ScopeMemory::<Data>::prepare_parallel(1, 2).unwrap()).await?;
+    Ok(())
+}
+
+#[allow(
+    dead_code,
+    reason = "the corresponding integration test uses its own fixture backing"
+)]
+/// Run shared CPU, blocking, and async job scenarios in supplied process backing.
+pub async fn job_cases_in(
+    backing: &'static fx::memory::RegionAllocator<'static>,
+) -> Result<(), fx::memory::MemoryError> {
+    exercise(scope_memory::ScopeMemory::<Data>::prepare_in(1, 2, true, backing).unwrap()).await?;
+    Ok(())
+}
+
+async fn exercise(memory: scope_memory::ScopeMemory<Data>) -> Result<(), fx::memory::MemoryError> {
+    let env = Arc::new(Environment::try_default()?);
+    let storage = memory
+        .construction(|error| panic!("job scope storage refused: {error:?}"))
+        .unwrap();
     let workflow: Effect<Data, Data, Environment> = effect_scope! {
+    storage: &storage, execution: &memory.execution,
     body: |scope| {
             effect! {
                 let scope = scope.clone();
@@ -62,7 +107,9 @@ pub async fn job_cases() {
     };
     for _ in 0..2 {
         assert_eq!(
-            workflow.run_cancellable(Arc::clone(&env)).await,
+            workflow
+                .run_cancellable_with_frames(Arc::clone(&env), memory.frames.try_clone().unwrap())
+                .await,
             Exit::Success(Data(Cell::new(5)))
         );
     }
@@ -80,4 +127,5 @@ pub async fn job_cases() {
     env.tasks.finish();
     env.cpu.finish();
     env.blocking.finish();
+    Ok(())
 }

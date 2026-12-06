@@ -17,9 +17,10 @@ impl KeyDomain for Domain {
 }
 
 #[test]
+/// Verify deadline rescheduling fences stale wakeups and recovers at the recorded boundary.
 fn named_deadline_reschedule_fences_stale_wake_and_recovers_at_boundary() -> Result<(), String> {
     let engine = Arc::new(MemoryWorkflowEngine::new());
-    let environment = Arc::new(Environment(Arc::clone(&engine)));
+    let environment = Arc::new(Environment::new(Arc::clone(&engine))?);
     let namespace = KeyNamespace::<Domain>::new("deadline-runs")
         .map_err(|error| format!("deadline namespace: {error:?}"))?;
     let key = |name: &'static str| {
@@ -50,7 +51,7 @@ fn named_deadline_reschedule_fences_stale_wake_and_recovers_at_boundary() -> Res
     assert!(matches!(
         block_on(
             engine
-                .start(handle, Arc::from(&b"input"[..]))
+                .start(handle.clone(), Arc::from(&b"input"[..]))
                 .run(Arc::new(()))
         ),
         Exit::Success(_)
@@ -91,6 +92,32 @@ fn named_deadline_reschedule_fences_stale_wake_and_recovers_at_boundary() -> Res
         Exit::Success(DeadlineClear::Unchanged(snapshot))
             if snapshot.waiting_on == Some(WorkflowWait::Deadline(second.clone()))
     ));
+    let another_due = WorkflowRunId::from_stable(key("aaa")?);
+    let still_waiting = WorkflowRunId::from_stable(key("mid")?);
+    let later = RecordedDeadline {
+        identity: second.identity.clone(),
+        at: UtcMillis::new(21),
+    };
+    for (id, deadline) in [(&another_due, &second), (&still_waiting, &later)] {
+        let mut handle = handle.clone();
+        handle.run = id.clone();
+        assert!(matches!(
+            block_on(
+                engine
+                    .start(handle, Arc::from(&b"input"[..]))
+                    .run(Arc::new(()))
+            ),
+            Exit::Success(_)
+        ));
+        assert!(matches!(
+            block_on(
+                engine
+                    .wait_deadline(id.clone(), deadline.clone(), UtcMillis::new(0))
+                    .run(Arc::new(()))
+            ),
+            Exit::Success(DeadlineWait::Waiting)
+        ));
+    }
     let stale_occurrence = RecordedDeadline {
         identity: second.identity.clone(),
         at: UtcMillis::new(10),
@@ -104,11 +131,40 @@ fn named_deadline_reschedule_fences_stale_wake_and_recovers_at_boundary() -> Res
         Exit::Success(DeadlineClear::Unchanged(snapshot))
             if snapshot.waiting_on == Some(WorkflowWait::Deadline(second.clone()))
     ));
-    let definitions = engine.definitions();
-    let snapshots = engine.snapshot_all();
+    use effect::memory::{Bytes, FixedVector, MemoryError, MemoryPlan, Partition, RegionId};
+    let region = RegionId::named("workflow-restore-output");
+    let bytes = Bytes::new(16 * 1024);
+    let memory = MemoryPlan::new(
+        bytes,
+        &[Partition {
+            id: region,
+            capacity: bytes,
+        }],
+    )
+    .and_then(|plan| plan.metadata(region))
+    .and_then(|plan| plan.prepare())
+    .map_err(|error| error.to_string())?;
+    let allocator = || memory.allocator(region).map_err(|error| error.to_string());
+    let mut short = FixedVector::prepare(allocator()?, 2).map_err(|error| error.to_string())?;
+    assert_eq!(engine.snapshot_all(&mut short), Err(MemoryError::NoSlot));
+    assert!(short.is_empty());
+    let mut definitions =
+        FixedVector::prepare(allocator()?, 1).map_err(|error| error.to_string())?;
+    engine
+        .definitions(&mut definitions)
+        .map_err(|error| error.to_string())?;
+    assert_eq!(
+        engine.definitions(&mut definitions),
+        Err(MemoryError::NoSlot)
+    );
+    assert_eq!(definitions.len(), 1);
+    let mut snapshots = FixedVector::prepare(allocator()?, 3).map_err(|error| error.to_string())?;
+    engine
+        .snapshot_all(&mut snapshots)
+        .map_err(|error| error.to_string())?;
     let early = MemoryWorkflowEngine::restore_at(
-        definitions.clone(),
-        snapshots.clone(),
+        definitions.as_slice().iter().cloned(),
+        snapshots.as_slice().iter().cloned(),
         UtcMillis::new(19),
     )
     .map_err(|error| format!("early restoration: {error:?}"))?;
@@ -117,8 +173,12 @@ fn named_deadline_reschedule_fences_stale_wake_and_recovers_at_boundary() -> Res
         Exit::Success(Some(snapshot)) if snapshot.status == WorkflowStatus::Suspended
     ));
     let due = Arc::new(
-        MemoryWorkflowEngine::restore_at(definitions, snapshots, UtcMillis::new(20))
-            .map_err(|error| format!("due restoration: {error:?}"))?,
+        MemoryWorkflowEngine::restore_at(
+            definitions.into_items(),
+            snapshots.into_items(),
+            UtcMillis::new(20),
+        )
+        .map_err(|error| format!("due restoration: {error:?}"))?,
     );
     assert!(matches!(
         block_on(due.inspect(run.clone()).run(Arc::new(()))),
@@ -126,16 +186,60 @@ fn named_deadline_reschedule_fences_stale_wake_and_recovers_at_boundary() -> Res
             if snapshot.status == WorkflowStatus::Ready
                 && snapshot.wake_reason == Some(WorkflowWakeReason::Deadline(second.clone()))
     ));
+    assert!(
+        matches!(block_on(due.inspect(another_due).run(Arc::new(()))),
+        Exit::Success(Some(snapshot)) if snapshot.status == WorkflowStatus::Ready
+            && snapshot.waiting_on.is_none()
+            && snapshot.wake_reason == Some(WorkflowWakeReason::Deadline(second.clone())))
+    );
+    assert!(
+        matches!(block_on(due.inspect(still_waiting).run(Arc::new(()))),
+        Exit::Success(Some(snapshot)) if snapshot.status == WorkflowStatus::Suspended
+            && snapshot.waiting_on == Some(WorkflowWait::Deadline(later)))
+    );
     assert!(matches!(
         block_on(
-            DurableClock::clear(run, second).run(Arc::new(Environment(Arc::clone(&due))))
+            DurableClock::clear(run, second).run(Arc::new(Environment::new(Arc::clone(&due))?))
         ),
         Exit::Success(DeadlineClear::Cleared(snapshot)) if snapshot.deadline.is_none()
     ));
     Ok(())
 }
 
-struct Environment(Arc<MemoryWorkflowEngine>);
+struct Environment(
+    Arc<MemoryWorkflowEngine>,
+    effect::memory::FramePool<'static>,
+);
+impl Environment {
+    fn new(engine: Arc<MemoryWorkflowEngine>) -> Result<Self, String> {
+        use effect::memory::{Bytes, MemoryPlan, Partition, RegionId};
+        let region = RegionId::named("workflow-replies");
+        let bytes = Bytes::new(64 * 1024);
+        let memory = MemoryPlan::new(
+            bytes,
+            &[Partition {
+                id: region,
+                capacity: bytes,
+            }],
+        )
+        .and_then(|plan| plan.metadata(region))
+        .and_then(|plan| plan.prepare())
+        .map_err(|error| format!("workflow reply memory: {error:?}"))?;
+        let replies = memory
+            .frames(
+                region,
+                8,
+                std::alloc::Layout::new::<effect::workflow::WorkflowSnapshot>(),
+            )
+            .map_err(|error| format!("workflow reply frames: {error:?}"))?;
+        Ok(Self(engine, replies))
+    }
+}
+impl effect::workflow::HasWorkflowReplyStorage for Environment {
+    fn workflow_reply_storage(&self) -> &effect::memory::FramePool<'static> {
+        &self.1
+    }
+}
 impl HasWorkflowEngine for Environment {
     type Engine = MemoryWorkflowEngine;
     fn workflow_engine(&self) -> Arc<Self::Engine> {
@@ -144,9 +248,10 @@ impl HasWorkflowEngine for Environment {
 }
 
 #[test]
+/// Verify cluster workflow commands update the shared engine records.
 fn cluster_workflow_commands_use_the_same_engine_records() -> Result<(), String> {
     let engine = Arc::new(MemoryWorkflowEngine::new());
-    let environment = Arc::new(Environment(Arc::clone(&engine)));
+    let environment = Arc::new(Environment::new(Arc::clone(&engine))?);
     let namespace = KeyNamespace::<Domain>::new("runs")
         .map_err(|error| format!("workflow namespace: {error:?}"))?;
     let key = StableKey::new(&namespace, [KeySegment::Text(Arc::from("one"))])
@@ -261,10 +366,11 @@ fn cluster_workflow_commands_use_the_same_engine_records() -> Result<(), String>
 }
 
 #[test]
+/// Verify cluster resume retries the supplied checkpoint and acknowledges its completion.
 fn cluster_resume_retries_only_the_supplied_execution_checkpoint_and_acknowledges_completion()
 -> Result<(), String> {
     let engine = Arc::new(MemoryWorkflowEngine::new());
-    let env = Arc::new(Environment(Arc::clone(&engine)));
+    let env = Arc::new(Environment::new(Arc::clone(&engine))?);
     let namespace = KeyNamespace::<Domain>::new("fenced-resume")
         .map_err(|error| format!("resume namespace: {error:?}"))?;
     let run = WorkflowRunId::from_stable(

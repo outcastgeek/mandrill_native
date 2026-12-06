@@ -1,9 +1,12 @@
+//! Selectfield markup, configuration, and rendering helpers.
+
 #![allow(non_snake_case)]
 
 use crate::components::{ComponentInfo, shared};
 use maud::{Markup, html};
 use std::collections::BTreeMap;
 
+/// Registry entries identifying the renderers exported by this module.
 pub const COMPONENTS: &[ComponentInfo] = &[
     ComponentInfo {
         family: "unstyled",
@@ -28,15 +31,21 @@ pub const COMPONENTS: &[ComponentInfo] = &[
 ];
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
+/// Value describing select option in component rendering.
 pub struct SelectOption {
+    /// Current value used to render the component.
     pub value: String,
+    /// Visible label displayed alongside the component's value or control.
     pub label: String,
+    /// Whether this item is currently selected.
     pub selected: bool,
+    /// Whether the control is rendered in its disabled state.
     pub disabled: bool,
 }
 
 impl SelectOption {
     #[must_use]
+    /// Constructs this value from the supplied configuration.
     pub fn new(value: impl Into<String>, label: impl Into<String>) -> Self {
         Self {
             value: value.into(),
@@ -45,11 +54,13 @@ impl SelectOption {
         }
     }
     #[must_use]
+    /// Sets `selected` and returns the updated properties. Whether this item is currently selected.
     pub const fn with_selected(mut self, selected: bool) -> Self {
         self.selected = selected;
         self
     }
     #[must_use]
+    /// Sets `disabled` and returns the updated properties. Whether the control is rendered in its disabled state.
     pub const fn with_disabled(mut self, disabled: bool) -> Self {
         self.disabled = disabled;
         self
@@ -57,13 +68,17 @@ impl SelectOption {
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
+/// Value describing select option group in component rendering.
 pub struct SelectOptionGroup {
+    /// Visible label displayed alongside the component's value or control.
     pub label: String,
+    /// Ordered options rendered by this component.
     pub options: Vec<SelectOption>,
 }
 
 impl SelectOptionGroup {
     #[must_use]
+    /// Constructs this value from the supplied configuration.
     pub fn new(label: impl Into<String>, options: Vec<SelectOption>) -> Self {
         Self {
             label: label.into(),
@@ -72,46 +87,86 @@ impl SelectOptionGroup {
     }
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct SelectProps {
-    pub name: String,
-    pub id: String,
-    pub size: &'static str,
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+/// Value describing select input state in component rendering.
+pub struct SelectInputState {
+    /// Whether the control is rendered in its disabled state.
     pub disabled: bool,
+    /// Whether the form control requires a value for submission.
     pub required: bool,
+    /// Whether more than one value can be selected.
     pub multiple: bool,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+/// Value describing select validation in component rendering.
+pub struct SelectValidation {
+    /// Error content or state displayed by the component.
     pub error: bool,
-    pub error_message: String,
+    /// Whether to display error.
     pub show_error: bool,
-    pub placeholder: String,
-    pub full_width: bool,
-    pub class: String,
-    pub attributes: BTreeMap<String, String>,
-    pub aria_label: String,
-    pub aria_described_by: String,
+    /// Whether assistive technology should treat the field value as invalid.
     pub aria_invalid: bool,
+}
+
+impl Default for SelectValidation {
+    /// Creates the initial property values with `error = false`, `show_error = true`, `aria_invalid = false`.
+    fn default() -> Self {
+        Self {
+            error: false,
+            show_error: true,
+            aria_invalid: false,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+/// Configuration for rendering select markup.
+pub struct SelectProps {
+    /// Name used to identify this value in forms or component state.
+    pub name: String,
+    /// DOM identifier used to associate this element with labels and controls.
+    pub id: String,
+    /// Size token used to choose dimensions, spacing, or typography.
+    pub size: &'static str,
+    /// Input used when rendering this component.
+    pub input: SelectInputState,
+    /// Validation configuration used by the form or field.
+    pub validation: SelectValidation,
+    /// Validation message displayed for an invalid value.
+    pub error_message: String,
+    /// Prompt displayed while the input has no value.
+    pub placeholder: String,
+    /// Whether the component stretches to the full width of its container.
+    pub full_width: bool,
+    /// Additional CSS classes merged into the rendered element's class list.
+    pub class: String,
+    /// Additional named HTML attributes available to the renderer.
+    pub attributes: BTreeMap<String, String>,
+    /// Accessible name supplied to assistive technology.
+    pub aria_label: String,
+    /// IDs of elements that provide an accessible description.
+    pub aria_described_by: String,
+    /// Autocomplete used when rendering this component.
     pub autocomplete: String,
 }
 
 impl Default for SelectProps {
+    /// Creates the initial property values with `size = shared::SIZE_MD`, `full_width = false`.
     fn default() -> Self {
         Self {
             name: String::new(),
             id: String::new(),
             size: shared::SIZE_MD,
-            disabled: false,
-            required: false,
-            multiple: false,
-            error: false,
+            input: SelectInputState::default(),
+            validation: SelectValidation::default(),
             error_message: String::new(),
-            show_error: true,
             placeholder: String::new(),
             full_width: false,
             class: String::new(),
             attributes: BTreeMap::new(),
             aria_label: String::new(),
             aria_described_by: String::new(),
-            aria_invalid: false,
             autocomplete: String::new(),
         }
     }
@@ -119,89 +174,105 @@ impl Default for SelectProps {
 
 impl SelectProps {
     #[must_use]
+    /// Sets `name` and returns the updated properties. Name used to identify this value in forms or component state.
     pub fn with_name(mut self, value: impl Into<String>) -> Self {
         self.name = value.into();
         self
     }
     #[must_use]
+    /// Sets `id` and returns the updated properties. DOM identifier used to associate this element with labels and controls.
     pub fn with_id(mut self, value: impl Into<String>) -> Self {
         self.id = value.into();
         self
     }
     #[must_use]
+    /// Sets `size` and returns the updated properties. Size token used to choose dimensions, spacing, or typography.
     pub const fn with_size(mut self, value: &'static str) -> Self {
         self.size = value;
         self
     }
     #[must_use]
+    /// Sets `input.disabled` and returns the updated properties.
     pub const fn with_disabled(mut self, value: bool) -> Self {
-        self.disabled = value;
+        self.input.disabled = value;
         self
     }
     #[must_use]
+    /// Sets `input.required` and returns the updated properties.
     pub const fn with_required(mut self, value: bool) -> Self {
-        self.required = value;
+        self.input.required = value;
         self
     }
     #[must_use]
+    /// Sets `input.multiple` and returns the updated properties.
     pub const fn with_multiple(mut self, value: bool) -> Self {
-        self.multiple = value;
+        self.input.multiple = value;
         self
     }
     #[must_use]
+    /// Sets `error_message` and returns the updated properties. Validation message displayed for an invalid value.
     pub fn with_error(mut self, error: bool, message: impl Into<String>) -> Self {
-        self.error = error;
+        self.validation.error = error;
         self.error_message = message.into();
-        self.aria_invalid = error;
+        self.validation.aria_invalid = error;
         self
     }
     #[must_use]
+    /// Sets `validation.show_error` and returns the updated properties.
     pub const fn with_show_error(mut self, value: bool) -> Self {
-        self.show_error = value;
+        self.validation.show_error = value;
         self
     }
     #[must_use]
+    /// Sets `placeholder` and returns the updated properties. Prompt displayed while the input has no value.
     pub fn with_placeholder(mut self, value: impl Into<String>) -> Self {
         self.placeholder = value.into();
         self
     }
     #[must_use]
+    /// Sets `full_width` and returns the updated properties. Whether the component stretches to the full width of its container.
     pub const fn with_full_width(mut self, value: bool) -> Self {
         self.full_width = value;
         self
     }
     #[must_use]
+    /// Sets `class` and returns the updated properties. Additional CSS classes merged into the rendered element's class list.
     pub fn with_class(mut self, value: impl Into<String>) -> Self {
         self.class = value.into();
         self
     }
     #[must_use]
+    /// Adds or replaces one named attribute and returns the updated properties.
     pub fn with_attribute(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
         self.attributes.insert(name.into(), value.into());
         self
     }
     #[must_use]
+    /// Sets `aria_label` and returns the updated properties. Accessible name supplied to assistive technology.
     pub fn with_aria_label(mut self, value: impl Into<String>) -> Self {
         self.aria_label = value.into();
         self
     }
     #[must_use]
+    /// Sets `aria_described_by` and returns the updated properties. IDs of elements that provide an accessible description.
     pub fn with_aria_described_by(mut self, value: impl Into<String>) -> Self {
         self.aria_described_by = value.into();
         self
     }
     #[must_use]
+    /// Sets `autocomplete` and returns the updated properties.
     pub fn with_autocomplete(mut self, value: impl Into<String>) -> Self {
         self.autocomplete = value.into();
         self
     }
 
     #[must_use]
+    /// Computes classes from `size`, `validation`, `full_width`, `class`.
     pub fn build_classes(&self) -> String {
         shared::build_classes(&[
             "w-full border-0 bg-transparent focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 disabled:cursor-not-allowed disabled:opacity-50 transition-all duration-150 appearance-none",
             shared::input_size_classes(self.size),
-            if self.error {
+            if self.validation.error {
                 "border-destructive focus-visible:ring-destructive"
             } else {
                 ""
@@ -212,6 +283,7 @@ impl SelectProps {
     }
 
     #[must_use]
+    /// Computes wrapper classes from `full_width`.
     pub fn build_wrapper_classes(&self) -> String {
         shared::build_classes(&[
             "relative inline-flex items-center",
@@ -220,6 +292,7 @@ impl SelectProps {
     }
 
     #[must_use]
+    /// Builds attributes from component configuration and supplied attribute values.
     pub fn build_attributes(&self) -> BTreeMap<String, String> {
         let mut attrs = self.attributes.clone();
         if !self.autocomplete.is_empty() {
@@ -234,13 +307,14 @@ impl SelectProps {
                 self.aria_described_by.clone(),
             );
         }
-        if self.aria_invalid {
+        if self.validation.aria_invalid {
             attrs.insert("aria-invalid".to_string(), "true".to_string());
         }
         attrs
     }
 
     #[must_use]
+    /// Returns error id for the current component configuration.
     pub fn get_error_id(&self) -> String {
         if self.id.is_empty() {
             String::new()
@@ -250,6 +324,7 @@ impl SelectProps {
     }
 }
 
+/// Computes chevron for the component's markup or client-side bindings.
 fn chevron() -> Markup {
     html! {
         div class="absolute right-3 top-1/2 -translate-y-1/2 pointer-events-none text-muted-foreground" {
@@ -260,8 +335,9 @@ fn chevron() -> Markup {
     }
 }
 
+/// Computes aria described by for the component's markup or client-side bindings.
 fn aria_described_by(props: &SelectProps, attrs: &BTreeMap<String, String>) -> Option<String> {
-    if props.error && !props.get_error_id().is_empty() {
+    if props.validation.error && !props.get_error_id().is_empty() {
         Some(props.get_error_id())
     } else {
         shared::attr_value(attrs, "aria-describedby").map(str::to_string)
@@ -269,6 +345,7 @@ fn aria_described_by(props: &SelectProps, attrs: &BTreeMap<String, String>) -> O
 }
 
 #[must_use]
+/// Renders select markup. Emits client-side event bindings for its controls.
 pub fn Select(props: &SelectProps, options: &[SelectOption]) -> Markup {
     let attrs = props.build_attributes();
     html! {
@@ -277,9 +354,9 @@ pub fn Select(props: &SelectProps, options: &[SelectOption]) -> Markup {
                 name=[shared::optional_attr(&props.name)]
                 id=[shared::optional_attr(&props.id)]
                 class=(props.build_classes())
-                disabled[props.disabled]
-                required[props.required]
-                multiple[props.multiple]
+                disabled[props.input.disabled]
+                required[props.input.required]
+                multiple[props.input.multiple]
                 aria-describedby=[aria_described_by(props, &attrs)]
                 aria-label=[shared::attr_value(&attrs, "aria-label")]
                 aria-invalid=[shared::attr_value(&attrs, "aria-invalid")]
@@ -303,6 +380,7 @@ pub fn Select(props: &SelectProps, options: &[SelectOption]) -> Markup {
 }
 
 #[must_use]
+/// Renders select with groups markup.
 pub fn SelectWithGroups(props: &SelectProps, groups: &[SelectOptionGroup]) -> Markup {
     let attrs = props.build_attributes();
     html! {
@@ -311,9 +389,9 @@ pub fn SelectWithGroups(props: &SelectProps, groups: &[SelectOptionGroup]) -> Ma
                 name=[shared::optional_attr(&props.name)]
                 id=[shared::optional_attr(&props.id)]
                 class=(props.build_classes())
-                disabled[props.disabled]
-                required[props.required]
-                multiple[props.multiple]
+                disabled[props.input.disabled]
+                required[props.input.required]
+                multiple[props.input.multiple]
                 aria-describedby=[aria_described_by(props, &attrs)]
                 aria-label=[shared::attr_value(&attrs, "aria-label")]
                 aria-invalid=[shared::attr_value(&attrs, "aria-invalid")]
@@ -338,9 +416,10 @@ pub fn SelectWithGroups(props: &SelectProps, groups: &[SelectOptionGroup]) -> Ma
     }
 }
 
+/// Computes error message for the component's markup or client-side bindings.
 fn error_message(props: &SelectProps) -> Markup {
     html! {
-        @if props.error && props.show_error && !props.error_message.is_empty() {
+        @if props.validation.error && props.validation.show_error && !props.error_message.is_empty() {
             p id=(props.get_error_id()) class="mt-1 text-sm text-destructive" role="alert" {
                 (&props.error_message)
             }
@@ -349,6 +428,7 @@ fn error_message(props: &SelectProps) -> Markup {
 }
 
 #[must_use]
+/// Renders select with label markup.
 pub fn SelectWithLabel(
     props: &SelectProps,
     options: &[SelectOption],
@@ -361,7 +441,7 @@ pub fn SelectWithLabel(
         div class="space-y-2" {
             (select_label(props, &label))
             (Select(props, options))
-            @if !helper_text.is_empty() && !props.error {
+            @if !helper_text.is_empty() && !props.validation.error {
                 p class="text-sm text-muted-foreground" { (&helper_text) }
             }
         }
@@ -369,6 +449,7 @@ pub fn SelectWithLabel(
 }
 
 #[must_use]
+/// Renders select with groups and label markup.
 pub fn SelectWithGroupsAndLabel(
     props: &SelectProps,
     groups: &[SelectOptionGroup],
@@ -381,13 +462,14 @@ pub fn SelectWithGroupsAndLabel(
         div class="space-y-2" {
             (select_label(props, &label))
             (SelectWithGroups(props, groups))
-            @if !helper_text.is_empty() && !props.error {
+            @if !helper_text.is_empty() && !props.validation.error {
                 p class="text-sm text-muted-foreground" { (&helper_text) }
             }
         }
     }
 }
 
+/// Computes select label for the component's markup or client-side bindings.
 fn select_label(props: &SelectProps, label: &str) -> Markup {
     html! {
         @if !label.is_empty() {
@@ -396,7 +478,7 @@ fn select_label(props: &SelectProps, label: &str) -> Markup {
                 class="text-sm font-medium leading-none peer-disabled:cursor-not-allowed peer-disabled:opacity-70"
             {
                 (label)
-                @if props.required {
+                @if props.input.required {
                     span class="text-destructive ml-1" aria-label=(shared::default_strings().input_required_aria_label) {
                         (shared::default_strings().input_required_symbol)
                     }
@@ -407,14 +489,16 @@ fn select_label(props: &SelectProps, label: &str) -> Markup {
 }
 
 #[cfg(test)]
+/// Rendering and property contract checks for this module.
 mod tests {
     use super::*;
 
     #[test]
+    /// Verifies defaults helpers and attrs match go behavior.
     fn defaults_helpers_and_attrs_match_go_behavior() {
         let props = SelectProps::default();
         assert_eq!(props.size, shared::SIZE_MD);
-        assert!(props.show_error);
+        assert!(props.validation.show_error);
         assert!(!props.full_width);
         assert_eq!(
             props.build_wrapper_classes(),
@@ -425,7 +509,12 @@ mod tests {
                 .build_classes()
                 .contains(shared::input_size_classes(shared::SIZE_MD))
         );
-        assert!(!SelectProps::default().with_show_error(false).show_error);
+        assert!(
+            !SelectProps::default()
+                .with_show_error(false)
+                .validation
+                .show_error
+        );
         assert_eq!(SelectProps::default().get_error_id(), "");
         let props = SelectProps::default()
             .with_name("country")
@@ -465,6 +554,7 @@ mod tests {
     }
 
     #[test]
+    /// Verifies select renders options chevron error and label variations.
     fn select_renders_options_chevron_error_and_label_variations() {
         let props = SelectProps::default()
             .with_name("country")
@@ -500,6 +590,7 @@ mod tests {
     }
 
     #[test]
+    /// Verifies select with groups and label renders optgroups and helper.
     fn select_with_groups_and_label_renders_optgroups_and_helper() {
         let props = SelectProps::default()
             .with_id("state")

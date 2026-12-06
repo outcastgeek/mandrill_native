@@ -6,40 +6,37 @@
 
 use super::SqlxIdentityStore;
 use crate::{effect_future, effect_uninterruptible};
-use effect::memory::{Bytes, MemoryError, PreparedMemory, RegionId, SharedSlot, SlotPool};
+use effect::memory::{
+    Bytes, MemoryError, MetadataLock, PreparedMemory, RegionId, SharedSlot, SlotPool,
+};
 use effect::{Effect, Exit};
 use effect_sql::SqlError;
-use std::{
-    future::Future,
-    sync::{Arc, Mutex},
-};
+use std::{future::Future, sync::Arc};
 
 /// One private carrier owned by exactly one native workflow invocation.
 pub(crate) struct InvocationDiagnostics {
     /// The first complete failure already includes its ordered SQL cleanup tree.
-    failure: Mutex<Option<SqlError>>,
+    failure: MetadataLock<Option<SqlError>>,
 }
 impl InvocationDiagnostics {
     /// Retain a failure before the native trait returns only StoreError.
     pub(crate) fn retain(&self, error: SqlError) {
-        let mut retained = self
-            .failure
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if retained.is_none() {
-            *retained = Some(error);
-        }
+        let mut pending = Some(error);
+        self.failure.with(|retained| {
+            if retained.is_none() {
+                *retained = pending.take();
+            }
+        });
+        drop(pending);
     }
     /// Move the complete original outcome into its outer native owner.
     pub(crate) fn take(&self) -> Option<SqlError> {
-        self.failure
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .take()
+        self.failure.with(Option::take)
     }
 }
 /// Startup-provisioned diagnostic carriers for selected native Identity workflows.
 pub struct PreparedIdentityInvocations {
+    /// Reusable private diagnostic cells, one per admitted concurrent native invocation.
     cells: SlotPool<'static, Option<InvocationDiagnostics>>,
 }
 impl PreparedIdentityInvocations {
@@ -59,24 +56,30 @@ impl PreparedIdentityInvocations {
         })
     }
 
+    /// Initialize a fresh private diagnostic carrier in one prepared invocation slot.
     fn reserve(&self) -> Result<InvocationOwner, MemoryError> {
         let mut cell = self.cells.try_checkout()?;
         *cell = Some(InvocationDiagnostics {
-            failure: Mutex::new(None),
+            failure: MetadataLock::new(None),
         });
         Ok(InvocationOwner::Prepared(Some(cell.share())))
     }
 }
 
+/// Ordinary or prepared shared ownership of one invocation's private diagnostic carrier.
 pub(crate) enum InvocationOwner {
-    Ordinary(Arc<InvocationDiagnostics>),
-    Prepared(Option<SharedSlot<'static, Option<InvocationDiagnostics>>>),
+    /// Native shared carrier for an ordinary invocation.
+    Ordinary(#[doc = "Private first-failure diagnostic carrier."] Arc<InvocationDiagnostics>),
+    /// Prepared carrier retained until its final invocation alias retires.
+    Prepared(#[doc = "Optional live prepared diagnostic slot."] Option<SharedSlot<'static, Option<InvocationDiagnostics>>>),
 }
 impl Clone for InvocationOwner {
     #[expect(
         clippy::expect_used,
         reason = "an existing carrier only fails to clone if its reference count is unrepresentable"
     )]
+    /// Retain the same carrier, preserving first-failure identity across native store clones.
+    /// Prepared reference-count exhaustion follows the existing infallible Clone contract.
     fn clone(&self) -> Self {
         match self {
             Self::Ordinary(cell) => Self::Ordinary(cell.clone()),
@@ -88,6 +91,7 @@ impl Clone for InvocationOwner {
     }
 }
 impl InvocationOwner {
+    /// Borrow this owner's live carrier without creating another invocation.
     fn cell(&self) -> Option<&InvocationDiagnostics> {
         match self {
             Self::Ordinary(cell) => Some(cell),
@@ -95,17 +99,20 @@ impl InvocationOwner {
         }
     }
 
+    /// Retain the first full SQL failure when this owner still has a live carrier.
     pub(crate) fn retain(&self, error: SqlError) {
         if let Some(cell) = self.cell() {
             cell.retain(error);
         }
     }
 
+    /// Move out the retained failure once, leaving aliases with an empty carrier.
     pub(crate) fn take(&self) -> Option<SqlError> {
         self.cell().and_then(InvocationDiagnostics::take)
     }
 }
 impl Drop for InvocationOwner {
+    /// Clear a prepared carrier only when its last shared owner retires.
     fn drop(&mut self) {
         if let Self::Prepared(cell) = self
             && let Some(cell) = cell.take()
@@ -121,9 +128,9 @@ impl Drop for InvocationOwner {
 #[derive(Debug)]
 pub enum InvocationError<E> {
     /// Native manager/application failure without a narrowed SQL outcome.
-    Native(E),
+    Native(#[doc = "Original selected native or application failure."] E),
     /// Original provider/commit/configuration failure with retained diagnostic source.
-    Storage(SqlError),
+    Storage(#[doc = "Original complete SQL outcome restored after native narrowing."] SqlError),
 }
 impl<E: std::fmt::Display> std::fmt::Display for InvocationError<E> {
     /// Preserve safe source displays without adding credential-bearing context.
@@ -157,11 +164,12 @@ impl StoreInvocation {
         Self::with_diagnostics(
             backend,
             InvocationOwner::Ordinary(Arc::new(InvocationDiagnostics {
-                failure: Mutex::new(None),
+                failure: MetadataLock::new(None),
             })),
         )
     }
 
+    /// Create an invocation from an admitted diagnostic slot and the original backend.
     pub(crate) fn new_prepared(
         backend: &SqlxIdentityStore,
         pool: &PreparedIdentityInvocations,
@@ -169,12 +177,14 @@ impl StoreInvocation {
         Ok(Self::with_diagnostics(backend, pool.reserve()?))
     }
 
+    /// Install the same private carrier into a shared backend and restoration owner.
     fn with_diagnostics(backend: &SqlxIdentityStore, diagnostics: InvocationOwner) -> Self {
         let mut store = backend.shared_backend();
         store.invocation = Some(diagnostics.clone());
         Self { store, diagnostics }
     }
 
+    /// Attach the already admitted security lane to this invocation's store.
     pub(super) fn with_security(mut self, security: super::schema::SecurityScope) -> Self {
         self.store.security_scope = security;
         self
@@ -225,24 +235,47 @@ where
 }
 
 #[cfg(test)]
+/// Contracts for preserving first-failure diagnostics across native error narrowing.
 mod contracts {
-    use super::InvocationDiagnostics;
+    use effect::memory::{Bytes, MemoryError, MemoryPlan, Partition, RegionId};
     use effect_sql::SqlError;
-    use std::sync::Mutex;
 
     /// A supplied uncertain native acknowledgment remains the first complete
     /// outcome across narrower categories and later cleanup/provider failures.
     #[test]
-    fn uncertainty_is_retained_once_without_replay_or_error_replacement() {
-        let diagnostics = InvocationDiagnostics {
-            failure: Mutex::new(None),
-        };
+    fn uncertainty_is_retained_once_without_replay_or_error_replacement() -> Result<(), MemoryError>
+    {
+        let region = RegionId(0);
+        let capacity = Bytes::new(16 * 1024);
+        let memory = MemoryPlan::new(
+            capacity,
+            &[Partition {
+                id: region,
+                capacity,
+            }],
+        )?
+        .metadata(region)?
+        .prepare()?;
+        let pool = crate::identity_store! {
+            invocation_pool;
+            memory: &memory,
+            region: region,
+            capacity: 1,
+        }?;
+        let _memory = memory.seal();
+        let diagnostics = pool.reserve()?;
+        let alias = diagnostics.clone();
         diagnostics.retain(SqlError::CommitOutcomeUnknown(sqlx::Error::PoolClosed));
-        diagnostics.retain(SqlError::Configuration("later native narrowing".into()));
+        alias.retain(SqlError::Configuration("later native narrowing".into()));
         assert!(matches!(
             diagnostics.take(),
             Some(SqlError::CommitOutcomeUnknown(sqlx::Error::PoolClosed))
         ));
-        assert!(diagnostics.take().is_none());
+        assert!(alias.take().is_none());
+        drop(diagnostics);
+        assert!(matches!(pool.reserve(), Err(MemoryError::NoSlot)));
+        drop(alias);
+        assert!(pool.reserve()?.take().is_none());
+        Ok(())
     }
 }

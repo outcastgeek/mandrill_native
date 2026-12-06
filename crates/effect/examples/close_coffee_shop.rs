@@ -8,9 +8,12 @@
 //! checklist recording those same two cups. The supplied wall clock is advanced
 //! to that recorded closing instant; this does not lock a physical café.
 
+#[path = "support/program_memory.rs"]
+mod program_memory;
+
 use effect::{
     effect_die, effect_fail, effect_from_result, effect_map_error, effect_provide_some,
-    effect_resource, effect_sync, effect_using,
+    effect_resource, effect_sync,
 };
 pub mod cafe_support;
 use cafe_support::transport::request;
@@ -25,9 +28,8 @@ use effect::rpc::{OperationId, RpcVersion};
 use effect::{
     CalendarTimeError, CalendarTransitionPolicy, Cron, CronSearchBudget, DayMatch, Effect, Exit,
     FixedOffsetZone, GapPolicy, JsonValue, MissedOccurrencePolicy, OverlapPolicy, PureCodec,
-    ResourceValue, Scope, TestWallClock, UtcMillis, cluster, cluster_schedule, effect,
-    effect_scope, entity, entity_resource, json_i64, json_string, rpc_operation, schema,
-    schema_enum, service, singleton,
+    ResourceValue, Scope, UtcMillis, cluster, cluster_schedule, effect, effect_scope, entity,
+    entity_resource, json_i64, json_string, rpc_operation, schema, schema_enum, service, singleton,
 };
 use std::convert::Infallible;
 use std::num::NonZeroU32;
@@ -71,6 +73,8 @@ type PadActivationError = EntityActivationError<ClosingProblem, ClusterStoreErro
 /// Staff recipe retains store, acquisition, dispatch, calendar, and singleton details.
 #[derive(Debug)]
 pub enum ClosingProblem {
+    /// Caller-funded execution or a native request buffer refused admission.
+    Memory(effect::memory::MemoryError),
     /// The ownership store failed.
     Store(ClusterStoreError),
     /// Another barista currently owns the ticket.
@@ -126,14 +130,13 @@ fn pickup_status(
 ) -> Effect<OrderStatus, CounterProblem, CoffeeShop> {
     effect! {
         let pad = pad.clone(); let number = number.clone();
-        let status = effect_using! {
-            access;
-            resource: pad.as_ref(),
-            access: move |pad| {
-                if pad.number == number { Ok(OrderStatus { customer: pad.customer.clone(), cups: pad.cups }) }
-                else { Err(CounterProblem::UnknownTicket) }
-            },
-        }?;
+        let status=match pad.with(move |pad| {
+            if pad.number==number {Ok(OrderStatus {customer:pad.customer.clone(),cups:pad.cups})}
+            else {Err(CounterProblem::UnknownTicket)}
+        }) {
+            Ok(status)=>status,
+            Err(defect)=>effect_die! {defect: defect,}?,
+        };
         let status = effect_from_result! { once; result: status, }?;
         use std::io::Write;
         let (status, written) = {
@@ -144,10 +147,76 @@ fn pickup_status(
         status
     }
 }
+fn counter_cups(pad: Arc<Arc<OrderPad>>, _: String) -> Effect<i64, CounterProblem, CoffeeShop> {
+    let output = effect::effect_sync! {
+        once; body: move || {
+        use std::io::Write;
+        match writeln!(std::io::stdout().lock(), "Counter inspection: {} cups await {}.", pad.cups, pad.customer) {
+            Ok(()) => Exit::Success(pad.cups),
+            Err(error) => Exit::Die(effect::Defect::from_io(error)),
+        }
+    }, };
+    effect! { bind; program: output, body: |outcome| effect! { from_exit_once; exit: outcome, }, }
+}
+
+fn counter_notice(
+    pad: Arc<Arc<OrderPad>>,
+    barista: String,
+) -> Effect<String, CounterProblem, CoffeeShop> {
+    let output = effect::effect_sync! {
+        once; body: move || {
+        use std::io::Write;
+        let notice = format!("{barista}: ticket {} is awaiting pickup before the 17:00 UTC closing check", pad.number);
+        match writeln!(std::io::stdout().lock(), "Counter notice: {notice}.") {
+            Ok(()) => Exit::Success(notice),
+            Err(error) => Exit::Die(effect::Defect::from_io(error)),
+        }
+    }, };
+    effect! { bind; program: output, body: |outcome| effect! { from_exit_once; exit: outcome, }, }
+}
+
 /// One order activation owns the pad until every addressed request in this scope finishes.
-fn check_pickup_pad() -> Effect<(), ClosingProblem, CoffeeShop> {
+type ClosingExecution = program_memory::ScopedExecution<CoffeeShop, ClosingProblem>;
+type Requests = effect::memory::SlotPool<'static, effect::memory::Buffer<'static>>;
+
+fn dispatch_pickup_request(
+    buffers: Arc<Requests>,
+    request: Vec<u8>,
+    entity: effect::cluster::ActivatedEntity<CoffeeShop>,
+    address: ClusterAddress,
+) -> Effect<(), ClosingProblem, CoffeeShop> {
+    let request = effect::effect_try_sync! {
+        once;
+        body: move || -> Result<effect::memory::BufferView<'static>, effect::memory::MemoryError> {
+            let mut lease = buffers.try_checkout()?;
+            lease.extend_from_slice(&request)?;
+            Ok(effect::memory::BufferView::new(lease.share()))
+        },
+        on_error: ClosingProblem::Memory,
+    };
+    effect! {
+        bind; program: request, body: move |request: effect::memory::BufferView<'static>| {
+            effect_map_error! {
+                program: effect::effect_map! { program: entity.execute(address.clone(), request), map: |_| (), },
+                map: ClosingProblem::Pickup,
+            }
+        },
+    }
+}
+
+fn check_pickup_pad(
+    control: Arc<ClosingExecution>,
+    buffers: Arc<Requests>,
+) -> Effect<(), ClosingProblem, CoffeeShop> {
+    let scope_control = control.clone();
     effect_scope! {
-        body |scope: Scope<ClosingProblem>| {
+        storage: &control.storage, execution: &control.execution,
+        body: move |scope: Scope<ClosingProblem>| {
+            let buffers = buffers.clone();
+            effect! {
+            storage: &scope_control.storage;
+            scopes: &scope_control.scopes;
+            let buffers = buffers.clone();
             let scope = scope.clone();
             let ticket_type = match ClusterEntityType::new("coffee-pickup-ticket") { Ok(value) => value, Err(error) => effect_die! { defect: effect::Defect::new(format!("ticket type: {error:?}")), }?, };
             let pickup_operation_id = match OperationId::new("pickup-status") { Ok(value) => value, Err(error) => effect_die! { defect: effect::Defect::new(format!("operation: {error:?}")), }?, };
@@ -177,63 +246,51 @@ fn check_pickup_pad() -> Effect<(), ClosingProblem, CoffeeShop> {
             let counter = entity! {
                 entity_type: counter_type.clone(), resources: entity_resource! { service! { env: |cafe: &CoffeeShop| cafe.services.clone(), }? },
                 handlers: [
-                    cups => |pad: Arc<Arc<OrderPad>>, _barista: String| {
-                        use std::io::Write;
-                        let (pad, written) = {
-                            let written = writeln!(std::io::stdout().lock(), "Counter inspection: {} cups await {}.", pad.cups, pad.customer);
-                            (pad, written)
-                        };
-                        match written { Ok(()) => (), Err(error) => effect_die! { defect: effect::Defect::from_io(error), }?, };
-                        pad.cups
-                    },
-                    notice => |pad: Arc<Arc<OrderPad>>, barista: String| {
-                        let notice = format!("{barista}: ticket {} is awaiting pickup before the 17:00 UTC closing check", pad.number);
-                        use std::io::Write;
-                        let (notice, written) = {
-                            let written = writeln!(std::io::stdout().lock(), "Counter notice: {notice}.");
-                            (notice, written)
-                        };
-                        match written { Ok(()) => (), Err(error) => effect_die! { defect: effect::Defect::from_io(error), }?, };
-                        notice
-                    },
+                    cups => counter_cups,
+                    notice => counter_notice,
                 ],
             };
             let counter_address = ClusterAddress { entity_type: counter_type, entity: ClusterEntityId::from_stable(match key("front-counter") { Ok(value) => value, Err(error) => effect_die! { defect: error, }?, }), shard: ClusterShardId::from_stable(match key("cafe") { Ok(value) => value, Err(error) => effect_die! { defect: error, }?, }) };
             let catalog: ClusterDefinition<ClosingProblem, CoffeeShop> = match cluster! { policy: rpc_policy(), entities: [pad, counter] } { Ok(value) => value, Err(error) => effect_die! { defect: effect::Defect::new(format!("café catalog: {error:?}")), }?, };
             let address = ClusterAddress { entity_type: ticket_type, entity: ClusterEntityId::from_stable(match key("order-104") { Ok(value) => value, Err(error) => effect_die! { defect: error, }?, }), shard: ClusterShardId::from_stable(match key("cafe") { Ok(value) => value, Err(error) => effect_die! { defect: error, }?, }) };
-            let store = service! {
-                select: |cafe: &CoffeeShop| cafe.activation.clone(),
-                run |store| { Arc::clone(store) }
-            }?;
-            let inspection_activation = ActivationId::from_stable(match key("sam-counter-inspection") { Ok(value) => value, Err(error) => effect_die! { defect: error, }?, });
+            let store = service! { env: |cafe: &CoffeeShop| cafe.activation.clone(), }?;
+            let resolved_inspection_activation_key = match key("sam-counter-inspection") { Ok(value) => value, Err(error) => effect_die! { defect: error, }?, };
+            let inspection_activation = ActivationId::from_stable(resolved_inspection_activation_key);
             let counter_ownership = effect_map_error! { program: effect_provide_some! { program: store.activate(counter_address.clone(), inspection_activation, UtcMillis::new(0), UtcMillis::new(100)), project: |_: &CoffeeShop| (), }, map: ClosingProblem::Store, }?;
             let counter_owner = match counter_ownership {
                 ActivationOutcome::Activated { lease, .. } => lease.owner,
                 ActivationOutcome::AlreadyActive(_) | ActivationOutcome::Busy(_) => effect_fail! { error: ClosingProblem::Busy, }?,
             };
             let live_counter = effect_map_error! { program: catalog.activate(scope.clone(), counter_owner), map: |problem| ClosingProblem::Pad(Box::new(problem)), }?;
-            effect_map_error! { program: live_counter.execute(counter_address.clone(), Arc::from(counter_request)), map: ClosingProblem::Pickup, }?;
-            effect_map_error! { program: live_counter.execute(counter_address, Arc::from(notice_request)), map: ClosingProblem::Pickup, }?;
-            let order_activation = ActivationId::from_stable(match key("sam-order-104") { Ok(value) => value, Err(error) => effect_die! { defect: error, }?, });
+            dispatch_pickup_request(buffers.clone(), counter_request, live_counter.clone(), counter_address.clone())?;
+            dispatch_pickup_request(buffers.clone(), notice_request, live_counter, counter_address)?;
+            let resolved_order_activation_key = match key("sam-order-104") { Ok(value) => value, Err(error) => effect_die! { defect: error, }?, };
+            let order_activation = ActivationId::from_stable(resolved_order_activation_key);
             let ownership = effect_map_error! { program: effect_provide_some! { program: store.activate(address.clone(), order_activation, UtcMillis::new(0), UtcMillis::new(100)), project: |_: &CoffeeShop| (), }, map: ClosingProblem::Store, }?;
             let owner = match ownership {
                 ActivationOutcome::Activated { lease, .. } => lease.owner,
                 ActivationOutcome::AlreadyActive(_) | ActivationOutcome::Busy(_) => effect_fail! { error: ClosingProblem::Busy, }?,
             };
             let live = effect_map_error! { program: catalog.activate(scope, owner), map: |problem| ClosingProblem::Pad(Box::new(problem)), }?;
-            effect_map_error! { program: live.execute(address, Arc::from(wire_request)), map: ClosingProblem::Pickup, }?;
-        }
+            dispatch_pickup_request(buffers, wire_request, live, address)?;
+            }
+        },
     }
 }
 /// Plan the daily 17:00 UTC closing occurrence, then assign its work to one leased barista.
-fn closing_shift() -> Effect<(), ClosingProblem, CoffeeShop> {
+fn closing_shift(
+    control: Arc<ClosingExecution>,
+    buffers: Arc<Requests>,
+) -> Effect<(), ClosingProblem, CoffeeShop> {
+    let run_control = control.clone();
     effect! {
-        check_pickup_pad()?;
+        storage: &control.storage;
+        scopes: &control.scopes;
+        let control = run_control.clone();
+        let buffers = buffers.clone();
+        check_pickup_pad(control, buffers)?;
         let closing_time = UtcMillis::new(17 * 60 * 60 * 1000);
-        service! {
-            select: |cafe: &CoffeeShop| cafe.wall.clone(),
-            run |clock: &TestWallClock| { clock.set(closing_time); }
-        }?;
+        service! { env: move |cafe: &CoffeeShop| cafe.wall.set(closing_time), }?;
         let closing_schedule_key = match key("daily-counter-close") { Ok(value) => value, Err(error) => effect_die! { defect: error, }?, };
         let closing_calendar = match Cron::parse("0 0 17 * * *", DayMatch::Both) { Ok(value) => value, Err(error) => effect_die! { defect: effect::Defect::new(format!("daily closing time: {error:?}")), }?, };
         let schedule = cluster_schedule! {
@@ -262,14 +319,15 @@ fn closing_shift() -> Effect<(), ClosingProblem, CoffeeShop> {
             let closing_owner_key = match key("sam-closing-shift") { Ok(value) => value, Err(error) => effect_die! { defect: error, }?, };
             let closed = effect_map_error! {
                 program: singleton! {
-                singleton: singleton! { 
+                singleton: singleton! {
                     address: ClusterAddress {
                     entity_type: closing_entity_type,
                     entity: ClusterEntityId::from_stable(closing_entity_key), shard: ClusterShardId::from_stable(closing_shard_key) }, },
-                activation: ActivationId::from_stable(closing_owner_key), lease_until: UtcMillis::new(17 * 60 * 60 * 1000 + 100), run |_owner: ClusterOwner| {
-                    let pad = service! { env: |cafe: &CoffeeShop| cafe.services.clone(), }?;
-                    ClosingSummary { barista: "Sam".into(), waiting_cups: pad.cups }
-                }
+                activation: ActivationId::from_stable(closing_owner_key), lease_until: UtcMillis::new(17 * 60 * 60 * 1000 + 100),
+                run: |_: ClusterOwner| service! {
+                    env: |cafe: &CoffeeShop| ClosingSummary {
+                    barista: "Sam".into(), waiting_cups: cafe.services.cups,
+                }, },
             }, map: ClosingProblem::Closing, }?;
             match closed {
                 SingletonOutcome::Ran(summary) => { use std::io::Write; let written = writeln!(std::io::stdout().lock(), "{} files the closing checklist: {} cups awaiting pickup; contact the waiting customer before locking up.", summary.barista, summary.waiting_cups); match written { Ok(()) => (), Err(error) => effect_die! { defect: effect::Defect::from_io(error), }?, } },
@@ -280,6 +338,32 @@ fn closing_shift() -> Effect<(), ClosingProblem, CoffeeShop> {
 }
 /// Select local providers, then run one finite closing shift.
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let backing = program_memory::initialize(64 * 1024 * 1024)?;
+    let activation_region = effect::memory::RegionId::named("cafe-activation");
+    let activation_bytes = cafe_support::activation_capacity()
+        .storage_bytes()?
+        .checked_add(effect::memory::Bytes::new(32 * 1024))?;
+    let activation_memory = effect::memory::MemoryPlan::new(
+        activation_bytes,
+        &[effect::memory::Partition {
+            id: activation_region,
+            capacity: activation_bytes,
+        }],
+    )?
+    .metadata(activation_region)?
+    .alignment(64)?
+    .prepare_in(backing)?;
+    let activation = std::sync::Arc::new(effect::cluster! {
+        memory: &activation_memory,
+        region: activation_region,
+        store_capacity: cafe_support::activation_capacity(),
+    }?);
+    let buffers = Arc::new(activation_memory.buffers(
+        activation_region,
+        3,
+        effect::memory::Bytes::new(8192),
+    )?);
+    let _activation_memory = activation_memory.seal();
     let cafe: Arc<CoffeeShop> = Cafe::open(
         OrderPad {
             number: "104".into(),
@@ -288,12 +372,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         },
         NonZeroUsize::MIN.saturating_add(15),
         NonZeroUsize::MIN.saturating_add(3),
-    );
-    match futures_executor::block_on(effect! {
-        run;
-        program: closing_shift(),
-        environment: cafe.clone(),
-    }) {
+        activation,
+    )?;
+    let control = Arc::new(program_memory::scoped(
+        backing,
+        "coffee-shop-close",
+        ClosingProblem::Memory,
+    )?);
+    let program = closing_shift(control.clone(), buffers);
+    match futures_executor::block_on(
+        program.run_with_frames(cafe.clone(), control.frames.try_clone()?),
+    ) {
         Exit::Success(()) => (),
         exit @ (Exit::Fail(_) | Exit::Die(_) | Exit::Interrupted | Exit::FinalizationFailed(_)) => {
             return Err(format!("Café closing failed: {exit:?}").into());

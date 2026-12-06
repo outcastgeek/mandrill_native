@@ -26,23 +26,30 @@ pub enum SqlOperation {
     /// Locked schema/history operation.
     Migration,
 }
-/// Redacted terminal metadata for one observed operation, including cleanup classification.
-pub struct SqlCompletion {
-    /// Caller-selected semantic operation category; no SQL text is included.
-    pub operation: SqlOperation,
-    /// Monotonic duration in Duration units supplied by R's clock provider.
-    pub duration: Duration,
+/// Independent classifications of the business result before cleanup observation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SqlBusinessCompletion {
     /// Whether the business result completed successfully.
     pub succeeded: bool,
     /// Whether a defect rather than an expected SQL error occurred.
     pub defected: bool,
     /// Whether cooperative interruption ended the business operation.
     pub interrupted: bool,
+}
+
+/// Redacted terminal metadata for one observed operation, including cleanup classification.
+pub struct SqlCompletion {
+    /// Caller-selected semantic operation category; no SQL text is included.
+    pub operation: SqlOperation,
+    /// Monotonic duration in Duration units supplied by R's clock provider.
+    pub duration: Duration,
+    /// Independent classifications of the business result.
+    pub business: SqlBusinessCompletion,
     /// Whether ordered cleanup failed.
     pub cleanup_failed: bool,
     /// Optional explicit count projected from a successful result, never a payload serialization.
     pub result_count: Option<u64>,
-    /// Original Effect trace for native OTel/subscriber bridges; local IDs are not OTel IDs.
+    /// Original Effect trace for native OTel/subscriber bridges; local IDs are not `OTel` IDs.
     pub trace: effect::TraceContext,
 }
 /// Provider-neutral observer selected from the same application environment R.
@@ -73,10 +80,16 @@ where
         let select = select.clone();
         let count = count.clone();
         async move {
-            let observer =
-                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| select(&env))).ok();
-            let started =
-                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| env.clock().now()));
+            let observer = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| select(&env))) {
+                Ok(observer) => Some(observer),
+                Err(payload) => {
+                    effect::__private::retire_panic_payload(payload);
+                    None
+                }
+            };
+            let started = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| env.clock().now()))
+                .map_err(|payload| std::mem::DropGuard::new(payload, effect::__private::retire_panic_payload));
+            let trace = context.trace().and_then(effect::TraceContext::try_clone);
             let outcome = effect::effect! { run_in_context; context: context, program: program, environment: env.clone(), }.await;
             let Some(observer) = observer else {
                 return outcome;
@@ -84,9 +97,13 @@ where
             let started = match started {
                 Ok(started) => started,
                 Err(panic) => {
-                    report_diagnostic(&observer, Defect::from_panic(panic));
+                    report_diagnostic(&observer, Defect::from_panic(std::mem::DropGuard::dismiss(panic)));
                     return outcome;
                 }
+            };
+            let trace = match trace {
+                Ok(trace) => trace,
+                Err(error) => { report_diagnostic(&observer, Defect::from(error)); return outcome; }
             };
             let completed = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 env.clock().now()
@@ -114,15 +131,17 @@ where
             let completion = SqlCompletion {
                 operation,
                 duration: completed.saturating_sub(started),
-                succeeded: matches!(outcome, Exit::Success(_)),
-                defected: matches!(outcome.primary(), effect::PrimaryOutcomeRef::Defected(_)),
-                interrupted: matches!(outcome.primary(), effect::PrimaryOutcomeRef::WasInterrupted),
+                business: SqlBusinessCompletion {
+                    succeeded: matches!(outcome, Exit::Success(_)),
+                    defected: matches!(outcome.primary(), effect::PrimaryOutcomeRef::Defected(_)),
+                    interrupted: matches!(outcome.primary(), effect::PrimaryOutcomeRef::WasInterrupted),
+                },
                 cleanup_failed: matches!(outcome, Exit::FinalizationFailed(_)),
                 result_count,
-                trace: context.trace().clone(),
+                trace,
             };
             if let Err(panic) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                observer.completed(completion)
+                observer.completed(completion);
             })) {
                 report_diagnostic(&observer, Defect::from_panic(panic));
             }
@@ -134,6 +153,9 @@ where
 
 /// Isolate observer diagnostic failures as best effort; neither channel may replace the business exit.
 fn report_diagnostic(observer: &Arc<dyn SqlObservation>, defect: Defect) {
-    let _result =
-        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| observer.diagnostic(defect)));
+    if let Err(payload) =
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| observer.diagnostic(defect)))
+    {
+        effect::__private::retire_panic_payload(payload);
+    }
 }

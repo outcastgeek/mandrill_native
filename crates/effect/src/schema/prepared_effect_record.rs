@@ -57,12 +57,17 @@ pub trait RecordBacking: Send + Sync + 'static {
 
 /// Managed JSON record backing used by the compatibility constructor.
 pub struct JsonRecordBacking {
+    /// Selected output parser/pool or already-admitted representation write owner.
     output: Arc<super::PreparedJsonParserPool>,
 }
 impl RecordBacking for JsonRecordBacking {
+    /// Owned encoded child representation moved through the selected record backing.
     type Encoded = SharedPreparedJsonValue;
+    /// Owned input cursor retained through child decoding.
     type Input = SharedPreparedJsonValue;
+    /// Admitted output owner retaining physical write capacity through child encoding.
     type Output = PreparedObjectAssembly;
+    /// Admits and checks the actual input representation before any child codec callbacks run.
     fn read(
         &self,
         input: Self::Encoded,
@@ -138,9 +143,11 @@ impl RecordBacking for JsonRecordBacking {
         output.preflight_names(guaranteed.iter().map(AsRef::as_ref))?;
         Ok(output)
     }
+    /// Checks placement capacity and logical bounds before invoking the corresponding child encoder.
     fn preflight(&self, output: &Self::Output, name: &str) -> Result<(), SchemaIssue> {
         output.preflight(name)
     }
+    /// Appends one admitted value/frame to its selected backing; bounded refusal remains a structured memory issue.
     fn push(
         &self,
         output: &mut Self::Output,
@@ -149,6 +156,7 @@ impl RecordBacking for JsonRecordBacking {
     ) -> Result<(), SchemaIssue> {
         output.insert_value(name, value)
     }
+    /// Publishes the completed admitted output after checking its promised value/container boundary.
     fn finish(&self, output: Self::Output) -> Result<Self::Encoded, SchemaIssue> {
         output.finish()
     }
@@ -159,7 +167,9 @@ pub struct PreparedGenericRecordBacking<
     Encoded: Send + 'static,
     R: super::PreparedRecordRepresentation<Encoded>,
 > {
+    /// Actual representation adapter supplying owned cursors and admitted output backing.
     representation: Arc<R>,
+    /// Retained object fields or typed field definitions in the selected representation order.
     fields: Arc<super::PreparedJsonArrayPool<super::PreparedObjectEntry<Encoded>>>,
 }
 impl<Encoded: Send + 'static, R: super::PreparedRecordRepresentation<Encoded>>
@@ -167,7 +177,7 @@ impl<Encoded: Send + 'static, R: super::PreparedRecordRepresentation<Encoded>>
 {
     /// Select an actual object representation and owned input-entry pool.
     #[must_use]
-    pub fn new(
+    pub const fn new(
         representation: Arc<R>,
         fields: Arc<super::PreparedJsonArrayPool<super::PreparedObjectEntry<Encoded>>>,
     ) -> Self {
@@ -180,9 +190,13 @@ impl<Encoded: Send + 'static, R: super::PreparedRecordRepresentation<Encoded>>
 impl<Encoded: Send + 'static, R: super::PreparedRecordRepresentation<Encoded>> RecordBacking
     for PreparedGenericRecordBacking<Encoded, R>
 {
+    /// Owned encoded child representation moved through the selected record backing.
     type Encoded = Encoded;
+    /// Owned input cursor retained through child decoding.
     type Input = super::PreparedObjectValue<Encoded>;
+    /// Admitted output owner retaining physical write capacity through child encoding.
     type Output = R::WriteAdmission;
+    /// Admits and checks the actual input representation before any child codec callbacks run.
     fn read(
         &self,
         input: Encoded,
@@ -263,9 +277,11 @@ impl<Encoded: Send + 'static, R: super::PreparedRecordRepresentation<Encoded>> R
             policy,
         )
     }
+    /// Checks placement capacity and logical bounds before invoking the corresponding child encoder.
     fn preflight(&self, output: &Self::Output, name: &str) -> Result<(), SchemaIssue> {
         self.representation.preflight(output, name)
     }
+    /// Appends one admitted value/frame to its selected backing; bounded refusal remains a structured memory issue.
     fn push(
         &self,
         output: &mut Self::Output,
@@ -274,18 +290,25 @@ impl<Encoded: Send + 'static, R: super::PreparedRecordRepresentation<Encoded>> R
     ) -> Result<(), SchemaIssue> {
         self.representation.push(output, name, value)
     }
+    /// Publishes the completed admitted output after checking its promised value/container boundary.
     fn finish(&self, output: Self::Output) -> Result<Encoded, SchemaIssue> {
         self.representation.finish_record(output)
     }
 }
 
 #[doc(hidden)]
+/// Map schema issues into the selected application error and recover classifiable issues.
 pub trait ErrorPolicy<X>: Send + Sync + 'static {
+    /// Convert a schema issue into the selected application error type.
     fn map(&self, issue: SchemaIssue) -> X;
+    /// Recover a schema issue from an application error, returning unclassified errors unchanged.
     fn classify(&self, error: X) -> Result<SchemaIssue, X>;
 }
+/// Record policy and actual representation owners selected before field callbacks begin.
 struct SelectedPolicy<F, G> {
+    /// Explicit conversion of schema issues into the application error channel.
     map: F,
+    /// Explicit classifier recovering schema issues from application errors while preserving unrelated failures.
     classify: G,
 }
 impl<
@@ -302,7 +325,9 @@ impl<
     }
 }
 #[doc(hidden)]
+/// Shared selected error policy retained by prepared record operations.
 pub type ErrorOwner<X> = Arc<dyn ErrorPolicy<X>>;
+/// Owned prepared array of structured child issues retained until accumulation finishes.
 type IssueArray = PreparedJsonArrayBuilder<SchemaIssue>;
 /// Explicit simultaneous operation records and retained issue-builder slots.
 #[derive(Clone, Copy, Debug)]
@@ -314,10 +339,16 @@ pub struct PreparedRecordOperationCapacity {
 }
 impl PreparedRecordOperationCapacity {
     /// Region state/slot and actual builder-index bytes; issue arrays and frames are separate.
+    ///
+    /// # Errors
+    /// Returns a memory error if record slots or issue-builder backing demand overflows.
     pub fn demand<X: Send + 'static>(self) -> Result<Bytes, MemoryError> {
         self.demand_for::<X, JsonRecordBacking>()
     }
     /// Actual region demand for the selected input and output owner types.
+    ///
+    /// # Errors
+    /// Returns a memory error if the selected record/issue-builder layout or combined byte demand overflows.
     pub fn demand_for<X: Send + 'static, B: RecordBacking>(self) -> Result<Bytes, MemoryError> {
         let layout = std::alloc::Layout::array::<IssueArray>(self.issue_builders)
             .map_err(|_| MemoryError::InvalidLayout)?;
@@ -325,33 +356,55 @@ impl PreparedRecordOperationCapacity {
             .checked_add(Bytes::new(layout.size()).checked_mul(self.operations)?)
     }
 }
+/// Owned record input/output, child builders, and issue accounting retained across field suspension.
 struct RecordState<X: Send + 'static, B: RecordBacking> {
+    /// Owned encoded input or borrowed value cursor retained until its children are consumed.
     input: Option<B::Input>,
+    /// Admitted representation output owner retaining physical placement capacity through encoding.
     assembly: Option<B::Output>,
+    /// Actual selected input/output representation owner retained through child execution.
     backing: Arc<B>,
+    /// Selected direct/counting writer or genuine witness retained through this operation.
     writer: Option<JsonWriter>,
+    /// Pre-admitted record pair builders retained until their partial values/issues are combined.
     builders: Option<FixedVector<'static, IssueArray>>,
+    /// Invocation context retained across suspended child codec work.
     context: Option<ParseContext>,
+    /// Caller-selected logical limits, field behavior, and error-accumulation policy.
     policy: ParsePolicy,
+    /// Shared/local issue accounting reused by every child in this composite operation.
     budget: Budget,
+    /// Error-type witness preserving generic failure channels without owning a result value.
     _errors: ErrorOwner<X>,
+    /// Selected diagnostic backing or pre-admitted issue collection retained for this invocation.
     issues: Arc<PreparedIssueMemory>,
+    /// Selected prepared representation and issue-counting scratch, admitted independently of output backing.
     validation: Arc<PreparedJsonValidationPool>,
 }
+/// Optional record-run state protected by a mutex and returned to its operation pool after retirement.
 struct CellData<X: Send + 'static, B: RecordBacking> {
+    /// Guarded optional run/record state temporarily taken for callback execution and restored afterwards.
     state: Option<RecordState<X, B>>,
+    /// Pre-admitted record pair builders retained until their partial values/issues are combined.
     builders: Option<FixedVector<'static, IssueArray>>,
 }
+/// Mutex-protected optional record state with its selected concrete representation types.
 type Cell<X, B> = Mutex<CellData<X, B>>;
+/// Exclusive checked-out record operation generation before its state is published.
 type Slot<X, B> = SlotLease<'static, Cell<X, B>>;
+/// Counted shared record operation generation retained by child continuations.
 type Shared<X, B> = SharedSlot<'static, Cell<X, B>>;
 /// Fixed region-owned operation records for required-field prepared records.
 pub struct PreparedRecordOperationPool<X: Send + 'static, B: RecordBacking = JsonRecordBacking> {
+    /// Provisioned operation records checked out before child callbacks begin.
     slots: SlotPool<'static, Cell<X, B>>,
 }
 
 impl<X: Send + 'static, B: RecordBacking> PreparedRecordOperationPool<X, B> {
     /// Prepare the actual operation records and their fixed builder indexes.
+    ///
+    /// # Errors
+    /// Returns a memory error if the selected region cannot prepare every record operation and issue-builder vector.
     pub fn prepare(
         memory: &PreparedMemory<'static>,
         region: RegionId,
@@ -369,6 +422,7 @@ impl<X: Send + 'static, B: RecordBacking> PreparedRecordOperationPool<X, B> {
         })?;
         Ok(Self { slots })
     }
+    /// Checks out physical operation or builder ownership before invoking child codecs or constructors.
     fn reserve(&self) -> Result<BuildLease<X, B>, MemoryError> {
         let slot = self.slots.checkout()?;
         let builders = slot
@@ -383,25 +437,31 @@ impl<X: Send + 'static, B: RecordBacking> PreparedRecordOperationPool<X, B> {
         })
     }
 }
+/// Retires all partially built record values/issues before returning the admitted builder storage.
 fn drain_builders(builders: &mut FixedVector<'static, IssueArray>) {
     let mut continuation = std::mem::DropGuard::new(builders, |builders| {
         while let Some(builder) = builders.pop() {
-            drop(builder)
+            drop(builder);
         }
     });
     while let Some(builder) = continuation.pop() {
-        drop(builder)
+        drop(builder);
     }
     let _ = std::mem::DropGuard::dismiss(continuation);
 }
+/// Affine record-builder storage retained until partial fields and issue ownership are consumed.
 struct BuildLease<X: Send + 'static, B: RecordBacking> {
+    /// Retained operation-state generation that cannot be reused while a continuation owns it.
     slot: Option<Slot<X, B>>,
+    /// Pre-admitted record pair builders retained until their partial values/issues are combined.
     builders: Option<FixedVector<'static, IssueArray>>,
 }
 impl<X: Send + 'static, B: RecordBacking> BuildLease<X, B> {
+    /// Returns the actual fixed storage capacity available to the admitted builder.
     fn capacity(&self) -> usize {
         self.builders.as_ref().map_or(0, FixedVector::capacity)
     }
+    /// Initializes the already-reserved builder or operation record without requesting replacement backing.
     fn fill(
         &mut self,
         pool: &super::PreparedJsonArrayPool<SchemaIssue>,
@@ -424,6 +484,7 @@ impl<X: Send + 'static, B: RecordBacking> BuildLease<X, B> {
         }
         Ok(())
     }
+    /// Installs initialized state/output into its already-admitted backing and transfers retained ownership to the returned handle.
     fn publish(mut self, mut state: RecordState<X, B>) -> Result<RecordHandle<X, B>, MemoryError> {
         state.builders = self.builders.take();
         let slot = self.slot.take().ok_or(MemoryError::Closed)?;
@@ -459,14 +520,17 @@ impl<X: Send + 'static, B: RecordBacking> Drop for BuildLease<X, B> {
 /// Private-construction shared owner of one actual prepared record operation.
 #[doc(hidden)]
 pub struct RecordHandle<X: Send + 'static, B: RecordBacking = JsonRecordBacking> {
+    /// Retained operation-state generation that cannot be reused while a continuation owns it.
     slot: Option<Shared<X, B>>,
 }
 impl<X: Send + 'static, B: RecordBacking> RecordHandle<X, B> {
+    /// Fallibly retains the same operation-state generation without duplicating child payloads.
     fn try_clone(&self) -> Result<Self, MemoryError> {
         Ok(Self {
             slot: Some(self.slot.as_ref().ok_or(MemoryError::Closed)?.try_clone()?),
         })
     }
+    /// Borrows or temporarily takes guarded operation state for synchronous work, retaining the same backing owner.
     fn with<T>(
         &self,
         f: impl FnOnce(&mut RecordState<X, B>) -> Result<T, SchemaIssue>,
@@ -515,16 +579,19 @@ impl<X: Send + 'static, B: RecordBacking> Drop for RecordHandle<X, B> {
     }
 }
 impl<X: Send + 'static, B: RecordBacking> RecordState<X, B> {
-    fn begin_pair(&mut self) -> Result<(bool, usize), SchemaIssue> {
+    /// Starts one record field-pair step using pre-admitted builder and issue-accounting state.
+    fn begin_pair(&self) -> Result<(bool, usize), SchemaIssue> {
         let first = self.policy.errors == super::SchemaErrorMode::First;
         if !first {
             self.budget.available()?;
         }
         Ok((first, self.budget.used()))
     }
+    /// Records the issue-budget baseline before dispatching the remaining typed field list.
     fn before_rest(&self) -> usize {
         self.budget.used()
     }
+    /// Charges newly produced child diagnostics without counting already-accounted descendants twice.
     fn account(
         &mut self,
         before: usize,
@@ -544,6 +611,7 @@ impl<X: Send + 'static, B: RecordBacking> RecordState<X, B> {
         }
         Ok(issue)
     }
+    /// Combines checked typed field values or issue arrays into the retained record builder.
     fn combine<A, Z>(
         &mut self,
         first_mode: bool,
@@ -586,6 +654,7 @@ impl<X: Send + 'static, B: RecordBacking> RecordState<X, B> {
     }
 }
 impl<X: Send + 'static, B: RecordBacking> RecordHandle<X, B> {
+    /// Prepends the current child field/index/alternative location using selected issue backing, preserving physical cause.
     fn prefix(&self, issue: SchemaIssue, name: &Arc<str>) -> SchemaIssue {
         let mut original = Some(issue);
         let result = self.with(|state| {
@@ -614,11 +683,14 @@ impl<X: Send + 'static, B: RecordBacking> RecordHandle<X, B> {
         }
     }
 }
-fn invalid() -> SchemaIssue {
+/// Constructs the existing invalid-definition issue for an inconsistent schema or consumed internal state.
+const fn invalid() -> SchemaIssue {
     SchemaIssue::new(super::SchemaIssueKind::InvalidDefinition)
 }
 
+/// Internal checked-builder sealing or versioned wire-tag definitions for this schema module.
 mod sealed {
+    /// Restrict effect record field lists to supported recursive implementations.
     pub trait Sealed {}
     impl Sealed for super::PreparedEffectRecordNil {}
     impl<T, A, C, H, R: Sealed, P> Sealed for super::PreparedEffectRecordField<T, A, C, H, R, P> {}
@@ -629,23 +701,32 @@ pub struct PreparedEffectRecordNil;
 pub struct Required;
 /// An absent-value factory and conditional omission rule.
 pub struct Optional<F, N, O> {
+    /// Default, record-construction, or retained callback factory invoked only by its selected execution path.
     factory: F,
+    /// Caller predicate selecting fields to omit from encoded output.
     omit: O,
+    /// Encoded-side field metadata used for record schema construction.
     annotation: Option<Arc<serde_json::Value>>,
+    /// Compile-time application, encoded, future, or environment type witness without an extra runtime payload.
     marker: std::marker::PhantomData<fn() -> N>,
 }
 /// An absent-value factory with an independent borrowed validator.
 pub struct Defaulted<F, N, V> {
+    /// Default, record-construction, or retained callback factory invoked only by its selected execution path.
     factory: F,
+    /// Independent validation witness retained for borrowed application values.
     validate: V,
+    /// Encoded-side field metadata used for record schema construction.
     annotation: Option<Arc<serde_json::Value>>,
+    /// Compile-time application, encoded, future, or environment type witness without an extra runtime payload.
     marker: std::marker::PhantomData<fn() -> N>,
 }
 /// Uses the child's genuine borrowed default witness.
 pub struct ChildDefaultValidator;
 /// Uses a caller-supplied borrowed validator.
-pub struct ContextDefaultValidator<V>(V);
+pub struct ContextDefaultValidator<V>(/** Caller-supplied genuine borrowed validator used to check absent-field defaults. */ V);
 #[doc(hidden)]
+/// Validate an absent field's default value without consuming it.
 pub trait DefaultValidator<A, C, D, E, X, B: RecordBacking>: Send + Sync + 'static
 where
     A: Send + 'static,
@@ -654,6 +735,7 @@ where
     X: Send + 'static,
     C: super::PreparedCodec<A, B::Encoded, D, E, Error = X>,
 {
+    /// Validate defaults or describe validation of prepared fields using the selected context.
     fn validate(&self, codec: &C, value: &A, context: Option<&ParseContext>) -> Result<(), X>;
 }
 impl<A, C, D, E, X, B: RecordBacking> DefaultValidator<A, C, D, E, X, B> for ChildDefaultValidator
@@ -664,6 +746,7 @@ where
     X: Send + 'static,
     C: super::PreparedCodec<A, B::Encoded, D, E, Error = X>,
 {
+    /// Checks borrowed typed values through independent validators without synthesizing encoded output.
     fn validate(&self, codec: &C, value: &A, context: Option<&ParseContext>) -> Result<(), X> {
         codec.validate_default_ref(value, context)
     }
@@ -678,11 +761,13 @@ where
     C: super::PreparedCodec<A, B::Encoded, D, E, Error = X>,
     V: Fn(&A, Option<&ParseContext>) -> Result<(), X> + Send + Sync + 'static,
 {
+    /// Checks borrowed typed values through independent validators without synthesizing encoded output.
     fn validate(&self, _: &C, value: &A, context: Option<&ParseContext>) -> Result<(), X> {
         (self.0)(value, context)
     }
 }
 #[doc(hidden)]
+/// Select requiredness, omission, annotations, and absent-field behavior for one codec.
 pub trait FieldPolicy<A, C, D, E, X, B: RecordBacking>: Send + Sync + 'static
 where
     A: Send + 'static,
@@ -691,10 +776,15 @@ where
     X: Send + 'static,
     C: super::PreparedCodec<A, B::Encoded, D, E, Error = X>,
 {
+    /// Report whether absence of this field is a validation failure.
     fn required(&self) -> bool;
+    /// Report whether encoding always emits this field name.
     fn always_emitted(&self) -> bool;
+    /// Decide whether the borrowed field value should be omitted during encoding.
     fn omit(&self, value: &A) -> bool;
+    /// Return the optional schema annotation attached to this field policy.
     fn annotation(&self) -> Option<Arc<serde_json::Value>>;
+    /// Describe absent-field handling using the selected codec and error mapping.
     fn missing(
         self: Arc<Self>,
         codec: Arc<C>,
@@ -711,18 +801,23 @@ where
     X: Send + 'static,
     C: super::PreparedCodec<A, B::Encoded, D, E, Error = X>,
 {
+    /// Returns whether this field/prefix obligation must be present before decoding can succeed.
     fn required(&self) -> bool {
         true
     }
+    /// Reports whether this field name is guaranteed in encoded output and can be preflighted before callbacks.
     fn always_emitted(&self) -> bool {
         true
     }
+    /// Evaluates the supplied omission predicate without invoking the field encoder.
     fn omit(&self, _: &A) -> bool {
         false
     }
+    /// Borrows encoded-side metadata for this field, including its checked default description.
     fn annotation(&self) -> Option<Arc<serde_json::Value>> {
         None
     }
+    /// Handles absent input using the selected required, optional, or independently validated default behavior.
     fn missing(
         self: Arc<Self>,
         _: Arc<C>,
@@ -744,18 +839,23 @@ where
     O: Fn(&A) -> bool + Send + Sync + 'static,
     N: crate::__private::prepared_graph::Description<Value = A, Error = X, Env = D>,
 {
+    /// Returns whether this field/prefix obligation must be present before decoding can succeed.
     fn required(&self) -> bool {
         false
     }
+    /// Reports whether this field name is guaranteed in encoded output and can be preflighted before callbacks.
     fn always_emitted(&self) -> bool {
         false
     }
+    /// Evaluates the supplied omission predicate without invoking the field encoder.
     fn omit(&self, value: &A) -> bool {
         (self.omit)(value)
     }
+    /// Borrows encoded-side metadata for this field, including its checked default description.
     fn annotation(&self) -> Option<Arc<serde_json::Value>> {
         self.annotation.clone()
     }
+    /// Handles absent input using the selected required, optional, or independently validated default behavior.
     fn missing(
         self: Arc<Self>,
         _: Arc<C>,
@@ -777,18 +877,23 @@ where
     V: DefaultValidator<A, C, D, E, X, B>,
     N: crate::__private::prepared_graph::Description<Value = A, Error = X, Env = D>,
 {
+    /// Returns whether this field/prefix obligation must be present before decoding can succeed.
     fn required(&self) -> bool {
         false
     }
+    /// Reports whether this field name is guaranteed in encoded output and can be preflighted before callbacks.
     fn always_emitted(&self) -> bool {
         true
     }
+    /// Evaluates the supplied omission predicate without invoking the field encoder.
     fn omit(&self, _: &A) -> bool {
         false
     }
+    /// Borrows encoded-side metadata for this field, including its checked default description.
     fn annotation(&self) -> Option<Arc<serde_json::Value>> {
         self.annotation.clone()
     }
+    /// Handles absent input using the selected required, optional, or independently validated default behavior.
     fn missing(
         self: Arc<Self>,
         codec: Arc<C>,
@@ -806,11 +911,17 @@ where
 }
 /// One field with an owned codec, policy and typed remaining list.
 pub struct PreparedEffectRecordField<T, A, C, H, Rest, P = Required> {
+    /// Encoded field/property name used for selection, omission, and diagnostic paths.
     name: Arc<str>,
+    /// Retained typed child codec invoked after local admission and shape checks.
     codec: Arc<C>,
+    /// Borrowed accessor bound to the actual typed field, preserving the parent value's lifetime.
     getter: H,
+    /// Remaining typed record-field list, preserving declaration order.
     rest: Arc<Rest>,
+    /// Caller-selected logical limits, field behavior, and error-accumulation policy.
     policy: Arc<P>,
+    /// Compile-time application, encoded, future, or environment type witness without an extra runtime payload.
     marker: std::marker::PhantomData<fn(&T) -> &A>,
 }
 /// Sealed statically typed required-field list.
@@ -827,6 +938,7 @@ where
     /// Owned fields paired with their already-computed omission decisions.
     type PreparedValues: Send + 'static;
     #[doc(hidden)]
+    /// Pair owned field values with omission decisions before running record operations.
     fn prepare_values(
         &self,
         values: Self::Values,
@@ -834,6 +946,7 @@ where
         issues: &PreparedIssueMemory,
     ) -> Self::PreparedValues;
     #[doc(hidden)]
+    /// Describe decoding the field list from the admitted record handle.
     fn decode(
         self: Arc<Self>,
         handle: RecordHandle<X, B>,
@@ -844,6 +957,7 @@ where
         Env = D,
     >;
     #[doc(hidden)]
+    /// Describe encoding prepared field values into the admitted record handle.
     fn encode(
         self: Arc<Self>,
         values: Self::PreparedValues,
@@ -855,6 +969,7 @@ where
         Env = E,
     >;
     #[doc(hidden)]
+    /// Validate defaults or describe validation of prepared fields using the selected context.
     fn validate(
         self: Arc<Self>,
         values: Self::PreparedValues,
@@ -866,6 +981,7 @@ where
         Env = E,
     >;
     #[doc(hidden)]
+    /// Describe direct JSON writing of the owned field list.
     fn write(
         self: Arc<Self>,
         values: Self::Values,
@@ -873,16 +989,22 @@ where
         errors: ErrorOwner<X>,
     ) -> impl crate::__private::prepared_graph::Description<Value = (), Error = X, Env = E>;
     #[doc(hidden)]
+    /// Append schema property metadata for this field and the remainder of the list.
     fn properties(&self, output: &mut Vec<super::SchemaProperty>) -> Result<(), SchemaIssue>;
     #[doc(hidden)]
+    /// Append field names guaranteed to be emitted by the selected policies.
     fn emitted_names(&self, names: &mut Vec<Arc<str>>);
     #[doc(hidden)]
+    /// Report whether all fields provide genuine borrowed validation.
     fn has_validator(&self) -> bool;
     #[doc(hidden)]
+    /// Report whether all defaulted fields have a borrowed default validator.
     fn has_default_validator(&self) -> bool;
     #[doc(hidden)]
+    /// Report whether all fields provide direct JSON writing.
     fn has_writer(&self) -> bool;
     #[doc(hidden)]
+    /// Validate the borrowed record while preserving the selected application error mapping.
     fn validate_borrowed(
         &self,
         value: &T,
@@ -899,9 +1021,13 @@ where
     E: Send + Sync + 'static,
     X: Send + 'static,
 {
+    /// Typed nested field-value tuple produced by the checked record field list.
     type Values = ();
+    /// Admitted typed field/default construction ownership retained through child execution.
     type PreparedValues = ();
+    /// Reserves typed field/default construction controls before entering record child callbacks.
     fn prepare_values(&self, (): (), _: Option<&ParseContext>, _: &PreparedIssueMemory) {}
+    /// Decodes selected child input into typed values while preserving invocation context and located schema failures.
     fn decode(
         self: Arc<Self>,
         _: RecordHandle<X, B>,
@@ -913,9 +1039,10 @@ where
     > {
         crate::effect_prepare! { description; program: effect_try_sync! { once; body: || Ok::<_,X>(Ok(())), }, }
     }
+    /// Encodes typed values into the selected owned representation while respecting omission and child failure paths.
     fn encode(
         self: Arc<Self>,
-        _: (),
+        (): (),
         _: RecordHandle<X, B>,
         _: ErrorOwner<X>,
     ) -> impl crate::__private::prepared_graph::Description<
@@ -925,9 +1052,10 @@ where
     > {
         crate::effect_prepare! { description; program: effect_try_sync! { once; body: || Ok::<_,X>(Ok(())), }, }
     }
+    /// Checks borrowed typed values through independent validators without synthesizing encoded output.
     fn validate(
         self: Arc<Self>,
-        _: (),
+        (): (),
         _: RecordHandle<X, B>,
         _: ErrorOwner<X>,
     ) -> impl crate::__private::prepared_graph::Description<
@@ -937,27 +1065,34 @@ where
     > {
         crate::effect_prepare! { description; program: effect_try_sync! { once; body: || Ok::<_,X>(Ok(())), }, }
     }
+    /// Writes the typed value through genuine direct witnesses using the caller's existing writer ownership.
     fn write(
         self: Arc<Self>,
-        _: (),
+        (): (),
         _: RecordHandle<X, B>,
         _: ErrorOwner<X>,
     ) -> impl crate::__private::prepared_graph::Description<Value = (), Error = X, Env = E> {
         crate::effect_prepare! { description; program: effect_try_sync! { once; body: || Ok::<_,X>(()), }, }
     }
+    /// Appends checked encoded field metadata and independently validated defaults in declaration order.
     fn properties(&self, _: &mut Vec<super::SchemaProperty>) -> Result<(), SchemaIssue> {
         Ok(())
     }
+    /// Appends names guaranteed to be emitted, excluding conditional omission paths.
     fn emitted_names(&self, _: &mut Vec<Arc<str>>) {}
+    /// Reports whether this composition has genuine independent borrowed validation for its required children.
     fn has_validator(&self) -> bool {
         true
     }
+    /// Reports whether defaults can be checked with independent borrowed validation rather than encoding fallback.
     fn has_default_validator(&self) -> bool {
         true
     }
+    /// Reports whether this composition has genuine direct JSON-writing witnesses for its required children.
     fn has_writer(&self) -> bool {
         true
     }
+    /// Validates borrowed typed fields with the selected genuine witnesses and shared invocation context.
     fn validate_borrowed(
         &self,
         _: &T,
@@ -981,9 +1116,12 @@ where
     Rest: PreparedEffectRecordFields<T, D, E, X, B>,
     P: FieldPolicy<A, C, D, E, X, B>,
 {
+    /// Typed nested field-value tuple produced by the checked record field list.
     type Values = (A, Rest::Values);
+    /// Admitted typed field/default construction ownership retained through child execution.
     type PreparedValues =
         Result<((A, bool, Option<ParseContext>), Rest::PreparedValues), SchemaIssue>;
+    /// Reserves typed field/default construction controls before entering record child callbacks.
     fn prepare_values(
         &self,
         (field, tail): Self::Values,
@@ -1011,6 +1149,7 @@ where
         let tail = self.rest.prepare_values(tail, context, issues);
         Ok(((field, omitted, child), tail))
     }
+    /// Decodes selected child input into typed values while preserving invocation context and located schema failures.
     fn decode(
         self: Arc<Self>,
         handle: RecordHandle<X, B>,
@@ -1059,7 +1198,7 @@ where
             }, capture_errors: !first_mode, classify_error: move |error| error_capture.classify(error), }?;
             let (first,before_rest)=effect_try_sync! { once; body: move || {
                 let first=result;
-                let first=if !first_mode {match first {Ok(field)=>Ok(field),Err(issue)=>Err(after.with(|state|state.account(before,issue,true)).map_err(|issue|error_after.map(issue))?)}} else {first};
+                let first=if first_mode {first} else {match first {Ok(field)=>Ok(field),Err(issue)=>Err(after.with(|state|state.account(before,issue,true)).map_err(|issue|error_after.map(issue))?)}};
                 let before_rest=after.with(|state|Ok(state.before_rest())).map_err(|issue|error_after.map(issue))?;
                 Ok((first,before_rest))
             }, }?;
@@ -1076,6 +1215,7 @@ where
             }
         }, }
     }
+    /// Encodes typed values into the selected owned representation while respecting omission and child failure paths.
     fn encode(
         self: Arc<Self>,
         values: Self::PreparedValues,
@@ -1123,7 +1263,7 @@ where
             }, capture_errors: !first_mode, classify_error: move |error| error_capture.classify(error), }?;
             let (first,before_rest)=effect_try_sync! { once; body: move || {
                 let first=result;
-                let first=if !first_mode {match first {Ok(field)=>Ok(field),Err(issue)=>Err(after.with(|state|state.account(before,issue,true)).map_err(|issue|error_after.map(issue))?)}} else {first};
+                let first=if first_mode {first} else {match first {Ok(field)=>Ok(field),Err(issue)=>Err(after.with(|state|state.account(before,issue,true)).map_err(|issue|error_after.map(issue))?)}};
                 let before_rest=after.with(|state|Ok(state.before_rest())).map_err(|issue|error_after.map(issue))?;
                 Ok((first,before_rest))
             }, }?;
@@ -1141,6 +1281,7 @@ where
             }
         }, }
     }
+    /// Checks borrowed typed values through independent validators without synthesizing encoded output.
     fn validate(
         self: Arc<Self>,
         values: Self::PreparedValues,
@@ -1183,7 +1324,7 @@ where
             }, capture_errors: !first_mode, classify_error: move |error| error_capture.classify(error), }?;
             let (first,before_rest)=effect_try_sync! { once; body: move || {
                 let first=result;
-                let first=if !first_mode {match first {Ok(field)=>Ok(field),Err(issue)=>Err(after.with(|state|state.account(before,issue,true)).map_err(|issue|error_after.map(issue))?)}} else {first};
+                let first=if first_mode {first} else {match first {Ok(field)=>Ok(field),Err(issue)=>Err(after.with(|state|state.account(before,issue,true)).map_err(|issue|error_after.map(issue))?)}};
                 let before_rest=after.with(|state|Ok(state.before_rest())).map_err(|issue|error_after.map(issue))?;
                 Ok((first,before_rest))
             }, }?;
@@ -1202,6 +1343,7 @@ where
         }, }
     }
 
+    /// Writes the typed value through genuine direct witnesses using the caller's existing writer ownership.
     fn write(
         self: Arc<Self>,
         values: Self::Values,
@@ -1240,6 +1382,7 @@ where
             ()
         }, }
     }
+    /// Appends checked encoded field metadata and independently validated defaults in declaration order.
     fn properties(&self, output: &mut Vec<super::SchemaProperty>) -> Result<(), SchemaIssue> {
         output.push(super::SchemaProperty::new(
             Arc::clone(&self.name),
@@ -1249,21 +1392,26 @@ where
         )?);
         self.rest.properties(output)
     }
+    /// Appends names guaranteed to be emitted, excluding conditional omission paths.
     fn emitted_names(&self, names: &mut Vec<Arc<str>>) {
         if <P as FieldPolicy<A, C, D, E, X, B>>::always_emitted(&self.policy) {
             names.push(Arc::clone(&self.name));
         }
         self.rest.emitted_names(names);
     }
+    /// Reports whether this composition has genuine independent borrowed validation for its required children.
     fn has_validator(&self) -> bool {
         self.codec.has_validator() && self.rest.has_validator()
     }
+    /// Reports whether defaults can be checked with independent borrowed validation rather than encoding fallback.
     fn has_default_validator(&self) -> bool {
         self.codec.has_default_validator() && self.rest.has_default_validator()
     }
+    /// Reports whether this composition has genuine direct JSON-writing witnesses for its required children.
     fn has_writer(&self) -> bool {
         self.codec.has_writer() && self.rest.has_writer()
     }
+    /// Validates borrowed typed fields with the selected genuine witnesses and shared invocation context.
     fn validate_borrowed(
         &self,
         value: &T,
@@ -1303,8 +1451,11 @@ where
 }
 /// Builder of a typed, required-field prepared record description.
 pub struct PreparedEffectRecordBuilder<T, D, E, X, Fields = PreparedEffectRecordNil> {
+    /// Retained object fields or typed field definitions in the selected representation order.
     fields: Fields,
+    /// Compile-time application, encoded, future, or environment type witness without an extra runtime payload.
     marker: std::marker::PhantomData<fn() -> (T, X)>,
+    /// Compile-time decode/encode environment witness; no environment is constructed here.
     environments: std::marker::PhantomData<fn() -> (D, E)>,
 }
 impl<T, D, E, X> PreparedEffectRecordBuilder<T, D, E, X> {
@@ -1449,6 +1600,7 @@ impl<T, D, E, X, Fields> PreparedEffectRecordBuilder<T, D, E, X, Fields> {
 }
 
 impl<T, D, E, X> Default for PreparedEffectRecordBuilder<T, D, E, X> {
+    /// Constructs the selected absent-field default and validates it independently before acceptance.
     fn default() -> Self {
         Self {
             fields: PreparedEffectRecordNil,
@@ -1515,16 +1667,27 @@ pub struct PreparedEffectRecordCodec<
     S,
     B: RecordBacking = JsonRecordBacking,
 > {
+    /// Retained object fields or typed field definitions in the selected representation order.
     fields: Arc<Fields>,
+    /// Application record constructor consuming the checked decoded field tuple.
     constructor: Arc<K>,
+    /// Application callback consuming a record into its typed field tuple before child encoders run.
     splitter: Arc<S>,
+    /// Admitted issue builder or classification authority retained for this composite operation.
     errors: ErrorOwner<X>,
+    /// Explicitly selected input/output arrays, operation records, and diagnostic owners for this composition.
     resources: PreparedGenericRecordResources<X, B>,
+    /// Caller-selected logical limits, field behavior, and error-accumulation policy.
     policy: ParsePolicy,
+    /// Encoded representation metadata retained with the codec; it is not an unchecked constructor for the application type.
     ast: super::SchemaAst,
+    /// Declared or emitted encoded names retained for duplicate checks and output preflight.
     names: Arc<[Arc<str>]>,
+    /// Names guaranteed to be emitted, preflighted before field callbacks start.
     emitted_names: Arc<[Arc<str>]>,
+    /// Compile-time application, encoded, future, or environment type witness without an extra runtime payload.
     marker: std::marker::PhantomData<fn() -> T>,
+    /// Compile-time decode/encode environment witness; no environment is constructed here.
     environments: std::marker::PhantomData<fn() -> (D, E)>,
 }
 /// Result of finishing a typed required-field record.
@@ -1539,6 +1702,9 @@ where
     Fields: PreparedEffectRecordFields<T, D, E, X>,
 {
     /// Finish a required-field definition with actual owners and same-root error classification.
+    ///
+    /// # Errors
+    /// Returns a field metadata/default validation, duplicate field, invalid record definition, or schema preparation limit issue.
     pub fn finish<K, S, F, G>(
         self,
         policy: ParsePolicy,
@@ -1580,6 +1746,9 @@ where
     X: Send + 'static,
 {
     /// Finish using caller-selected generic representation backing.
+    ///
+    /// # Errors
+    /// Returns a field metadata/default validation, duplicate field, invalid record definition, or schema preparation limit issue.
     pub fn finish_in<B, K, S, F, G>(
         self,
         policy: ParsePolicy,
@@ -1636,10 +1805,15 @@ where
     }
 }
 #[derive(Clone, Copy)]
+/// Selected decode, encode, validation, or direct-writing operation for the same typed codec.
 enum Direction {
+    /// Decodes owned encoded input into the typed application value.
     Decode,
+    /// Encodes the owned application value into the selected admitted representation.
     Encode,
+    /// Checks borrowed typed values using independent child validation witnesses.
     Validate,
+    /// Writes typed values directly into the caller-selected writer through genuine child witnesses.
     Write,
 }
 impl<T, D, E, X, Fields, K, S, B: RecordBacking>
@@ -1653,6 +1827,7 @@ where
     K: Fn(Fields::Values) -> T + Send + Sync + 'static,
     S: Fn(T) -> Fields::Values + Send + Sync + 'static,
 {
+    /// Acquires actual record input/output and builder ownership before constructor, splitter, or field callbacks.
     fn admit(
         &self,
         input: Option<B::Encoded>,
@@ -1734,22 +1909,29 @@ where
     K: Fn(Fields::Values) -> T + Send + Sync + 'static,
     S: Fn(T) -> Fields::Values + Send + Sync + 'static,
 {
+    /// Declared application failure channel selected for this prepared codec.
     type Error = X;
+    /// Borrows the encoded-side schema metadata retained with this typed codec.
     fn ast(&self) -> &super::SchemaAst {
         &self.ast
     }
+    /// Applies the explicit schema-to-application error mapper without converting unrelated application failures.
     fn map_schema_issue(&self, issue: SchemaIssue) -> X {
         self.errors.map(issue)
     }
+    /// Reports whether this composition has genuine independent borrowed validation for its required children.
     fn has_validator(&self) -> bool {
         self.fields.has_validator()
     }
+    /// Reports whether defaults can be checked with independent borrowed validation rather than encoding fallback.
     fn has_default_validator(&self) -> bool {
         self.fields.has_default_validator()
     }
+    /// Reports whether this composition has genuine direct JSON-writing witnesses for its required children.
     fn has_writer(&self) -> bool {
         self.fields.has_writer()
     }
+    /// Checks a borrowed default using the selected independent witness and active invocation context.
     fn validate_default_ref(&self, value: &T, context: Option<&ParseContext>) -> Result<(), X> {
         if !self.fields.has_default_validator() {
             return Err(self
@@ -1762,6 +1944,7 @@ where
         self.fields
             .validate_borrowed(value, context, &self.resources.issues, self.errors.as_ref())
     }
+    /// Decodes selected child input into typed values while preserving invocation context and located schema failures.
     fn decode(
         self: Arc<Self>,
         input: B::Encoded,
@@ -1780,6 +1963,7 @@ where
             value
         }, }
     }
+    /// Encodes typed values into the selected owned representation while respecting omission and child failure paths.
     fn encode(
         self: Arc<Self>,
         value: T,
@@ -1810,6 +1994,7 @@ where
             output
         }, }
     }
+    /// Checks borrowed typed values through independent validators without synthesizing encoded output.
     fn validate(
         self: Arc<Self>,
         value: T,
@@ -1833,6 +2018,7 @@ where
             value
         }, }
     }
+    /// Writes the typed value through genuine direct witnesses using the caller's existing writer ownership.
     fn write(
         self: Arc<Self>,
         value: T,
@@ -1860,6 +2046,7 @@ where
     }
 }
 
+/// Selects the checked record policy used consistently by input admission and field execution.
 fn record_policy<Encoded: 'static>(
     context: Option<&ParseContext>,
     fallback: ParsePolicy,

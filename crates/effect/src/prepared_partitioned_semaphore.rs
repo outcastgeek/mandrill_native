@@ -19,7 +19,7 @@ struct Index<K: Ord + Send + 'static> {
     closed: bool,
     entries: FixedVector<'static, Entry<K>>,
     // A single physically backed batch serializes snapshot retirement.
-    _retirement: Option<Retirement<K>>,
+    retirement: Option<Retirement<K>>,
 }
 struct Retirement<K: Ord + Send + 'static> {
     entries: FixedVector<'static, Entry<K>>,
@@ -34,52 +34,44 @@ struct RetirementGuard<'a, K: Ord + Send + 'static> {
     batch: Option<Retirement<K>>,
     close: bool,
 }
-struct ContinueRetirement<'a, 'b, K: Ord + Send + 'static> {
-    guard: &'a mut RetirementGuard<'b, K>,
-    armed: bool,
-}
-impl<K: Ord + Send + 'static> Drop for ContinueRetirement<'_, '_, K> {
-    fn drop(&mut self) {
-        if self.armed {
-            self.guard.drain_and_restore();
-        }
-    }
-}
 impl<K: Ord + Send + 'static> RetirementGuard<'_, K> {
     fn drain_and_restore(&mut self) {
+        let mut failures = crate::defect::CleanupUnwinds::new();
         loop {
             let entry = self
                 .batch
                 .as_mut()
                 .and_then(|batch| batch.entries.remove_first());
-            let Some(entry) = entry else { break };
-            let mut continuation = ContinueRetirement {
-                guard: self,
-                armed: true,
+            let Some(Entry { key, semaphore }) = entry else {
+                break;
             };
-            if continuation.guard.close {
-                let Entry { key, semaphore } = entry;
-                let _ = semaphore.close_now();
-                drop(key);
-                drop(semaphore);
-            } else {
-                drop(entry);
+            if self.close {
+                failures.capture(|| {
+                    let _ = semaphore.close_now();
+                });
             }
-            continuation.armed = false;
+            failures.capture(move || drop(key));
+            failures.capture(move || drop(semaphore));
         }
         if let Some(mut batch) = self.batch.take() {
             while let Some(token) = batch.diagnostics.pop() {
-                drop(token);
+                failures.capture(move || drop(token));
             }
-            let mut index = self
-                .state
-                .index
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            index._retirement = Some(batch);
+            {
+                let mut index = self
+                    .state
+                    .index
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                index.retirement = Some(batch);
+            }
         }
+        // Return the empty scratch batch and release its index gate before any
+        // first normal-entry panic is resumed. Existing unwinds retain theirs.
+        failures.finish();
     }
 }
+
 impl<K: Ord + Send + 'static> Drop for RetirementGuard<'_, K> {
     fn drop(&mut self) {
         self.drain_and_restore();
@@ -92,6 +84,9 @@ pub struct PreparedPartitionedSemaphore<K: Ord + Send + 'static> {
 }
 impl<K: Ord + Send + 'static> PreparedPartitionedSemaphore<K> {
     /// Payload/layout bytes excluding allocator headers and alignment padding.
+    ///
+    /// # Errors
+    /// Returns a memory error if partition, waiter or diagnostic counts, layouts or combined storage demand overflow.
     pub fn storage_bytes(
         partitions: usize,
         waiters_per_partition: usize,
@@ -112,6 +107,9 @@ impl<K: Ord + Send + 'static> PreparedPartitionedSemaphore<K> {
             )
     }
     /// Prepare all partition semaphores and the index/retirement backing.
+    ///
+    /// # Errors
+    /// Returns a memory error if layout computation or provisioning the selected region's semaphores, index, retirement and diagnostic backing fails.
     pub fn prepare(
         memory: &PreparedMemory<'static>,
         region: RegionId,
@@ -151,7 +149,7 @@ impl<K: Ord + Send + 'static> PreparedPartitionedSemaphore<K> {
                 index: Mutex::new(Index {
                     closed: false,
                     entries: entries.take().ok_or(MemoryError::NoSlot)?,
-                    _retirement: retirement.take(),
+                    retirement: retirement.take(),
                 }),
                 semaphores: semaphores.take().ok_or(MemoryError::NoSlot)?,
             })
@@ -161,6 +159,9 @@ impl<K: Ord + Send + 'static> PreparedPartitionedSemaphore<K> {
         })
     }
     /// Fallibly retain the same prepared index.
+    ///
+    /// # Errors
+    /// Returns a memory error if retaining the shared partition index fails.
     pub fn try_clone(&self) -> Result<Self, MemoryError> {
         Ok(Self {
             state: self.state.try_clone()?,
@@ -183,7 +184,7 @@ impl<K: Ord + Send + 'static> PreparedPartitionedSemaphore<K> {
             .index
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            ._retirement
+            .retirement
             .take()
             .ok_or(MemoryError::Busy)?;
         let mut guard = RetirementGuard {
@@ -208,7 +209,9 @@ impl<K: Ord + Send + 'static> PreparedPartitionedSemaphore<K> {
     }
     /// Remove the current sorted snapshot of idle partitions. All failure
     /// storage is admitted before the index changes; Busy denotes another drain.
-    #[allow(clippy::expect_used)] // Complete token count is reserved before detachment.
+    ///
+    /// # Errors
+    /// Returns `Busy` during another retirement, or a memory error if cleanup/diagnostic preadmission fails or retirement storage is invalid. Cleanup failures remain in the returned `Exit`.
     pub fn prune_idle(
         &self,
         panic_pool: &PreparedPanicPool,
@@ -256,19 +259,30 @@ impl<K: Ord + Send + 'static> PreparedPartitionedSemaphore<K> {
         }
         let mut result =
             PreparedCleanupAccumulator::from_reserved(Exit::Success(batch.entries.len()), failures);
-        while let Some(entry) = batch.entries.remove_first() {
+        while !batch.entries.is_empty() {
             let token = batch
                 .diagnostics
                 .pop()
-                .expect("one preadmitted diagnostic per retired partition");
-            if let Err(panic) = catch_unwind(AssertUnwindSafe(|| drop(entry))) {
+                .ok_or(MemoryError::UnsupportedRunContract)?;
+            let Entry { key, semaphore } = batch
+                .entries
+                .remove_first()
+                .ok_or(MemoryError::UnsupportedRunContract)?;
+            if let Err(panic) = catch_unwind(AssertUnwindSafe(|| {
+                let mut retirement = crate::defect::CleanupUnwinds::new();
+                retirement.capture(move || drop(key));
+                retirement.capture(move || drop(semaphore));
+                retirement.finish();
+            })) {
                 result.append_cleanup(Exit::Die(token.capture(panic)));
             }
         }
         Ok(result.finish())
     }
     /// Close the index and retire its sorted snapshot with preadmitted cleanup.
-    #[allow(clippy::expect_used)] // Two tokens per possible entry are reserved before detachment.
+    ///
+    /// # Errors
+    /// Returns `Busy` during another retirement, or a memory error if cleanup/diagnostic preadmission fails or retirement storage is invalid. Cleanup failures remain in the returned `Exit`.
     pub fn close_now(
         &self,
         panic_pool: &PreparedPanicPool,
@@ -305,12 +319,24 @@ impl<K: Ord + Send + 'static> PreparedPartitionedSemaphore<K> {
             }
         };
         let mut result = PreparedCleanupAccumulator::from_reserved(Exit::Success(first), failures);
-        while let Some(Entry { key, semaphore }) = batch.entries.remove_first() {
+        while !batch.entries.is_empty() {
+            // Validate the complete pair before consuming either token or entry.
+            // The exclusive retirement batch cannot change between these checks.
+            if batch.diagnostics.len() < 2 {
+                return Err(MemoryError::UnsupportedRunContract);
+            }
             let close = batch
                 .diagnostics
                 .pop()
-                .expect("close diagnostic preadmitted");
-            let key_drop = batch.diagnostics.pop().expect("key diagnostic preadmitted");
+                .ok_or(MemoryError::UnsupportedRunContract)?;
+            let key_drop = batch
+                .diagnostics
+                .pop()
+                .ok_or(MemoryError::UnsupportedRunContract)?;
+            let Entry { key, semaphore } = batch
+                .entries
+                .remove_first()
+                .ok_or(MemoryError::UnsupportedRunContract)?;
             if let Err(panic) = catch_unwind(AssertUnwindSafe(|| {
                 let _ = semaphore.close_now();
             })) {
@@ -325,6 +351,9 @@ impl<K: Ord + Send + 'static> PreparedPartitionedSemaphore<K> {
     }
     /// Find or admit a partition. On refusal the original key is returned.
     /// Key comparisons execute under the index gate, as in the ordinary index.
+    ///
+    /// # Errors
+    /// Returns the memory refusal together with the original key if the index is closed, partition capacity is exhausted, or semaphore admission/retention fails.
     pub fn partition(&self, key: K) -> Result<PreparedSemaphore, (MemoryError, K)> {
         let mut index = self
             .state
@@ -340,10 +369,10 @@ impl<K: Ord + Send + 'static> PreparedPartitionedSemaphore<K> {
             .binary_search_by(|entry| entry.key.cmp(&key))
         {
             Ok(position) => {
-                let result = match index.entries.as_slice().get(position) {
-                    Some(entry) => entry.semaphore.try_clone(),
-                    None => Err(MemoryError::UnsupportedRunContract),
-                };
+                let result = index.entries.as_slice().get(position).map_or_else(
+                    || Err(MemoryError::UnsupportedRunContract),
+                    |entry| entry.semaphore.try_clone(),
+                );
                 drop(index);
                 return match result {
                     Ok(semaphore) => {

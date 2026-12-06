@@ -44,6 +44,34 @@ typed values or provider capabilities.
 
 ## Semantic roles
 
+- `effect_app/src/input_memory.rs`: one prepared issue owner and one prepared
+  writer owner per input plan. Each count appears in both sizing and allocation.
+- `effect_app/src/managed.rs`: the authority tuple's first field supplies the
+  capacity error mapper. Each startup reservation holds one owner, and the
+  admission array has one entry for each of the three providers. Each admitted
+  run can hold its previous input error while reserving space for the retry's
+  error, so both are charged. The two strings render typed startup failures.
+- `effect_macros/src/callback_expand.rs`: new strings select macro operations,
+  name their syntax fields, form a storage-aware method name, or report
+  invalid syntax. The integer changes are callback arities and tuple positions.
+- `effect_macros/src/environment_expand.rs`: capability names and the associated
+  trait, type, and crate identities select generated environment projections.
+  The diagnostic text describes invalid capability declarations.
+- `effect_macros/src/extension_identity.rs`, `extension_otel.rs`,
+  `extension_server.rs`, `extension_sql.rs`, and `extension_web.rs`: the
+  macro modes and fields select exported operations. The numeric values describe
+  syntax arities, field positions, and single-item checks. SQL punctuation
+  separates the row-step capacity declaration and projection fields. An empty
+  mode name records the absence of an explicit mode where the parser supports
+  that case. Identity's generated input bindings now include their position.
+  Web retains one occurrence of each localization field in its parser.
+- `effect_macros/src/ownership_expand.rs` and `restricted_expand.rs`: the
+  fields identify resource, storage, and workflow operations. The numeric
+  values are callback parameter counts.
+- The remaining macro inventory changes cover parser keywords, derive attributes,
+  diagnostics, and hygienic identifiers. Codec arities, parser tuple positions,
+  and the one-field tuple-schema check describe syntax. The generated storage and
+  descriptor diagnostics require caller-supplied authority.
 - `schema/exact_number.rs`: zero/one identities, decimal radix ten, decimal sign,
   decimal point and exponent grammar. These implement exact arithmetic; digit
   and expansion limits come from the caller. The constraint strings are JSON
@@ -59,6 +87,18 @@ typed values or provider capabilities.
   are JSON grammar. Zero/one counters describe empty containers and one emitted
   value; UTF-8 scratch storage follows `size_of::<char>()`. No literal sets a
   byte, collection or nesting policy.
+- `schema/internal/parser/prepared/{projection,skipped}.rs`: projection matches
+  JSON container punctuation and follows one child level at a time. The skip
+  parser consumes JSON keywords, number and escape grammar, and rejects
+  unescaped bytes through U+001F. Its offsets, escape widths, and consumed-byte
+  counts describe that grammar. The syntax diagnostic reports the current input
+  offset. The caller still supplies the resource limits.
+- The runtime entries from the original V04 report cover interpreter and
+  allocator state tags, empty counters and buffers, one retained control or
+  release token, and exact callback tuple positions. Provider retirement counts
+  its two owners. PubSub's two extra retirement positions cover history and
+  deferred payload release. The process allocator's 4096-byte alignment is its
+  supported layout limit. Its activation diagnostic renders a typed error.
 - `schema/parse_context.rs`, `schema/native_codec.rs` and `schema/domain_codec.rs`:
   traversal starts at one root, counters start at zero, and a single issue is
   returned directly. Each resource bound is supplied through a typed policy.
@@ -134,3 +174,95 @@ choose no runtime policy; the callback factory still evaluates once.
 The ordinary workflow policy's custom defect for an impossible prepared-memory
 refusal has no matching typed invariant in the current public defect enum.
 That call and its message remain outside this reviewed inventory.
+
+The regional WebSocket gate uses exactly one permit to preserve serialized send,
+receive and close paths. Its close outcome can append at most two concrete
+errors (abort and joined close); that integer is a proved cleanup bound, not a
+default capacity. Prepared admission resets require both outstanding counters
+to equal zero after unique ownership proves observers have retired. New socket
+`memory` grammar forwards caller-selected storage; resource-use `storage` and
+`execution` grammar forwards the same typed resource/scope engine.
+
+## December 5 source reconciliation
+
+The reviewed workspace report adds 182 sites (155 integer and 27 string
+occurrences) and removes seven integer occurrences across 40 files. The
+inventory update applies only that reported multiset delta; it does not replace
+the scan with a newly generated baseline or exclude production files.
+
+| Reviewed domain | Files | Added | Removed |
+| --- | ---: | ---: | ---: |
+| Binary composition root | 1 | 35 | 0 |
+| Admission, cancellation, clock, fiber, runtime | 5 | 31 | 0 |
+| Cache and cluster storage | 4 | 10 | 7 |
+| Memory and diagnostic accounting | 5 | 24 | 0 |
+| Parallel, schedule, scope, streams | 7 | 42 | 0 |
+| HTTP and WebSocket metadata | 5 | 18 | 0 |
+| Reactivity and serialization gates | 9 | 13 | 0 |
+| RPC, workflow, presentation | 4 | 9 | 0 |
+
+- `effect_app/src/main.rs` deliberately selects its binary's scope/recipe/run
+  pool partitioning. These counts are policy at the composition root, not
+  structural constants or library defaults. `startup_memory` reads the required
+  `--program-memory-bytes`; `prepare_program_memory` deducts the complete static
+  bootstrap/global-adapter objects, aligned control layout, and selected data
+  backing before calculating `ROOT_PROCESS`. `ScopeFunding::prepare` provisions
+  those pools from that same prepared region before activation. Insufficient
+  remaining backing returns a memory error; it never raises the caller's total
+  or chooses another backing. The 256-KiB static bootstrap is charged in full,
+  1024 is its byte-unit conversion, and 4096 is its supported alignment contract.
+  The root's zero values describe absent data/initial partitions and its indices
+  select the control/data/process descriptors. Existing CLI provider-admission,
+  worker, retry, and data limits remain authoritative.
+- `admission.rs`, `cancellation.rs`, `clock.rs`, `fiber.rs`, and
+  `internal/runtime.rs` initialize empty state, advance one active/list/commit
+  position, reserve one physical node, or select one cancellation parent group.
+  Their added strings diagnose exhausted/consumed internal owners, single-use
+  clock delivery, single provider-permit ownership, or a poll hook violating
+  its exactly-once callback contract. Fiber's `SharedExit`, `status`, and
+  `outcome` strings are Debug labels. `cancellation.ordinary` is the explicitly
+  constructed ordinary node's region identity, not an environment lookup.
+- `cache.rs` and `cache/prepared.rs` admit one additional retained/index owner,
+  advance a revision once, and diagnose a preadmitted error cell's invariant.
+  Four old zero-capacity comparisons disappear in favor of fallible one-entry
+  reservations. `cluster/memory_store.rs` removes its obsolete processed counter
+  and inline attempt/generation increments; the prepared implementation's new
+  one subtracts the last collection position when retiring claims. No cache or
+  cluster attempt/retention limit changes through this reconciliation.
+- `memory/{pool,storage,program}.rs` uses zero for fresh accounting/empty layouts;
+  the allocator state value three records failed startup activation and
+  `program.process` names its retained region. `internal/outcome.rs` counts
+  omitted cleanup entries from zero, one per actual entry. `defect/utf8.rs`
+  derives decimal width using radix ten and the pinned standard UTF-8 diagnostic
+  wording; it provisions one registry and one cell per requested diagnostic.
+  Message counts still come from the caller.
+- `parallel.rs` initializes empty lists/results, moves one iterator/index
+  position, and uses eight bits per byte for its initialized-result bitmap.
+  Eight is not a worker count or scheduling quantum. `schedule.rs` starts its
+  counter at zero and advances once; recurrence and delays remain supplied
+  policies. `scope/{child,prepared,storage}.rs` uses tuple position zero,
+  empty-cleanup bounds, and checked finalizer sequence increments. `stream.rs`
+  gives the exact empty iterator size hint; `stream/internal/buffer.rs` handles
+  a single-item batch without an intermediate collection.
+- `http/{headers,request_memory}.rs` uses empty lengths/accumulators, first
+  iterator positions and one-position advances; `http/body_memory.rs` adds only
+  opaque Debug type labels. `websocket.rs` accesses callback tuple fields four
+  and five. `websocket/metadata.rs` starts empty protocol/text collections,
+  advances by one supplied protocol and returns the canonical empty string.
+  Payload, protocol, header, and operation quotas remain descriptor inputs.
+- `prepared_semaphore.rs` describes an empty state. Reactivity's `atom.rs` and
+  `invalidation.rs`, and `synchronized_ref.rs`, use one permit for their existing
+  serialized commit/order/mutation gates. `atom_ref/mutation.rs`,
+  `atom_registry.rs`, `atom_registry/collections.rs`, `atom_rpc.rs`,
+  `invalidation.rs`, and `query.rs` count revisions, tuple positions, shifts,
+  ordinals, and one operation-control record. They add no queue/retry policy.
+- `rpc/client.rs` supplies the proved empty cleanup tail of permit acquisition.
+  `workflow/durable_child.rs` exposes existing callback tuple positions.
+  `console.rs` renders the supplied message. `effect_tracing/src/lib.rs` uses
+  zero name/annotation byte slots only in its ordinary/native metadata branch;
+  it still receives the live-span bound from the caller and does not replace a
+  prepared-metadata configuration.
+
+The AST enforcement, exact occurrence comparison, generated-literal checks,
+typed-defect check, and mixed production/test module negative control are
+unchanged by this reconciliation.

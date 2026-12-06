@@ -1,9 +1,12 @@
+//! Featuregrid markup, configuration, and rendering helpers.
+
 #![allow(non_snake_case)]
 
 use crate::components::{ComponentInfo, shared};
 use maud::{Markup, html};
 use std::collections::BTreeMap;
 
+/// Registry entries identifying the renderers exported by this module.
 pub const COMPONENTS: &[ComponentInfo] = &[
     ComponentInfo {
         family: "unstyled",
@@ -43,17 +46,26 @@ pub const COMPONENTS: &[ComponentInfo] = &[
 ];
 
 #[derive(Clone, Debug, Eq, PartialEq)]
+/// Configuration for rendering feature grid markup.
 pub struct FeatureGridProps {
+    /// Columns used when rendering this component.
     pub columns: i32,
+    /// Columns md used when rendering this component.
     pub columns_md: i32,
+    /// Columns sm used when rendering this component.
     pub columns_sm: i32,
+    /// Spacing token between adjacent children.
     pub gap: String,
+    /// Additional CSS classes merged into the rendered element's class list.
     pub class: String,
+    /// Additional CSS classes for each rendered item.
     pub item_class: String,
+    /// Additional named HTML attributes available to the renderer.
     pub attributes: BTreeMap<String, String>,
 }
 
 impl Default for FeatureGridProps {
+    /// Creates the initial property values with `columns_sm = 1`.
     fn default() -> Self {
         Self {
             columns: 3,
@@ -69,6 +81,7 @@ impl Default for FeatureGridProps {
 
 impl FeatureGridProps {
     #[must_use]
+    /// Sets `columns_sm`, `columns_md`, `columns` and returns the updated properties.
     pub const fn with_columns(mut self, sm: i32, md: i32, lg: i32) -> Self {
         self.columns_sm = sm;
         self.columns_md = md;
@@ -77,30 +90,35 @@ impl FeatureGridProps {
     }
 
     #[must_use]
+    /// Sets `gap` and returns the updated properties. Spacing token between adjacent children.
     pub fn with_gap(mut self, value: impl Into<String>) -> Self {
         self.gap = value.into();
         self
     }
 
     #[must_use]
+    /// Sets `class` and returns the updated properties. Additional CSS classes merged into the rendered element's class list.
     pub fn with_class(mut self, value: impl Into<String>) -> Self {
         self.class = value.into();
         self
     }
 
     #[must_use]
+    /// Sets `item_class` and returns the updated properties. Additional CSS classes for each rendered item.
     pub fn with_item_class(mut self, value: impl Into<String>) -> Self {
         self.item_class = value.into();
         self
     }
 
     #[must_use]
+    /// Adds or replaces one named attribute and returns the updated properties.
     pub fn with_attribute(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
         self.attributes.insert(name.into(), value.into());
         self
     }
 
     #[must_use]
+    /// Computes classes from `columns_sm`, `columns_md`, `columns`, `gap`, `class`.
     pub fn build_classes(&self) -> String {
         let grid_classes = format!(
             "grid grid-cols-{} md:grid-cols-{} lg:grid-cols-{} gap-{}",
@@ -113,17 +131,18 @@ impl FeatureGridProps {
     }
 
     #[must_use]
+    /// Builds attributes from component configuration and supplied attribute values.
     pub fn build_attributes(&self) -> BTreeMap<String, String> {
         self.attributes.clone()
     }
 }
 
 #[must_use]
+/// Computes int to string for the component's markup or client-side bindings.
 pub const fn intToString(value: i32) -> &'static str {
     match value {
         1 => "1",
         2 => "2",
-        3 => "3",
         4 => "4",
         5 => "5",
         6 => "6",
@@ -132,7 +151,9 @@ pub const fn intToString(value: i32) -> &'static str {
 }
 
 #[must_use]
-pub fn FeatureGrid(props: &FeatureGridProps, children: Markup) -> Markup {
+/// Renders feature grid markup.
+pub fn FeatureGrid(props: &FeatureGridProps, children: impl std::borrow::Borrow<Markup>) -> Markup {
+    let children = children.borrow();
     let attrs = props.build_attributes();
     html! {
         div
@@ -146,28 +167,33 @@ pub fn FeatureGrid(props: &FeatureGridProps, children: Markup) -> Markup {
 }
 
 #[must_use]
+/// Renders simple feature grid markup.
 pub fn SimpleFeatureGrid(children: Markup) -> Markup {
     FeatureGrid(&FeatureGridProps::default(), children)
 }
 
 #[must_use]
+/// Renders two column grid markup.
 pub fn TwoColumnGrid(children: Markup) -> Markup {
     FeatureGrid(&FeatureGridProps::default().with_columns(1, 2, 2), children)
 }
 
 #[must_use]
+/// Renders four column grid markup.
 pub fn FourColumnGrid(children: Markup) -> Markup {
     FeatureGrid(&FeatureGridProps::default().with_columns(1, 2, 4), children)
 }
 
 #[must_use]
+/// Renders feature item markup.
 pub fn FeatureItem(
     icon: &str,
     title: &str,
     description: &str,
     class: &str,
-    children: Markup,
+    children: impl std::borrow::Borrow<Markup>,
 ) -> Markup {
+    let children = children.borrow();
     html! {
         div class=(format!("flex flex-col gap-3 p-6 rounded-xl {class}")) {
             @if !icon.is_empty() {
@@ -187,6 +213,7 @@ pub fn FeatureItem(
 }
 
 #[must_use]
+/// Renders feature card markup.
 pub fn FeatureCard(icon: &str, title: &str, description: &str, href: &str, class: &str) -> Markup {
     if href.is_empty() {
         html! {
@@ -204,6 +231,7 @@ pub fn FeatureCard(icon: &str, title: &str, description: &str, href: &str, class
 }
 
 #[must_use]
+/// Computes feature card content for the component's markup or client-side bindings.
 pub fn featureCardContent(icon: &str, title: &str, description: &str) -> Markup {
     html! {
         @if !icon.is_empty() {
@@ -221,10 +249,12 @@ pub fn featureCardContent(icon: &str, title: &str, description: &str) -> Markup 
 }
 
 #[cfg(test)]
+/// Rendering and property contract checks for this module.
 mod tests {
     use super::*;
 
     #[test]
+    /// Verifies helpers cover defaults columns gap attrs and int conversion.
     fn helpers_cover_defaults_columns_gap_attrs_and_int_conversion() {
         let props = FeatureGridProps::default();
         assert_eq!(props.columns, 3);
@@ -260,6 +290,7 @@ mod tests {
     }
 
     #[test]
+    /// Verifies feature grid convenience variants render children.
     fn feature_grid_convenience_variants_render_children() {
         let grid = FeatureGrid(
             &FeatureGridProps::default()
@@ -290,6 +321,7 @@ mod tests {
     }
 
     #[test]
+    /// Verifies feature item renders optional parts children and escapes text.
     fn feature_item_renders_optional_parts_children_and_escapes_text() {
         let full = FeatureItem(
             "<*>",
@@ -315,6 +347,7 @@ mod tests {
     }
 
     #[test]
+    /// Verifies feature card renders link and static card variations.
     fn feature_card_renders_link_and_static_card_variations() {
         let link = FeatureCard("<I>", "<Title>", "<Desc>", "/feature", "shadow-sm").into_string();
         assert!(link.starts_with("<a href=\"/feature\" class=\"block p-6 rounded-xl border border-border hover:border-primary/50 hover:bg-muted/30 transition-all duration-150 shadow-sm\">"));

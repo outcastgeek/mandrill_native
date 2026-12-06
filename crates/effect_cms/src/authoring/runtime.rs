@@ -24,14 +24,15 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use crate::commands::InputBytes;
+use crate::form_media::{InitializeForm, MergedFormPolicy};
 use effect::{
-    Clock, Effect, HasClock, HasLogger, HasTaskSpawner, LogLevel, effect,
-    effect_map, effect_map_error, effect_sync, effect_recover, service, span,
+    Clock, Effect, HasClock, HasLogger, HasTaskSpawner, LogLevel, effect, effect_map,
+    effect_map_error, effect_recover, effect_sync, service, span,
 };
 use effect_server::{BodyStatus, ByteFormData, Reply, Request, ServerError, reply};
-use crate::commands::InputBytes;
-use crate::form_media::{MergedFormPolicy, InitializeForm};
 
+use super::contracts::AuthoringLanguageNormalizer;
 use super::contracts::{
     AuthoringAccessCheck, AuthoringHandlerError, AuthoringStatusTextFunc,
     AuthoringTranslationError, AuthoringTranslationField, AuthoringTranslationPatchOptions,
@@ -45,8 +46,8 @@ use super::patch::{
 };
 use super::request::{AuthoringForm, parse_authoring_translation_request, read_authoring_form};
 use super::translation::{
-    build_authoring_translation_patch, normalize_authoring_fields, normalize_authoring_language,
-    normalize_target_languages,
+    AuthoringTranslationScopes, build_authoring_translation_patch, normalize_authoring_fields,
+    normalize_authoring_language, normalize_target_languages,
 };
 use crate::forms::{
     LOCALIZED_TRANSLATION_WIDGET_KEY_FIELD_NAME, LocalizedAuthoringSignals, PreparedMergedForms,
@@ -54,8 +55,11 @@ use crate::forms::{
     localized_format_signal_name, localized_has_content_signal_name,
 };
 use crate::localization::TranslateKeyFunc;
-use super::contracts::AuthoringLanguageNormalizer;
 use crate::routing::{RouteHandler, translate as translate_key};
+
+/// A completed authoring reply effect with its existing handler error channel.
+type AuthoringReplyEffect<A, T, R> =
+    Effect<Reply<AuthoringHandlerError<A, T>, R>, AuthoringHandlerError<A, T>, R>;
 
 /// The default localized authoring translation deadline.
 pub const DEFAULT_AUTHORING_TRANSLATION_TIMEOUT: Duration = Duration::from_secs(60);
@@ -71,10 +75,18 @@ pub const AUTHORING_TRANSLATION_UNAVAILABLE_LABEL_KEY: &str =
     "localized_tabs.auto_translate_unavailable";
 
 /// Optional consumer response-write boundary. Native completed replies need no adapter.
+///
 /// An expected adapter failure selects the configured internal-error response;
 /// native committed-body delivery failures remain owned by the request host.
-pub type AuthoringPatchDelivery<A,T,R> = Arc<dyn Fn(&Request,Reply<AuthoringHandlerError<A,T>,R>)
-    ->Effect<Reply<AuthoringHandlerError<A,T>,R>,ServerError,R>+Send+Sync+'static>;
+pub type AuthoringPatchDelivery<A, T, R> = Arc<
+    dyn Fn(
+            &Request,
+            Reply<AuthoringHandlerError<A, T>, R>,
+        ) -> Effect<Reply<AuthoringHandlerError<A, T>, R>, ServerError, R>
+        + Send
+        + Sync
+        + 'static,
+>;
 
 /// Configures the authoring translation handler.
 pub struct AuthoringTranslationHandlerOptions<A, T, R>
@@ -83,6 +95,8 @@ where
     T: Send + 'static,
     R: Send + Sync + 'static,
 {
+    /// Caller-owned scope authority retained by the handler.
+    pub translation_scopes: AuthoringTranslationScopes<T, R>,
     /// The consumer's translation callback; absent keeps the unavailable branch.
     pub translator: Option<AuthoringTranslator<T, R>>,
     /// The per-target deadline; zero performs the call without a deadline.
@@ -102,7 +116,7 @@ where
     /// The source's status code for a failed response write.
     pub internal_error_status_code: u16,
     /// Optional native consumer write boundary.
-    pub deliver_patch: Option<AuthoringPatchDelivery<A,T,R>>,
+    pub deliver_patch: Option<AuthoringPatchDelivery<A, T, R>>,
     /// The native form-read policy.
     pub form_policy: MergedFormPolicy,
     /// Already initialized form values; bypasses body reads.
@@ -116,6 +130,8 @@ where
     T: Send + 'static,
     R: Send + Sync + 'static,
 {
+    /// Caller-owned scope authority retained by the handler.
+    pub translation_scopes: AuthoringTranslationScopes<T, R>,
     /// The consumer's translation callback; absent keeps the unavailable branch.
     pub translator: Option<AuthoringTranslator<T, R>>,
     /// The per-target deadline; zero selects the local default.
@@ -129,7 +145,7 @@ where
     /// The source's status code for a failed response write.
     pub internal_error_status_code: u16,
     /// Optional native consumer write boundary.
-    pub deliver_patch: Option<AuthoringPatchDelivery<A,T,R>>,
+    pub deliver_patch: Option<AuthoringPatchDelivery<A, T, R>>,
     /// The native form-read policy.
     pub form_policy: MergedFormPolicy,
     /// Already initialized form values; bypasses body reads.
@@ -158,14 +174,18 @@ where
     form_input: Option<PreparedAuthoringInput<A, T>>,
 }
 
-type AuthoringFormFailure<A, T> = Arc<dyn Fn(ServerError) -> AuthoringHandlerError<A, T> + Send + Sync>;
+type AuthoringFormFailure<A, T> =
+    Arc<dyn Fn(ServerError) -> AuthoringHandlerError<A, T> + Send + Sync>;
 struct PreparedAuthoringInput<A, T> {
     forms: Arc<PreparedMergedForms>,
     on_error: AuthoringFormFailure<A, T>,
 }
 impl<A, T> Clone for PreparedAuthoringInput<A, T> {
     fn clone(&self) -> Self {
-        Self { forms: self.forms.clone(), on_error: self.on_error.clone() }
+        Self {
+            forms: self.forms.clone(),
+            on_error: self.on_error.clone(),
+        }
     }
 }
 
@@ -191,8 +211,11 @@ where
 {
     /// Construct the service from its complete configuration.
     #[must_use]
-    pub fn new(options: LocalizedAuthoringTranslationHandlerOptions<A, T, R>) -> Self {
-        Self { options, form_input: None }
+    pub const fn new(options: LocalizedAuthoringTranslationHandlerOptions<A, T, R>) -> Self {
+        Self {
+            options,
+            form_input: None,
+        }
     }
 
     /// Select shared CMS form backing for the ordinary authoring route handler.
@@ -202,14 +225,20 @@ where
         memory: &crate::PreparedCmsMemory,
         on_error: impl Fn(ServerError) -> AuthoringHandlerError<A, T> + Send + Sync + 'static,
     ) -> Self {
-        self.form_input = Some(PreparedAuthoringInput { forms: memory.forms().clone(), on_error: Arc::new(on_error) });
+        self.form_input = Some(PreparedAuthoringInput {
+            forms: memory.forms().clone(),
+            on_error: Arc::new(on_error),
+        });
         self
     }
 
     /// Produce the localized authoring translation handler.
     #[must_use]
     pub fn translate_localized_content(&self) -> RouteHandler<AuthoringHandlerError<A, T>, R> {
-        localized_handler(clone_localized_options(&self.options), self.form_input.clone())
+        localized_handler(
+            clone_localized_options(&self.options),
+            self.form_input.clone(),
+        )
     }
 }
 
@@ -220,7 +249,7 @@ where
     R: HasClock + HasLogger + HasTaskSpawner + Send + Sync + 'static,
 {
     fn translate_localized_content(&self) -> RouteHandler<AuthoringHandlerError<A, T>, R> {
-        LocalizedAuthoringService::translate_localized_content(self)
+        Self::translate_localized_content(self)
     }
 }
 
@@ -234,6 +263,7 @@ where
     R: Send + Sync + 'static,
 {
     LocalizedAuthoringTranslationHandlerOptions {
+        translation_scopes: options.translation_scopes.clone(),
         translator: options.translator.clone(),
         timeout: options.timeout,
         require_access: options.require_access.clone(),
@@ -260,16 +290,28 @@ pub fn localized_authoring_translation_patch_options(
         signals: authoring_translation_signals_from_localized(signals),
         normalize_language: defaults.normalize_language.clone(),
         field_signal_name: Some(Arc::new(move |lang: &InputBytes, field: &InputBytes| {
-            let language=normalize_authoring_language(lang,field_normalize.as_deref());
-            localized_field_signal_name(&crate::byte_text::encoding_text(language.as_bytes()), &crate::byte_text::encoding_text(field.as_bytes()), None)
+            let language = normalize_authoring_language(lang, field_normalize.as_deref());
+            localized_field_signal_name(
+                &crate::byte_text::encoding_text(language.as_bytes()),
+                &crate::byte_text::encoding_text(field.as_bytes()),
+                None,
+            )
         })),
         field_format_signal_name: Some(Arc::new(move |lang: &InputBytes, field: &InputBytes| {
-            let language=normalize_authoring_language(lang,format_normalize.as_deref());
-            localized_format_signal_name(&crate::byte_text::encoding_text(language.as_bytes()), &crate::byte_text::encoding_text(field.as_bytes()), None)
+            let language = normalize_authoring_language(lang, format_normalize.as_deref());
+            localized_format_signal_name(
+                &crate::byte_text::encoding_text(language.as_bytes()),
+                &crate::byte_text::encoding_text(field.as_bytes()),
+                None,
+            )
         })),
         has_content_signal_name: Some(Arc::new(move |widget: &InputBytes, lang: &InputBytes| {
-            let language=normalize_authoring_language(lang,content_normalize.as_deref());
-            localized_has_content_signal_name(&crate::byte_text::encoding_text(widget.as_bytes()), &crate::byte_text::encoding_text(language.as_bytes()), None)
+            let language = normalize_authoring_language(lang, content_normalize.as_deref());
+            localized_has_content_signal_name(
+                &crate::byte_text::encoding_text(widget.as_bytes()),
+                &crate::byte_text::encoding_text(language.as_bytes()),
+                None,
+            )
         })),
         ready_status_text: translate_key(
             defaults.translate_key.as_ref(),
@@ -324,43 +366,49 @@ where
     let patch_normalize = normalize_language.clone();
     let unavailable_key = translate_key_port.clone();
     let failed_key = translate_key_port;
-    make_handler(AuthoringTranslationHandlerOptions {
-        translator: options.translator,
-        timeout,
-        require_access: options.require_access,
-        widget_key_field_name: LOCALIZED_TRANSLATION_WIDGET_KEY_FIELD_NAME.to_owned(),
-        signals_for_widget: Some(Arc::new(|widget_key: &InputBytes| {
-            localized_authoring_signals_for_widget(&crate::byte_text::encoding_text(widget_key.as_bytes()))
-        })),
-        patch_options: Some(Arc::new(move |request: &Request, signals| {
-            localized_authoring_translation_patch_options(
-                request,
-                signals,
-                &LocalizedAuthoringTranslationPatchDefaults {
-                    translate_key: patch_key.clone(),
-                    normalize_language: patch_normalize.clone(),
-                },
-            )
-        })),
-        unavailable_status_text: Some(Arc::new(move |request: &Request| {
-            translate_key(
-                unavailable_key.as_ref(),
-                request,
-                AUTHORING_TRANSLATION_UNAVAILABLE_LABEL_KEY,
-            )
-        })),
-        failed_status_text: Some(Arc::new(move |request: &Request| {
-            translate_key(
-                failed_key.as_ref(),
-                request,
-                AUTHORING_TRANSLATION_FAILED_LABEL_KEY,
-            )
-        })),
-        internal_error_status_code: options.internal_error_status_code,
-        deliver_patch: options.deliver_patch.clone(),
-        form_policy: options.form_policy,
-        form: options.form.clone(),
-    }, form_input)
+    make_handler(
+        AuthoringTranslationHandlerOptions {
+            translation_scopes: options.translation_scopes,
+            translator: options.translator,
+            timeout,
+            require_access: options.require_access,
+            widget_key_field_name: LOCALIZED_TRANSLATION_WIDGET_KEY_FIELD_NAME.to_owned(),
+            signals_for_widget: Some(Arc::new(|widget_key: &InputBytes| {
+                localized_authoring_signals_for_widget(&crate::byte_text::encoding_text(
+                    widget_key.as_bytes(),
+                ))
+            })),
+            patch_options: Some(Arc::new(move |request: &Request, signals| {
+                localized_authoring_translation_patch_options(
+                    request,
+                    signals,
+                    &LocalizedAuthoringTranslationPatchDefaults {
+                        translate_key: patch_key.clone(),
+                        normalize_language: patch_normalize.clone(),
+                    },
+                )
+            })),
+            unavailable_status_text: Some(Arc::new(move |request: &Request| {
+                translate_key(
+                    unavailable_key.as_ref(),
+                    request,
+                    AUTHORING_TRANSLATION_UNAVAILABLE_LABEL_KEY,
+                )
+            })),
+            failed_status_text: Some(Arc::new(move |request: &Request| {
+                translate_key(
+                    failed_key.as_ref(),
+                    request,
+                    AUTHORING_TRANSLATION_FAILED_LABEL_KEY,
+                )
+            })),
+            internal_error_status_code: options.internal_error_status_code,
+            deliver_patch: options.deliver_patch.clone(),
+            form_policy: options.form_policy,
+            form: options.form.clone(),
+        },
+        form_input,
+    )
 }
 
 /// Build the authoring translation handler.
@@ -388,9 +436,13 @@ where
     T: std::fmt::Display + Send + 'static,
     R: HasClock + HasLogger + HasTaskSpawner + Send + Sync + 'static,
 {
-    make_handler(options, Some(PreparedAuthoringInput {
-        forms: memory.forms().clone(), on_error: Arc::new(on_error),
-    }))
+    make_handler(
+        options,
+        Some(PreparedAuthoringInput {
+            forms: memory.forms().clone(),
+            on_error: Arc::new(on_error),
+        }),
+    )
 }
 
 fn make_handler<A, T, R>(
@@ -403,7 +455,16 @@ where
     R: HasClock + HasLogger + HasTaskSpawner + Send + Sync + 'static,
 {
     let options = Arc::new(options);
-    Arc::new(move |request: &Request| handler_effect(options.clone(), request.clone(), form_input.clone()))
+    Arc::new(move |request: &Request| {
+        handler_effect(
+            options.clone(),
+            match request.try_clone() {
+                Ok(request) => request,
+                Err(error) => return effect::effect_die! { defect: effect::Defect::from(error), },
+            },
+            form_input.clone(),
+        )
+    })
 }
 
 /// The complete handler effect.
@@ -411,20 +472,20 @@ fn handler_effect<A, T, R>(
     options: Arc<AuthoringTranslationHandlerOptions<A, T, R>>,
     request: Request,
     form_input: Option<PreparedAuthoringInput<A, T>>,
-) -> Effect<Reply<AuthoringHandlerError<A, T>, R>, AuthoringHandlerError<A, T>, R>
+) -> AuthoringReplyEffect<A, T, R>
 where
     A: Send + 'static,
     T: std::fmt::Display + Send + 'static,
     R: HasClock + HasLogger + HasTaskSpawner + Send + Sync + 'static,
 {
     effect! {
-        let options=options.clone();let request=request.clone();let form_input=form_input.clone();
+        let options=options.clone();let form_input=form_input.clone();let request=match request.try_clone() { Ok(request) => request, Err(error) => effect::effect_die! { defect: effect::Defect::from(error), }? };
         let denied=match options.require_access.as_ref() {
             Some(check)=>check(&request)?, None=>None,
         };
         match denied {
             Some(reply)=>reply,
-            None=>after_access(options.clone(),request.clone(),form_input)?,
+            None=>after_access(options.clone(),request,form_input)?,
         }
     }
 }
@@ -434,28 +495,38 @@ fn after_access<A, T, R>(
     options: Arc<AuthoringTranslationHandlerOptions<A, T, R>>,
     request: Request,
     form_input: Option<PreparedAuthoringInput<A, T>>,
-) -> Effect<Reply<AuthoringHandlerError<A, T>, R>, AuthoringHandlerError<A, T>, R>
+) -> AuthoringReplyEffect<A, T, R>
 where
     A: Send + 'static,
     T: std::fmt::Display + Send + 'static,
     R: HasClock + HasLogger + HasTaskSpawner + Send + Sync + 'static,
 {
-    let mode = if options.translator.is_none() { InitializeForm::FormValue } else { InitializeForm::ParseForm };
+    let mode = if options.translator.is_none() {
+        InitializeForm::FormValue
+    } else {
+        InitializeForm::ParseForm
+    };
     let form = match (form_input, &options.form) {
         (Some(input), None) => effect_map! {
             program: input.forms.read(&request, options.form_policy, mode, move |error| (input.on_error)(error)),
             map: AuthoringForm::Prepared,
         },
         (Some(_), Some(_)) | (None, _) => read_authoring_form::<AuthoringHandlerError<A, T>, R>(
-            request.clone(), options.form_policy, options.form.clone(), mode,
+            match request.try_clone() {
+                Ok(request) => request,
+                Err(error) => return effect::effect_die! { defect: effect::Defect::from(error), },
+            },
+            options.form_policy,
+            options.form.clone(),
+            mode,
         ),
     };
-    let options_for_body = Arc::clone(&options);
+    let options_for_body = options;
     let request_for_body = request;
     effect! {
         bind;
         program: form,
-        body: move |form| after_form(options_for_body.clone(), request_for_body.clone(), form),
+        body: move |form| after_form(options_for_body.clone(), match request_for_body.try_clone() { Ok(request) => request, Err(error) => return effect::effect_die! { defect: effect::Defect::from(error), } }, &form),
     }
 }
 
@@ -463,8 +534,8 @@ where
 fn after_form<A, T, R>(
     options: Arc<AuthoringTranslationHandlerOptions<A, T, R>>,
     request: Request,
-    form: AuthoringForm,
-) -> Effect<Reply<AuthoringHandlerError<A, T>, R>, AuthoringHandlerError<A, T>, R>
+    form: &AuthoringForm,
+) -> AuthoringReplyEffect<A, T, R>
 where
     A: Send + 'static,
     T: std::fmt::Display + Send + 'static,
@@ -483,24 +554,24 @@ where
             &translation_signals,
             unavailable_text.as_str(),
         );
-        return deliver_patch(options,request,patch,translation_signals);
+        return deliver_patch(&options, &request, &patch, &translation_signals);
     }
 
     if form.error().is_some() {
         let translation_signals = authoring_translation_signals_from_localized(&signals);
-        let status=resolved_status_text(options.failed_status_text.as_ref(), &request);
+        let status = resolved_status_text(options.failed_status_text.as_ref(), &request);
         let patch = authoring_translation_status_patch(&translation_signals, &status);
-        return deliver_patch(options,request,patch,translation_signals);
+        return deliver_patch(&options, &request, &patch, &translation_signals);
     }
 
-    let translation_request = parse_authoring_translation_request(
-        &form,
-        options.widget_key_field_name.as_str(),
-    );
-    let mut patch_options = match options.patch_options.as_ref() {
-        Some(resolve) => resolve(&request, &signals),
-        None => AuthoringTranslationPatchOptions::default(),
-    };
+    let translation_request =
+        parse_authoring_translation_request(form, options.widget_key_field_name.as_str());
+    let mut patch_options = options
+        .patch_options
+        .as_ref()
+        .map_or_else(AuthoringTranslationPatchOptions::default, |resolve| {
+            resolve(&request, &signals)
+        });
     if patch_options.signals == AuthoringTranslationSignals::default() {
         patch_options.signals = authoring_translation_signals_from_localized(&signals);
     }
@@ -509,26 +580,41 @@ where
     let start: Effect<Duration, AuthoringHandlerError<A, T>, R> =
         service! { env: |env: &R| env.clock().now(), };
     let request_for_translation = request;
-    let handler_options=options.clone();
     let translator_for_translation = options.translator.clone();
     let timeout = options.timeout;
+    let handler_options = options;
     effect! {
         bind;
         program: start,
         body: move |started: Duration| {
             run_authoring_translation::<A, T, R>(
-                request_for_translation.clone(),
+                match request_for_translation.try_clone() { Ok(request) => request, Err(error) => return effect::effect_die! { defect: effect::Defect::from(error), } },
                 translator_for_translation.clone(),
                 timeout,
                 translation_request.clone(),
                 patch_options.clone(),
-                failure_options.clone(),
-                failure_signals.clone(),
-                handler_options.clone(),
-                started,
+                TranslationDelivery {
+                    failure_options: failure_options.clone(),
+                    failure_signals: failure_signals.clone(),
+                    handler_options: handler_options.clone(),
+                    started,
+                },
             )
         },
     }
+}
+
+/// The owned delivery and failure-rendering state retained across translation.
+struct TranslationDelivery<A, T, R>
+where
+    A: Send + 'static,
+    T: Send + 'static,
+    R: Send + Sync + 'static,
+{
+    failure_options: AuthoringTranslationPatchOptions,
+    failure_signals: AuthoringTranslationSignals,
+    handler_options: Arc<AuthoringTranslationHandlerOptions<A, T, R>>,
+    started: Duration,
 }
 
 /// Run the translation and render its signal patch.
@@ -542,17 +628,21 @@ fn run_authoring_translation<A, T, R>(
     timeout: Duration,
     translation_request: AuthoringTranslationRequest,
     patch_options: AuthoringTranslationPatchOptions,
-    failure_options: AuthoringTranslationPatchOptions,
-    failure_signals: AuthoringTranslationSignals,
-    handler_options: Arc<AuthoringTranslationHandlerOptions<A,T,R>>,
-    started: Duration,
-) -> Effect<Reply<AuthoringHandlerError<A, T>, R>, AuthoringHandlerError<A, T>, R>
+    delivery: TranslationDelivery<A, T, R>,
+) -> AuthoringReplyEffect<A, T, R>
 where
     A: Send + 'static,
     T: std::fmt::Display + Send + 'static,
     R: HasClock + HasLogger + HasTaskSpawner + Send + Sync + 'static,
 {
+    let TranslationDelivery {
+        failure_options,
+        failure_signals,
+        handler_options,
+        started,
+    } = delivery;
     let build = build_authoring_translation_patch::<T, R>(
+        &handler_options.translation_scopes,
         &request,
         translator,
         timeout,
@@ -571,7 +661,7 @@ where
         bind;
         program: materialized,
         body: move |exit| match exit {
-            Ok(patch) => deliver_patch(handler_options.clone(),request.clone(),patch,failure_signals.clone()),
+            Ok(patch) => deliver_patch(&handler_options,&request,&patch,&failure_signals),
             Err(failure) => {
                 let log = log_authoring_translation_failure::<A, T, R>(
                     &translation_request,
@@ -581,12 +671,12 @@ where
                 );
                 let patch = authoring_translation_failure_patch(&failure_options);
                 let signals = failure_signals.clone();
-                let handler_options=handler_options.clone();let request=request.clone();
+                let handler_options=handler_options.clone();let request=match request.try_clone() { Ok(request) => request, Err(error) => return effect::effect_die! { defect: effect::Defect::from(error), } };
                 effect! {
                     bind;
                     program: log,
-                    body: move |_| {
-                        deliver_patch(handler_options.clone(),request.clone(),patch.clone(),signals.clone())
+                    body: move |()| {
+                        deliver_patch(&handler_options,&request,&patch,&signals)
                     },
                 }
             }
@@ -595,23 +685,34 @@ where
 }
 
 /// Resolve fallback status at the write boundary and preserve all native exits.
-fn deliver_patch<A,T,R>(options:Arc<AuthoringTranslationHandlerOptions<A,T,R>>,request:Request,
-    patch:AuthoringTranslationPatch,signals:AuthoringTranslationSignals)
-    ->Effect<Reply<AuthoringHandlerError<A,T>,R>,AuthoringHandlerError<A,T>,R>
-where A:Send+'static,T:Send+'static,R:Send+Sync+'static {
-    let fallback=resolved_status_text(options.failed_status_text.as_ref(),&request);
-    let reply=write_authoring_translation_signal_patch(&patch,&signals,&fallback);
-    let Some(deliver)=&options.deliver_patch else { return effect_sync! {once;body:move || reply}; };
-    let delivery=effect_map_error! { program:deliver(&request,reply),map:AuthoringHandlerError::<A,T>::Delivery };
-    let status=options.internal_error_status_code;
-    effect_recover!{program:delivery,recover:move |_failure|effect_sync!{once;body:move ||authoring_write_failure_reply(status)}}
-
+fn deliver_patch<A, T, R>(
+    options: &Arc<AuthoringTranslationHandlerOptions<A, T, R>>,
+    request: &Request,
+    patch: &AuthoringTranslationPatch,
+    signals: &AuthoringTranslationSignals,
+) -> AuthoringReplyEffect<A, T, R>
+where
+    A: Send + 'static,
+    T: Send + 'static,
+    R: Send + Sync + 'static,
+{
+    let fallback = resolved_status_text(options.failed_status_text.as_ref(), request);
+    let reply = write_authoring_translation_signal_patch(patch, signals, &fallback);
+    let Some(deliver) = &options.deliver_patch else {
+        return effect_sync! {once;body:move || reply};
+    };
+    let delivery = effect_map_error! { program:deliver(request,reply),map:AuthoringHandlerError::<A,T>::Delivery };
+    let status = options.internal_error_status_code;
+    effect_recover! {program:delivery,recover:move |_failure|effect_sync!{once;body:move ||authoring_write_failure_reply(status)}}
 }
 
 /// Precommit fallback for a consumer write adapter; postcommit delivery stays native.
-pub fn authoring_write_failure_reply<E:Send+'static,R:Send+Sync+'static>(status:u16)->Reply<E,R> {
-    let code=http::StatusCode::from_u16(if status==0 {500} else {status}).unwrap_or(http::StatusCode::INTERNAL_SERVER_ERROR);
-    let status=BodyStatus::new(code).unwrap_or(BodyStatus::Ok);
+pub fn authoring_write_failure_reply<E: Send + 'static, R: Send + Sync + 'static>(
+    status: u16,
+) -> Reply<E, R> {
+    let code = http::StatusCode::from_u16(if status == 0 { 500 } else { status })
+        .unwrap_or(http::StatusCode::INTERNAL_SERVER_ERROR);
+    let status = BodyStatus::new(code).unwrap_or(BodyStatus::Ok);
     reply! {status(status);header(http::header::X_CONTENT_TYPE_OPTIONS,http::HeaderValue::from_static("nosniff"));text("\n".to_owned());}
 }
 
@@ -640,15 +741,29 @@ where
     let field_bytes = authoring_translation_field_byte_summary(&fields);
     let scope = crate::byte_text::encoding_text(request.scope.trim().as_bytes());
     let widget_key = crate::byte_text::encoding_text(request.widget_key.trim().as_bytes());
-    let target_text = target_languages.iter().map(|v|crate::byte_text::encoding_text(v.as_bytes())).collect::<Vec<_>>().join(",");
+    let target_text = target_languages
+        .iter()
+        .map(|v| crate::byte_text::encoding_text(v.as_bytes()))
+        .collect::<Vec<_>>()
+        .join(",");
     let field_count = fields.len();
     let target_count = target_languages.len();
     let error_text = failure.to_string();
-    let source_language=crate::byte_text::encoding_text(source_language.as_bytes());
-    let fields = [ ("error",error_text),("scope",scope),("widget_key",widget_key),
-        ("source_language",source_language),("target_languages",target_text),("field_bytes",field_bytes),
-        ("field_count",field_count.to_string()),("target_count",target_count.to_string()) ];
-    let annotations:effect::Annotations=fields.into_iter().map(|(k,v)|(Arc::<str>::from(k),Arc::<str>::from(v))).collect();
+    let source_language = crate::byte_text::encoding_text(source_language.as_bytes());
+    let fields = [
+        ("error", error_text),
+        ("scope", scope),
+        ("widget_key", widget_key),
+        ("source_language", source_language),
+        ("target_languages", target_text),
+        ("field_bytes", field_bytes),
+        ("field_count", field_count.to_string()),
+        ("target_count", target_count.to_string()),
+    ];
+    let annotations: effect::Annotations = fields
+        .into_iter()
+        .map(|(k, v)| (Arc::<str>::from(k), Arc::<str>::from(v)))
+        .collect();
     effect! {
         let mut annotations = annotations.clone();
         let now = service! { env: |env: &R| env.clock().now(), }?;
@@ -666,7 +781,11 @@ fn authoring_translation_field_byte_summary(fields: &[AuthoringTranslationField]
     let mut parts = Vec::with_capacity(fields.len());
     for field in fields {
         let name = field.name.trim();
-        let name = if name.is_empty() { "field".to_owned() } else { crate::byte_text::encoding_text(name.as_bytes()) };
+        let name = if name.is_empty() {
+            "field".to_owned()
+        } else {
+            crate::byte_text::encoding_text(name.as_bytes())
+        };
         parts.push(format!("{name}:{}", field.value.len()));
     }
     parts.join(",")
@@ -677,20 +796,12 @@ fn localized_signals_for_widget(
     widget_key: &InputBytes,
     resolve: Option<&SignalsForWidgetFunc>,
 ) -> LocalizedAuthoringSignals {
-    match resolve {
-        Some(resolve) => resolve(&widget_key.trim()),
-        None => LocalizedAuthoringSignals::default(),
-    }
+    resolve.map_or_else(LocalizedAuthoringSignals::default, |resolve| {
+        resolve(&widget_key.trim())
+    })
 }
 
 /// Resolve one optional status text.
-fn resolved_status_text(
-    resolve: Option<&AuthoringStatusTextFunc>,
-    request: &Request,
-) -> String {
-    match resolve {
-        Some(resolve) => resolve(request),
-        None => String::new(),
-    }
+fn resolved_status_text(resolve: Option<&AuthoringStatusTextFunc>, request: &Request) -> String {
+    resolve.map_or_else(String::new, |resolve| resolve(request))
 }
-

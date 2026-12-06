@@ -1,20 +1,25 @@
 //! Actual Tokio reactor, physical wait ownership, and fixed-worker task settlement.
 
 #[path = "../../effect/tests/fixtures/shared/prepared_provider.rs"]
+/// Shared prepared-memory and worker-budget fixtures used by these integration tests.
 mod fixture;
 
-use effect::memory::MemoryError;
+use effect::memory::{MemoryError, RunFrames};
 use effect::prepared_provider::{ProviderRefusal, ProviderSettlement};
+use effect::{Clock, ClockError, Effect, Exit, HasClock, PreparedCancellationPool};
 use effect_tokio::{PreparedTokioClockError, TokioBlocking, TokioClock, TokioTasks};
 use fixture::{Diagnostics, NATIVE, REGION, ScalarWork};
-use std::future::poll_fn;
+use std::alloc::Layout;
+use std::future::{Future, poll_fn};
 use std::num::NonZeroUsize;
 use std::sync::Arc;
 use std::task::Poll;
 use std::time::Duration;
 
+/// Fallible integration-test outcome carrying a diagnostic message.
 type TestResult = Result<(), String>;
 
+/// Build the multithreaded, time-enabled Tokio runtime used by the adapter tests.
 fn runtime() -> Result<Arc<tokio::runtime::Runtime>, String> {
     tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
@@ -25,6 +30,7 @@ fn runtime() -> Result<Arc<tokio::runtime::Runtime>, String> {
 }
 
 #[test]
+/// Verify that native sleep frame refuses and reuses after pending drop.
 fn native_sleep_frame_refuses_and_reuses_after_pending_drop() -> TestResult {
     let runtime = runtime()?;
     let memory = fixture::memory().map_err(|error| format!("{error:?}"))?;
@@ -58,6 +64,84 @@ fn native_sleep_frame_refuses_and_reuses_after_pending_drop() -> TestResult {
 }
 
 #[test]
+/// Verify that ordinary tokio clock admits before registration and reuses after cancellation.
+fn ordinary_tokio_clock_admits_before_registration_and_reuses_after_cancellation() -> TestResult {
+    /// Test environment exposing the capability exercised by this scenario.
+    struct Environment(#[doc = "Native clock capability exposed to the integration-test Effect."] TokioClock);
+    impl HasClock for Environment {
+        /// Clock capability exposed to the integration-test program.
+        type Clock = dyn Clock;
+        /// Borrow the test environment’s Tokio clock capability.
+        fn clock(&self) -> &Self::Clock {
+            &self.0
+        }
+    }
+    let runtime = runtime()?;
+    let memory = fixture::memory().map_err(|error| format!("{error:?}"))?;
+    let layout = Layout::from_size_align(4096, 8).map_err(|error| error.to_string())?;
+    let timer_frames = memory
+        .frames(REGION, 1, layout)
+        .map_err(|error| format!("{error:?}"))?;
+    let recipes = memory
+        .frames(REGION, 4, layout)
+        .map_err(|error| format!("{error:?}"))?;
+    let frames = (|| {
+        RunFrames::new(
+            memory.frames(REGION, 16, layout)?,
+            memory.frames(REGION, 8, layout)?,
+        )?
+        .with_cancellation(&memory, REGION, 4, 4)
+    })()
+    .map_err(|error| format!("{error:?}"))?;
+    let cancellation = PreparedCancellationPool::prepare(&memory, REGION, 1, 2)
+        .and_then(|pool| pool.reserve())
+        .map_err(|error| format!("{error:?}"))?;
+    let environment = Arc::new(Environment(TokioClock::new(runtime.clone())));
+    let clock = environment.clock();
+    let _sealed = memory.seal();
+
+    let mut pending = clock
+        .sleep(
+            Duration::from_secs(30),
+            cancellation.try_clone().unwrap(),
+            Some(&timer_frames),
+        )
+        .map_err(|error| format!("{error:?}"))?;
+    assert_eq!(timer_frames.active(), 1);
+    assert!(matches!(
+        clock.sleep(
+            Duration::ZERO,
+            cancellation.try_clone().unwrap(),
+            Some(&timer_frames)
+        ),
+        Err(MemoryError::NoSlot)
+    ));
+    runtime.block_on(poll_fn(|context| {
+        assert!(std::pin::Pin::new(&mut pending).poll(context).is_pending());
+        Poll::Ready(())
+    }));
+    assert!(cancellation.request());
+    assert!(matches!(
+        runtime.block_on(pending),
+        Err(ClockError::Interrupted)
+    ));
+    assert_eq!(timer_frames.active(), 0);
+    drop(cancellation);
+
+    let storage =
+        effect::effect! { construction; pool: &recipes, on_capacity: std::convert::identity, }
+            .map_err(|error| format!("{error:?}"))?;
+    let program: Effect<(), MemoryError, Environment> =
+        effect::effect! { sleep; storage: &storage, duration: Duration::ZERO, };
+    assert!(matches!(
+        runtime.block_on(program.run_with_frames(environment, frames)),
+        Exit::Success(())
+    ));
+    Ok(())
+}
+
+#[test]
+/// Verify that dedicated tokio task and blocking workers keep accepted work.
 fn dedicated_tokio_task_and_blocking_workers_keep_accepted_work() -> TestResult {
     let runtime = runtime()?;
     let memory = fixture::memory().map_err(|error| format!("{error:?}"))?;

@@ -9,11 +9,11 @@ pub mod tickets;
 /// Finite RPC/socket transport plumbing, independent of the application DSL recipe.
 pub mod transport;
 
-use effect::cluster::{MemoryClusterMessageStore, MessageStoreCapacity};
-use effect::encoding::{BinaryIdentity, BinaryLimits, FramePolicy};
-use effect::eventlog::{
-    MemoryEventJournal, MemoryJournalCapacity, MemoryProjectionStore,
+use effect::cluster::{
+    MemoryClusterMessageStore, PreparedClusterActivationCapacity, PreparedClusterStoreCapacity,
 };
+use effect::encoding::{BinaryIdentity, BinaryLimits, FramePolicy};
+use effect::eventlog::{MemoryEventJournal, MemoryJournalCapacity, MemoryProjectionStore};
 use effect::persistence::{
     MemoryKeyValueStore, MemoryPersistedQueueStore, QueueStoreCapacity, StoreCapacity,
 };
@@ -33,6 +33,26 @@ use std::sync::{
 };
 use std::thread::JoinHandle;
 
+/// Physical activation/message bounds for the finite café stories.
+/// These stories use activation fences and do not submit cluster messages.
+#[must_use]
+pub fn activation_capacity() -> PreparedClusterStoreCapacity {
+    PreparedClusterStoreCapacity {
+        activation: PreparedClusterActivationCapacity {
+            addresses: NonZeroUsize::MIN.saturating_add(15),
+            identity_bytes_per_address: effect::memory::Bytes::new(4096),
+        },
+        records: NonZeroUsize::MIN.saturating_add(15),
+        chunks_per_record: NonZeroUsize::MIN,
+        observers_per_record: NonZeroUsize::MIN,
+        identity_bytes_per_record: effect::memory::Bytes::new(4096),
+        identity_bytes_per_observer: effect::memory::Bytes::new(4096),
+        payloads: NonZeroUsize::MIN,
+        bytes_per_payload: effect::memory::Bytes::new(4096),
+        snapshots: NonZeroUsize::MIN,
+        records_per_page: NonZeroUsize::MIN,
+    }
+}
 /// Retain explicit parsing bounds, including enough text width for the example stable identities.
 #[must_use]
 pub fn limits() -> ParseLimits {
@@ -239,9 +259,14 @@ impl BlockingExecutor for CoffeeBlocking {
     }
 }
 impl<Services: Send + Sync + 'static, Sales: Send + Sync + 'static> Cafe<Services, Sales> {
-    /// Open this local café with explicit order/storage capacity and worker admission.
+    /// Open this local café with caller-prepared activation storage and explicit worker admission.
     #[must_use]
-    pub fn open(services: Services, capacity: NonZeroUsize, workers: NonZeroUsize) -> Arc<Self> {
+    pub fn open(
+        services: Services,
+        capacity: NonZeroUsize,
+        workers: NonZeroUsize,
+        activation: Arc<MemoryClusterMessageStore>,
+    ) -> Result<Arc<Self>, effect::memory::MemoryError> {
         let ids = Arc::new(AtomicUsize::new(0));
         let tracer = Tracer::new(
             Diagnostics::new(
@@ -279,7 +304,7 @@ impl<Services: Send + Sync + 'static, Sales: Send + Sync + 'static> Cafe<Service
             workers: Mutex::new(Vec::new()),
             clock: TestClock::new(std::time::Duration::ZERO),
         });
-        Arc::new(Self {
+        Ok(Arc::new(Self {
             services: Arc::new(services),
             cpu: CoffeeCpu {
                 workers: providers.clone(),
@@ -290,12 +315,10 @@ impl<Services: Send + Sync + 'static, Sales: Send + Sync + 'static> Cafe<Service
             base: providers,
             tracer,
             wall: TestWallClock::new(UtcMillis::new(0)),
-            cancellation: Cancellation::new(),
+            cancellation: Cancellation::try_new()?,
             requests: RequestScope::new(),
             transactions: Arc::new(TransactionDomain::new(capacity)),
-            activation: Arc::new(MemoryClusterMessageStore::new(
-                MessageStoreCapacity::Bounded(capacity),
-            )),
+            activation,
             journal: Arc::new(MemoryEventJournal::new(MemoryJournalCapacity {
                 streams: capacity,
                 entries_per_stream: capacity,
@@ -307,6 +330,6 @@ impl<Services: Send + Sync + 'static, Sales: Send + Sync + 'static> Cafe<Service
             ))),
             workflow: Arc::new(MemoryWorkflowEngine::new()),
             records: Arc::new(MemoryKeyValueStore::new(StoreCapacity::Bounded(capacity))),
-        })
+        }))
     }
 }

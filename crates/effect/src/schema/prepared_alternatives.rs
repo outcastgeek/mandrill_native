@@ -6,10 +6,12 @@ use super::{
 };
 use std::sync::Arc;
 
-fn invalid() -> SchemaIssue {
+/// Constructs the existing invalid-definition issue for an inconsistent schema or consumed internal state.
+const fn invalid() -> SchemaIssue {
     SchemaIssue::new(SchemaIssueKind::InvalidDefinition)
 }
-pub(super) fn root_resource(issue: &SchemaIssue) -> bool {
+/// Reports whether the issue is a terminal root resource failure that prevents further alternative callbacks.
+pub(super) const fn root_resource(issue: &SchemaIssue) -> bool {
     matches!(
         issue.kind(),
         SchemaIssueKind::LimitExceeded { .. }
@@ -18,9 +20,11 @@ pub(super) fn root_resource(issue: &SchemaIssue) -> bool {
             | SchemaIssueKind::PatternBudget
     )
 }
-pub(super) fn memory(error: crate::memory::MemoryError) -> SchemaIssue {
+/// Wraps the original physical storage error in the schema issue channel without replacing it by a logical limit.
+pub(super) const fn memory(error: crate::memory::MemoryError) -> SchemaIssue {
     SchemaIssue::new(SchemaIssueKind::Memory(error))
 }
+/// Prepends the current child field/index/alternative location using selected issue backing, preserving physical cause.
 fn prefix(
     context: Option<&ParseContext>,
     service: &PreparedIssueMemory,
@@ -32,26 +36,32 @@ fn prefix(
         .or(Some(service));
     super::parse_context::selected_issue_at(selected, issue, IssueSegment::Alternative(index))
 }
+/// Shared invocation issue accounting or local bounded issue counter selected for one composition.
 pub(super) enum Budget {
-    Shared(IssueBudget),
-    Local { spent: usize, maximum: usize },
+    /// Invocation-wide issue accounting shared by nested child contexts.
+    Shared(/** Invocation-wide issue accounting shared by nested child contexts. */ IssueBudget),
+    /// Local bounded issue accounting used without a shared invocation root.
+    Local { /** Shared or local resource counter charged by this invocation. */ spent: usize, /** Logical upper bound on this invocation's cumulative resource use. */ maximum: usize },
 }
 impl Budget {
+    /// Creates the typed descriptor or cursor from its supplied owners without invoking deferred child codec callbacks.
     pub(super) fn new(context: Option<&ParseContext>, policy: ParsePolicy) -> Self {
-        match context {
-            Some(context) => Self::Shared(context.issue_budget()),
-            None => Self::Local {
+        context.map_or_else(
+            || Self::Local {
                 spent: 0,
                 maximum: policy.limits.issues.get(),
             },
-        }
+            |context| Self::Shared(context.issue_budget()),
+        )
     }
+    /// Returns issue-accounting usage shared or locally retained by this composition.
     pub(super) fn used(&self) -> usize {
         match self {
             Self::Shared(budget) => budget.used(),
             Self::Local { spent, .. } => *spent,
         }
     }
+    /// Refuses another accumulated issue once this invocation's selected issue bound is exhausted.
     pub(super) fn available(&self) -> Result<(), SchemaIssue> {
         match self {
             Self::Shared(budget) => budget.available(),
@@ -59,6 +69,7 @@ impl Budget {
             Self::Local { .. } => Ok(()),
         }
     }
+    /// Projects known object or positional-record fields, rejecting selected duplicates/missing fields while skipping unknown values.
     pub(super) fn record(&mut self, before: usize, count: usize) -> Result<(), SchemaIssue> {
         match self {
             Self::Shared(budget) => budget.record_precounted(before, count),
@@ -68,6 +79,7 @@ impl Budget {
         }
     }
 }
+/// Admits the owned prepared child-issue array before running alternative callbacks.
 pub(super) fn error_array(
     service: &PreparedIssueMemory,
     count: usize,
@@ -78,6 +90,7 @@ pub(super) fn error_array(
     }
     Ok(builder)
 }
+/// Decodes each required alternative under shared budgets and merges compatible successful values.
 fn decode_all_of<A: Send + 'static>(
     codecs: &[PureCodec<A, SharedPreparedJsonValue>],
     select_decode: usize,
@@ -147,6 +160,7 @@ fn decode_all_of<A: Send + 'static>(
     }
     selected.ok_or_else(invalid)
 }
+/// Evaluates declared alternatives in order, retaining match indices and structured branch failures.
 fn decoded_matches<A: Send + 'static>(
     codecs: &[PureCodec<A, SharedPreparedJsonValue>],
     value: &SharedPreparedJsonValue,
@@ -174,6 +188,7 @@ fn decoded_matches<A: Send + 'static>(
     )?;
     Ok(matches)
 }
+/// Evaluates alternatives with the already-admitted match and issue arrays held before child dispatch.
 fn decoded_matches_admitted<A: Send + 'static>(
     codecs: &[PureCodec<A, SharedPreparedJsonValue>],
     value: &SharedPreparedJsonValue,
@@ -224,6 +239,7 @@ fn decoded_matches_admitted<A: Send + 'static>(
         Ok(matches.as_slice().len())
     }
 }
+/// Counts or selects alternatives using genuine borrowed validators rather than encoder fallback.
 fn typed_matches<A: Send + 'static>(
     codecs: &[PureCodec<A, SharedPreparedJsonValue>],
     value: &A,
@@ -278,13 +294,15 @@ fn typed_matches<A: Send + 'static>(
 }
 /// Retained original managed document and all actual decoded branch results.
 pub struct PreparedAnyOfValue<A: Send + 'static> {
+    /// Owned encoded input or borrowed value cursor retained until its children are consumed.
     input: SharedPreparedJsonValue,
+    /// Variant-selection predicate or retained branch indices matched by this operation.
     matches: PreparedJsonArray<(usize, A)>,
 }
 impl<A: Send + 'static> PreparedAnyOfValue<A> {
     /// Borrow the retained original document view.
     #[must_use]
-    pub fn input(&self) -> &SharedPreparedJsonValue {
+    pub const fn input(&self) -> &SharedPreparedJsonValue {
         &self.input
     }
     /// Borrow successful results in declaration order.
@@ -294,6 +312,8 @@ impl<A: Send + 'static> PreparedAnyOfValue<A> {
     }
 }
 /// Managed any-of with physically admitted match values and diagnostic arrays.
+/// # Errors
+/// Returns `InvalidDefinition` if the selected alternatives or policy bounds cannot form this codec.
 pub fn json_prepared_any_of<A: Send + 'static>(
     codecs: Vec<PureCodec<A, SharedPreparedJsonValue>>,
     policy: ParsePolicy,
@@ -351,6 +371,7 @@ pub fn json_prepared_any_of<A: Send + 'static>(
         result
     })
 }
+/// Checks alternatives with their independent validators under the selected shared issue/resource policy.
 fn validate_any<A: Send + 'static>(
     value: &PreparedAnyOfValue<A>,
     codecs: &[PureCodec<A, SharedPreparedJsonValue>],
@@ -384,6 +405,8 @@ fn validate_any<A: Send + 'static>(
     Ok(())
 }
 /// Managed one-of retaining all branch values until probing completes.
+/// # Errors
+/// Returns `InvalidDefinition` if the selected alternatives or policy bounds cannot form this codec.
 pub fn json_prepared_one_of<A: Send + 'static>(
     codecs: Vec<PureCodec<A, SharedPreparedJsonValue>>,
     select_encode: impl Fn(&A) -> usize + Send + Sync + 'static,
@@ -416,23 +439,12 @@ pub fn json_prepared_one_of<A: Send + 'static>(
     let ev = Arc::clone(&validation);
     let ei = Arc::clone(&issues);
     let vi = Arc::clone(&issues);
-    let wi = Arc::clone(&issues);
+    let wi = issues;
     let wv = Arc::clone(&validation);
     let result = PureCodec::with_context_ast(
         ast,
         move |input: &SharedPreparedJsonValue, context| {
-            let mut indices = di.reserve_match_indices(decode.len()).map_err(memory)?;
-            let mut matches = decoded_matches(&decode, input, policy, context, &da, &dv, &di)?;
-            if matches.as_slice().len() != 1 {
-                for (index, _) in matches.as_slice() {
-                    indices.push(*index).map_err(memory)?;
-                }
-                return Err(indices.into_issue());
-            }
-            matches
-                .remove_first()
-                .map(|(_, value)| value)
-                .ok_or_else(invalid)
+            decode_one_of(&decode, input, policy, context, &da, &dv, &di)
         },
         move |value: &A, context| {
             let mut indices = ei.reserve_match_indices(codecs.len()).map_err(memory)?;
@@ -505,7 +517,33 @@ pub fn json_prepared_one_of<A: Send + 'static>(
     })
 }
 
+/// Accepts exactly one matching alternative, reporting zero or ambiguous matches with declaration-order indices.
+fn decode_one_of<A: Send + 'static>(
+    decode: &[PureCodec<A, SharedPreparedJsonValue>],
+    input: &SharedPreparedJsonValue,
+    policy: ParsePolicy,
+    context: Option<&ParseContext>,
+    arrays: &PreparedJsonArrayPool<(usize, A)>,
+    validation: &PreparedJsonValidationPool,
+    issues: &PreparedIssueMemory,
+) -> Result<A, SchemaIssue> {
+    let mut indices = issues.reserve_match_indices(decode.len()).map_err(memory)?;
+    let mut matches = decoded_matches(decode, input, policy, context, arrays, validation, issues)?;
+    if matches.as_slice().len() != 1 {
+        for (index, _) in matches.as_slice() {
+            indices.push(*index).map_err(memory)?;
+        }
+        return Err(indices.into_issue());
+    }
+    matches
+        .remove_first()
+        .map(|(_, value)| value)
+        .ok_or_else(invalid)
+}
+
 /// Managed all-of preserving branch order and retaining one admitted merge document.
+/// # Errors
+/// Returns `InvalidDefinition` if the selected alternatives or policy bounds cannot form this codec.
 pub fn json_prepared_all_of<A: Send + 'static>(
     codecs: Vec<PureCodec<A, SharedPreparedJsonValue>>,
     select_decode: usize,

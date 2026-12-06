@@ -3,7 +3,6 @@
 use super::{ActivationStatus, ClusterAddress, ClusterStoreError};
 use crate::memory::{Bytes, FixedVector, MemoryError, PreparedMemory, RegionId};
 use std::alloc::Layout;
-use std::collections::BTreeMap;
 use std::num::NonZeroUsize;
 
 /// Selected activation metadata bounds, including retained inactive fences.
@@ -18,6 +17,9 @@ pub struct PreparedClusterActivationCapacity {
 impl PreparedClusterActivationCapacity {
     /// Regional inline ownership records. Stable identity handles keep their
     /// caller-owned backing, bounded separately by `identity_bytes_per_address`.
+    ///
+    /// # Errors
+    /// Returns an invalid-layout or arithmetic-overflow error if the requested backing cannot be represented.
     pub fn storage_bytes(self) -> Result<Bytes, MemoryError> {
         Layout::array::<ActivationStatus>(self.addresses.get())
             .map(|layout| Bytes::new(layout.size()))
@@ -26,7 +28,6 @@ impl PreparedClusterActivationCapacity {
 }
 
 pub(super) enum ActivationTable {
-    Ordinary(BTreeMap<ClusterAddress, ActivationStatus>),
     Prepared(PreparedTable),
 }
 
@@ -36,10 +37,6 @@ pub(super) struct PreparedTable {
 }
 
 impl ActivationTable {
-    pub(super) const fn ordinary() -> Self {
-        Self::Ordinary(BTreeMap::new())
-    }
-
     pub(super) fn prepare(
         memory: &PreparedMemory<'static>,
         region: RegionId,
@@ -54,7 +51,6 @@ impl ActivationTable {
 
     pub(super) fn get(&self, address: &ClusterAddress) -> Option<&ActivationStatus> {
         match self {
-            Self::Ordinary(statuses) => statuses.get(address),
             Self::Prepared(table) => {
                 let index = table.position(address).ok()?;
                 table.statuses.as_slice().get(index)
@@ -64,7 +60,6 @@ impl ActivationTable {
 
     pub(super) fn get_mut(&mut self, address: &ClusterAddress) -> Option<&mut ActivationStatus> {
         match self {
-            Self::Ordinary(statuses) => statuses.get_mut(address),
             Self::Prepared(table) => {
                 let index = table.position(address).ok()?;
                 table.statuses.as_mut_slice().get_mut(index)
@@ -76,10 +71,6 @@ impl ActivationTable {
     /// Every prepared failure precedes changing any existing status.
     pub(super) fn try_insert(&mut self, status: ActivationStatus) -> Result<(), ClusterStoreError> {
         match self {
-            Self::Ordinary(statuses) => {
-                statuses.insert(status.lease.owner.address.clone(), status);
-                Ok(())
-            }
             Self::Prepared(table) => table.try_insert(status),
         }
     }

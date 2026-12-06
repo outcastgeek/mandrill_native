@@ -1,3 +1,5 @@
+//! Neomorphic blockquote markup built on the unstyled component contracts.
+
 #![allow(non_snake_case)]
 #![allow(clippy::needless_pass_by_value)]
 
@@ -9,6 +11,7 @@ pub use base::{
     BlockquoteProps, BlockquoteWithCite, BlockquoteWithIcon, PullQuote, SimpleBlockquote,
 };
 
+/// Registry entries identifying the renderers exported by this module.
 pub const COMPONENTS: &[ComponentInfo] = &[
     ComponentInfo {
         family: "neomorphism",
@@ -48,6 +51,7 @@ pub const COMPONENTS: &[ComponentInfo] = &[
 ];
 
 #[must_use]
+/// Clones the base properties and merges component classes with the caller's classes.
 fn addNeomorphClasses(props: &BlockquoteProps) -> BlockquoteProps {
     let mut props = props.clone();
     let neomorph_class = match props.variant {
@@ -60,12 +64,14 @@ fn addNeomorphClasses(props: &BlockquoteProps) -> BlockquoteProps {
 }
 
 #[must_use]
+/// Renders `Blockquote` using the base markup with this family's styling applied.
 pub fn Blockquote(props: &BlockquoteProps, children: Markup) -> Markup {
     let neo_props = addNeomorphClasses(props);
     base::Blockquote(&neo_props, children)
 }
 
 #[must_use]
+/// Renders neomorphic testimonial markup.
 pub fn NeomorphicTestimonial(
     author: &str,
     authorTitle: &str,
@@ -87,6 +93,7 @@ pub fn NeomorphicTestimonial(
 }
 
 #[must_use]
+/// Renders neomorphic quote card markup.
 pub fn NeomorphicQuoteCard(author: &str, source: &str, children: Markup) -> Markup {
     html! {
         div class="neomorph-raised rounded-2xl p-8 text-center" {
@@ -108,9 +115,11 @@ pub fn NeomorphicQuoteCard(author: &str, source: &str, children: Markup) -> Mark
 }
 
 #[cfg(test)]
+/// Rendering and property contract checks for this module.
 mod tests {
     use super::*;
     use maud::html;
+    /// Asserts no placeholder markers in rendered HTML, reporting the output on failure.
     fn assert_no_placeholder_markers(html: &str) {
         assert!(
             !html.contains("data-family="),
@@ -127,6 +136,7 @@ mod tests {
     }
 
     #[test]
+    /// Verifies registry matches neomorphism source components.
     fn registry_matches_neomorphism_source_components() {
         assert_eq!(COMPONENTS.len(), 7);
         assert!(
@@ -173,6 +183,7 @@ mod tests {
     }
 
     #[test]
+    /// Verifies neomorphism only components render html without generated stub markers.
     fn neomorphism_only_components_render_html_without_generated_stub_markers() {
         let html =
             NeomorphicTestimonial("sample", "sample", "sample", html! { "quote" }).into_string();
@@ -206,6 +217,7 @@ mod tests {
     }
 
     #[test]
+    /// Verifies blockquote helper adds variant specific neomorph classes.
     fn blockquote_helper_adds_variant_specific_neomorph_classes() {
         for (variant, expected) in [
             (shared::VARIANT_PRIMARY, "neomorph-flat shadow-md"),

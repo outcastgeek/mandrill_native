@@ -246,10 +246,9 @@ impl<E: Send + 'static, R: Send + Sync + 'static> ManagementAccessPolicy<E, R> {
     /// nobody.
     #[must_use]
     pub fn can_manage_resource(&self, kind: &ResourceKind) -> PrincipalAccessRule {
-        match self.resource_rules.get(kind) {
-            Some(rule) => rule.clone(),
-            None => self.default_resource_rule.clone(),
-        }
+        self.resource_rules
+            .get(kind)
+            .map_or_else(|| self.default_resource_rule.clone(), Clone::clone)
     }
 
     /// The rule for media management.
@@ -266,19 +265,19 @@ impl<E: Send + 'static, R: Send + Sync + 'static> ManagementAccessPolicy<E, R> {
 
     /// The media manager guard.
     #[must_use]
-    pub fn require_media_manager(&self) -> &PrincipalAccessGuard<E, R> {
+    pub const fn require_media_manager(&self) -> &PrincipalAccessGuard<E, R> {
         &self.require_media_manager
     }
 
     /// The authoring translation requirement.
     #[must_use]
-    pub fn require_authoring_translation_access(&self) -> &PrincipalAccessRequirement<E, R> {
+    pub const fn require_authoring_translation_access(&self) -> &PrincipalAccessRequirement<E, R> {
         &self.require_authoring_translation_access
     }
 
     /// The managed-surface guard.
     #[must_use]
-    pub fn require_managed_surface_access(&self) -> &ManagedSurfaceAccessGuard<E, R> {
+    pub const fn require_managed_surface_access(&self) -> &ManagedSurfaceAccessGuard<E, R> {
         &self.require_managed_surface_access
     }
 }

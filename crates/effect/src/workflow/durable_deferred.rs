@@ -80,6 +80,8 @@ impl<A: Send + 'static> DurableDeferred<A> {
     ///
     /// # Returns
     /// Type: `Result<RecordedSignal, WorkflowCodecError>`.
+    /// # Errors
+    /// Returns schema encoding or JSON serialization/limit errors before producing a recorded signal.
     pub fn encode(&self, value: &A) -> Result<RecordedSignal, WorkflowCodecError> {
         let json = self
             .codec
@@ -102,6 +104,8 @@ impl<A: Send + 'static> DurableDeferred<A> {
     ///
     /// # Returns
     /// Type: `Result<A, WorkflowCodecError>`.
+    /// # Errors
+    /// Returns identity or version mismatch, JSON decoding/limit, or schema validation errors.
     pub fn decode(&self, signal: &RecordedSignal) -> Result<A, WorkflowCodecError> {
         if signal.identity != self.signal {
             return Err(WorkflowCodecError::IdentityMismatch);
@@ -193,7 +197,7 @@ impl<A: Send + 'static> DurableDeferred<A> {
             let __dsl_program = service! { env: |env: &R| env.workflow_engine(), };
             effect! {
                 let __dsl_program = __dsl_program.clone(); let token = token.clone(); let engine = __dsl_program?; {
-                let token = token.clone();
+                let token = token;
                 {
                     let __dsl_program = effect_provide_some! {
                     program: effect_map_error! {
@@ -233,7 +237,7 @@ impl<A: Send + 'static> DurableDeferred<A> {
             let __dsl_program = service! { env: |env: &R| env.workflow_engine(), };
             effect! {
                 let __dsl_program = __dsl_program.clone(); let token = token.clone(); let engine = __dsl_program?; {
-                let token = token.clone();
+                let token = token;
                 {
                     let __dsl_program = effect_provide_some! {
                     program: effect_map_error! {

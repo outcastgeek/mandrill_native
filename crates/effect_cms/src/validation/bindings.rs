@@ -35,8 +35,7 @@ pub type ActionValidator<I, E, R> =
     Arc<dyn Fn(&Request, AtomicRef<I>) -> Effect<(), E, R> + Send + Sync + 'static>;
 
 /// Validates and may update one command input before the resource validator runs.
-pub type CommandInputValidator<I, E> =
-    Arc<dyn Fn(&mut I) -> Result<(), E> + Send + Sync + 'static>;
+pub type CommandInputValidator<I, E> = Arc<dyn Fn(&mut I) -> Result<(), E> + Send + Sync + 'static>;
 
 /// Validates one produced validation result.
 pub type ValidationResultValidator<E> =
@@ -56,7 +55,7 @@ pub trait Binder<I: Send + 'static, E: Send + 'static, R: Send + Sync + 'static>
 /// Cloning copies the map structure and shares the validator callbacks, exactly as
 /// copying a shared map handle shares its contents.
 pub struct Bindings<I: Send + 'static, E: Send + 'static, R: Send + Sync + 'static> {
-    entries: SharedMap<ResourceKind, SharedMap<ResourceAction, ActionValidator<I, E, R>>>, 
+    entries: SharedMap<ResourceKind, SharedMap<ResourceAction, ActionValidator<I, E, R>>>,
 }
 
 impl<I: Send + 'static, E: Send + 'static, R: Send + Sync + 'static> Clone for Bindings<I, E, R> {
@@ -103,11 +102,8 @@ impl<I: Send + 'static, E: Send + 'static, R: Send + Sync + 'static> Bindings<I,
         kind: &ResourceKind,
         action: &ResourceAction,
     ) -> Option<ActionValidator<I, E, R>> {
-        self.entries.with(|entries| {
-            entries
-                .get(kind)
-                .and_then(|actions| actions.get(action))
-        })
+        self.entries
+            .with(|entries| entries.get(kind).and_then(|actions| actions.get(action)))
     }
 }
 
@@ -133,7 +129,9 @@ pub fn new_bindings_from<I: Send + 'static, E: Send + 'static, R: Send + Sync + 
 /// has no Rust spelling in a slice of trait references, so the nil-binder guard is
 /// unrepresentable here rather than omitted.
 #[must_use]
-pub fn new_bindings<I: Send + 'static, E: Send + 'static, R: Send + Sync + 'static>(binders: &[&dyn Binder<I, E, R>]) -> Bindings<I, E, R> {
+pub fn new_bindings<I: Send + 'static, E: Send + 'static, R: Send + Sync + 'static>(
+    binders: &[&dyn Binder<I, E, R>],
+) -> Bindings<I, E, R> {
     new_bindings_from(binders.len(), |index, bindings| {
         if let Some(binder) = binders.get(index) {
             binder.bind_resource_validation(bindings);
@@ -141,8 +139,9 @@ pub fn new_bindings<I: Send + 'static, E: Send + 'static, R: Send + Sync + 'stat
     })
 }
 
-/// The command-input and validation-result validators run around the bound
-/// validator. The input validators receive the mutable input identity; the result
+/// The command-input and validation-result validators run around the bound validator.
+///
+/// The input validators receive the mutable input identity; the result
 /// validator keeps its own value-copy scalar behavior.
 pub struct Validators<I, E> {
     /// Validates one parsed command input before the resource validator runs.

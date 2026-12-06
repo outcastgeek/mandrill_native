@@ -1,3 +1,6 @@
+#[path = "support/scope_memory.rs"]
+mod scope_memory;
+extern crate effect as fx;
 use effect::persistence::{
     BatchReadItem, CorruptCacheRecord, HasKeyValueStore, KeyValueStore, MemoryKeyValueStore,
     MemoryStoreError, Persistable, PersistedCache, PersistedCacheError, PersistedCacheMemory,
@@ -73,6 +76,7 @@ impl HasKeyValueStore for Environment {
 
 type CacheError = PersistedCacheError<i64, MemoryStoreError, Infallible>;
 
+/// Creates an unbounded in-memory store and controlled clocks for cache invalidation tests.
 fn environment() -> Arc<Environment> {
     Arc::new(Environment {
         tasks: TestTasks,
@@ -82,10 +86,12 @@ fn environment() -> Arc<Environment> {
     })
 }
 
+/// Builds the fixture's persistence definition using each integer key's text spelling.
 fn definition() -> Result<Persistable<usize, i64, i64, Domain>, String> {
     definition_with_segments(|key| Ok(vec![KeySegment::Text(Arc::from(key.to_string()))]))
 }
 
+/// Builds the persistence definition with the supplied fallible key segment factory.
 fn definition_with_segments(
     segments: impl Fn(&usize) -> Result<Vec<KeySegment>, effect::KeyError> + Send + Sync + 'static,
 ) -> Result<Persistable<usize, i64, i64, Domain>, String> {
@@ -103,13 +109,20 @@ fn definition_with_segments(
 }
 
 #[test]
+/// Verify memory-backed persisted entries are addressed by their stable identity.
 fn memory_entries_follow_stable_identity() -> Result<(), String> {
     let calls = Arc::new(AtomicUsize::new(0));
     let counted = Arc::clone(&calls);
     let definition = definition_with_segments(|key| {
         Ok(vec![KeySegment::Text(Arc::from((key % 2).to_string()))])
     })?;
+    let funding =
+        scope_memory::ScopeMemory::prepare_parallel(8, 4).map_err(|error| error.to_string())?;
+    let storage = funding
+        .construction(|error| panic!("persisted cache fixture storage: {error}"))
+        .map_err(|error| error.to_string())?;
     let program: Effect<(i64, i64, i64), SharedValue<CacheError>, Environment> = effect_scope! {
+        storage: &storage, execution: &funding.execution,
     body: move |scope| {
                 effect! {
      bind;
@@ -172,13 +185,22 @@ fn memory_entries_follow_stable_identity() -> Result<(), String> {
             },
     };
     assert!(matches!(
-        block_on(program.run(environment())),
+        block_on(
+            program.run_with_frames(
+                environment(),
+                funding
+                    .frames
+                    .try_clone()
+                    .map_err(|error| error.to_string())?
+            )
+        ),
         Exit::Success((1, 1, 2))
     ));
     assert_eq!(calls.load(Ordering::SeqCst), 2);
     Ok(())
 }
 
+/// Configures an unbounded memory cache without expiry or failure caching.
 fn cache_config() -> PersistedCacheMemory<CacheError> {
     PersistedCacheMemory {
         ttl: None,
@@ -187,6 +209,7 @@ fn cache_config() -> PersistedCacheMemory<CacheError> {
     }
 }
 
+/// Configures persistent retention without expiry or failures and rejects corrupt records.
 fn cache_policy() -> PersistedCachePolicy {
     PersistedCachePolicy {
         persistent_ttl: None,
@@ -196,12 +219,19 @@ fn cache_policy() -> PersistedCachePolicy {
 }
 
 #[test]
+/// Verify invalidation removes both the scoped cache entry and its persisted record.
 fn invalidation_removes_both_scoped_and_persisted_values() -> Result<(), String> {
     let environment = environment();
     let definition = definition()?;
     let calls = Arc::new(AtomicUsize::new(0));
     let count = Arc::clone(&calls);
+    let funding =
+        scope_memory::ScopeMemory::prepare_parallel(8, 4).map_err(|error| error.to_string())?;
+    let storage = funding
+        .construction(|error| panic!("persisted cache fixture storage: {error}"))
+        .map_err(|error| error.to_string())?;
     let program: Effect<(i64, i64), SharedValue<CacheError>, Environment> = effect_scope! {
+        storage: &storage, execution: &funding.execution,
     body: move |scope| {
                 effect! {
      bind;
@@ -255,7 +285,7 @@ fn invalidation_removes_both_scoped_and_persisted_values() -> Result<(), String>
             },
     };
     assert!(matches!(
-        block_on(program.run(environment)),
+        block_on(program.run_with_frames(environment, funding.frames.try_clone().unwrap())),
         Exit::Success((1, 2))
     ));
     assert_eq!(calls.load(Ordering::SeqCst), 2);
@@ -263,11 +293,18 @@ fn invalidation_removes_both_scoped_and_persisted_values() -> Result<(), String>
 }
 
 #[test]
+/// Verify domain failure releases key coordination so invalidation and retry can proceed.
 fn domain_failure_releases_key_for_invalidation_and_retry() -> Result<(), String> {
     let calls = Arc::new(AtomicUsize::new(0));
     let invoked = Arc::clone(&calls);
     let definition = definition()?;
+    let funding =
+        scope_memory::ScopeMemory::prepare_parallel(8, 4).map_err(|error| error.to_string())?;
+    let storage = funding
+        .construction(|error| panic!("persisted cache fixture storage: {error}"))
+        .map_err(|error| error.to_string())?;
     let program: Effect<bool, SharedValue<CacheError>, Environment> = effect_scope! {
+        storage: &storage, execution: &funding.execution,
     body: move |scope| {
             effect! {
      bind;
@@ -313,7 +350,15 @@ fn domain_failure_releases_key_for_invalidation_and_retry() -> Result<(), String
         },
     };
     assert!(matches!(
-        block_on(program.run(environment())),
+        block_on(
+            program.run_with_frames(
+                environment(),
+                funding
+                    .frames
+                    .try_clone()
+                    .map_err(|error| error.to_string())?
+            )
+        ),
         Exit::Success(true)
     ));
     assert_eq!(calls.load(Ordering::SeqCst), 2);
@@ -426,6 +471,7 @@ impl HasKeyValueStore for RaceEnvironment {
 }
 
 #[test]
+/// Verify a lookup racing backing-store removal cannot publish a stale cache value.
 fn lookup_started_during_backing_removal_cannot_install_stale_value() -> Result<(), String> {
     let (entered_tx, entered_rx) = mpsc::channel();
     let entered_rx = Arc::new(Mutex::new(entered_rx));
@@ -477,7 +523,13 @@ fn lookup_started_during_backing_removal_cannot_install_stale_value() -> Result<
         Exit::Success(_)
     ));
     let run_environment = Arc::clone(&environment);
+    let funding =
+        scope_memory::ScopeMemory::prepare_parallel(8, 4).map_err(|error| error.to_string())?;
+    let storage = funding
+        .construction(|error| panic!("persisted cache fixture storage: {error}"))
+        .map_err(|error| error.to_string())?;
     let program: Effect<i64, SharedValue<CacheError>, RaceEnvironment> = effect_scope! {
+        storage: &storage, execution: &funding.execution,
     body: move |scope| {
                 let entered_rx = Arc::clone(&entered_rx);
                 let release_tx = release_tx.clone();
@@ -563,7 +615,7 @@ fn lookup_started_during_backing_removal_cannot_install_stale_value() -> Result<
             },
     };
     assert!(matches!(
-        block_on(program.run(environment)),
+        block_on(program.run_with_frames(environment, funding.frames.try_clone().unwrap())),
         Exit::Success(99)
     ));
     Ok(())

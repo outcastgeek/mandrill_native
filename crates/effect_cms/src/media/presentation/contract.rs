@@ -9,19 +9,27 @@ use crate::media::contentmedia::{ContentMediaItem, ContentVideo};
 
 /// Project one stored hero video into the content contract map.
 #[must_use]
-pub fn contract_video_value(video: Option<&ContentVideo>) -> Option<BTreeMap<String, serde_json::Value>> {
+pub fn contract_video_value(
+    video: Option<&ContentVideo>,
+) -> Option<BTreeMap<String, serde_json::Value>> {
     let video = video?;
     let mut value = BTreeMap::new();
-    value.insert("id".to_owned(), serde_json::Value::String(view_text(video.id.trim().to_owned())));
+    value.insert(
+        "id".to_owned(),
+        serde_json::Value::String(view_text(video.id.trim())),
+    );
     value.insert(
         "title".to_owned(),
-        serde_json::Value::String(view_text(video.title.trim().to_owned())),
+        serde_json::Value::String(view_text(video.title.trim())),
     );
-    value.insert("url".to_owned(), serde_json::Value::String(view_text(video.url.trim().to_owned())));
+    value.insert(
+        "url".to_owned(),
+        serde_json::Value::String(view_text(video.url.trim())),
+    );
     let mut provider = BTreeMap::new();
     provider.insert(
         "name".to_owned(),
-        serde_json::Value::String(view_text(video.provider.name.trim().to_owned())),
+        serde_json::Value::String(view_text(video.provider.name.trim())),
     );
     provider.insert(
         "base-url".to_owned(),
@@ -35,13 +43,13 @@ pub fn contract_video_value(video: Option<&ContentVideo>) -> Option<BTreeMap<Str
     if !video.metadata.description.trim().is_empty() {
         metadata.insert(
             "description".to_owned(),
-            serde_json::Value::String(view_text(video.metadata.description.trim().to_owned())),
+            serde_json::Value::String(view_text(video.metadata.description.trim())),
         );
     }
     if !video.metadata.thumbnail.trim().is_empty() {
         metadata.insert(
             "thumbnail".to_owned(),
-            serde_json::Value::String(view_text(video.metadata.thumbnail.trim().to_owned())),
+            serde_json::Value::String(view_text(video.metadata.thumbnail.trim())),
         );
     }
     if video.metadata.duration > 0 {
@@ -119,10 +127,7 @@ pub fn contract_media_items_value(
         insert_string(&mut entry, "description", &item.description);
         let provider = crate::byte_text::lowercase(item.provider.trim().as_bytes());
         if !provider.is_empty() {
-            entry.insert(
-                "provider".to_owned(),
-                serde_json::Value::String(provider),
-            );
+            entry.insert("provider".to_owned(), serde_json::Value::String(provider));
         }
         insert_number(&mut entry, "duration", item.duration);
         insert_number(&mut entry, "width", item.width);
@@ -132,21 +137,19 @@ pub fn contract_media_items_value(
     Some(values)
 }
 
-fn insert_string(entry: &mut BTreeMap<String, serde_json::Value>, key: &str, value: impl AsRef<[u8]>) {
+fn insert_string(
+    entry: &mut BTreeMap<String, serde_json::Value>,
+    key: &str,
+    value: impl AsRef<[u8]>,
+) {
     let value = crate::validation::trim_unicode_whitespace(value.as_ref());
     if !value.is_empty() {
-        entry.insert(
-            key.to_owned(),
-            serde_json::Value::String(view_text(value)),
-        );
+        entry.insert(key.to_owned(), serde_json::Value::String(view_text(value)));
     }
 }
 
 fn insert_number(entry: &mut BTreeMap<String, serde_json::Value>, key: &str, value: i64) {
     if value > 0 {
-        entry.insert(
-            key.to_owned(),
-            serde_json::Value::Number(value.into()),
-        );
+        entry.insert(key.to_owned(), serde_json::Value::Number(value.into()));
     }
 }

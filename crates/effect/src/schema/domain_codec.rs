@@ -1,10 +1,11 @@
 //! Schema errors mapped explicitly into a domain channel; Effect's other
-//! outcome channels are preserved by map_error.
+//! outcome channels are preserved by `map_error`.
 
 use super::{Codec, SchemaAst, SchemaIssue};
 use crate::Effect;
 use crate::{effect, effect_all, effect_map, effect_map_error, effect_sync, effect_try_sync};
 use std::sync::Arc;
+/// Typed decode/encode direction callback preserving its declared environment and failure channels.
 type Direction<A, B, E, R> = Arc<dyn Fn(A) -> Effect<B, E, R> + Send + Sync>;
 /// An owned codec with an application-defined typed error channel.
 ///
@@ -18,9 +19,13 @@ pub struct DomainCodec<
     D: Send + Sync + 'static,
     R: Send + Sync + 'static,
 > {
+    /// Encoded representation metadata retained with the codec; it is not an unchecked constructor for the application type.
     ast: SchemaAst,
+    /// Typed decoding callback mapping encoded input into the application value and schema issue channel.
     decode: Direction<Encoded, A, E, D>,
+    /// Typed encoding callback mapping the application value into the selected encoded representation.
     encode: Direction<A, Encoded, E, R>,
+    /// Independent validation witness retained for borrowed application values.
     validate: Direction<A, A, E, R>,
 }
 impl<
@@ -31,6 +36,7 @@ impl<
     R: Send + Sync + 'static,
 > Clone for DomainCodec<A, Encoded, E, D, R>
 {
+    /// Retains or copies the same semantic value while preserving the documented native/prepared ownership behavior.
     fn clone(&self) -> Self {
         Self {
             ast: self.ast.clone(),
@@ -117,7 +123,7 @@ impl<
     }
     /// Borrow the immutable description used for introspection.
     #[must_use]
-    pub fn ast(&self) -> &SchemaAst {
+    pub const fn ast(&self) -> &SchemaAst {
         &self.ast
     }
     /// Lazily consume one encoded value and decode it in `D`; the input is not replayable.
@@ -172,27 +178,23 @@ impl<
         let validate = self.clone();
         DomainCodec::new(
             SchemaAst::opaque(),
-            move |input| match input {
-                Some(value) => {
-                    effect_map! { program: decode.decode_once(value), map: Some, }
-                }
-                None => {
-                    crate::effect_from_result! { once; result: Ok(None), }
-                }
+            move |input: Option<Encoded>| {
+                input.map_or_else(
+                    || crate::effect_from_result! { once; result: Ok(None), },
+                    |value| effect_map! { program: decode.decode_once(value), map: Some, },
+                )
             },
-            move |input| match input {
-                Some(value) => effect_map! { program: self.encode_once(value), map: Some, },
-                None => {
-                    crate::effect_from_result! { once; result: Ok(None), }
-                }
+            move |input: Option<A>| {
+                input.map_or_else(
+                    || crate::effect_from_result! { once; result: Ok(None), },
+                    |value| effect_map! { program: self.encode_once(value), map: Some, },
+                )
             },
-            move |input| match input {
-                Some(value) => {
-                    effect_map! { program: validate.validate_once(value), map: Some, }
-                }
-                None => {
-                    crate::effect_from_result! { once; result: Ok(None), }
-                }
+            move |input: Option<A>| {
+                input.map_or_else(
+                    || crate::effect_from_result! { once; result: Ok(None), },
+                    |value| effect_map! { program: validate.validate_once(value), map: Some, },
+                )
             },
         )
     }
@@ -216,19 +218,17 @@ impl<
                     effect_map! { program: decode.decode_once(input), map: Some, }
                 }
             },
-            move |input| match input {
-                Some(value) => self.encode_once(value),
-                None => {
-                    crate::effect_from_result! { once; result: Ok(null()), }
-                }
+            move |input: Option<A>| {
+                input.map_or_else(
+                    || crate::effect_from_result! { once; result: Ok(null()), },
+                    |value| self.encode_once(value),
+                )
             },
-            move |input| match input {
-                Some(value) => {
-                    effect_map! { program: validate.validate_once(value), map: Some, }
-                }
-                None => {
-                    crate::effect_from_result! { once; result: Ok(None), }
-                }
+            move |input: Option<A>| {
+                input.map_or_else(
+                    || crate::effect_from_result! { once; result: Ok(None), },
+                    |value| effect_map! { program: validate.validate_once(value), map: Some, },
+                )
             },
         )
     }

@@ -40,8 +40,10 @@ pub struct ReplicaReadRequest {
 }
 
 /// Builds typed RPC operations for event-log replica transfer using supplied
-/// message codecs, RPC runtime, and transport. The journal remains the append
-/// authority and the replica cursor is advanced only after import.
+/// message codecs, RPC runtime, and transport.
+///
+/// The journal remains the append authority and the replica cursor is advanced
+/// only after import.
 pub struct EventLogRpc;
 
 impl EventLogRpc {

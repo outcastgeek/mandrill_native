@@ -37,6 +37,7 @@ impl KeyDomain for Domain {
     const TAG: &'static str = "encoded-input-campaign";
 }
 
+/// Builds a stable replica key from the given segment and campaign namespace.
 fn key(namespace: &KeyNamespace<Domain>, name: &'static str) -> Result<StableKey<Domain>, String> {
     StableKey::new(namespace, [KeySegment::Text(Arc::from(name))])
         .map_err(|error| format!("campaign key: {error:?}"))
@@ -44,6 +45,7 @@ fn key(namespace: &KeyNamespace<Domain>, name: &'static str) -> Result<StableKey
 
 // Xorshift64's shifts define a reproducible generator; the initial seed and
 // operation count are explicitly supplied by feature_campaigns.json.
+/// Advances the seeded xorshift generator used to select byte mutations.
 fn next(state: &mut u64) -> u64 {
     *state ^= *state << 13;
     *state ^= *state >> 7;
@@ -51,6 +53,7 @@ fn next(state: &mut u64) -> u64 {
     *state
 }
 
+/// Produces one deterministic mutation of the input subject to the configured maximum length.
 fn mutate(base: &[u8], state: &mut u64, maximum: usize) -> Result<Vec<u8>, &'static str> {
     let mut bytes = base.to_vec();
     match next(state) % 4 {
@@ -79,6 +82,7 @@ fn mutate(base: &[u8], state: &mut u64, maximum: usize) -> Result<Vec<u8>, &'sta
 // encryption provider. It lets malformed authenticated plaintext reach the
 // replica parser; provider security conformance is a separate EL09 gate.
 struct TestProtection;
+/// Computes the fixture's test tag over the session bytes followed by the payload.
 fn checksum(session: &[u8], bytes: &[u8]) -> [u8; 8] {
     let mut value = 0xcbf29ce484222325_u64;
     for byte in session.iter().chain(bytes) {
@@ -86,6 +90,7 @@ fn checksum(session: &[u8], bytes: &[u8]) -> [u8; 8] {
     }
     value.to_be_bytes()
 }
+/// Wraps a replica payload with its session and the fixture's matching protection tag.
 fn protected(session: ReplicaSessionId, bytes: Vec<u8>) -> ProtectedReplicaPayload {
     let tag = checksum(session.as_bytes(), &bytes);
     ProtectedReplicaPayload {
@@ -129,6 +134,7 @@ impl HasReplicaProtection for ReplicaEnvironment {
     }
 }
 
+/// Constructs the typed invalid-value diagnostic used for malformed replica batches.
 fn issue() -> SchemaIssue {
     SchemaIssue::new(SchemaIssueKind::InvalidValue {
         code: Arc::from("replica-batch"),
@@ -136,6 +142,7 @@ fn issue() -> SchemaIssue {
 }
 
 #[test]
+/// Verify bounded malformed-input mutations exercise eight actual decoding boundaries.
 fn bounded_mutations_visit_eight_real_decode_boundaries() -> Result<(), Box<dyn std::error::Error>>
 {
     let configured = std::env::var_os("EFFECT_CAMPAIGN_CONFIG")

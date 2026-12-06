@@ -23,8 +23,10 @@ type VariantEncode<T> = Arc<
         + Sync,
 >;
 
+/// Independent borrowed validator for a selected enum variant.
 type VariantValidator<T> =
     Arc<dyn Fn(&T, Option<&super::ParseContext>) -> Result<(), SchemaIssue> + Send + Sync>;
+/// Direct-writing witness for the selected enum variant and discriminator layout.
 type VariantWriter<T> =
     Arc<dyn Fn(&T, &mut super::JsonWriter) -> Result<(), SchemaIssue> + Send + Sync>;
 
@@ -33,12 +35,19 @@ type VariantWriter<T> =
 /// # Type parameters
 /// - `T`: Value or item type.
 struct Variant<T> {
+    /// Exact encoded discriminator identifying this variant.
     tag: Arc<str>,
+    /// Encoded-side child schema metadata used by preparation, validation, and export.
     schema: SchemaAst,
+    /// Typed decoding callback mapping encoded input into the application value and schema issue channel.
     decode: VariantDecode<T>,
+    /// Variant-selection predicate or retained branch indices matched by this operation.
     matches: Arc<dyn Fn(&T) -> bool + Send + Sync>,
+    /// Typed encoding callback mapping the application value into the selected encoded representation.
     encode: VariantEncode<T>,
+    /// Selected direct/counting writer or genuine witness retained through this operation.
     writer: Option<VariantWriter<T>>,
+    /// Independent validation witness retained for borrowed application values.
     validate: Option<VariantValidator<T>>,
 }
 
@@ -48,9 +57,13 @@ struct Variant<T> {
 /// # Type parameters
 /// - `T`: Value or item type.
 pub struct TaggedEnumBuilder<T> {
+    /// Encoded object field containing the variant discriminator.
     tag_field: Arc<str>,
+    /// Encoded field containing the selected variant payload.
     content_field: Arc<str>,
+    /// Checked variant definitions retained in declaration order.
     variants: Vec<Variant<T>>,
+    /// Set of declared variant tags used to reject duplicate definitions.
     tags: BTreeSet<Arc<str>>,
 }
 
@@ -81,6 +94,9 @@ impl<T: Send + 'static> TaggedEnumBuilder<T> {
     /// `project` must return Some only for this variant. Duplicate/empty tags fail
     /// construction. Payload validation and writing propagate only when the codec has
     /// genuine witnesses; projection never encodes a value merely to identify a tag.
+    ///
+    /// # Errors
+    /// Returns `InvalidDefinition` for an empty or duplicate variant tag.
     pub fn variant<P: Send + 'static>(
         mut self,
         tag: impl Into<Arc<str>>,
@@ -142,14 +158,8 @@ impl<T: Send + 'static> TaggedEnumBuilder<T> {
         Ok(self)
     }
 
-    /// Prepare a tagged JSON object codec using the explicit parse policy.
-    ///
-    /// Rejects empty/equal tag and content field names or an empty variant list.
-    /// Decode selects the tag before payload decoding; encode/typed validation reject
-    /// zero or multiple matching projections. Independent validation or writing is
-    /// available only if every variant supplies the corresponding payload witness.
-    /// Discriminator metadata records the tag field without changing wire tags.
-    pub fn finish(self, policy: ParsePolicy) -> Result<PureCodec<T, JsonValue>, SchemaIssue> {
+    /// Checks tags and payload metadata before constructing the enum's encoded representation schema.
+    fn prepare_ast(&self, policy: ParsePolicy) -> Result<SchemaAst, SchemaIssue> {
         if self.tag_field.is_empty()
             || self.content_field.is_empty()
             || self.tag_field == self.content_field
@@ -177,8 +187,22 @@ impl<T: Send + 'static> TaggedEnumBuilder<T> {
                 policy.unknown_fields,
             )?);
         }
-        let ast = SchemaAst::new(SchemaShape::Union(shapes))
-            .annotate("discriminant", Arc::clone(&self.tag_field))?;
+        SchemaAst::new(SchemaShape::Union(shapes))
+            .annotate("discriminant", Arc::clone(&self.tag_field))
+    }
+
+    /// Prepare a tagged JSON object codec using the explicit parse policy.
+    ///
+    /// Rejects empty/equal tag and content field names or an empty variant list.
+    /// Decode selects the tag before payload decoding; encode/typed validation reject
+    /// zero or multiple matching projections. Independent validation or writing is
+    /// available only if every variant supplies the corresponding payload witness.
+    /// Discriminator metadata records the tag field without changing wire tags.
+    ///
+    /// # Errors
+    /// Returns an invalid tag/content definition, variant metadata, default validation, or schema preparation issue.
+    pub fn finish(self, policy: ParsePolicy) -> Result<PureCodec<T, JsonValue>, SchemaIssue> {
+        let ast = self.prepare_ast(policy)?;
         let variants = Arc::new(self.variants);
         let decode_variants = Arc::clone(&variants);
         let writer_variants = Arc::clone(&variants);
@@ -194,58 +218,14 @@ impl<T: Send + 'static> TaggedEnumBuilder<T> {
         let codec = PureCodec::with_context_ast(
             ast,
             move |encoded, context| {
-                let mut active = super::parse_context::policy(context, policy);
-                active.unknown_fields = policy.unknown_fields;
-                let policy = active;
-                super::internal::parser::check_limits(encoded, &policy.limits)?;
-                let JsonValue::Object(object) = encoded else {
-                    return Err(SchemaIssue::new(SchemaIssueKind::TypeMismatch {
-                        expected: ValueKind::Record,
-                        actual: value_kind(encoded),
-                    }));
-                };
-                if policy.unknown_fields == UnknownFields::Reject {
-                    for key in object.keys() {
-                        if key != decode_tag.as_ref() && key != decode_content.as_ref() {
-                            return Err(SchemaIssue::new(SchemaIssueKind::UnknownField(
-                                Arc::from(key.as_str()),
-                            )));
-                        }
-                    }
-                }
-                let tag = object.get(decode_tag.as_ref()).ok_or_else(|| {
-                    SchemaIssue::new(SchemaIssueKind::MissingField(Arc::clone(&decode_tag)))
-                })?;
-                let JsonValue::String(tag) = tag else {
-                    return Err(SchemaIssue::new(SchemaIssueKind::TypeMismatch {
-                        expected: ValueKind::String,
-                        actual: value_kind(tag),
-                    })
-                    .at(IssueSegment::Field(Arc::clone(&decode_tag))));
-                };
-                let variant = decode_variants
-                    .iter()
-                    .find(|variant| variant.tag.as_ref() == tag)
-                    .ok_or_else(|| {
-                        SchemaIssue::new(SchemaIssueKind::InvalidTag)
-                            .at(IssueSegment::Field(Arc::clone(&decode_tag)))
-                    })?;
-                let content = object.get(decode_content.as_ref()).ok_or_else(|| {
-                    SchemaIssue::new(SchemaIssueKind::MissingField(Arc::clone(&decode_content)))
-                })?;
-                (variant.decode)(
-                    content,
-                    super::parse_context::child(
-                        context,
-                        IssueSegment::Field(Arc::clone(&decode_content)),
-                    )?
-                    .as_ref(),
+                decode_tagged_variant(
+                    encoded,
+                    context,
+                    policy,
+                    &decode_variants,
+                    &decode_tag,
+                    &decode_content,
                 )
-                .map_err(|issue| {
-                    issue
-                        .at(IssueSegment::Field(Arc::clone(&decode_content)))
-                        .at(IssueSegment::Variant(Arc::clone(&variant.tag)))
-                })
             },
             move |value, context| {
                 let policy = super::parse_context::policy(context, policy);
@@ -287,24 +267,7 @@ impl<T: Send + 'static> TaggedEnumBuilder<T> {
         );
         let codec = if has_validator {
             codec.with_context_type_validator(move |value, context| {
-                let mut matches = validation_variants
-                    .iter()
-                    .filter(|variant| (variant.matches)(value));
-                let variant = matches
-                    .next()
-                    .ok_or_else(|| SchemaIssue::new(SchemaIssueKind::InvalidTag))?;
-                if matches.next().is_some() {
-                    return Err(SchemaIssue::new(SchemaIssueKind::InvalidDefinition));
-                }
-                let child = super::parse_context::descend(context)?;
-                variant
-                    .validate
-                    .as_ref()
-                    .ok_or_else(|| SchemaIssue::new(SchemaIssueKind::MissingValidator))?(
-                    value,
-                    child.as_ref(),
-                )
-                .map_err(|issue| issue.at(IssueSegment::Variant(Arc::clone(&variant.tag))))
+                validate_tagged_variant(value, context, &validation_variants)
             })
         } else {
             codec
@@ -335,4 +298,89 @@ impl<T: Send + 'static> TaggedEnumBuilder<T> {
             codec
         })
     }
+}
+
+/// Decodes the selected discriminator/payload layout and invokes only the matching typed variant decoder.
+fn decode_tagged_variant<T>(
+    encoded: &JsonValue,
+    context: Option<&super::ParseContext>,
+    policy: ParsePolicy,
+    decode_variants: &[Variant<T>],
+    decode_tag: &Arc<str>,
+    decode_content: &Arc<str>,
+) -> Result<T, SchemaIssue> {
+    let mut active = super::parse_context::policy(context, policy);
+    active.unknown_fields = policy.unknown_fields;
+    let policy = active;
+    super::internal::parser::check_limits(encoded, &policy.limits)?;
+    let JsonValue::Object(object) = encoded else {
+        return Err(SchemaIssue::new(SchemaIssueKind::TypeMismatch {
+            expected: ValueKind::Record,
+            actual: value_kind(encoded),
+        }));
+    };
+    if policy.unknown_fields == UnknownFields::Reject {
+        for key in object.keys() {
+            if key != decode_tag.as_ref() && key != decode_content.as_ref() {
+                return Err(SchemaIssue::new(SchemaIssueKind::UnknownField(Arc::from(
+                    key.as_str(),
+                ))));
+            }
+        }
+    }
+    let tag = object
+        .get(decode_tag.as_ref())
+        .ok_or_else(|| SchemaIssue::new(SchemaIssueKind::MissingField(Arc::clone(decode_tag))))?;
+    let JsonValue::String(tag) = tag else {
+        return Err(SchemaIssue::new(SchemaIssueKind::TypeMismatch {
+            expected: ValueKind::String,
+            actual: value_kind(tag),
+        })
+        .at(IssueSegment::Field(Arc::clone(decode_tag))));
+    };
+    let variant = decode_variants
+        .iter()
+        .find(|variant| variant.tag.as_ref() == tag)
+        .ok_or_else(|| {
+            SchemaIssue::new(SchemaIssueKind::InvalidTag)
+                .at(IssueSegment::Field(Arc::clone(decode_tag)))
+        })?;
+    let payload = object.get(decode_content.as_ref()).ok_or_else(|| {
+        SchemaIssue::new(SchemaIssueKind::MissingField(Arc::clone(decode_content)))
+    })?;
+    (variant.decode)(
+        payload,
+        super::parse_context::child(context, IssueSegment::Field(Arc::clone(decode_content)))?
+            .as_ref(),
+    )
+    .map_err(|issue| {
+        issue
+            .at(IssueSegment::Field(Arc::clone(decode_content)))
+            .at(IssueSegment::Variant(Arc::clone(&variant.tag)))
+    })
+}
+
+/// Uses the selected variant's independent borrowed validator and preserves its variant path on failure.
+fn validate_tagged_variant<T>(
+    value: &T,
+    context: Option<&super::ParseContext>,
+    validation_variants: &[Variant<T>],
+) -> Result<(), SchemaIssue> {
+    let mut matches = validation_variants
+        .iter()
+        .filter(|variant| (variant.matches)(value));
+    let variant = matches
+        .next()
+        .ok_or_else(|| SchemaIssue::new(SchemaIssueKind::InvalidTag))?;
+    if matches.next().is_some() {
+        return Err(SchemaIssue::new(SchemaIssueKind::InvalidDefinition));
+    }
+    let child = super::parse_context::descend(context)?;
+    variant
+        .validate
+        .as_ref()
+        .ok_or_else(|| SchemaIssue::new(SchemaIssueKind::MissingValidator))?(
+        value, child.as_ref()
+    )
+    .map_err(|issue| issue.at(IssueSegment::Variant(Arc::clone(&variant.tag))))
 }

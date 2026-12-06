@@ -10,27 +10,31 @@ use std::{collections::BTreeSet, marker::PhantomData, sync::Arc};
 /// Existing child-array pool or a shared diagnostic service for record accumulation.
 pub enum PreparedRecordIssues {
     /// Independently supplied array pool.
-    Array(Arc<PreparedJsonArrayPool<SchemaIssue>>),
+    Array(/** Selected prepared array pool used to retain structured child issues. */ Arc<PreparedJsonArrayPool<SchemaIssue>>),
     /// Child arrays shared with prepared diagnostics.
-    Memory(Arc<super::PreparedIssueMemory>),
+    Memory(/** Selected prepared issue-memory owner used for paths, text, children, and records. */ Arc<super::PreparedIssueMemory>),
 }
 impl From<Arc<PreparedJsonArrayPool<SchemaIssue>>> for PreparedRecordIssues {
+    /// Preserves the supplied structured issue in this adapter's corresponding error branch.
     fn from(value: Arc<PreparedJsonArrayPool<SchemaIssue>>) -> Self {
         Self::Array(value)
     }
 }
 impl From<Arc<super::PreparedIssueMemory>> for PreparedRecordIssues {
+    /// Preserves the supplied structured issue in this adapter's corresponding error branch.
     fn from(value: Arc<super::PreparedIssueMemory>) -> Self {
         Self::Memory(value)
     }
 }
 impl PreparedRecordIssues {
+    /// Borrows the selected prepared child-issue pool without creating replacement storage.
     fn pool(&self) -> &PreparedJsonArrayPool<SchemaIssue> {
         match self {
             Self::Array(pool) => pool,
             Self::Memory(memory) => memory.child_pool(),
         }
     }
+    /// Borrows selected prepared diagnostic storage while retaining its existing owner boundary.
     fn issue_memory(&self) -> Option<&super::PreparedIssueMemory> {
         match self {
             Self::Array(_) => None,
@@ -39,7 +43,9 @@ impl PreparedRecordIssues {
     }
 }
 
+/// Internal checked-builder sealing or versioned wire-tag definitions for this schema module.
 mod sealed {
+    /// Restrict prepared record field lists to the supported recursive implementations.
     pub trait Sealed {}
     impl Sealed for super::PreparedRecordNil {}
     impl<T, F, R: Sealed> Sealed for super::PreparedRecordField<T, F, R> {}
@@ -49,6 +55,7 @@ pub trait PreparedRecordFields<T>: sealed::Sealed + Send + Sync + 'static {
     /// Values consumed by the record constructor.
     type Values: Send + 'static;
     #[doc(hidden)]
+    /// Decode the typed field list while accumulating schema issues in admitted storage.
     fn decode(
         &self,
         input: &SharedPreparedJsonValue,
@@ -56,6 +63,7 @@ pub trait PreparedRecordFields<T>: sealed::Sealed + Send + Sync + 'static {
         context: Option<&ParseContext>,
     ) -> Result<Option<Self::Values>, SchemaIssue>;
     #[doc(hidden)]
+    /// Encode record fields into the selected prepared object assembly.
     fn encode(
         &self,
         value: &T,
@@ -63,20 +71,27 @@ pub trait PreparedRecordFields<T>: sealed::Sealed + Send + Sync + 'static {
         context: Option<&ParseContext>,
     ) -> Result<(), SchemaIssue>;
     #[doc(hidden)]
+    /// Append each field's schema property metadata to the output list.
     fn properties(&self, result: &mut Vec<SchemaProperty>) -> Result<(), SchemaIssue>;
     #[doc(hidden)]
+    /// Report whether every field supports validation without re-encoding.
     fn validator_available(&self) -> bool;
     #[doc(hidden)]
+    /// Validate borrowed record fields using the selected parse context.
     fn validate(&self, value: &T, context: Option<&ParseContext>) -> Result<(), SchemaIssue>;
     #[doc(hidden)]
+    /// Report whether every field provides a direct JSON writer.
     fn writer_available(&self) -> bool;
     #[doc(hidden)]
+    /// Write borrowed record fields directly into the admitted JSON writer.
     fn write(&self, value: &T, writer: &mut JsonWriter) -> Result<(), SchemaIssue>;
 }
 /// Empty field list.
 pub struct PreparedRecordNil;
 impl<T> PreparedRecordFields<T> for PreparedRecordNil {
+    /// Typed nested field-value tuple produced by the checked record field list.
     type Values = ();
+    /// Decodes selected child input into typed values while preserving invocation context and located schema failures.
     fn decode(
         &self,
         _: &SharedPreparedJsonValue,
@@ -85,6 +100,7 @@ impl<T> PreparedRecordFields<T> for PreparedRecordNil {
     ) -> Result<Option<()>, SchemaIssue> {
         Ok(Some(()))
     }
+    /// Encodes typed values into the selected owned representation while respecting omission and child failure paths.
     fn encode(
         &self,
         _: &T,
@@ -93,38 +109,53 @@ impl<T> PreparedRecordFields<T> for PreparedRecordNil {
     ) -> Result<(), SchemaIssue> {
         Ok(())
     }
+    /// Appends checked encoded field metadata and independently validated defaults in declaration order.
     fn properties(&self, _: &mut Vec<SchemaProperty>) -> Result<(), SchemaIssue> {
         Ok(())
     }
     fn validator_available(&self) -> bool {
         true
     }
+    /// Checks borrowed typed values through independent validators without synthesizing encoded output.
     fn validate(&self, _: &T, _: Option<&ParseContext>) -> Result<(), SchemaIssue> {
         Ok(())
     }
+    /// Reports whether all required child fields provide genuine direct JSON writer witnesses.
     fn writer_available(&self) -> bool {
         true
     }
+    /// Writes the typed value through genuine direct witnesses using the caller's existing writer ownership.
     fn write(&self, _: &T, _: &mut JsonWriter) -> Result<(), SchemaIssue> {
         Ok(())
     }
 }
+/// Borrowed typed field accessor whose returned reference is bounded by the parent record borrow.
 type Getter<T, F> = Arc<dyn for<'a> Fn(&'a T) -> &'a F + Send + Sync>;
+/// Typed field omission predicate evaluated before admitting or writing conditional output.
 type Omit<F> = Arc<dyn Fn(&F) -> bool + Send + Sync>;
 /// One typed managed record field.
 pub struct PreparedRecordField<T, F, R> {
+    /// Encoded field/property name used for selection, omission, and diagnostic paths.
     name: Arc<str>,
+    /// Retained typed child codec invoked after local admission and shape checks.
     codec: PureCodec<F, SharedPreparedJsonValue>,
+    /// Borrowed accessor bound to the actual typed field, preserving the parent value's lifetime.
     getter: Getter<T, F>,
+    /// Selected missing-field behavior, including optional/default construction.
     missing: Option<Arc<dyn Fn() -> F + Send + Sync>>,
+    /// Caller predicate selecting fields to omit from encoded output.
     omit: Option<Omit<F>>,
+    /// Optional typed default used only when the encoded field is absent.
     default: Option<Arc<JsonValue>>,
+    /// Remaining typed record-field list, preserving declaration order.
     rest: R,
 }
 impl<T: 'static, F: Send + 'static, R: PreparedRecordFields<T>> PreparedRecordFields<T>
     for PreparedRecordField<T, F, R>
 {
+    /// Typed nested field-value tuple produced by the checked record field list.
     type Values = (F, R::Values);
+    /// Decodes selected child input into typed values while preserving invocation context and located schema failures.
     fn decode(
         &self,
         input: &SharedPreparedJsonValue,
@@ -184,6 +215,7 @@ impl<T: 'static, F: Send + 'static, R: PreparedRecordFields<T>> PreparedRecordFi
         let rest = self.rest.decode(input, issues, context)?;
         Ok(value.zip(rest))
     }
+    /// Encodes typed values into the selected owned representation while respecting omission and child failure paths.
     fn encode(
         &self,
         value: &T,
@@ -210,6 +242,7 @@ impl<T: 'static, F: Send + 'static, R: PreparedRecordFields<T>> PreparedRecordFi
         }
         self.rest.encode(value, output, context)
     }
+    /// Appends checked encoded field metadata and independently validated defaults in declaration order.
     fn properties(&self, out: &mut Vec<SchemaProperty>) -> Result<(), SchemaIssue> {
         out.push(SchemaProperty::new(
             Arc::clone(&self.name),
@@ -222,6 +255,7 @@ impl<T: 'static, F: Send + 'static, R: PreparedRecordFields<T>> PreparedRecordFi
     fn validator_available(&self) -> bool {
         self.codec.has_type_validator() && self.rest.validator_available()
     }
+    /// Checks borrowed typed values through independent validators without synthesizing encoded output.
     fn validate(&self, value: &T, context: Option<&ParseContext>) -> Result<(), SchemaIssue> {
         let field = (self.getter)(value);
         if !self.omit.as_ref().is_some_and(|f| f(field)) {
@@ -241,9 +275,11 @@ impl<T: 'static, F: Send + 'static, R: PreparedRecordFields<T>> PreparedRecordFi
         }
         self.rest.validate(value, context)
     }
+    /// Reports whether all required child fields provide genuine direct JSON writer witnesses.
     fn writer_available(&self) -> bool {
         self.codec.has_writer() && self.rest.writer_available()
     }
+    /// Writes the typed value through genuine direct witnesses using the caller's existing writer ownership.
     fn write(&self, value: &T, writer: &mut JsonWriter) -> Result<(), SchemaIssue> {
         let field = (self.getter)(value);
         if !self.omit.as_ref().is_some_and(|f| f(field)) {
@@ -257,7 +293,9 @@ impl<T: 'static, F: Send + 'static, R: PreparedRecordFields<T>> PreparedRecordFi
 }
 /// Builder for a pure codec over managed JSON documents.
 pub struct PreparedRecordBuilder<T, Fields = PreparedRecordNil> {
+    /// Retained object fields or typed field definitions in the selected representation order.
     fields: Fields,
+    /// Compile-time application, encoded, future, or environment type witness without an extra runtime payload.
     marker: PhantomData<fn() -> T>,
 }
 impl<T> PreparedRecordBuilder<T, PreparedRecordNil> {
@@ -271,6 +309,7 @@ impl<T> PreparedRecordBuilder<T, PreparedRecordNil> {
     }
 }
 impl<T> Default for PreparedRecordBuilder<T, PreparedRecordNil> {
+    /// Constructs the selected absent-field default and validates it independently before acceptance.
     fn default() -> Self {
         Self {
             fields: PreparedRecordNil,
@@ -325,6 +364,7 @@ impl<T, Fields> PreparedRecordBuilder<T, Fields> {
             Some(default),
         )
     }
+    /// Adds one node/field definition after its selected capacity and definition checks.
     fn add<F: Send + 'static>(
         self,
         name: impl Into<Arc<str>>,
@@ -352,6 +392,8 @@ impl<T: Send + 'static, Fields: PreparedRecordFields<T>> PreparedRecordBuilder<T
     /// Finish the definition with explicit output, diagnostic and traversal backing.
     /// Rejecting unknown fields in accumulate mode requires one physical issue
     /// entry beyond the logical issue limit for the overflow-detecting input.
+    /// # Errors
+    /// Returns field/property definition or object AST validation errors before constructing the codec.
     pub fn finish(
         self,
         policy: ParsePolicy,
@@ -424,12 +466,12 @@ impl<T: Send + 'static, Fields: PreparedRecordFields<T>> PreparedRecordBuilder<T
                     decoder.decode(input, &mut collected, context)?
                 };
                 if let Some(issue) = collected.finish() {
-                    Err(issue)
-                } else if let Some(values) = values {
-                    Ok(construct(values))
-                } else {
-                    Err(SchemaIssue::new(SchemaIssueKind::InvalidDefinition))
+                    return Err(issue);
                 }
+                values.map_or_else(
+                    || Err(SchemaIssue::new(SchemaIssueKind::InvalidDefinition)),
+                    |values| Ok(construct(values)),
+                )
             },
             move |value, context| {
                 let policy = super::parse_context::policy(context, policy);

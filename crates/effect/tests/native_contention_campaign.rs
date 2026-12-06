@@ -5,8 +5,8 @@ mod campaign_report;
 
 use effect::cluster::{
     AcceptancePolicy, AcceptedRequest, ClusterAddress, ClusterEntityId, ClusterEntityType,
-    ClusterMessageStore, ClusterRequestId, ClusterShardId, MemoryClusterMessageStore,
-    MessageAcceptance, MessageScan, MessageStoreCapacity, PayloadConflictPolicy,
+    ClusterMessageStore, ClusterRequestId, ClusterShardId, MessageAcceptance, MessageScan,
+    PayloadConflictPolicy,
 };
 use effect::eventlog::{
     AggregateId, AppendDecision, AppendReceipt, EventEnvelope, EventGroupId, EventId, EventJournal,
@@ -47,11 +47,13 @@ impl HasTransactionDomain for TransactionEnvironment {
     }
 }
 
+/// Builds a stable contention identifier from one numeric key segment.
 fn key(namespace: &KeyNamespace<Domain>, value: u64) -> Result<StableKey<Domain>, String> {
     StableKey::new(namespace, [KeySegment::Unsigned(value)])
         .map_err(|error| format!("stable key: {error:?}"))
 }
 
+/// Runs a contended operation and labels any non-success outcome for the fixture.
 fn run<A: Send + 'static, E: std::fmt::Debug + Send + 'static>(
     operation: Effect<A, E>,
 ) -> Result<A, String> {
@@ -64,6 +66,7 @@ fn run<A: Send + 'static, E: std::fmt::Debug + Send + 'static>(
     }
 }
 
+/// Looks up an unsigned contention setting by its configuration path.
 fn number(config: &JsonValue, path: &[&str]) -> Result<u64, String> {
     path.iter()
         .try_fold(config, |value, field| {
@@ -75,6 +78,7 @@ fn number(config: &JsonValue, path: &[&str]) -> Result<u64, String> {
         .ok_or_else(|| format!("campaign integer: {path:?}"))
 }
 
+/// Starts workers together and measures overlap while they execute the configured operations.
 fn contend(
     workers: usize,
     operations: usize,
@@ -129,6 +133,7 @@ fn contend(
 }
 
 #[test]
+/// Verify configured native contention preserves the invariants of all eight feature families.
 fn configured_native_contention_preserves_eight_feature_invariants() -> Result<(), String> {
     let configured = std::env::var_os("EFFECT_CAMPAIGN_CONFIG")
         .map(std::fs::read_to_string)
@@ -231,9 +236,64 @@ fn configured_native_contention_preserves_eight_feature_invariants() -> Result<(
         })?;
         assert_eq!(run(atom.revision::<()>())?.get(), operations as u64 + 1);
 
-        let cluster = Arc::new(MemoryClusterMessageStore::new(
-            MessageStoreCapacity::Unbounded,
-        ));
+        let cluster = Arc::new(
+            (|| -> Result<_, effect::memory::MemoryError> {
+                use effect::memory::{Bytes, MemoryPlan, Partition, RegionId};
+                let records = NonZeroUsize::new(operations)
+                    .ok_or(effect::memory::MemoryError::InvalidLayout)?;
+                let capacity = effect::cluster::PreparedClusterStoreCapacity {
+                    activation: effect::cluster::PreparedClusterActivationCapacity {
+                        addresses: records,
+                        identity_bytes_per_address: Bytes::new(1024),
+                    },
+                    records,
+                    chunks_per_record: NonZeroUsize::MIN,
+                    observers_per_record: NonZeroUsize::MIN,
+                    identity_bytes_per_record: Bytes::new(1024),
+                    identity_bytes_per_observer: Bytes::new(256),
+                    payloads: records.saturating_mul(NonZeroUsize::MIN.saturating_add(7)),
+                    bytes_per_payload: Bytes::new(4096),
+                    snapshots: NonZeroUsize::MIN.saturating_add(3),
+                    records_per_page: records,
+                };
+                let region = RegionId::named("cluster-store");
+                // Inline sizing excludes regional allocation headers. Each payload,
+                // history, observer list and snapshot list has its own allocation.
+                const ALLOCATION_OVERHEAD: Bytes = Bytes::new(64);
+                let variable_allocations = capacity
+                    .payloads
+                    .get()
+                    .checked_add(
+                        records
+                            .get()
+                            .checked_mul(2)
+                            .ok_or(effect::memory::MemoryError::ArithmeticOverflow)?,
+                    )
+                    .and_then(|allocations| {
+                        records
+                            .get()
+                            .checked_mul(capacity.snapshots.get())?
+                            .checked_mul(2)?
+                            .checked_add(allocations)
+                    })
+                    .ok_or(effect::memory::MemoryError::ArithmeticOverflow)?;
+                let bytes = capacity
+                    .storage_bytes()?
+                    .checked_add(ALLOCATION_OVERHEAD.checked_mul(variable_allocations)?)?
+                    .checked_add(Bytes::new(64 * 1024))?;
+                let memory = MemoryPlan::new(
+                    bytes,
+                    &[Partition {
+                        id: region,
+                        capacity: bytes,
+                    }],
+                )?
+                .metadata(region)?
+                .prepare()?;
+                effect::cluster! { memory: &memory, region: region, store_capacity: capacity, }
+            })()
+            .map_err(|error| format!("cluster store preparation: {error:?}"))?,
+        );
         let address = ClusterAddress {
             entity_type: ClusterEntityType::new("hot-entity")
                 .map_err(|error| format!("entity type: {error:?}"))?,

@@ -83,6 +83,97 @@ execution. Defects still use the explicit defect form.
 See the [ordinary expansion](src/expand.rs), [async checkpoints](src/async_expand.rs),
 and [typed callback variants](src/callback_expand.rs).
 
+Explicit construction storage is selected from the caller's environment:
+
+```rust,ignore
+let construction = effect! {
+    construction;
+    environment: &environment,
+    select: |environment: &AppEnvironment| &environment.recipes,
+    on_capacity: AppError::Memory,
+}?;
+let program = effect_sync! {
+    storage: &construction,
+    body: || 7,
+};
+```
+
+`construction` returns `Result<EffectConstruction<R, E>, MemoryError>`.
+The selected `FramePool` remains owned independently of the construction
+environment. Execution uses the environment and `RunFrames` supplied to that
+run; construction and execution may use distinct values of `R`. The capacity
+mapper converts construction and execution refusal to the program's typed error.
+Construction refusal records an inline refused description without invoking
+the callback or choosing another allocator.
+
+The storage-aware sync, try-sync, result and option forms support both reusable
+and `once;` captures. Future forms support reusable, `once;`, `with_env;`, and
+`exit_with_context;` modes with `storage:`. Future factories run on first poll,
+after pending and completion storage admission. An execution refusal leaves a
+once capture unclaimed. A successful claim consumes it even if its pending
+future is later abandoned. Each stored sync or future leaf keeps its actual callback capture in one recipe
+slot. `effect_map!` accepts storage for its unchanged error type;
+`effect_map_error!` accepts storage for the resulting error type.
+
+`effect! { clock_now; storage: &construction, }` reads the selected clock using
+regional recipe storage. The native `Effect::clock_now` entry requires that
+same explicit capability; omitting storage is a compiler error. `effect! {
+either; storage: &construction, program: source, }`, `effect_recover!` and
+`effect_sandbox!` also accept explicit storage. Their exit continuations reserve
+both continuation and resume frames before starting their predecessor, and
+preserve cleanup failures and interruption.
+
+Stored `effect_map_error!` also requires `cleanup: &PreparedCleanupConfig<TargetError>`.
+It admits the entire destination tail before starting its source. Synchronous
+regional leaves guarantee an empty cleanup tail; an owned `from_exit_once`
+description records its actual retained tail. A smaller destination returns the
+typed capacity failure before consuming the source, and an existing final
+overflow summary is preserved. Arbitrary contextual and legacy descriptions
+have no proven finite tail and return `UnsupportedRunContract` through this
+stored entry. Their legacy error-mapping entry remains available pending source
+contract migration.
+
+`effect_finalizer! { future; storage: &construction, cleanup: &cleanup,
+scope: scope, release: |environment, native| async move { /* Exit<(), E> */ }, }`
+exposes the concrete cleanup future before registration. Registration reserves
+its protected context, pending/completion frames, settlement and rejection
+continuation, and rejection accumulator before changing the scope's ordered
+finalizer list. A full list returns the caller's typed capacity failure; a
+closed scope runs the cleanup immediately and retains `ScopeRegistrationClosed`
+alongside cleanup failures. The ordinary Scope list and close ordering are
+preserved. Existing release-description registrations use the explicitly named
+`add_release_legacy` entry while those callers are migrated.
+
+For an ordinary sequence use `effect! { storage: &construction; ... }`.
+Its storage expression runs once when the description is constructed. Each
+execution receives a checked retained construction capability for its affine
+continuations. `effect! { retain_construction; storage: &construction, }`
+provides an owned capability as a typed step when a deferred callback must
+retain it. Scope-using native control flow additionally selects an explicit scope pool:
+
+```rust,ignore
+let program = effect! {
+    storage: &construction;
+    scopes: &environment.scopes;
+    let mut count = 0;
+    while count < 3 { count += 1; }
+    count
+};
+```
+
+The scope pool is checked and retained at description construction. Scope rows,
+close controls and cleanup buffers are admitted before the body factory runs.
+Each checkpoint admits its suffix destination, cleanup controls and protected
+execution state before entering its body. `break`, `continue` and `return` use
+the same control-flow lowering as ordinary loops. Prepared resource bindings
+use their direct consuming acquisition path; ordinary `ResourceBinding`
+compatibility still requires migration.
+
+`effect_scope! { prepare_execution; scopes: &scopes, frames: &frames, }`
+returns a checked `PreparedScopedExecution<E>` for native adapters. Its
+`RunFrames` select storage while `NativeContext::run_scoped` preserves the
+caller's cancellation, trace, instrumentation and failure/clock identity.
+
 At the interpreter boundary, `effect! { run; program: program, environment: r, }`
 borrows the description and returns its native future with the complete
 `Exit`. Choose `run_cancellable` for the supplied R cancellation capability,
@@ -177,6 +268,7 @@ frame demand from concrete types. The plan's `demand` and
 | `native`, `reserve_native`, `native_reserved` | `context` and `body` call `context.native(body)`. The split forms call `context.reserve_native()` and `reservation.native(body)`. A refusal on an owned context returns that context with its error. |
 | `scheduled` | `provider_kind`, optional `construction_key`, and native `body` select a concrete scheduled descriptor. |
 | `fork`, `race` | `permit` and `program` select the scoped fork. `left` and `right` select the race. Optional provider kinds and construction keys select task authority for the corresponding branch. The default provider kind is `TaskProvider`. |
+| `traverse` | `input`, `count`, `provider_kind`, `pool`, `item`, `job`, `put`, and `on_capacity` select a runtime-sized, indexed traversal of one prepared synchronous leaf. `pool` selects the external prepared traversal backing through `R`. Pre-admission uses the actual count; the provider controls worker concurrency. Existing scoped forks and protected joins settle accepted children, and successful values enter `input` by source index. |
 | `import` | `key` selects the admitted typed target the descriptor consumes at execution. Optional `environment` chooses the projected-environment import. |
 | `provider_result` | `result` transfers the already settled unique provider result and its working-set owner into the corresponding graph description. |
 
@@ -519,6 +611,14 @@ client configuration succeeds.
 `#[effect_environment(sql_client = sql)]` borrows the named field.
 `#[effect_environment(sql_client = self.sql.as_ref())]` uses the supplied
 borrow expression. The derive does not change the trait's environment bounds.
+
+Load-balancer callers use the same derive. `load_balancer_bindings = bindings`
+forwards to the selected `ConfigBindings` provider.
+`load_balancer_storage(get = |purpose| /* select Storage */)` selects the
+caller's region or prepared pool for that purpose.
+`load_balancer_standalone_settings = settings` borrows the native settings
+field. Use `memory(lifetime = 'static, get = memory)` for the backing and
+`logger = logger` for forwarding telemetry.
 
 `#[derive(EffectSqlRow)]` uses the named Rust record fields as the row shape.
 Select `R` in the record's `#[effect_sql_row(...)]` attribute and put each

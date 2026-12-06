@@ -1,3 +1,5 @@
+//! Neomorphic textarea markup built on the unstyled component contracts.
+
 #![allow(non_snake_case)]
 #![allow(clippy::needless_pass_by_value)]
 
@@ -8,6 +10,7 @@ use maud::Markup;
 
 pub use base::{RESIZE_BOTH, RESIZE_HORIZONTAL, RESIZE_NONE, RESIZE_VERTICAL, TextareaProps};
 
+/// Registry entries identifying the renderers exported by this module.
 pub const COMPONENTS: &[ComponentInfo] = &[
     ComponentInfo {
         family: "neomorphism",
@@ -67,11 +70,12 @@ pub const COMPONENTS: &[ComponentInfo] = &[
 ];
 
 #[must_use]
+/// Clones the base properties and merges component classes with the caller's classes.
 fn addNeomorphClasses(props: &TextareaProps) -> TextareaProps {
     let mut props = props.clone();
     props.class = shared::build_classes(&[
         "neomorph-textarea",
-        if props.error {
+        if props.validation.error {
             "border-destructive"
         } else {
             ""
@@ -82,18 +86,21 @@ fn addNeomorphClasses(props: &TextareaProps) -> TextareaProps {
 }
 
 #[must_use]
+/// Renders `Textarea` using the base markup with this family's styling applied.
 pub fn Textarea(props: &TextareaProps) -> Markup {
     let neo_props = addNeomorphClasses(props);
     base::Textarea(&neo_props)
 }
 
 #[must_use]
+/// Renders `AutoGrowTextarea` using the base markup with this family's styling applied.
 pub fn AutoGrowTextarea(props: &TextareaProps) -> Markup {
     let neo_props = addNeomorphClasses(props);
     base::AutoGrowTextarea(&neo_props)
 }
 
 #[must_use]
+/// Renders `TextareaWithLabel` using the base markup with this family's styling applied.
 pub fn TextareaWithLabel(
     props: &TextareaProps,
     label: impl Into<String>,
@@ -104,12 +111,14 @@ pub fn TextareaWithLabel(
 }
 
 #[must_use]
+/// Renders `TextareaWithCharCount` using the base markup with this family's styling applied.
 pub fn TextareaWithCharCount(props: &TextareaProps, label: impl Into<String>) -> Markup {
     let neo_props = addNeomorphClasses(props);
     base::TextareaWithCharCount(&neo_props, label)
 }
 
 #[must_use]
+/// Renders `RichTextarea` using the base markup with this family's styling applied.
 pub fn RichTextarea(
     props: &TextareaProps,
     label: impl Into<String>,
@@ -120,6 +129,7 @@ pub fn RichTextarea(
 }
 
 #[must_use]
+/// Renders comment textarea markup.
 pub fn CommentTextarea(id: &str, name: &str, placeholder: &str) -> Markup {
     TextareaWithLabel(
         &TextareaProps::default()
@@ -135,6 +145,7 @@ pub fn CommentTextarea(id: &str, name: &str, placeholder: &str) -> Markup {
 }
 
 #[must_use]
+/// Renders bio textarea markup.
 pub fn BioTextarea(id: &str, name: &str, value: &str, maxLength: i32) -> Markup {
     TextareaWithCharCount(
         &TextareaProps::default()
@@ -152,6 +163,7 @@ pub fn BioTextarea(id: &str, name: &str, value: &str, maxLength: i32) -> Markup 
 }
 
 #[must_use]
+/// Renders message textarea markup.
 pub fn MessageTextarea(id: &str, name: &str, required: bool) -> Markup {
     TextareaWithLabel(
         &TextareaProps::default()
@@ -168,6 +180,7 @@ pub fn MessageTextarea(id: &str, name: &str, required: bool) -> Markup {
 }
 
 #[must_use]
+/// Renders feedback textarea markup.
 pub fn FeedbackTextarea(id: &str, name: &str, maxLength: i32) -> Markup {
     TextareaWithCharCount(
         &TextareaProps::default()
@@ -185,6 +198,7 @@ pub fn FeedbackTextarea(id: &str, name: &str, maxLength: i32) -> Markup {
 }
 
 #[must_use]
+/// Renders notes textarea markup.
 pub fn NotesTextarea(id: &str, name: &str, value: &str) -> Markup {
     TextareaWithLabel(
         &TextareaProps::default()
@@ -201,6 +215,7 @@ pub fn NotesTextarea(id: &str, name: &str, value: &str) -> Markup {
 }
 
 #[must_use]
+/// Renders code textarea markup.
 pub fn CodeTextarea(id: &str, name: &str, value: &str) -> Markup {
     TextareaWithLabel(
         &TextareaProps::default()
@@ -218,9 +233,11 @@ pub fn CodeTextarea(id: &str, name: &str, value: &str) -> Markup {
 }
 
 #[cfg(test)]
+/// Rendering and property contract checks for this module.
 mod tests {
     use super::*;
     use maud::html;
+    /// Asserts no placeholder markers in rendered HTML, reporting the output on failure.
     fn assert_no_placeholder_markers(html: &str) {
         assert!(
             !html.contains("data-family="),
@@ -237,6 +254,7 @@ mod tests {
     }
 
     #[test]
+    /// Verifies registry matches neomorphism source components.
     fn registry_matches_neomorphism_source_components() {
         assert_eq!(COMPONENTS.len(), 11);
         assert!(
@@ -302,6 +320,7 @@ mod tests {
     }
 
     #[test]
+    /// Verifies wrapped components render unstyled html with neomorphism classes.
     fn wrapped_components_render_unstyled_html_with_neomorphism_classes() {
         let html = Textarea(&TextareaProps::default()).into_string();
         assert_no_placeholder_markers(&html);
@@ -320,6 +339,7 @@ mod tests {
     }
 
     #[test]
+    /// Verifies neomorphism only components render html without generated stub markers.
     fn neomorphism_only_components_render_html_without_generated_stub_markers() {
         let error_props = TextareaProps::default()
             .with_id("rich")

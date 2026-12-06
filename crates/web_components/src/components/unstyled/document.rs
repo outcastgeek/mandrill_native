@@ -1,9 +1,12 @@
+//! Document markup, configuration, and rendering helpers.
+
 #![allow(non_snake_case)]
 
 use crate::components::{ComponentInfo, shared};
 use maud::{Markup, html};
 use std::collections::BTreeMap;
 
+/// Registry entries identifying the renderers exported by this module.
 pub const COMPONENTS: &[ComponentInfo] = &[
     ComponentInfo {
         family: "unstyled",
@@ -53,22 +56,35 @@ pub const COMPONENTS: &[ComponentInfo] = &[
 ];
 
 #[derive(Clone, Debug, Default)]
+/// Configuration for rendering document list item markup.
 pub struct DocumentListItemProps {
+    /// DOM identifier used to associate this element with labels and controls.
     pub id: String,
+    /// Title used when rendering this component.
     pub title: String,
+    /// Description used when rendering this component.
     pub description: String,
+    /// File type used when rendering this component.
     pub file_type: String,
+    /// Optional icon content; `None` leaves this content or override unset.
     pub icon_content: Option<Markup>,
+    /// File size used when rendering this component.
     pub file_size: String,
+    /// Timestamp used when rendering this component.
     pub timestamp: String,
+    /// Navigation destination emitted on the rendered link.
     pub href: String,
+    /// Whether this item is selected.
     pub is_selected: bool,
+    /// Additional CSS classes merged into the rendered element's class list.
     pub class: String,
+    /// Additional named HTML attributes available to the renderer.
     pub attributes: BTreeMap<String, String>,
 }
 
 impl DocumentListItemProps {
     #[must_use]
+    /// Constructs this value from the supplied configuration.
     pub fn new() -> Self {
         Self {
             file_type: "document".to_string(),
@@ -76,26 +92,31 @@ impl DocumentListItemProps {
         }
     }
     #[must_use]
+    /// Sets `id` and returns the updated properties. DOM identifier used to associate this element with labels and controls.
     pub fn with_id(mut self, value: impl Into<String>) -> Self {
         self.id = value.into();
         self
     }
     #[must_use]
+    /// Sets `title` and returns the updated properties.
     pub fn with_title(mut self, value: impl Into<String>) -> Self {
         self.title = value.into();
         self
     }
     #[must_use]
+    /// Sets `description` and returns the updated properties.
     pub fn with_description(mut self, value: impl Into<String>) -> Self {
         self.description = value.into();
         self
     }
     #[must_use]
+    /// Sets `icon_content` and returns the updated properties.
     pub fn with_icon_content(mut self, value: Markup) -> Self {
         self.icon_content = Some(value);
         self
     }
     #[must_use]
+    /// Sets `file_type`, `file_size` and returns the updated properties.
     pub fn with_file_info(
         mut self,
         file_type: impl Into<String>,
@@ -106,32 +127,38 @@ impl DocumentListItemProps {
         self
     }
     #[must_use]
+    /// Sets `timestamp` and returns the updated properties.
     pub fn with_timestamp(mut self, value: impl Into<String>) -> Self {
         self.timestamp = value.into();
         self
     }
     #[must_use]
+    /// Sets `href` and returns the updated properties. Navigation destination emitted on the rendered link.
     pub fn with_href(mut self, value: impl Into<String>) -> Self {
         self.href = value.into();
         self
     }
     #[must_use]
+    /// Sets `is_selected` and returns the updated properties.
     pub const fn with_selected(mut self, value: bool) -> Self {
         self.is_selected = value;
         self
     }
     #[must_use]
+    /// Sets `class` and returns the updated properties. Additional CSS classes merged into the rendered element's class list.
     pub fn with_class(mut self, value: impl Into<String>) -> Self {
         self.class = value.into();
         self
     }
     #[must_use]
+    /// Adds or replaces one named attribute and returns the updated properties.
     pub fn with_attribute(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
         self.attributes.insert(name.into(), value.into());
         self
     }
 
     #[must_use]
+    /// Computes classes from `is_selected`, `class`.
     pub fn build_classes(&self) -> String {
         shared::build_classes(&[
             "flex items-start gap-3 p-4 rounded-lg transition-colors duration-150",
@@ -145,11 +172,13 @@ impl DocumentListItemProps {
     }
 
     #[must_use]
+    /// Builds attributes from component configuration and supplied attribute values.
     pub fn build_attributes(&self) -> BTreeMap<String, String> {
         self.attributes.clone()
     }
 
     #[must_use]
+    /// Returns file icon content for the current component configuration.
     pub fn get_file_icon_content(&self) -> Markup {
         if let Some(content) = self.icon_content.clone() {
             return content;
@@ -160,14 +189,20 @@ impl DocumentListItemProps {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
+/// Configuration for rendering document attachments indicator markup.
 pub struct DocumentAttachmentsIndicatorProps {
+    /// Count used when rendering this component.
     pub count: i32,
+    /// Whether to display icon.
     pub show_icon: bool,
+    /// Additional CSS classes merged into the rendered element's class list.
     pub class: String,
+    /// Additional named HTML attributes available to the renderer.
     pub attributes: BTreeMap<String, String>,
 }
 
 impl Default for DocumentAttachmentsIndicatorProps {
+    /// Creates the initial property values with `count = 0`, `show_icon = true`.
     fn default() -> Self {
         Self {
             count: 0,
@@ -180,26 +215,31 @@ impl Default for DocumentAttachmentsIndicatorProps {
 
 impl DocumentAttachmentsIndicatorProps {
     #[must_use]
+    /// Sets `count` and returns the updated properties.
     pub const fn with_count(mut self, value: i32) -> Self {
         self.count = value;
         self
     }
     #[must_use]
+    /// Sets `show_icon` and returns the updated properties.
     pub const fn with_show_icon(mut self, value: bool) -> Self {
         self.show_icon = value;
         self
     }
     #[must_use]
+    /// Sets `class` and returns the updated properties. Additional CSS classes merged into the rendered element's class list.
     pub fn with_class(mut self, value: impl Into<String>) -> Self {
         self.class = value.into();
         self
     }
     #[must_use]
+    /// Adds or replaces one named attribute and returns the updated properties.
     pub fn with_attribute(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
         self.attributes.insert(name.into(), value.into());
         self
     }
     #[must_use]
+    /// Computes classes from `class`.
     pub fn build_classes(&self) -> String {
         shared::build_classes(&[
             "inline-flex items-center gap-1.5 text-sm text-muted-foreground",
@@ -207,59 +247,76 @@ impl DocumentAttachmentsIndicatorProps {
         ])
     }
     #[must_use]
+    /// Builds attributes from component configuration and supplied attribute values.
     pub fn build_attributes(&self) -> BTreeMap<String, String> {
         self.attributes.clone()
     }
 }
 
 #[derive(Clone, Debug, Default)]
+/// Configuration for rendering library panel markup.
 pub struct LibraryPanelProps {
+    /// Title used when rendering this component.
     pub title: String,
+    /// Ordered documents rendered by this component.
     pub documents: Vec<DocumentListItemProps>,
+    /// Whether to display upload.
     pub show_upload: bool,
+    /// Whether to display search.
     pub show_search: bool,
+    /// Displayed empty text.
     pub empty_text: String,
+    /// Additional CSS classes merged into the rendered element's class list.
     pub class: String,
+    /// Additional named HTML attributes available to the renderer.
     pub attributes: BTreeMap<String, String>,
 }
 
 impl LibraryPanelProps {
     #[must_use]
+    /// Sets `title` and returns the updated properties.
     pub fn with_title(mut self, value: impl Into<String>) -> Self {
         self.title = value.into();
         self
     }
     #[must_use]
+    /// Sets `documents` and returns the updated properties.
     pub fn with_documents(mut self, value: Vec<DocumentListItemProps>) -> Self {
         self.documents = value;
         self
     }
     #[must_use]
+    /// Sets `show_upload` and returns the updated properties.
     pub const fn with_upload(mut self, value: bool) -> Self {
         self.show_upload = value;
         self
     }
     #[must_use]
+    /// Sets `show_search` and returns the updated properties.
     pub const fn with_search(mut self, value: bool) -> Self {
         self.show_search = value;
         self
     }
     #[must_use]
+    /// Sets `empty_text` and returns the updated properties.
     pub fn with_empty_text(mut self, value: impl Into<String>) -> Self {
         self.empty_text = value.into();
         self
     }
     #[must_use]
+    /// Sets `class` and returns the updated properties. Additional CSS classes merged into the rendered element's class list.
     pub fn with_class(mut self, value: impl Into<String>) -> Self {
         self.class = value.into();
         self
     }
     #[must_use]
+    /// Adds or replaces one named attribute and returns the updated properties.
     pub fn with_attribute(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
         self.attributes.insert(name.into(), value.into());
         self
     }
     #[must_use]
+    /// Computes classes from `class`.
     pub fn build_classes(&self) -> String {
         shared::build_classes(&[
             "flex flex-col rounded-xl border border-border",
@@ -267,71 +324,92 @@ impl LibraryPanelProps {
         ])
     }
     #[must_use]
+    /// Builds attributes from component configuration and supplied attribute values.
     pub fn build_attributes(&self) -> BTreeMap<String, String> {
         self.attributes.clone()
     }
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
+/// Configuration for rendering user info block markup.
 pub struct UserInfoBlockProps {
+    /// Name used to identify this value in forms or component state.
     pub name: String,
+    /// Email used when rendering this component.
     pub email: String,
+    /// Source URL used to load the avatar.
     pub avatar_src: String,
+    /// Avatar fallback used when rendering this component.
     pub avatar_fallback: String,
+    /// Semantic role used by the component.
     pub role: String,
+    /// Whether to display status.
     pub show_status: bool,
+    /// Whether this item is online.
     pub is_online: bool,
+    /// Additional CSS classes merged into the rendered element's class list.
     pub class: String,
+    /// Additional named HTML attributes available to the renderer.
     pub attributes: BTreeMap<String, String>,
 }
 
 impl UserInfoBlockProps {
     #[must_use]
+    /// Sets `name` and returns the updated properties. Name used to identify this value in forms or component state.
     pub fn with_name(mut self, value: impl Into<String>) -> Self {
         self.name = value.into();
         self
     }
     #[must_use]
+    /// Sets `email` and returns the updated properties.
     pub fn with_email(mut self, value: impl Into<String>) -> Self {
         self.email = value.into();
         self
     }
     #[must_use]
+    /// Sets `avatar_src`, `avatar_fallback` and returns the updated properties.
     pub fn with_avatar(mut self, src: impl Into<String>, fallback: impl Into<String>) -> Self {
         self.avatar_src = src.into();
         self.avatar_fallback = fallback.into();
         self
     }
     #[must_use]
+    /// Sets `role` and returns the updated properties. Semantic role used by the component.
     pub fn with_role(mut self, value: impl Into<String>) -> Self {
         self.role = value.into();
         self
     }
     #[must_use]
+    /// Sets `show_status`, `is_online` and returns the updated properties.
     pub const fn with_status(mut self, show: bool, is_online: bool) -> Self {
         self.show_status = show;
         self.is_online = is_online;
         self
     }
     #[must_use]
+    /// Sets `class` and returns the updated properties. Additional CSS classes merged into the rendered element's class list.
     pub fn with_class(mut self, value: impl Into<String>) -> Self {
         self.class = value.into();
         self
     }
     #[must_use]
+    /// Adds or replaces one named attribute and returns the updated properties.
     pub fn with_attribute(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
         self.attributes.insert(name.into(), value.into());
         self
     }
     #[must_use]
+    /// Computes classes from `class`.
     pub fn build_classes(&self) -> String {
         shared::build_classes(&["flex items-center gap-3", self.class.as_str()])
     }
     #[must_use]
+    /// Builds attributes from component configuration and supplied attribute values.
     pub fn build_attributes(&self) -> BTreeMap<String, String> {
         self.attributes.clone()
     }
     #[must_use]
+    /// Returns avatar fallback for the current component configuration.
     pub fn get_avatar_fallback(&self) -> String {
         if !self.avatar_fallback.is_empty() {
             self.avatar_fallback.clone()
@@ -343,11 +421,13 @@ impl UserInfoBlockProps {
     }
 }
 
+/// Computes attr for the component's markup or client-side bindings.
 fn attr<'a>(attrs: &'a BTreeMap<String, String>, name: &str) -> Option<&'a str> {
     shared::attr_value(attrs, name)
 }
 
 #[must_use]
+/// Computes file icon name and class for the selected configuration.
 pub fn file_icon_name_and_class(file_type: &str) -> (&'static str, &'static str) {
     match file_type {
         "pdf" => ("file-text", "text-destructive"),
@@ -363,6 +443,7 @@ pub fn file_icon_name_and_class(file_type: &str) -> (&'static str, &'static str)
 }
 
 #[must_use]
+/// Computes file icon for the component's markup or client-side bindings.
 pub fn file_icon(name: &str, class: &str) -> Markup {
     html! {
         svg class=(shared::build_classes(&["h-6 w-6", class])) data-icon=(name) xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="1.8" {
@@ -373,6 +454,7 @@ pub fn file_icon(name: &str, class: &str) -> Markup {
 }
 
 #[must_use]
+/// Computes paperclip icon for the component's markup or client-side bindings.
 pub fn paperclip_icon() -> Markup {
     html! {
         svg class="h-3.5 w-3.5" data-icon="paperclip" xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="1.8" {
@@ -382,6 +464,7 @@ pub fn paperclip_icon() -> Markup {
 }
 
 #[must_use]
+/// Computes toolbar icon for the component's markup or client-side bindings.
 pub fn toolbar_icon(name: &str) -> Markup {
     html! {
         svg class="h-4 w-4" data-icon=(name) xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="1.8" {
@@ -391,6 +474,7 @@ pub fn toolbar_icon(name: &str) -> Markup {
 }
 
 #[must_use]
+/// Renders document list item markup. Emits client-side event bindings for its controls.
 pub fn DocumentListItem(props: &DocumentListItemProps) -> Markup {
     let attrs = props.build_attributes();
     if props.href.is_empty() {
@@ -420,6 +504,7 @@ pub fn DocumentListItem(props: &DocumentListItemProps) -> Markup {
 }
 
 #[must_use]
+/// Computes document item content for the component's markup or client-side bindings.
 pub fn documentItemContent(props: &DocumentListItemProps) -> Markup {
     html! {
         div class="flex-shrink-0 w-10 h-10 rounded-lg bg-muted flex items-center justify-center" {
@@ -446,6 +531,7 @@ pub fn documentItemContent(props: &DocumentListItemProps) -> Markup {
 }
 
 #[must_use]
+/// Computes get attachment text for the component's markup or client-side bindings.
 pub fn getAttachmentText(count: i32) -> String {
     match count {
         0 => "No attachments".to_string(),
@@ -455,6 +541,7 @@ pub fn getAttachmentText(count: i32) -> String {
 }
 
 #[must_use]
+/// Renders document attachments indicator markup.
 pub fn DocumentAttachmentsIndicator(props: &DocumentAttachmentsIndicatorProps) -> Markup {
     let attrs = props.build_attributes();
     html! {
@@ -468,6 +555,7 @@ pub fn DocumentAttachmentsIndicator(props: &DocumentAttachmentsIndicatorProps) -
 }
 
 #[must_use]
+/// Computes library panel title for the component's markup or client-side bindings.
 pub fn libraryPanelTitle(props: &LibraryPanelProps) -> String {
     if props.title.is_empty() {
         "Library".to_string()
@@ -477,6 +565,7 @@ pub fn libraryPanelTitle(props: &LibraryPanelProps) -> String {
 }
 
 #[must_use]
+/// Computes library panel empty text for the component's markup or client-side bindings.
 pub fn libraryPanelEmptyText(props: &LibraryPanelProps) -> String {
     if props.empty_text.is_empty() {
         "No documents".to_string()
@@ -486,6 +575,7 @@ pub fn libraryPanelEmptyText(props: &LibraryPanelProps) -> String {
 }
 
 #[must_use]
+/// Computes get online status color for the component's markup or client-side bindings.
 pub const fn getOnlineStatusColor(is_online: bool) -> &'static str {
     if is_online {
         "bg-success"
@@ -495,7 +585,12 @@ pub const fn getOnlineStatusColor(is_online: bool) -> &'static str {
 }
 
 #[must_use]
-pub fn LibraryPanel(props: &LibraryPanelProps, children: Markup) -> Markup {
+/// Renders library panel markup.
+pub fn LibraryPanel(
+    props: &LibraryPanelProps,
+    children: impl std::borrow::Borrow<Markup>,
+) -> Markup {
+    let children = children.borrow();
     let attrs = props.build_attributes();
     html! {
         div class=(props.build_classes()) data-testid=[attr(&attrs, "data-testid")] {
@@ -530,7 +625,12 @@ pub fn LibraryPanel(props: &LibraryPanelProps, children: Markup) -> Markup {
 }
 
 #[must_use]
-pub fn UserInfoBlock(props: &UserInfoBlockProps, children: Markup) -> Markup {
+/// Renders user info block markup.
+pub fn UserInfoBlock(
+    props: &UserInfoBlockProps,
+    children: impl std::borrow::Borrow<Markup>,
+) -> Markup {
+    let children = children.borrow();
     let attrs = props.build_attributes();
     html! {
         div class=(props.build_classes()) data-testid=[attr(&attrs, "data-testid")] {
@@ -560,6 +660,7 @@ pub fn UserInfoBlock(props: &UserInfoBlockProps, children: Markup) -> Markup {
 }
 
 #[must_use]
+/// Renders simple document list item markup.
 pub fn SimpleDocumentListItem(
     title: &str,
     file_type: &str,
@@ -577,6 +678,7 @@ pub fn SimpleDocumentListItem(
 }
 
 #[must_use]
+/// Renders simple document attachments indicator markup.
 pub fn SimpleDocumentAttachmentsIndicator(count: i32, class: &str) -> Markup {
     DocumentAttachmentsIndicator(
         &DocumentAttachmentsIndicatorProps::default()
@@ -586,6 +688,7 @@ pub fn SimpleDocumentAttachmentsIndicator(count: i32, class: &str) -> Markup {
 }
 
 #[must_use]
+/// Renders simple library panel markup.
 pub fn SimpleLibraryPanel(
     title: &str,
     documents: Vec<DocumentListItemProps>,
@@ -601,6 +704,7 @@ pub fn SimpleLibraryPanel(
 }
 
 #[must_use]
+/// Renders simple user info block markup.
 pub fn SimpleUserInfoBlock(name: &str, email: &str, avatar_src: &str, class: &str) -> Markup {
     UserInfoBlock(
         &UserInfoBlockProps::default()
@@ -613,10 +717,12 @@ pub fn SimpleUserInfoBlock(name: &str, email: &str, avatar_src: &str, class: &st
 }
 
 #[cfg(test)]
+/// Rendering and property contract checks for this module.
 mod tests {
     use super::*;
 
     #[test]
+    /// Verifies document item helpers cover classes icons attrs and custom icon.
     fn document_item_helpers_cover_classes_icons_attrs_and_custom_icon() {
         let props = DocumentListItemProps::new();
         assert_eq!(props.file_type, "document");
@@ -687,6 +793,7 @@ mod tests {
     }
 
     #[test]
+    /// Verifies attachments library and user helpers cover all branches.
     fn attachments_library_and_user_helpers_cover_all_branches() {
         assert_eq!(getAttachmentText(0), "No attachments");
         assert_eq!(getAttachmentText(1), "1 attachment");
@@ -741,6 +848,7 @@ mod tests {
     }
 
     #[test]
+    /// Verifies document components render expected html variations.
     fn document_components_render_expected_html_variations() {
         let props = DocumentListItemProps::new()
             .with_id("doc1")
@@ -785,6 +893,7 @@ mod tests {
     }
 
     #[test]
+    /// Verifies library and user components render documents empty actions status and children.
     fn library_and_user_components_render_documents_empty_actions_status_and_children() {
         let doc = DocumentListItemProps::new()
             .with_title("Doc")

@@ -19,60 +19,88 @@ use super::{
 /// Concurrent snapshots and per-snapshot limits for localized draft output.
 #[derive(Clone, Copy)]
 pub struct LocalizedDraftCapacity {
+    /// Maximum concurrently retained localized draft snapshots.
     pub snapshots: NonZeroUsize,
+    /// Maximum language drafts retained in one snapshot.
     pub drafts: NonZeroUsize,
+    /// Combined language and authoring field byte capacity per snapshot.
     pub bytes: Bytes,
 }
 
 /// Select content fields or one text field for each configured language.
 #[derive(Clone, Copy)]
 pub enum LocalizedDraftFields<'a> {
+    /// Collect description, content, and format fields for every requested language.
     Content {
+        /// Optional content-format normalizer invoked after locating the raw format field.
         format: Option<FormatNormalizerRef<'a>>,
     },
+    /// Collect one description field per language using the configured prefix.
     Text {
+        /// Field prefix joined to a normalized language suffix with an underscore.
         prefix: &'a str,
     },
 }
 
 /// Startup workspace for localized drafts retaining their exact input bytes.
 pub struct PreparedLocalizedDrafts {
+    /// Prepared draft tables and bytes leased together for each snapshot.
     slots: SlotPool<'static, DraftStorage>,
+    /// Maximum requested languages admitted by one collection.
     maximum_drafts: NonZeroUsize,
 }
 
+/// One prepared draft descriptor table and its shared byte backing.
 struct DraftStorage {
+    /// Fixed-capacity draft records in caller language order.
     records: FixedVector<'static, DraftRecord>,
+    /// Retained exact input bytes and requested language spellings.
     bytes: Buffer<'static>,
 }
 
+/// Language and field ranges indexing one prepared localized draft.
 struct DraftRecord {
+    /// Range containing the original requested language spelling.
     language: Range<usize>,
+    /// Description, content, and format ranges for this draft.
     fields: DraftFieldRanges,
 }
 
+/// Byte offsets of a localized draft's three authoring fields.
 struct DraftFieldRanges {
+    /// Range containing the selected trimmed description bytes.
     description: Range<usize>,
+    /// Range containing the selected trimmed content bytes.
     content: Range<usize>,
+    /// Range containing the selected or normalized format bytes.
     content_format: Range<usize>,
 }
 
 /// A localized draft collection that keeps its region backing checked out.
 pub struct LocalizedDraftSnapshot {
+    /// Lease retaining this snapshot's records and bytes.
     storage: SlotLease<'static, DraftStorage>,
 }
 
 /// Borrowed values of the corresponding localized authoring draft.
 pub struct LocalizedDraftView<'a> {
+    /// Original requested language spelling borrowed from snapshot storage.
     pub lang: &'a str,
+    /// Selected trimmed description bytes, including malformed UTF-8 when supplied.
     pub description: &'a [u8],
+    /// Selected trimmed content bytes; empty for text-only collection.
     pub content: &'a [u8],
+    /// Selected content format, optionally passed through the supplied normalizer.
     pub content_format: &'a [u8],
+    /// Whether the draft is required; collected snapshot views always set this true.
     pub required: bool,
 }
 
 impl PreparedLocalizedDrafts {
     /// Calculate record, byte and slot payload demand.
+    ///
+    /// # Errors
+    /// Returns a memory error if draft-record layout or combined snapshot storage demand overflows.
     pub fn storage_bytes(capacity: LocalizedDraftCapacity) -> Result<Bytes, MemoryError> {
         let records = Layout::array::<DraftRecord>(capacity.drafts.get())
             .map_err(|_| MemoryError::InvalidLayout)?;
@@ -82,6 +110,9 @@ impl PreparedLocalizedDrafts {
     }
 
     /// Prepare all record and byte slots from the caller's selected region.
+    ///
+    /// # Errors
+    /// Returns a memory error if the selected region cannot prepare every draft record and byte buffer.
     pub fn prepare(
         memory: &PreparedMemory<'static>,
         region: RegionId,
@@ -102,6 +133,9 @@ impl PreparedLocalizedDrafts {
 
     /// Collect ordered draft rows using the prepared merged form's precedence.
     /// Storage is reserved before invoking either native normalization callback.
+    ///
+    /// # Errors
+    /// Returns a memory error if the language count exceeds capacity, no snapshot is available, or retained draft bytes/records do not fit.
     pub fn collect(
         &self,
         form: Option<&PreparedMergedForm>,
@@ -148,6 +182,7 @@ impl PreparedLocalizedDrafts {
     }
 }
 
+/// Find the first form pair matching a trimmed prefix and normalized underscore-separated language suffix.
 fn lookup<'a>(
     form: Option<&'a PreparedMergedForm>,
     prefix: &str,
@@ -174,12 +209,14 @@ fn lookup<'a>(
         .unwrap_or_default()
 }
 
+/// Append bytes to prepared draft storage and return their checked retained range.
 fn append(output: &mut Buffer<'_>, bytes: &[u8]) -> Result<Range<usize>, MemoryError> {
     let start = output.len();
     output.extend_from_slice(bytes)?;
     Ok(start..output.len())
 }
 
+/// Append description, content, and format bytes and record their ranges in order.
 fn store_fields(
     output: &mut Buffer<'_>,
     description: &[u8],

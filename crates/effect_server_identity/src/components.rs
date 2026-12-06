@@ -25,11 +25,12 @@ use identity_rs::identity::{
 };
 use std::{num::NonZeroUsize, sync::Arc};
 
+/// Shared bounded worker admission for the selected native password providers.
 mod prepared_crypto;
 pub use prepared_crypto::{PreparedIdentityCrypto, PreparedPasswordWork};
 
 /// Retained explicitly selected service with optional invocation ownership.
-pub struct Retained<T>(Arc<T>, Option<SharedValue<PreparedSemaphorePermit>>);
+pub struct Retained<T>(#[doc = "Original explicitly selected native component generation."] Arc<T>, #[doc = "Optional invocation worker quota following retained native aliases."] Option<SharedValue<PreparedSemaphorePermit>>);
 impl<T> Retained<T> {
     /// Retain one explicitly selected generation for both native composition and D18.
     pub fn new(service: T) -> Self {
@@ -41,10 +42,17 @@ impl<T> Retained<T> {
         &self.0
     }
 }
-impl<T> Clone for Retained<T> {
+impl<T> Retained<T> {
     /// Retain the original native component without cloning application payloads.
-    fn clone(&self) -> Self {
-        Self(self.0.clone(), self.1.clone())
+    ///
+    /// # Errors
+    ///
+    /// Returns a memory error if retained invocation quota ownership cannot be shared.
+    pub fn try_clone(&self) -> Result<Self, effect::memory::MemoryError> {
+        Ok(Self(
+            self.0.clone(),
+            self.1.as_ref().map(SharedValue::try_clone).transpose()?,
+        ))
     }
 }
 
@@ -53,6 +61,10 @@ pub trait BrowserComponents<B: NativeBackend>: Send + Sync {
     /// Actual native server-backed origin/CSRF service.
     type Browser: identity_rs::identity::axum::browser::BrowserRequestSecurity;
     /// Purely compose this request's diagnostic store and compatible clock.
+    ///
+    /// # Errors
+    ///
+    /// Returns the selected browser composition or configuration error for this backend and clock.
     fn bind_browser(
         &self,
         backend: B,
@@ -70,6 +82,10 @@ pub struct NativeBrowserPolicy {
 }
 impl NativeBrowserPolicy {
     /// Validate through the native policy constructor without acquiring persistence.
+    ///
+    /// # Errors
+    ///
+    /// Returns the native browser-policy validation error for the supplied origins, backend and cookie.
     pub fn new<B: NativeBackend + identity_rs::identity::store::BrowserContextStore>(
         backend: &B,
         origins: Vec<String>,
@@ -91,6 +107,7 @@ impl NativeBrowserPolicy {
 impl<B: NativeBackend + identity_rs::identity::store::BrowserContextStore> BrowserComponents<B>
     for NativeBrowserPolicy
 {
+    /// Native browser policy bound to the exact invocation backend type.
     type Browser = identity_rs::identity::axum::browser::BrowserSecurityPolicy<B>;
     /// Construct the native browser service over the exact scoped storage generation and clock.
     fn bind_browser(
@@ -137,7 +154,7 @@ pub struct NativePrincipalPolicy {
 impl NativePrincipalPolicy {
     /// Retain the caller-selected native claim mapping without reading account state.
     #[must_use]
-    pub fn new(options: identity_rs::identity::principal::ClaimsIdentityOptions) -> Self {
+    pub const fn new(options: identity_rs::identity::principal::ClaimsIdentityOptions) -> Self {
         Self { options }
     }
 }
@@ -176,7 +193,7 @@ pub struct NativeBearerPolicy<T> {
 }
 impl<T> NativeBearerPolicy<T> {
     /// Select the native crypto provider and matching advertised access duration.
-    pub fn new(provider: T, lifetime: std::num::NonZeroU64) -> Self {
+    pub const fn new(provider: T, lifetime: std::num::NonZeroU64) -> Self {
         Self { provider, lifetime }
     }
 }
@@ -234,6 +251,10 @@ pub struct NativeCookiePolicy<T> {
 }
 impl<T> NativeCookiePolicy<T> {
     /// Validate the explicit session policy without issuing a cookie or reading UTC.
+    ///
+    /// # Errors
+    ///
+    /// Returns a configuration error when the session lifetime is not positive.
     pub fn new(service: T, lifetime: time::Duration, refresh: bool) -> Result<Self, IdentityError> {
         if lifetime <= time::Duration::ZERO {
             return Err(IdentityError::Configuration("session lifetime"));
@@ -258,6 +279,7 @@ impl<T: Send + Sync> SessionIssuance for NativeCookiePolicy<T> {
 impl<T: identity_rs::identity::ticket::CookieSessionService>
     identity_rs::identity::ticket::CookieSessionService for NativeCookiePolicy<T>
 {
+    /// Original selected native cookie protection format type.
     type Format = T::Format;
     /// Borrow the original selected cookie identity used by native browser binding.
     fn cookie_name(&self) -> &str {
@@ -345,6 +367,7 @@ where
     D: IdentityErrorDescriber + 'static,
     LN: LookupNormalizer + 'static,
 {
+    /// Native role manager retaining selected validation and normalization services.
     type Native = identity_rs::identity::manager::RoleManager<B, Retained<V>, D, Retained<LN>>;
     /// Native builder temporary normalization is replaced before any async operation.
     fn construct(
@@ -356,10 +379,14 @@ where
         Ok(
             identity_rs::identity::manager::RoleManager::with_components(
                 backend,
-                self.validator.clone(),
+                self.validator.try_clone().map_err(component_memory_error)?,
                 self.errors.clone(),
             )
-            .with_lookup_normalizer(self.normalizer.clone()),
+            .with_lookup_normalizer(
+                self.normalizer
+                    .try_clone()
+                    .map_err(component_memory_error)?,
+            ),
         )
     }
 }
@@ -465,7 +492,7 @@ impl<T: identity_rs::identity::protection::PersonalDataStorageProtector>
 }
 /// Explicit native user-store adaptation around the actual invocation backend.
 pub trait UserStoreSelection<B: NativeBackend>: Send + Sync + 'static {
-    /// Actual native user store passed to UserManager, including protection where selected.
+    /// Actual native user store passed to `UserManager`, including protection where selected.
     type Store: UserStore + 'static;
     /// Compose the selected store policy without I/O/default persistence acquisition.
     fn bind(&self, backend: B) -> Self::Store;
@@ -473,6 +500,7 @@ pub trait UserStoreSelection<B: NativeBackend>: Send + Sync + 'static {
 /// Explicit plaintext personal-field selection, never an implicit default provider.
 pub struct PlainUserStore;
 impl<B: NativeBackend> UserStoreSelection<B> for PlainUserStore {
+    /// Explicitly selected plaintext invocation backend.
     type Store = B;
     /// Pass through the actual invocation-owned native backend.
     fn bind(&self, backend: B) -> B {
@@ -497,12 +525,13 @@ impl<
     P: identity_rs::identity::protection::PersonalDataStorageProtector + 'static,
 > UserStoreSelection<B> for ProtectedUserStore<P>
 {
+    /// Native protected-personal-data wrapper over the selected encrypted backend.
     type Store = identity_rs::identity::protection::ProtectedPersonalDataStore<B, Retained<P>>;
     /// Compose upstream's truthful protection wrapper over the exact selected encrypted backend.
     fn bind(&self, backend: B) -> Self::Store {
         identity_rs::identity::protection::ProtectedPersonalDataStore::new(
             backend,
-            self.protector.clone(),
+            Retained(self.protector.0.clone(), None),
         )
     }
 }
@@ -542,6 +571,10 @@ impl<SS, UV: UserValidator<IdentityUser>, PH, PV: PasswordValidator<IdentityUser
     /// before freezing retained generations; there is no hidden crypto/clock fallback.
     /// `user_services` follows the native user manager's store, validator, hasher,
     /// password validator, normalizer and error-describer order.
+    ///
+    /// # Errors
+    ///
+    /// Returns a configuration error when the authentication scheme is blank.
     pub fn new(
         user_services: (SS, UV, PH, PV, LN, D),
         options: IdentityOptions,
@@ -577,6 +610,10 @@ impl<SS, UV: UserValidator<IdentityUser>, PH, PV: PasswordValidator<IdentityUser
 
     /// Select one application-owned worker budget without changing the native
     /// hash algorithm, manager work limit, or password validation.
+    ///
+    /// # Errors
+    ///
+    /// Rejects a worker limit larger than the selected prepared crypto capacity.
     pub fn with_prepared_crypto(
         mut self,
         crypto: Arc<PreparedIdentityCrypto>,
@@ -599,6 +636,7 @@ where
     AP: for<'a> UserTokenProvider<AuthenticatorTokenContext<'a>> + 'static,
     SP: SignInPolicy,
 {
+    /// Native sign-in and user managers retaining the selected component types.
     type Native = SignInManager<
         UserManager<SS::Store, Retained<UV>, Retained<PH>, Retained<PV>, Retained<LN>, D>,
         Retained<AP>,
@@ -616,6 +654,7 @@ where
         self.construct_with_password_work(backend, clock, policies, work)
     }
 
+    /// Reserve this manager's configured worker count when a shared crypto owner is selected.
     fn reserve_password_work(&self) -> Result<Option<PreparedPasswordWork>, IdentityError> {
         self.prepared_crypto
             .as_ref()
@@ -623,6 +662,8 @@ where
             .transpose()
     }
 
+    /// Construct the native manager with exactly the supplied password-work token.
+    /// Prepared owner/count mismatches fail before native password operations.
     fn construct_with_password_work(
         &self,
         backend: B,
@@ -630,7 +671,7 @@ where
         _policies: Arc<P>,
         work: Option<PreparedPasswordWork>,
     ) -> Result<Self::Native, IdentityError> {
-        let mut hasher = self.hasher.clone();
+        let mut hasher = self.hasher.try_clone().map_err(component_memory_error)?;
         match (&self.prepared_crypto, work) {
             (Some(owner), Some(work)) => {
                 hasher.1 = Some(work.admitted_hasher(owner, self.password_concurrency)?);
@@ -640,10 +681,14 @@ where
         }
         let users = UserManager::with_components_and_error_describer(
             self.store.bind(backend),
-            self.validator.clone(),
+            self.validator.try_clone().map_err(component_memory_error)?,
             hasher,
-            self.password_validator.clone(),
-            self.normalizer.clone(),
+            self.password_validator
+                .try_clone()
+                .map_err(component_memory_error)?,
+            self.normalizer
+                .try_clone()
+                .map_err(component_memory_error)?,
             self.errors.clone(),
         )
         .with_utc_now(clock.callable())
@@ -653,8 +698,17 @@ where
         .with_options(self.options.clone())
         .map_err(IdentityError::Native)?;
         Ok(SignInManager::new(users)
-            .with_authenticator_token_provider(self.authenticator.clone())
-            .with_sign_in_policy(self.admission.clone())
+            .with_authenticator_token_provider(
+                self.authenticator
+                    .try_clone()
+                    .map_err(component_memory_error)?,
+            )
+            .with_sign_in_policy(self.admission.try_clone().map_err(component_memory_error)?)
             .with_authentication_scheme(self.scheme.clone()))
     }
+}
+
+/// Preserve component retention failure as a server input memory error.
+const fn component_memory_error(error: effect::memory::MemoryError) -> IdentityError {
+    IdentityError::Input(effect_server::ServerError::Memory(error))
 }

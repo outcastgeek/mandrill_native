@@ -23,7 +23,9 @@ pub struct PreparedJsonArrayDemand {
     /// Simultaneous frame count required at full array occupancy.
     pub frames: usize,
 }
+/// Typed fixed-array payload whose elements retire before its retained owner frame returns.
 struct Payload<A: Send + 'static> {
+    /// Actual fixed element vector retained until its enclosing array owner retires.
     vector: NonNull<FixedVector<'static, A>>,
 }
 // SAFETY: the uniquely held frame/footer owns the vector slot, and the pointer
@@ -42,15 +44,20 @@ impl<A: Send + 'static> Drop for Payload<A> {
 }
 /// A finite region-backed array pool with separately supplied retained frames.
 pub struct PreparedJsonArrayPool<A: Send + 'static> {
+    /// Provisioned fixed element vectors checked out before building decoded arrays.
     vectors: SlotPool<'static, FixedVector<'static, A>>,
+    /// Separately supplied frame pool retaining typed payload owners beyond vector assembly.
     frames: FramePool<'static>,
 }
 /// Immutable typed array retaining its complete actual vector and frame owners.
 pub struct PreparedJsonArray<A: Send + 'static> {
+    /// Typed array, path, or diagnostic payload installed in its selected backing.
     payload: NonNull<Payload<A>>,
+    /// Empty retained frame returned only after its typed payload ownership is retired.
     _frame: RuntimeFrame,
 }
 impl<A: Send + std::fmt::Debug + 'static> std::fmt::Debug for PreparedJsonArray<A> {
+    /// Formats the borrowed semantic payload without changing its storage or ownership identity.
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         self.as_slice().fmt(f)
     }
@@ -61,6 +68,9 @@ unsafe impl<A: Send + 'static> Send for PreparedJsonArray<A> {}
 unsafe impl<A: Send + Sync + 'static> Sync for PreparedJsonArray<A> {}
 impl PreparedJsonArrayCapacity {
     /// Count actual vector slots and exact frame layout for this element type.
+    ///
+    /// # Errors
+    /// Returns a memory error if an element layout or combined array storage demand overflows.
     pub fn demand<A: Send + 'static>(self) -> Result<PreparedJsonArrayDemand, MemoryError> {
         let elements = std::alloc::Layout::array::<A>(self.elements)
             .map_err(|_| MemoryError::InvalidLayout)?;
@@ -77,6 +87,9 @@ impl PreparedJsonArrayCapacity {
 }
 impl<A: Send + 'static> PreparedJsonArrayPool<A> {
     /// Prepare fixed vectors; caller-supplied frame backing is separate.
+    ///
+    /// # Errors
+    /// Returns a memory error if the selected region cannot prepare all fixed vectors.
     pub fn prepare(
         memory: &PreparedMemory<'static>,
         region: RegionId,
@@ -119,47 +132,95 @@ impl<A: Send + 'static> PreparedJsonArray<A> {
     pub fn iter(&self) -> std::slice::Iter<'_, A> {
         self.as_slice().iter()
     }
-    pub(crate) fn capacity(&self) -> usize {
+    /// Returns the actual fixed storage capacity available to the admitted builder.
+    pub(crate) const fn capacity(&self) -> usize {
         // SAFETY: as_slice's retained-frame ownership proof applies.
         unsafe { self.payload.as_ref().vector.as_ref().capacity() }
     }
+    /// Appends one admitted value/frame to its selected backing; bounded refusal remains a structured memory issue.
     pub(crate) fn push(&mut self, value: A) -> Result<(), A> {
         // SAFETY: unique array ownership excludes other mutable or shared borrows.
         unsafe { self.payload.as_mut().vector.as_mut().push(value) }
     }
+    /// Borrows initialized elements mutably while exclusive array ownership prevents aliases.
     pub(crate) fn as_mut_slice(&mut self) -> &mut [A] {
         // SAFETY: unique array ownership excludes shared and mutable aliases.
         unsafe { self.payload.as_mut().vector.as_mut().as_mut_slice() }
     }
+    /// Moves out the first initialized element and preserves the order of remaining entries.
     pub(crate) fn remove_first(&mut self) -> Option<A> {
         // SAFETY: exclusive ownership permits mutation of the retained vector.
         unsafe { self.payload.as_mut().vector.as_mut().remove_first() }
     }
+    /// Moves out the selected initialized element and preserves the order of surviving entries.
     pub(crate) fn remove_at(&mut self, index: usize) -> Option<A> {
         // SAFETY: unique ownership permits mutation of the retained vector.
         unsafe { self.payload.as_mut().vector.as_mut().remove_at(index) }
     }
 }
 
+impl<'a, A: Send + 'static> IntoIterator for &'a PreparedJsonArray<A> {
+    /// Borrowed initialized element with its lifetime bounded by the array owner.
+    type Item = &'a A;
+    /// Borrowed slice iterator preserving the retained array element order.
+    type IntoIter = std::slice::Iter<'a, A>;
+
+    /// Borrows initialized array elements in stored order without transferring or cloning their backing.
+    fn into_iter(self) -> Self::IntoIter {
+        self.iter()
+    }
+}
+
+/// Concrete retained-frame payload pairing a typed fixed array with its owner backing.
 type ArrayFrame<A> = RetainedFrameValue<Payload<A>, SlotLease<'static, FixedVector<'static, A>>>;
 
 /// Exclusive construction owner for an immutable shared prepared array.
 pub struct PreparedJsonArrayBuilder<A: Send + Sync + 'static> {
-    vector: Option<SlotLease<'static, FixedVector<'static, A>>>,
-    frame: Option<crate::memory::FrameReservation<'static, ArrayFrame<A>>>,
+    /// Admitted builder storage and owner-frame reservation consumed by publication.
+    parts: std::mem::DropGuard<BuilderParts<A>, fn(BuilderParts<A>)>,
+}
+/// Checked-out fixed vector and physical owner-frame reservation needed to publish an array.
+struct BuilderParts<A: Send + Sync + 'static> {
+    /// Actual fixed element vector retained until its enclosing array owner retires.
+    vector: SlotLease<'static, FixedVector<'static, A>>,
+    /// Exact physical frame reservation retained for the corresponding typed payload.
+    frame: crate::memory::FrameReservation<'static, ArrayFrame<A>>,
+}
+impl<A: Send + Sync + 'static> BuilderParts<A> {
+    /// Installs initialized state/output into its already-admitted backing and transfers retained ownership to the returned handle.
+    fn publish(mut self) -> SharedPreparedJsonArray<A> {
+        let pointer = NonNull::from(&mut *self.vector);
+        let frame = self
+            .frame
+            .share_parts(Payload { vector: pointer }, self.vector);
+        SharedPreparedJsonArray {
+            frame,
+            marker: std::marker::PhantomData,
+        }
+    }
+}
+/// Clears partially constructed elements before returning their vector and retained owner frame.
+fn retire_builder<A: Send + Sync + 'static>(parts: BuilderParts<A>) {
+    drop(parts.publish());
 }
 /// Immutable shared array retaining its entire vector and destruction-ordered frame.
 pub struct SharedPreparedJsonArray<A: Send + Sync + 'static> {
+    /// Exact physical frame reservation retained for the corresponding typed payload.
     frame: crate::memory::SharedRuntimeFrame,
+    /// Compile-time application, encoded, future, or environment type witness without an extra runtime payload.
     marker: std::marker::PhantomData<A>,
 }
 impl<A: Send + Sync + std::fmt::Debug + 'static> std::fmt::Debug for SharedPreparedJsonArray<A> {
+    /// Formats the borrowed semantic payload without changing its storage or ownership identity.
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         self.as_slice().fmt(f)
     }
 }
 impl<A: Send + Sync + 'static> PreparedJsonArrayPool<A> {
     /// Reserve the same physical vector and exact frame for exclusive construction.
+    ///
+    /// # Errors
+    /// Returns a memory error if either the vector slot or its concrete destruction frame cannot be reserved.
     pub fn reserve_shared(&self) -> Result<PreparedJsonArrayBuilder<A>, MemoryError> {
         let vector = self.vectors.checkout()?;
         let frame = self
@@ -167,8 +228,10 @@ impl<A: Send + Sync + 'static> PreparedJsonArrayPool<A> {
             .reserve::<RetainedFrameValue<Payload<A>, SlotLease<'static, FixedVector<'static, A>>>>(
             )?;
         Ok(PreparedJsonArrayBuilder {
-            vector: Some(vector),
-            frame: Some(frame),
+            parts: std::mem::DropGuard::new(
+                BuilderParts { vector, frame },
+                retire_builder::<A> as fn(BuilderParts<A>),
+            ),
         })
     }
 }
@@ -176,7 +239,7 @@ impl<A: Send + Sync + 'static> PreparedJsonArrayBuilder<A> {
     /// Number of initialized elements.
     #[must_use]
     pub fn len(&self) -> usize {
-        self.vector.as_ref().map_or(0, |v| v.len())
+        self.parts.vector.len()
     }
     /// Whether no elements are initialized.
     #[must_use]
@@ -186,52 +249,32 @@ impl<A: Send + Sync + 'static> PreparedJsonArrayBuilder<A> {
     /// Physical element capacity.
     #[must_use]
     pub fn capacity(&self) -> usize {
-        self.vector.as_ref().map_or(0, |v| v.capacity())
+        self.parts.vector.capacity()
     }
     /// Borrow the exclusively held initialized elements.
     #[must_use]
     pub fn as_slice(&self) -> &[A] {
-        self.vector.as_ref().map_or(&[], |v| v.as_slice())
+        self.parts.vector.as_slice()
     }
     /// Remove the first element, preserving the order of the remainder.
     pub fn remove_first(&mut self) -> Option<A> {
-        self.vector.as_mut().and_then(|v| v.remove_first())
+        self.parts.vector.remove_first()
     }
     /// Retire initialized elements while retaining the prepared slot.
     pub fn clear(&mut self) {
-        if let Some(v) = &mut self.vector {
-            v.clear();
-        }
+        self.parts.vector.clear();
     }
     /// Insert one owned value, returning it if the prepared capacity is exhausted.
+    ///
+    /// # Errors
+    /// Returns the original value when the fixed vector is full.
     pub fn try_push(&mut self, value: A) -> Result<(), A> {
-        match &mut self.vector {
-            Some(vector) => vector.push(value),
-            None => Err(value),
-        }
+        self.parts.vector.push(value)
     }
     /// Publish without another admission; no mutable array access remains.
-    #[allow(clippy::expect_used)] // A live builder owns both preadmitted parts until consuming publication.
     #[must_use]
-    pub fn publish(mut self) -> SharedPreparedJsonArray<A> {
-        let mut vector = self.vector.take().expect("live prepared array builder");
-        let reservation = self.frame.take().expect("live prepared array frame");
-        let pointer = NonNull::from(&mut *vector);
-        let frame = reservation.share_parts(Payload { vector: pointer }, vector);
-        SharedPreparedJsonArray {
-            frame,
-            marker: std::marker::PhantomData,
-        }
-    }
-}
-impl<A: Send + Sync + 'static> Drop for PreparedJsonArrayBuilder<A> {
-    fn drop(&mut self) {
-        if let (Some(mut vector), Some(reservation)) = (self.vector.take(), self.frame.take()) {
-            let pointer = NonNull::from(&mut *vector);
-            // The frame remains the destruction owner even for an abandoned partial build;
-            // its footer holds the vector through element destructors and descendants.
-            drop(reservation.share_parts(Payload { vector: pointer }, vector));
-        }
+    pub fn publish(self) -> SharedPreparedJsonArray<A> {
+        std::mem::DropGuard::dismiss(self.parts).publish()
     }
 }
 impl<A: Send + Sync + 'static> SharedPreparedJsonArray<A> {
@@ -248,6 +291,9 @@ impl<A: Send + Sync + 'static> SharedPreparedJsonArray<A> {
         }
     }
     /// Retain another actual frame owner, subject to physical owner limits.
+    ///
+    /// # Errors
+    /// Returns a memory error if the immutable array frame cannot be retained.
     pub fn try_clone(&self) -> Result<Self, MemoryError> {
         Ok(Self {
             frame: self.frame.try_clone()?,

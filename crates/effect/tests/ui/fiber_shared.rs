@@ -1,4 +1,4 @@
-use mandrill_effect::{Defect, Effect, HasTaskSpawner, LibraryDefect, ScheduledTask, Scope, TaskSpawner};
+use effect::{Defect, Effect, HasTaskSpawner, LibraryDefect, ScheduledTask, Scope, TaskSpawner};
 use std::cell::Cell;
 
 struct Provider;
@@ -15,11 +15,15 @@ impl HasTaskSpawner for Environment {
 }
 // No Clone or Sync payload/error requirement, including shared observation.
 struct Payload(Cell<()>);
-fn main() {
-    let _: Effect<bool, Payload, Environment> = Scope::scoped(|scope| {
+fn check(storage: &effect::EffectConstruction<Environment, Payload>, execution: &effect::PreparedScopedExecution<Payload>) {
+    let _: Effect<bool, Payload, Environment> = Scope::scoped(storage, execution, |scope| {
         scope.fork(Effect::sync(|| Payload(Cell::new(()))))
             .flat_map(|fiber| fiber.await_exit_shared().map(|view| view.with(|outcome| {
-                matches!(outcome, mandrill_effect::Exit::Success(_))
+                matches!(outcome, effect::Exit::Success(_))
             }).is_ok()))
     });
+}
+
+fn main() {
+    let _: fn(&effect::EffectConstruction<Environment, Payload>, &effect::PreparedScopedExecution<Payload>) = check;
 }

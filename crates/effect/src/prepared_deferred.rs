@@ -67,6 +67,10 @@ impl<A: Send + 'static, E: Send + 'static> PreparedExitBorrow<'_, A, E> {
 }
 impl<A: Send + 'static, E: Send + 'static> PreparedSharedExit<A, E> {
     /// Fallibly retain the same original outcome cell.
+    ///
+    /// # Errors
+    /// Returns `Closed` if the outcome cell is unavailable, or the owner-retention
+    /// error if that cell cannot be shared.
     pub fn try_clone(&self) -> Result<Self, MemoryError> {
         Ok(Self {
             outcome: self.outcome.try_clone()?,
@@ -83,6 +87,10 @@ impl<A: Send + 'static, E: Send + 'static> PreparedSharedExit<A, E> {
     }
     /// Inspect the retained outcome using a diagnostic reserved before the
     /// callback. The outcome lock is released before panic conversion.
+    ///
+    /// # Errors
+    /// Returns `DeferredOutcomeConsumed` if the retained outcome is unavailable,
+    /// or captures an inspection panic using the supplied diagnostic reservation.
     pub fn with<B>(
         &self,
         reservation: crate::PreparedPanicReservation,
@@ -100,7 +108,9 @@ impl<A: Send + 'static, E: Send + 'static> PreparedSharedExit<A, E> {
 /// Either physical sharing was refused or the outcome was already consumed.
 #[derive(Debug)]
 pub enum PreparedDeferredError {
+    /// Physical retention of the deferred outcome was refused.
     Memory(MemoryError),
+    /// The requested outcome is no longer available for observation.
     Library(LibraryDefect),
 }
 /// One physically admitted completion listener.
@@ -110,12 +120,20 @@ pub struct PreparedDeferredWait<A: Send + 'static, E: Send + 'static> {
 }
 impl<A: Send + 'static, E: Send + 'static> PreparedDeferred<A, E> {
     /// Pool layouts excluding region allocator headers and padding.
+    ///
+    /// # Errors
+    /// Returns a layout or arithmetic error if the outcome, control, and listener
+    /// pool sizes cannot be represented.
     pub fn storage_bytes(listeners: usize) -> Result<Bytes, MemoryError> {
         SlotPool::<State<A, E>>::storage_bytes(1)?
             .checked_add(SlotPool::<Mutex<Option<Exit<A, E>>>>::storage_bytes(1)?)?
             .checked_add(prepared_notification::Event::storage_bytes(listeners)?)
     }
     /// Prepare the actual outcome cell and caller-selected listener capacity.
+    ///
+    /// # Errors
+    /// Returns a layout, regional allocation, slot-checkout, or notification
+    /// preparation error if the completion and listener storage cannot be prepared.
     pub fn prepare(
         memory: &PreparedMemory<'static>,
         region: RegionId,
@@ -141,12 +159,19 @@ impl<A: Send + 'static, E: Send + 'static> PreparedDeferred<A, E> {
         })
     }
     /// Fallibly retain this prepared completion control.
+    ///
+    /// # Errors
+    /// Returns the owner-retention error if the completion control cannot be shared.
     pub fn try_clone(&self) -> Result<Self, MemoryError> {
         Ok(Self {
             state: self.state.try_clone()?,
         })
     }
     /// Publish once; a duplicate returns the complete original candidate.
+    ///
+    /// # Errors
+    /// Returns the original candidate unchanged if completion was already published
+    /// or consumed, or its outcome cell is unavailable.
     pub fn publish_now(&self, outcome: Exit<A, E>) -> Result<(), Exit<A, E>> {
         let mut completion = self
             .state
@@ -174,6 +199,10 @@ impl<A: Send + 'static, E: Send + 'static> PreparedDeferred<A, E> {
         }
     }
     /// Move the original outcome once, refusing while external shared owners exist.
+    ///
+    /// # Errors
+    /// Returns `DeferredOutcomeConsumed` if the outcome was consumed or its cell
+    /// is absent, or `DeferredOutcomeShared` while external shared owners remain.
     pub fn try_take_owned(&self) -> Result<Option<Exit<A, E>>, LibraryDefect> {
         let mut completion = self
             .state
@@ -195,11 +224,16 @@ impl<A: Send + 'static, E: Send + 'static> PreparedDeferred<A, E> {
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .take();
                 *completion = Completion::Consumed;
+                drop(completion);
                 Ok(value)
             }
         }
     }
     /// Retain an actual shared outcome without cloning A or E.
+    ///
+    /// # Errors
+    /// Returns `DeferredOutcomeConsumed` after consumption, or a memory error
+    /// if the original outcome cell cannot be retained.
     pub fn try_share(&self) -> Result<Option<PreparedSharedExit<A, E>>, PreparedDeferredError> {
         let mut completion = self
             .state
@@ -218,11 +252,16 @@ impl<A: Send + 'static, E: Send + 'static> PreparedDeferred<A, E> {
                     .try_clone()
                     .map_err(PreparedDeferredError::Memory)?;
                 *completion = Completion::Shared;
+                drop(completion);
                 Ok(Some(PreparedSharedExit { outcome }))
             }
         }
     }
     /// Reserve one actual waiter before starting the operation that will wait.
+    ///
+    /// # Errors
+    /// Returns an owner-retention or listener-reservation error if the wait
+    /// cannot be admitted before it begins.
     pub fn wait(&self) -> Result<PreparedDeferredWait<A, E>, MemoryError> {
         let state = self.state.try_clone()?;
         let listener = state.changed.listen()?;

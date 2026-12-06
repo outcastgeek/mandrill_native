@@ -1,6 +1,10 @@
+//! Known file and sidecar names shared by migration and test database cleanup.
+
 use std::path::{Path, PathBuf};
 
-pub(crate) fn known_database_files(path: &Path) -> Vec<PathBuf> {
+/// Enumerate the database and known WAL, sync, and migration-lock sidecar paths.
+/// The iterator describes candidates; callers decide which existing files to remove.
+pub fn known_database_files(path: &Path) -> impl Iterator<Item = PathBuf> + '_ {
     let base = path.as_os_str().to_string_lossy();
 
     [
@@ -14,6 +18,5 @@ pub(crate) fn known_database_files(path: &Path) -> Vec<PathBuf> {
         ".sqlx-migrate.lock",
     ]
     .into_iter()
-    .map(|suffix| PathBuf::from(format!("{base}{suffix}")))
-    .collect()
+    .map(move |suffix| PathBuf::from(format!("{base}{suffix}")))
 }

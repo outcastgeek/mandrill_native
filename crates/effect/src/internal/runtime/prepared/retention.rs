@@ -1,6 +1,9 @@
 //! Pre-work typed transfer owners. The output consumer, not completion of a
 //! callback or the root environment, determines final reclamation.
-use super::*;
+use super::{
+    AtomicUsize, Deref, FramePool, Layout, MemoryError, Mutex, Ordering, PreparedRunContext, Root,
+    SharedSlot, SlotPool,
+};
 use crate::memory::{FrameReservation, RetainedFrameValue, RuntimeFrame};
 use std::any::TypeId;
 use std::ptr::NonNull;
@@ -9,19 +12,26 @@ use std::ptr::NonNull;
 /// allocation throughout selection; this value never grants access to it.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) struct EnvironmentKey {
+    /// Kind of operation represented by this record.
     pub(super) kind: u8,
+    /// Address or identity of the retained provider value.
     pub(super) address: usize,
+    /// Exact erased type identity used when checking a projection.
     pub(super) ty: TypeId,
 }
 
+/// Ownership retained until output transfer and retirement complete.
 pub(super) struct Owners {
+    /// First entry in the current linked chain.
     head: Option<RuntimeFrame>,
 }
 impl Owners {
-    pub(super) fn new() -> Self {
+    /// Initialize an empty instance of the corresponding control state.
+    pub(super) const fn new() -> Self {
         Self { head: None }
     }
-    fn take(&mut self) -> Option<RuntimeFrame> {
+    /// Transfer the stored value out of its owner.
+    const fn take(&mut self) -> Option<RuntimeFrame> {
         self.head.take()
     }
 }
@@ -29,17 +39,25 @@ impl Owners {
 /// as consumers; the final consumer breaks footer/context cycles by taking the
 /// complete head before dropping it outside this gate.
 pub(super) struct OriginGroup {
+    /// Ownership retained until transfer or retirement.
     owners: Mutex<Owners>,
+    /// Count of live consumers retaining the root.
     consumers: AtomicUsize,
+    /// Configuration retained for this prepared operation.
     config: Mutex<Option<GroupConfig>>,
 }
+/// Requirements used to provision the selected group.
 struct GroupConfig {
+    /// Base reservation or state from which this operation is constructed.
     base: EnvironmentKey,
+    /// Parent identity or owner linked to this operation.
     parent: Option<SharedSlot<'static, OriginGroup>>,
+    /// Frame pool selected for this operation.
     frames: FramePool<'static>,
 }
 impl OriginGroup {
-    pub(super) fn new() -> Self {
+    /// Initialize an empty instance of the corresponding control state.
+    pub(super) const fn new() -> Self {
         Self {
             owners: Mutex::new(Owners::new()),
             consumers: AtomicUsize::new(0),
@@ -88,15 +106,20 @@ impl OriginGroup {
             }
             *existing = Some(config);
             group.consumers.store(1, Ordering::Release);
+            drop(existing);
+            drop(owners);
         }
         context.origin_group = Some(selected);
         Ok((context, GroupLease { group }))
     }
 }
+/// Retains the origin group for the lifetime of an issued view.
 pub(super) struct GroupLease {
+    /// Retained owner of the selected record group.
     group: SharedSlot<'static, OriginGroup>,
 }
 impl GroupLease {
+    /// Acquire the retained owner or backing needed by this operation.
     fn acquire(group: SharedSlot<'static, OriginGroup>) -> Result<Self, MemoryError> {
         group
             .consumers
@@ -118,6 +141,7 @@ impl GroupLease {
     }
 }
 impl Drop for GroupLease {
+    /// Retire any resources or registrations still held by this owner.
     fn drop(&mut self) {
         if self.group.consumers.fetch_sub(1, Ordering::AcqRel) == 1 {
             let head = self
@@ -140,15 +164,21 @@ impl Drop for GroupLease {
         }
     }
 }
+/// Consumer that holds ownership through result transfer.
 enum OwnerConsumer<A: Send + 'static, E: Send + 'static> {
-    Root(OutputLease<A, E>),
+    /// Retain the invocation's root output owner directly.
+    Root(#[doc = "Root output lease held by this consumer."] OutputLease<A, E>),
     // Field order retires the group head before releasing the root consumer.
+    /// Retain the iteration group and enough root ownership to keep it valid.
     Group {
+        /// Retained owner of the selected record group.
         group: GroupLease,
+        /// Root owner retained until this payload retires.
         _root: OutputLease<A, E>,
     },
 }
 impl<A: Send + 'static, E: Send + 'static> OwnerConsumer<A, E> {
+    /// Acquire the retained owner or backing needed by this operation.
     fn acquire(context: &PreparedRunContext<A, E>) -> Result<Self, MemoryError> {
         let root = OutputLease::acquire(context.root.try_clone()?)?;
         if let Some(group) = &context.origin_group {
@@ -160,6 +190,7 @@ impl<A: Send + 'static, E: Send + 'static> OwnerConsumer<A, E> {
             Ok(Self::Root(root))
         }
     }
+    /// Borrow the ownership list corresponding to this output consumer.
     fn owners(&self) -> &Mutex<Owners> {
         match self {
             Self::Root(root) => &root.root.owners,
@@ -167,15 +198,21 @@ impl<A: Send + 'static, E: Send + 'static> OwnerConsumer<A, E> {
         }
     }
 }
+/// Backing retained for destruction after payload descendants retire.
 struct Footer<A: Send + 'static, E: Send + 'static> {
+    /// Previous ownership state retained until replacement completes.
     _previous: Option<RuntimeFrame>,
+    /// Execution context kept alive until this payload retires.
     _context: PreparedRunContext<A, E>,
 }
+/// Owned backing retained for this execution step.
 type Record<T, A, E> = RetainedFrameValue<T, Footer<A, E>>;
 /// Immutable consumer-coupled view of an actual typed origin cell. The value
 /// cannot be extracted or moved; this view is itself an output consumer.
 pub struct PreparedOutputOwnerView<T: Send + 'static, A: Send + 'static, E: Send + 'static> {
+    /// Owned value or retained view used by this state.
     value: NonNull<T>,
+    /// Counted consumer retained to keep the invocation alive.
     _consumer: OwnerConsumer<A, E>,
 }
 // SAFETY: the private constructor installs T in stable region storage, and the
@@ -184,7 +221,9 @@ pub struct PreparedOutputOwnerView<T: Send + 'static, A: Send + 'static, E: Send
 unsafe impl<T: Send, A: Send, E: Send> Send for PreparedOutputOwnerView<T, A, E> {}
 unsafe impl<T: Send + Sync, A: Send, E: Send> Sync for PreparedOutputOwnerView<T, A, E> {}
 impl<T: Send, A: Send, E: Send> Deref for PreparedOutputOwnerView<T, A, E> {
+    /// Value reached through the retained owner.
     type Target = T;
+    /// Borrow the value through this retained owner.
     fn deref(&self) -> &T {
         // SAFETY: exact constructor pairing; consumer keeps the origin live.
         unsafe { self.value.as_ref() }
@@ -193,26 +232,40 @@ impl<T: Send, A: Send, E: Send> Deref for PreparedOutputOwnerView<T, A, E> {
 /// A concrete transfer cell acquired before business/native construction. It
 /// cannot grow, allocate metadata, or strip the originating context authority.
 pub struct PreparedOutputOwnerReservation<T: Send + 'static, A: Send + 'static, E: Send + 'static> {
+    /// Physical backing retained for this operation.
     frame: FrameReservation<'static, Record<T, A, E>>,
+    /// Execution context retained across this operation.
     context: PreparedRunContext<A, E>,
+    /// Counted output consumer keeping the selected origin alive.
     consumer: OwnerConsumer<A, E>,
 }
 impl<T: Send + 'static, A: Send + 'static, E: Send + 'static>
     PreparedOutputOwnerReservation<T, A, E>
 {
+    /// Return the concrete frame layout required for this retained origin record.
     #[must_use]
-    pub fn layout() -> Layout {
+    pub const fn layout() -> Layout {
         Layout::new::<Record<T, A, E>>()
     }
     /// Transfer the real storage/budget owner into the originating run's output.
     /// The reservation already owns an output consumer; a closed output refuses
     /// reservation, not a late handoff. This does not detach native pointees.
+    ///
+    /// # Errors
+    ///
+    /// This preadmitted handoff currently has no error path. Capacity and closed
+    /// output refusals are reported when the reservation is acquired.
     pub fn attach(self, value: T) -> Result<(), (MemoryError, T)> {
         self.attach_retained(value).map(drop)
     }
     /// Install the origin and return a pre-admitted consumer of that exact cell.
     /// No bare value is returned; dropping the original output cannot release
     /// this view's budget/backing. Even the consumer was acquired before work.
+    ///
+    /// # Errors
+    ///
+    /// This preadmitted handoff currently has no error path. Capacity and closed
+    /// output refusals are reported when the reservation is acquired.
     pub fn attach_retained(
         self,
         value: T,
@@ -260,25 +313,32 @@ impl<A: Send + 'static, E: Send + 'static> PreparedRunContext<A, E> {
         };
         let lease = GroupLease::acquire(group.try_clone()?)?;
         let (parent, frames) = {
-            let config = group
+            let config_guard = group
                 .config
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let config = config.as_ref().ok_or(MemoryError::Closed)?;
-            (
+            let config = config_guard.as_ref().ok_or(MemoryError::Closed)?;
+            let selected = (
                 config
                     .parent
                     .as_ref()
                     .map(SharedSlot::try_clone)
                     .transpose()?,
                 config.frames.try_clone()?,
-            )
+            );
+            drop(config_guard);
+            selected
         };
         let mut context = self.try_clone()?;
         context.origin_group = parent;
         drop(lease);
         Ok(Some((context, frames)))
     }
+    ///
+    /// # Errors
+    ///
+    /// Propagates persistent-origin selection, output-consumer retention,
+    /// frame reservation or closed-output refusal before the owner is installed.
     pub fn reserve_output_owner<T: Send + 'static>(
         &self,
         frames: &FramePool<'static>,
@@ -288,6 +348,7 @@ impl<A: Send + 'static, E: Send + 'static> PreparedRunContext<A, E> {
         }
         self.reserve_output_owner_here(frames)
     }
+    /// Reserve the output owner in this context's retained origin group.
     fn reserve_output_owner_here<T: Send + 'static>(
         &self,
         frames: &FramePool<'static>,
@@ -298,6 +359,7 @@ impl<A: Send + 'static, E: Send + 'static> PreparedRunContext<A, E> {
             consumer: OwnerConsumer::acquire(self)?,
         })
     }
+    /// Reserve origin ownership for the selected environment key.
     pub(super) fn reserve_environment_owner<T: Send + 'static>(
         &self,
         frames: &FramePool<'static>,
@@ -326,20 +388,27 @@ impl<A: Send + 'static, E: Send + 'static> PreparedRunContext<A, E> {
 /// own root output. A submitted job/result can outlive that output without a
 /// root -> result/fiber -> counted-consumer cycle. Only the affine binder writes
 /// the empty cell; private holders cannot inspect or extract origin payloads.
-pub(crate) struct OriginSnapshot {
+pub struct OriginSnapshot {
+    /// Ownership handle keeping the referenced backing alive.
     owner: crate::memory::SharedRuntimeFrame,
 }
-pub(crate) struct OriginSnapshotReservation<A: Send + 'static, E: Send + 'static> {
+/// Reserved backing for retaining an output-origin snapshot without allocating at publication.
+pub struct OriginSnapshotReservation<A: Send + 'static, E: Send + 'static> {
+    /// Backing owner retained to keep the associated view valid.
     anchor: PreparedOutputOwnerReservation<OriginSnapshot, A, E>,
+    /// Captured state used when executing or restoring this context.
     snapshot: OriginSnapshot,
 }
 /// Actual D retirement storage is reserved before factories. Its payload is D;
 /// its phased footer is the source origin prefix. Neither is pointer accounting.
-pub(crate) struct NativeGraphOrigins<D> {
+pub struct NativeGraphOrigins<D> {
+    /// Physical backing retained for this operation.
     frame: RuntimeFrame,
+    /// Callback that installs the initialized value.
     install: fn(&mut RuntimeFrame, D),
 }
 impl<D> NativeGraphOrigins<D> {
+    /// Retire the retained state after its work is settled.
     pub(crate) fn retire(mut self, budget: Option<D>) {
         if let Some(budget) = budget {
             (self.install)(&mut self.frame, budget);
@@ -348,12 +417,14 @@ impl<D> NativeGraphOrigins<D> {
     }
 }
 impl<D: Send + 'static> NativeGraphOrigins<D> {
-    pub(crate) fn layout() -> Layout {
+    /// Compute the layout required by the retained concrete state.
+    pub(crate) const fn layout() -> Layout {
         Layout::new::<RetainedFrameValue<Option<D>, OriginSnapshot>>()
     }
 }
 impl<A: Send + 'static, E: Send + 'static> OriginSnapshotReservation<A, E> {
-    pub(crate) fn layout() -> Layout {
+    /// Compute the layout required by the retained concrete state.
+    pub(crate) const fn layout() -> Layout {
         Layout::new::<RetainedFrameValue<Mutex<Option<RuntimeFrame>>, PreparedRunContext<A, E>>>()
     }
     /// A real immutable prefix guard for late cross-root environment transfer.
@@ -380,14 +451,12 @@ impl<A: Send + 'static, E: Send + 'static> OriginSnapshotReservation<A, E> {
             view,
         ))
     }
+    /// Admit the concrete backing required by this operation.
     pub(crate) fn reserve<D: Send + 'static>(
         frames: &FramePool<'static>,
         context: &PreparedRunContext<A, E>,
     ) -> Result<(Self, NativeGraphOrigins<D>), MemoryError> {
-        let selection = context.persistent_selection()?;
-        let (context, frames) = selection
-            .as_ref()
-            .map_or((context, frames), |(context, frames)| (context, frames));
+        /// Install the initialized value into its admitted backing.
         fn install<D: Send + 'static>(frame: &mut RuntimeFrame, budget: D) {
             // SAFETY: paired only with the exact retained None<D> frame below;
             // private, unpinned, written once after all F/T descendants retire.
@@ -400,6 +469,10 @@ impl<A: Send + 'static, E: Send + 'static> OriginSnapshotReservation<A, E> {
                 *value.as_mut() = Some(budget);
             }
         }
+        let selection = context.persistent_selection()?;
+        let (context, frames) = selection
+            .as_ref()
+            .map_or((context, frames), |(context, frames)| (context, frames));
         let owner = frames
             .reserve::<RetainedFrameValue<Mutex<Option<RuntimeFrame>>, PreparedRunContext<A, E>>>()?
             .share_parts(Mutex::new(None), context.try_clone()?);
@@ -421,6 +494,7 @@ impl<A: Send + 'static, E: Send + 'static> OriginSnapshotReservation<A, E> {
             },
         ))
     }
+    /// Connect this operation to the supplied continuation.
     pub(crate) fn bind(self) {
         let PreparedOutputOwnerReservation {
             frame,
@@ -458,15 +532,19 @@ impl<A: Send + 'static, E: Send + 'static> OriginSnapshotReservation<A, E> {
 /// Ready publication. Last release breaks deliberate root->origin->root links
 /// outside all gates, after value destruction and before returning row capacity.
 pub(super) struct OutputLease<A: Send + 'static, E: Send + 'static> {
+    /// Root record that owns this invocation and its runtime state.
     pub(super) root: SharedSlot<'static, Root<A, E>>,
 }
 impl<A: Send + 'static, E: Send + 'static> Deref for OutputLease<A, E> {
+    /// Value reached through the retained owner.
     type Target = Root<A, E>;
+    /// Borrow the value through this retained owner.
     fn deref(&self) -> &Self::Target {
         &self.root
     }
 }
 impl<A: Send + 'static, E: Send + 'static> OutputLease<A, E> {
+    /// Acquire the retained owner or backing needed by this operation.
     pub(super) fn acquire(root: SharedSlot<'static, Root<A, E>>) -> Result<Self, MemoryError> {
         root.consumers
             .try_update(Ordering::AcqRel, Ordering::Acquire, |count| {
@@ -485,11 +563,13 @@ impl<A: Send + 'static, E: Send + 'static> OutputLease<A, E> {
             })?;
         Ok(Self { root })
     }
+    /// Retain another owner, returning an error if ownership cannot be acquired.
     pub(super) fn try_clone(&self) -> Result<Self, MemoryError> {
         Self::acquire(self.root.try_clone()?)
     }
 }
 impl<A: Send + 'static, E: Send + 'static> Drop for OutputLease<A, E> {
+    /// Retire any resources or registrations still held by this owner.
     fn drop(&mut self) {
         if self.root.consumers.fetch_sub(1, Ordering::AcqRel) == 1 {
             // Every pending attachment/view already holds a consumer. At zero

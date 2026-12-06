@@ -7,6 +7,9 @@
 //! Input: quantity 0, corrected to 2 oat lattes with an extra-hot note.
 //! Expected: validation feedback, then the same two drinks and note after reload.
 
+#[path = "support/program_memory.rs"]
+mod program_memory;
+
 use effect::{effect_die, effect_map_error};
 pub mod cafe_support;
 use cafe_support::{Cafe, CafeKeys, limits, parse_policy};
@@ -32,7 +35,8 @@ fn save_mayas_order() -> Effect<(), DraftProblem, CoffeeShop> {
         // Reuse the café's existing depth and byte envelope. Scalar and digit
         // counts are bounded by input bytes; pattern_steps is the café's explicit
         // search-work budget chosen from that same envelope.
-        let form = match match order_form() { Ok(value) => value, Err(error) => effect_die! { defect: error, }?, }.configured(effect::SchemaPolicy {
+        let form = match order_form() { Ok(value) => value, Err(error) => effect_die! { defect: error, }?, };
+        let form = match form.configured(effect::SchemaPolicy {
             parse, json_depth: parse.limits.depth, string_length: parse.limits.bytes,
             integer_digits: parse.limits.bytes, pattern_steps: parse.limits.bytes,
         }) { Ok(value) => value, Err(error) => effect_die! { defect: effect::Defect::new(format!("bounded online order form: {error:?}")), }?, };
@@ -48,8 +52,13 @@ fn save_mayas_order() -> Effect<(), DraftProblem, CoffeeShop> {
             codec: &form, text: r#"{"customer":"Maya","drink":{"drink":"latte","options":{"milk":{"kind":"oat","details":null}}},"quantity":2,"note":"extra hot"}"#,
             on_error |problem| { DraftProblem::Form(problem) },
         }?;
-        let order = Arc::new(effect_map_error! { program: accept_order(edited), map: DraftProblem::Order, }?);
-        { use std::io::Write; let written = writeln!(std::io::stdout().lock(), "Saving {}'s {:?} {:?}, quantity {}, note {:?}.", order.customer, order.size, order.drink, order.quantity, order.note); match written { Ok(()) => (), Err(error) => effect_die! { defect: effect::Defect::from_io(error), }?, } };
+        let order = effect_map_error! { program: accept_order(edited), map: DraftProblem::Order, }?;
+        let order = Arc::new(order);
+        let displayed_order = order.clone();
+        use std::io::Write;
+        let written = writeln!(std::io::stdout().lock(), "Saving {}'s {:?} {:?}, quantity {}, note {:?}.",
+            displayed_order.customer, displayed_order.size, displayed_order.drink, displayed_order.quantity, displayed_order.note);
+        match written { Ok(()) => (), Err(error) => effect_die! { defect: effect::Defect::from_io(error), }?, };
         let draft_namespace = match KeyNamespace::<CafeKeys>::new("coffee-drafts") { Ok(value) => value, Err(error) => effect_die! { defect: effect::Defect::new(format!("draft namespace: {error:?}")), }?, };
         let draft_codec = match saved_draft_schema() { Ok(value) => value, Err(error) => effect_die! { defect: error, }?, };
         let feedback_codec = match problem_schema() { Ok(value) => value, Err(error) => effect_die! { defect: error, }?, };
@@ -58,7 +67,9 @@ fn save_mayas_order() -> Effect<(), DraftProblem, CoffeeShop> {
             namespace: draft_namespace, request: String, key: String::as_str,
             success: draft_codec, error: feedback_codec, version: RecordPolicy::new(draft_version, limits())
         };
-        effect_map_error! { program: write(drafts.clone(), || "maya-morning-draft".to_owned(), move || StoredOutcome::Success(order.clone()), None), map: DraftProblem::Storage, }?;
+        let saved_order = order.clone();
+        let write_draft = write(drafts.clone(), || "maya-morning-draft".to_owned(), move || StoredOutcome::Success(saved_order.clone()), None);
+        effect_map_error! { program: write_draft, map: DraftProblem::Storage, }?;
         let saved = effect_map_error! { program: read(drafts, || "maya-morning-draft".to_owned(), effect::UtcMillis::new(0)), map: DraftProblem::Storage, }?;
         match saved {
             StoredLookup::Found { outcome: StoredOutcome::Success(order), .. } => { use std::io::Write; let written = writeln!(std::io::stdout().lock(), "Welcome back, {}: your {} oat lattes and preparation note are restored.", order.customer, order.quantity); match written { Ok(()) => (), Err(error) => effect_die! { defect: effect::Defect::from_io(error), }?, } },
@@ -196,8 +207,7 @@ fn order_form() -> Result<Codec<CoffeeOrder, JsonValue, CoffeeShop, CoffeeShop>,
             customer: json_string().into_effect::<CoffeeShop, CoffeeShop>(),
             drink: drink.into_effect::<CoffeeShop, CoffeeShop>(),
             #[schema(default_with = || service! {
-                select: |cafe: &CoffeeShop| cafe.services.clone(),
-                run |defaults: &Arc<CounterDefaults>| { defaults.size.clone() }
+                env: |cafe: &CoffeeShop| cafe.services.size.clone(),
             })]
             size: size.into_effect::<CoffeeShop, CoffeeShop>(),
             #[schema(default_with = || effect! { 1i64 })]
@@ -230,13 +240,35 @@ fn accept_order(order: CoffeeOrder) -> Effect<CoffeeOrder, OrderProblem, CoffeeS
 }
 /// Choose process-local providers; execute only the complete customer workflow.
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let backing = program_memory::initialize(64 * 1024 * 1024)?;
+    let activation_region = effect::memory::RegionId::named("cafe-activation");
+    let activation_bytes = cafe_support::activation_capacity()
+        .storage_bytes()?
+        .checked_add(effect::memory::Bytes::new(32 * 1024))?;
+    let activation_memory = effect::memory::MemoryPlan::new(
+        activation_bytes,
+        &[effect::memory::Partition {
+            id: activation_region,
+            capacity: activation_bytes,
+        }],
+    )?
+    .metadata(activation_region)?
+    .alignment(64)?
+    .prepare_in(backing)?;
+    let activation = std::sync::Arc::new(effect::cluster! {
+        memory: &activation_memory,
+        region: activation_region,
+        store_capacity: cafe_support::activation_capacity(),
+    }?);
+    let _activation_memory = activation_memory.seal();
     let cafe: Arc<CoffeeShop> = Cafe::open(
         CounterDefaults {
             size: Size::Regular,
         },
         NonZeroUsize::MIN.saturating_add(15),
         NonZeroUsize::MIN.saturating_add(3),
-    );
+        activation,
+    )?;
     match futures_executor::block_on(effect! {
         run;
         program: save_mayas_order(),

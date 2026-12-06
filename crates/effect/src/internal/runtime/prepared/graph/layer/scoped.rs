@@ -1,17 +1,28 @@
-//! Layer::scoped retains acquisition in the enclosing Layer Scope, not an
+//! `Layer::scoped` retains acquisition in the enclosing Layer Scope, not an
 //! already-closed lexical Using wrapper. Canonical entry promises precede the
 //! body; raw success commits under the phase gate or awaits pre-held refusal cleanup.
-use super::*;
+use super::{
+    AssertUnwindSafe, Bytes, Consume, Continuation, Defect, Demand, Description, Environment, Exit,
+    Finish, FramePool, FrameReservation, Guarded, LayerDescription, LayerSpec, Layout, MemoryError,
+    Once, PhantomData, PreparedMemory, PreparedRunContext, PreparedScope, Publisher, RegionId,
+    ResourceValue, Step, Transition, catch_unwind, failure, output_origin_reserve,
+    output_origin_shape,
+};
 use crate::PrimaryOutcomeRef;
 use crate::internal::runtime::prepared::graph::resource::{Abandon, Slot, ValueOwner};
 use crate::internal::runtime_storage::Settlement;
 use crate::memory::RuntimeFrame;
 use crate::scope::{PreparedScopeEntry, Registered};
+/// Description whose execution owns a prepared scope and ordered finalization.
 pub struct Scoped<A, F, C> {
+    /// Acquisition description or backing used before publication.
     acquire: A,
+    /// Release callback or reserved release state for the acquired value.
     release: F,
+    /// Tracks type relationships without storing an additional value.
     marker: PhantomData<fn() -> C>,
 }
+/// Construct a scoped layer retaining acquisition and primary-aware release descriptions.
 pub fn scoped<A, F, C>(acquire: A, release: F) -> Scoped<A, F, C>
 where
     A: Description,
@@ -25,11 +36,16 @@ where
         marker: PhantomData,
     }
 }
+/// Reusable provisioned backing for scoped execution.
 pub struct Storage<AS, CS, E: Send + 'static> {
+    /// Acquisition description or backing used before publication.
     acquire: AS,
+    /// Cleanup authority retained through completion or abandonment.
     cleanup: CS,
+    /// Configuration used to admit cleanup and failure storage.
     cleanup_config: crate::PreparedCleanupConfig<E>,
 }
+/// Retains acquisition and cleanup controls while the scope entry is promised separately.
 pub struct Execution<
     A: Description,
     F: Send + 'static,
@@ -38,10 +54,14 @@ pub struct Execution<
 > where
     A::Value: Sync,
 {
+    /// Entry backing used when dispatch starts the operation.
     entry: FrameReservation<'static, Entry<A, F, C, V>>,
+    /// Admitted state handed off when the operation becomes ready.
     ready: Ready<A, F, V>,
+    /// Tracks type relationships without storing an additional value.
     marker: PhantomData<fn() -> C>,
 }
+/// Concrete per-invocation reservations for scoped execution.
 pub struct Admission<
     A: Description,
     F: Send + 'static,
@@ -50,24 +70,38 @@ pub struct Admission<
 > where
     A::Value: Sync,
 {
+    /// Promised scope entry consumed when ownership is published.
     promise: PreparedScopeEntry<A::Error>,
+    /// Admitted state used to execute this description.
     execution: Execution<A, F, C, V>,
 }
+/// Admitted state ready to transfer into its execution phase.
 struct Ready<A: Description, F: Send + 'static, V: Send + 'static>
 where
     A::Value: Sync,
 {
+    /// Acquisition description or backing used before publication.
     acquire: A::Admission<V>,
+    /// Callback that constructs the next concrete operation.
     factory: Slot<F>,
+    /// Owned value or retained view used by this state.
     value: Publisher<A::Value>,
+    /// Retained handle used to access the owned operation or value.
     handle: ResourceValue<A::Value>,
+    /// Resource value or retained state after acquisition succeeds.
     acquired: FrameReservation<'static, Acquired<A, V>>,
+    /// Backing for terminal publication after the operation finishes.
     terminal: FrameReservation<'static, Guarded<ResourceValue<A::Value>, A::Error, V>>,
+    /// Retained controls used when admission or publication is refused.
     refused: FrameReservation<'static, Refused<A, V>>,
+    /// Registered finalizer retained for scope cleanup.
     finalizer: Registered<A::Error>,
+    /// Admitted buffer for retaining cleanup failures.
     cleanup_buffer: crate::CleanupFailures<A::Error>,
+    /// Execution context retained across this operation.
     context: PreparedRunContext<V, A::Error>,
 }
+/// Owns the description or value retained at this entry point.
 struct Entry<
     A: Description,
     F: Send + 'static,
@@ -76,29 +110,44 @@ struct Entry<
 > where
     A::Value: Sync,
 {
+    /// Concrete executable description selected for this phase.
     description: Scoped<A, F, C>,
+    /// Continuation that receives the completed operation outcome.
     finish: Finish<ResourceValue<A::Value>, A::Error>,
+    /// Promised scope entry consumed when ownership is published.
     promise: PreparedScopeEntry<A::Error>,
+    /// Admitted state handed off when the operation becomes ready.
     ready: Ready<A, F, V>,
 }
+/// Carries ownership produced by a successful acquisition into publication.
 struct Acquired<A: Description, V: Send + 'static>
 where
     A::Value: Sync,
 {
+    /// Owned value or retained view used by this state.
     value: Publisher<A::Value>,
+    /// Retained handle used to access the owned operation or value.
     handle: ResourceValue<A::Value>,
+    /// Backing for terminal publication after the operation finishes.
     terminal: FrameReservation<'static, Guarded<ResourceValue<A::Value>, A::Error, V>>,
+    /// Retained controls used when admission or publication is refused.
     refused: FrameReservation<'static, Refused<A, V>>,
+    /// Promised scope entry consumed when ownership is published.
     promise: PreparedScopeEntry<A::Error>,
+    /// Registered finalizer retained for scope cleanup.
     finalizer: Registered<A::Error>,
+    /// Continuation that receives the completed operation outcome.
     finish: Finish<ResourceValue<A::Value>, A::Error>,
+    /// Execution context retained across this operation.
     context: PreparedRunContext<V, A::Error>,
+    /// Admitted buffer for retaining cleanup failures.
     cleanup_buffer: crate::CleanupFailures<A::Error>,
 }
 impl<A: Description, V: Send + 'static> Consume<Exit<A::Value, A::Error>, Step> for Acquired<A, V>
 where
     A::Value: Sync,
 {
+    /// Consume this retained state and perform its typed handoff.
     fn consume(self, result: Exit<A::Value, A::Error>) -> Step {
         let outcome = match failure(result) {
             Ok(value) => {
@@ -134,21 +183,29 @@ where
         ))
     }
 }
+/// Retains the refusal outcome and controls needed to settle it.
 struct Refused<A: Description, V: Send + 'static>
 where
     A::Value: Sync,
 {
+    /// Retained handle used to access the owned operation or value.
     handle: ResourceValue<A::Value>,
+    /// Backing for terminal publication after the operation finishes.
     terminal: FrameReservation<'static, Guarded<ResourceValue<A::Value>, A::Error, V>>,
+    /// Continuation that receives the completed operation outcome.
     finish: Finish<ResourceValue<A::Value>, A::Error>,
+    /// Execution context retained across this operation.
     context: PreparedRunContext<V, A::Error>,
+    /// Admitted buffer for retaining cleanup failures.
     cleanup_buffer: crate::CleanupFailures<A::Error>,
+    /// Backing retained for the lifetime of this operation.
     _retained: Option<RuntimeFrame>,
 }
 impl<A: Description, V: Send + 'static> Consume<Exit<(), A::Error>, Step> for Refused<A, V>
 where
     A::Value: Sync,
 {
+    /// Consume this retained state and perform its typed handoff.
     fn consume(self, cleanup: Exit<(), A::Error>) -> Step {
         drop(self.handle);
         let mut accumulator = crate::PreparedCleanupAccumulator::from_reserved(
@@ -167,6 +224,7 @@ where
         ))
     }
 }
+/// Owns the release operation and any finalizer backing it still needs.
 struct Release<
     A: Description,
     F: Send + 'static,
@@ -175,11 +233,17 @@ struct Release<
 > where
     A::Value: Sync,
 {
+    /// Owned value or retained view used by this state.
     value: Publisher<A::Value>,
+    /// Callback that constructs the next concrete operation.
     factory: Slot<F>,
+    /// Cleanup authority retained through completion or abandonment.
     cleanup: C::Admission<V>,
+    /// Reserved publication backing used when this phase fails.
     failed: FrameReservation<'static, Guarded<(), A::Error, V>>,
+    /// Execution context retained across this operation.
     context: PreparedRunContext<V, A::Error>,
+    /// Optional reservation for a panic diagnostic from this operation.
     panic: Option<crate::PreparedPanicReservation>,
 }
 impl<A, F, C, V> Consume<Finish<(), A::Error>, Step> for Release<A, F, C, V>
@@ -190,6 +254,7 @@ where
     F: for<'a> FnOnce(A::Value, PrimaryOutcomeRef<'a, A::Error>) -> C + Send + 'static,
     V: Send + 'static,
 {
+    /// Consume this retained state and perform its typed handoff.
     fn consume(self, finish: Finish<(), A::Error>) -> Step {
         let Some(value) = self.value.take() else {
             return Step::More(Once::prepared(
@@ -230,6 +295,7 @@ where
     F: for<'a> FnOnce(A::Value, PrimaryOutcomeRef<'a, A::Error>) -> C + Send + 'static,
     V: Send + 'static,
 {
+    /// Consume this retained state and perform its typed handoff.
     fn consume(self, (): ()) -> Step {
         let ready = self.ready;
         if ready.context.is_cancelled() {
@@ -287,14 +353,21 @@ where
     C: Description<Value = (), Error = A::Error, Env = A::Env>,
     F: for<'a> FnOnce(A::Value, PrimaryOutcomeRef<'a, A::Error>) -> C + Send + 'static,
 {
+    /// Input accepted by this operation.
     type Input = A::Env;
+    /// Expected failure type carried by this description.
     type Error = A::Error;
+    /// Value returned when the operation completes.
     type Output = ResourceValue<A::Value>;
+    /// Reusable provisioned backing required by this description.
     type Storage = Storage<A::Storage, C::Storage, A::Error>;
+    /// Per-invocation ownership reserved before dispatch.
     type Admission<V: Send + 'static> = Admission<A, F, C, V>;
+    /// Compute the number of finalizers needed by this execution.
     fn finalizers() -> Result<usize, MemoryError> {
         Ok(1)
     }
+    /// Provision reusable backing for the selected invocation capacity.
     fn provision<V: Send + 'static>(
         memory: &PreparedMemory<'static>,
         region: RegionId,
@@ -311,9 +384,15 @@ where
                 .try_clone()?,
         })
     }
-    fn storage_bytes<V: Send + 'static>(capacity: usize, layout: Layout) -> Result<Bytes, MemoryError> {
-        A::storage_bytes::<V>(capacity, layout)?.checked_add(C::storage_bytes::<V>(capacity, layout)?)
+    /// Compute the bytes needed for the selected backing capacity.
+    fn storage_bytes<V: Send + 'static>(
+        capacity: usize,
+        layout: Layout,
+    ) -> Result<Bytes, MemoryError> {
+        A::storage_bytes::<V>(capacity, layout)?
+            .checked_add(C::storage_bytes::<V>(capacity, layout)?)
     }
+    /// Compute the concrete per-invocation storage demand for this description.
     fn shape<V: Send + 'static>() -> Result<Demand, MemoryError> {
         let demand: Result<Demand, MemoryError> = (|| {
             A::shape::<V>()?
@@ -338,6 +417,7 @@ where
             .add(Demand::panic_sites(1))?
             .add(output_origin_shape::<Self::Input, V, Self::Error>())
     }
+    /// Reserve the concrete backing needed to admit this operation.
     fn reserve<V: Send + 'static>(
         frames: &FramePool<'static>,
         storage: &Self::Storage,
@@ -372,6 +452,7 @@ where
         }
     }
 
+    /// Start the description with its matching admission and result continuation.
     fn dispatch<V: Send + 'static>(
         self,
         admission: Self::Admission<V>,
@@ -388,6 +469,7 @@ where
     C: Description<Value = (), Error = A::Error, Env = A::Env>,
     F: for<'a> FnOnce(A::Value, PrimaryOutcomeRef<'a, A::Error>) -> C + Send + 'static,
 {
+    /// Admit the entry, acquisition, and release controls for scoped layer execution.
     pub(in crate::internal::runtime::prepared::graph) fn reserve_execution<V: Send + 'static>(
         frames: &FramePool<'static>,
         storage: &Storage<A::Storage, C::Storage, A::Error>,
@@ -441,6 +523,7 @@ where
             marker: PhantomData,
         })
     }
+    /// Admit and dispatch a scoped recipe using its retained target and backing.
     pub(in crate::internal::runtime::prepared::graph) fn execute_recipe<V: Send + 'static>(
         acquire: A,
         release: F,
@@ -455,6 +538,7 @@ where
         }
         .execute_bound(execution, promise, finish)
     }
+    /// Dispatch a scope-bound recipe with ownership of the actual target entry.
     pub(in crate::internal::runtime::prepared::graph) fn execute_bound<V: Send + 'static>(
         self,
         execution: Execution<A, F, C, V>,

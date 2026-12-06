@@ -1,9 +1,12 @@
+//! Videocontainer markup, configuration, and rendering helpers.
+
 #![allow(non_snake_case)]
 
 use crate::components::{ComponentInfo, shared};
 use maud::{Markup, html};
 use std::collections::BTreeMap;
 
+/// Registry entries identifying the renderers exported by this module.
 pub const COMPONENTS: &[ComponentInfo] = &[
     ComponentInfo {
         family: "unstyled",
@@ -23,15 +26,22 @@ pub const COMPONENTS: &[ComponentInfo] = &[
 ];
 
 #[derive(Clone, Debug, Eq, PartialEq)]
+/// Configuration for rendering video container markup.
 pub struct VideoContainerProps {
+    /// Aspect ratio used when rendering this component.
     pub aspect_ratio: String,
+    /// Container style used when rendering this component.
     pub container_style: String,
+    /// Additional CSS classes merged into the rendered element's class list.
     pub class: String,
+    /// Additional CSS classes for the container element.
     pub container_class: String,
+    /// Additional named HTML attributes available to the renderer.
     pub attributes: BTreeMap<String, String>,
 }
 
 impl Default for VideoContainerProps {
+    /// Creates the initial property values used by this component.
     fn default() -> Self {
         Self {
             aspect_ratio: "16/9".to_string(),
@@ -45,31 +55,37 @@ impl Default for VideoContainerProps {
 
 impl VideoContainerProps {
     #[must_use]
+    /// Sets `aspect_ratio` and returns the updated properties.
     pub fn with_aspect_ratio(mut self, value: impl Into<String>) -> Self {
         self.aspect_ratio = value.into();
         self
     }
     #[must_use]
+    /// Sets `container_style` and returns the updated properties.
     pub fn with_container_style(mut self, value: impl Into<String>) -> Self {
         self.container_style = value.into();
         self
     }
     #[must_use]
+    /// Sets `class` and returns the updated properties. Additional CSS classes merged into the rendered element's class list.
     pub fn with_class(mut self, value: impl Into<String>) -> Self {
         self.class = value.into();
         self
     }
     #[must_use]
+    /// Sets `container_class` and returns the updated properties.
     pub fn with_container_class(mut self, value: impl Into<String>) -> Self {
         self.container_class = value.into();
         self
     }
     #[must_use]
+    /// Adds or replaces one named attribute and returns the updated properties.
     pub fn with_attribute(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
         self.attributes.insert(name.into(), value.into());
         self
     }
     #[must_use]
+    /// Computes container classes from `container_style`, `aspect_ratio`, `container_class`, `class`.
     pub fn build_container_classes(&self) -> String {
         let style = match self.container_style.as_str() {
             "flat" => "",
@@ -90,13 +106,19 @@ impl VideoContainerProps {
         ])
     }
     #[must_use]
+    /// Builds attributes from component configuration and supplied attribute values.
     pub fn build_attributes(&self) -> BTreeMap<String, String> {
         self.attributes.clone()
     }
 }
 
 #[must_use]
-pub fn VideoContainer(props: &VideoContainerProps, children: Markup) -> Markup {
+/// Renders video container markup.
+pub fn VideoContainer(
+    props: &VideoContainerProps,
+    children: impl std::borrow::Borrow<Markup>,
+) -> Markup {
+    let children: &Markup = children.borrow();
     let attrs = props.build_attributes();
     html! {
         div
@@ -110,11 +132,13 @@ pub fn VideoContainer(props: &VideoContainerProps, children: Markup) -> Markup {
 }
 
 #[must_use]
+/// Renders simple video container markup.
 pub fn SimpleVideoContainer(children: Markup) -> Markup {
     VideoContainer(&VideoContainerProps::default(), children)
 }
 
 #[must_use]
+/// Renders square video container markup.
 pub fn SquareVideoContainer(children: Markup) -> Markup {
     VideoContainer(
         &VideoContainerProps::default().with_aspect_ratio("1/1"),
@@ -123,10 +147,12 @@ pub fn SquareVideoContainer(children: Markup) -> Markup {
 }
 
 #[cfg(test)]
+/// Rendering and property contract checks for this module.
 mod tests {
     use super::*;
 
     #[test]
+    /// Verifies helpers cover defaults styles aspect ratios classes and attrs.
     fn helpers_cover_defaults_styles_aspect_ratios_classes_and_attrs() {
         let props = VideoContainerProps::default();
         assert_eq!(props.aspect_ratio, "16/9");
@@ -181,6 +207,7 @@ mod tests {
     }
 
     #[test]
+    /// Verifies renders container and convenience variants.
     fn renders_container_and_convenience_variants() {
         let rendered = VideoContainer(
             &VideoContainerProps::default().with_attribute("id", "video"),

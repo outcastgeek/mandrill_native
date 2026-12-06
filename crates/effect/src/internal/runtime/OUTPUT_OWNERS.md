@@ -59,12 +59,12 @@ tree -> physical owner release. Children queued by physical release are placed
 before remaining siblings using root-owned intrusive scratch links; no releasing
 node is accessed after its owner may free it. Projected/shared environment
 records also split R from the actual source-node footer, including cross-root
-retention. Thus queued R or nested PreparedExecutionLease payloads cannot be
+retention. Thus queued R or nested `PreparedExecutionLease` payloads cannot be
 overtaken by predecessor/recipe/node retirement. Output Drop inside an already
 active drain enqueues payload descendants before origin siblings. Phase/live
 flags advance before user Drop; the same traversal continues on a single unwind.
 There is no recursive graph descent, new allocation, user Drop under locks, or
-change to ordinary second-panic/abort semantics. System FlatDrop policy is not
+change to ordinary second-panic/abort semantics. System `FlatDrop` policy is not
 changed by this prepared-lane dependency fix.
 
 This is deliberately conservative: known subtree environments/nodes (including
@@ -90,7 +90,7 @@ reacquire an already-held publication lock.
 
 Canonical resource cleanup still invalidates checked views before releasing T.
 Retaining output capacity is NOT permission to keep a scoped resource usable
-after close: late accesses continue to report ResourceScopeEnded. Release,
+after close: late accesses continue to report `ResourceScopeEnded`. Release,
 protected finalization and error ordering are not replaced by Drop. Multiple
 independently retained resource views already retain their complete shared
 publication record; pair access preserves both records during the borrow.
@@ -125,9 +125,9 @@ still in the SAME entry. Borrowing uses the entry's existing result gate.
 **pre-reserved** cell and returns `PreparedOutputOwnerView` carrying its already
 admitted output consumer. Its `result().settlement()` only borrows the native
 settlement. Dropping the original output concurrently cannot free this view's
-entry, result or D. No safe public transfer returns bare ProviderSettlement<T>.
+entry, result or D. No safe public transfer returns bare `ProviderSettlement`<T>.
 
-The provider's final EntryOwner uses the same intrusive postorder lane. Its
+The provider's final `EntryOwner` uses the same intrusive postorder lane. Its
 payload phase retires the future, result and waiter, including descendants;
 its footer phase retires D and D's descendants; its release phase returns the
 entry and its independently pre-held actual cancellation/control slot. An
@@ -145,12 +145,12 @@ constructs a sealed **result-only** description in the existing prepared graph
 computation/bind grammar. Its Value is exactly the provider's A (including
 non-Clone A); its Error/Env remain the enclosing E/R. It neither submits nor
 waits for provider work. The input must already be an affine
-PreparedOwnedProviderResult obtained by the final-settlement/uniqueness check.
+`PreparedOwnedProviderResult` obtained by the final-settlement/uniqueness check.
 A provider A which is itself Result/Exit remains that same A; the adapter does
 not silently flatten or discard a business value's channels.
 
-The real call path is macro -> ProviderResultDescription::reserve/dispatch ->
-prepared Once/Step operation -> crate-private PreparedOwnedProviderResult::handoff
+The real call path is macro -> `ProviderResultDescription::reserve/dispatch` ->
+prepared Once/Step operation -> crate-private `PreparedOwnedProviderResult::handoff`
 -> the existing Finish<A,E> -> the same graph bind/root continuation. Preflight
 includes the concrete operation, actual environment/node origin and typed
 provider-entry/D origin cell plus its output consumer, before graph factories.
@@ -159,11 +159,11 @@ prefix construction does not defer the known output-cell reservation.
 
 Only that sealed operation calls handoff. Its continuation and origin reservation
 come from the same invocation; external users cannot construct Finish or the
-operation fields. PreparedInvocation::run owns its OutputLease for the complete
+operation fields. `PreparedInvocation::run` owns its `OutputLease` for the complete
 drive (including suspension, cancellation and unwind), and drops an abandoned
 Step before that output owner. Handoff first installs the actual entry/D under
 the pre-admitted temporary consumer, THEN moves the original A once out of its
-exclusive finally-settled entry and calls Finish with Exit::Success(A). A raw
+exclusive finally-settled entry and calls Finish with `Exit::Success(A)`. A raw
 provider panic follows the existing native graph Die conversion boundary, not a
 new diagnostic policy. Cancellation before handoff extracts no value and uses
 normal phased entry retirement.
@@ -179,7 +179,7 @@ remains W05-14.
 
 ### Factory rollback owns D before user construction
 
-PreparedSubmission::submit installs working_set in the uniquely owned,
+`PreparedSubmission::submit` installs `working_set` in the uniquely owned,
 unpublished entry BEFORE invoking the future factory. The state is empty after
 previous retirement/at startup; no old D is dropped under its metadata gate.
 A stable D pointer is obtained while holding that gate, then borrowed only for
@@ -188,7 +188,7 @@ unpublished entry, and the entry cannot move or retire during the call.
 
 If the factory unwinds inside an active prepared drain, partially constructed
 prepared capture destructors queue before submission rollback. D is no longer
-a stack local: last EntryOwner queues the entry's existing phased retirement,
+a stack local: last `EntryOwner` queues the entry's existing phased retirement,
 whose budget footer follows the queued partial-capture trees. If no drain was
 active, those capture drops complete synchronously first. The factory's raw
 panic still unwinds unchanged; no catch, sink/loss or allocation fallback is
@@ -207,7 +207,7 @@ needs its declared actual allocation/working-set contract. A native reserve hook
 must attach any actual originating working-set/backing owner on which escaped
 output depends; passing only a byte count does not fulfill that contract.
 Provider transfer retains the actual D under the existing unsafe
-ProviderWorkingSet obligations. Cloned/sliced payloads that leave an output
+`ProviderWorkingSet` obligations. Cloned/sliced payloads that leave an output
 observer must themselves carry their originating backing/budget (for example
 counted region views), or obey their explicitly named native ownership contract;
 a borrowed callback cannot make arbitrary Clone implementations region-aware.

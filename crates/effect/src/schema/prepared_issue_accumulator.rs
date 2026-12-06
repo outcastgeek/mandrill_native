@@ -5,20 +5,30 @@ use super::{
 };
 use crate::memory::{Bytes, MemoryError};
 /// Exclusive issue accumulator. Its array is admitted before field callbacks.
+///
 /// Existing issue kinds and paths retain their original backing; ordinary issue
 /// cloning and path modification are not made prepared by this owner.
 pub struct PreparedIssueAccumulator<'a> {
+    /// Selected diagnostic backing or pre-admitted issue collection retained for this invocation.
     issues: PreparedJsonArrayBuilder<SchemaIssue>,
+    /// Selected prepared representation and issue-counting scratch, admitted independently of output backing.
     validation: &'a PreparedJsonValidationPool,
+    /// Caller-selected logical limits, field behavior, and error-accumulation policy.
     policy: ParsePolicy,
+    /// Arena nodes or shared invocation node counter retained for this operation.
     nodes: usize,
+    /// Whether the issue accumulator has terminated further child processing.
     stopped: bool,
+    /// First terminal issue retained once accumulation must stop.
     terminal: bool,
+    /// Whether physical/resource failure prevents dispatching remaining field callbacks.
     fatal: Option<SchemaIssue>,
 }
 
 impl<'a> PreparedIssueAccumulator<'a> {
     /// Admit the physical array and validate capacity before field callbacks.
+    /// # Errors
+    /// Returns actual issue-array admission, layout or insufficient-capacity errors before recording issues.
     pub fn admit(
         pool: &PreparedJsonArrayPool<SchemaIssue>,
         validation: &'a PreparedJsonValidationPool,
@@ -51,9 +61,10 @@ impl<'a> PreparedIssueAccumulator<'a> {
 
     /// Whether field callbacks must stop.
     #[must_use]
-    pub fn is_stopped(&self) -> bool {
+    pub const fn is_stopped(&self) -> bool {
         self.stopped
     }
+    /// Checks that the admitted issue vector can retain the required field/unknown-field diagnostics.
     pub(crate) fn require_entries(&self, required: usize) -> Result<(), MemoryError> {
         let available = self.issues.capacity();
         if available < required {
@@ -70,24 +81,29 @@ impl<'a> PreparedIssueAccumulator<'a> {
         }
         Ok(())
     }
+    /// Retains an unknown-field issue under the selected accumulation policy before known field callbacks.
     pub(crate) fn record_unknown(&mut self, issue: SchemaIssue) -> Result<(), SchemaIssue> {
         if !self.terminal {
             self.stopped = false;
         }
         self.record(issue)
     }
-    pub(crate) fn begin_fields(&mut self) {
+    /// Starts field processing only if unknown-field accounting has not already terminated the operation.
+    pub(crate) const fn begin_fields(&mut self) {
         if !self.terminal {
             self.stopped = false;
         }
     }
-    pub(crate) fn unknown_stopped(&self) -> bool {
+    /// Reports whether unknown-field failure or resource refusal prevents later field callbacks.
+    pub(crate) const fn unknown_stopped(&self) -> bool {
         self.terminal
     }
 
     /// Record an issue. After stopping, returns the unaccepted original issue.
     // The original owned issue can retain prepared children; boxing would allocate.
     #[allow(clippy::result_large_err)]
+    /// # Errors
+    /// Returns the unaccepted owned issue if recording has stopped or the admitted issue storage refuses it.
     pub fn record(&mut self, issue: SchemaIssue) -> Result<(), SchemaIssue> {
         if self.stopped {
             return Err(issue);

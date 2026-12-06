@@ -10,24 +10,27 @@ use std::alloc::Layout;
 use std::fmt;
 
 // One staged report, one terminal report and one scratch string per active run.
+/// Number of independently retained terminal-text buffers reserved per application run.
 const TEXTS_PER_RUN: usize = 3;
 
 /// The selected output backing or its formatter refused the complete message.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum OutputMemoryError {
     /// Actual byte storage or its lease could not be admitted.
-    Memory(MemoryError),
+    Memory(#[doc = "Original typed cause retained for this failure."] MemoryError),
     /// A supplied Debug or Display implementation failed.
-    Formatter(fmt::Error),
+    Formatter(#[doc = "Original typed cause retained for this failure."] fmt::Error),
 }
 
 impl From<MemoryError> for OutputMemoryError {
+    /// Preserve the source error in the corresponding typed adapter failure.
     fn from(error: MemoryError) -> Self {
         Self::Memory(error)
     }
 }
 
 impl From<TextFormatError> for OutputMemoryError {
+    /// Preserve the source error in the corresponding typed adapter failure.
     fn from(error: TextFormatError) -> Self {
         match error {
             TextFormatError::Memory(error) => Self::Memory(error),
@@ -37,6 +40,7 @@ impl From<TextFormatError> for OutputMemoryError {
 }
 
 impl fmt::Display for OutputMemoryError {
+    /// Format this adapter value while preserving its retained diagnostic and ownership state.
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Memory(error) => error.fmt(formatter),
@@ -47,13 +51,16 @@ impl fmt::Display for OutputMemoryError {
 
 impl std::error::Error for OutputMemoryError {}
 
+/// Selected ownership of the bounded terminal-output text payload.
 enum Backing {
-    Reused(TextLease<'static>),
-    Allocated(Text<'static>),
+    /// Retain a reusable backing lease until its current operation finishes.
+    Reused(#[doc = "Reusable text lease returned to its pool after the final output owner retires."] TextLease<'static>),
+    /// Own a bounded allocation created under the selected memory authority.
+    Allocated(#[doc = "Bounded text allocation retained until the output is consumed."] Text<'static>),
 }
 
 /// Complete staged or terminal text retaining its actual region backing.
-pub struct OutputBytes(Backing);
+pub struct OutputBytes(#[doc = "Selected reusable or bounded-allocation ownership of the output text."] Backing);
 
 impl OutputBytes {
     /// Borrow the exact bytes to write to the selected sink.
@@ -71,6 +78,7 @@ impl OutputBytes {
         }
     }
 
+    /// Borrow the active bounded text builder from its selected ownership backing.
     fn text(&mut self) -> &mut Text<'static> {
         match &mut self.0 {
             Backing::Reused(text) => text,
@@ -79,19 +87,26 @@ impl OutputBytes {
     }
 }
 
+/// Prepared reusable or bounded-allocation strategy for output buffers.
 enum Storage {
-    Reuse(SlotPool<'static, Text<'static>>),
+    /// Check out output backing from the prepared reusable text pool.
+    Reuse(#[doc = "Reusable output-text pool provisioned before application execution."] SlotPool<'static, Text<'static>>),
+    /// Allocate output backing under an explicit region and capacity authority.
     Bounded {
+        /// Selected region identifier funding this adapter’s physical backing.
         region: RegionId,
+        /// Memory authority retained while bounded output allocation is permitted.
         authority: RegionAllocator<'static>,
+        /// Explicit capacity envelope controlling this record’s storage admission.
         capacity: Bytes,
     },
 }
 
 /// Independent selected ownership for the application's complete output.
-pub struct OutputMemory(Storage);
+pub struct OutputMemory(#[doc = "Selected output admission policy and its retained memory authority."] Storage);
 
 impl OutputMemory {
+    /// Derive output-frame size and alignment from the configured per-run terminal text limit.
     fn layout(limits: AppMemoryLimits) -> Result<(usize, Layout), MemoryError> {
         let count = limits
             .runs
@@ -138,6 +153,7 @@ impl OutputMemory {
         Ok(Self(storage))
     }
 
+    /// Admit one operation’s backing before constructing or publishing its payload.
     fn reserve(&self, memory: &Memory<'static>) -> Result<OutputBytes, MemoryError> {
         let backing = match &self.0 {
             Storage::Reuse(texts) => {
@@ -204,6 +220,7 @@ impl OutputMemory {
     }
 }
 
+/// Render an application failure into the selected terminal-output backing.
 fn append_error<E: fmt::Debug + Send + 'static>(
     text: &mut Text<'static>,
     error: &SharedValue<E>,
@@ -215,6 +232,7 @@ fn append_error<E: fmt::Debug + Send + 'static>(
     Ok(())
 }
 
+/// Render the original terminal outcome followed by every recorded finalizer failure.
 fn append_finalization<E: fmt::Debug + Send + 'static>(
     text: &mut Text<'static>,
     scratch: &mut Text<'static>,
@@ -229,7 +247,7 @@ fn append_finalization<E: fmt::Debug + Send + 'static>(
     }
     text.try_push_str(": [")?;
     append_quoted_failure(text, scratch, &details.first)?;
-    for failure in details.rest.iter() {
+    for failure in &details.rest {
         text.try_push_str(", ")?;
         append_quoted_failure(text, scratch, failure)?;
     }
@@ -237,6 +255,7 @@ fn append_finalization<E: fmt::Debug + Send + 'static>(
     Ok(())
 }
 
+/// Append a quoted cleanup failure while preserving the selected formatting and storage errors.
 fn append_quoted_failure<E: fmt::Debug + Send + 'static>(
     text: &mut Text<'static>,
     scratch: &mut Text<'static>,
@@ -246,7 +265,7 @@ fn append_quoted_failure<E: fmt::Debug + Send + 'static>(
     match failure {
         CleanupFailure::ReleaseFailure(error) => append_error(scratch, error)?,
         CleanupFailure::ReleaseDefect(defect) => {
-            scratch.try_write_fmt(format_args!("{defect:?}"))?
+            scratch.try_write_fmt(format_args!("{defect:?}"))?;
         }
         CleanupFailure::ReleaseInterrupted => scratch.try_push_str(stringify!(Interrupted))?,
     }

@@ -1,3 +1,5 @@
+//! Input markup, configuration, and rendering helpers.
+
 #![allow(non_snake_case)]
 
 use crate::components::unstyled::datepicker::DatePickerProps;
@@ -5,20 +7,36 @@ use crate::components::{ComponentInfo, shared};
 use maud::{Markup, html};
 use std::collections::BTreeMap;
 
+/// Input type text shared by component renderers.
 pub const INPUT_TYPE_TEXT: &str = shared::INPUT_TYPE_TEXT;
+/// Input type email shared by component renderers.
 pub const INPUT_TYPE_EMAIL: &str = shared::INPUT_TYPE_EMAIL;
+/// Input type password shared by component renderers.
 pub const INPUT_TYPE_PASSWORD: &str = shared::INPUT_TYPE_PASSWORD;
+/// Input type search shared by component renderers.
 pub const INPUT_TYPE_SEARCH: &str = shared::INPUT_TYPE_SEARCH;
+/// Input type url shared by component renderers.
 pub const INPUT_TYPE_URL: &str = shared::INPUT_TYPE_URL;
+/// Input type tel shared by component renderers.
 pub const INPUT_TYPE_TEL: &str = shared::INPUT_TYPE_TEL;
+/// Input type number shared by component renderers.
 pub const INPUT_TYPE_NUMBER: &str = shared::INPUT_TYPE_NUMBER;
+/// Input type date shared by component renderers.
 pub const INPUT_TYPE_DATE: &str = shared::INPUT_TYPE_DATE;
+/// Input type time shared by component renderers.
 pub const INPUT_TYPE_TIME: &str = shared::INPUT_TYPE_TIME;
+/// Input type hidden shared by component renderers.
 pub const INPUT_TYPE_HIDDEN: &str = shared::INPUT_TYPE_HIDDEN;
+/// Token selecting input type file (`file`).
 pub const INPUT_TYPE_FILE: &str = "file";
 
+/// Registry entries identifying the renderers exported by this module.
 pub const COMPONENTS: &[ComponentInfo] = &[
-    ComponentInfo { family: "unstyled", module: "input", name: "CommandSearchInput" },
+    ComponentInfo {
+        family: "unstyled",
+        module: "input",
+        name: "CommandSearchInput",
+    },
     ComponentInfo {
         family: "unstyled",
         module: "input",
@@ -96,35 +114,86 @@ pub const COMPONENTS: &[ComponentInfo] = &[
     },
 ];
 
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct InputProps {
-    pub input_type: &'static str,
-    pub name: String,
-    pub id: String,
-    pub placeholder: String,
-    pub value: String,
-    pub size: &'static str,
+/// Native control interaction flags, independently configurable.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct InputInteraction {
+    /// Whether the control is rendered in its disabled state.
     pub disabled: bool,
+    /// Whether the input value is displayed without allowing edits.
     pub read_only: bool,
+    /// Whether the form control requires a value for submission.
     pub required: bool,
+}
+
+/// Independent feedback states and error-message visibility.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct InputFeedback {
+    /// Error content or state displayed by the component.
     pub error: bool,
+    /// Whether to enable success for this component.
     pub success: bool,
-    pub error_message: String,
+    /// Whether to display error.
     pub show_error: bool,
+}
+
+impl Default for InputFeedback {
+    /// Creates the initial property values with `error = false`, `success = false`, `show_error = true`.
+    fn default() -> Self {
+        Self {
+            error: false,
+            success: false,
+            show_error: true,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+/// Configuration for rendering input markup.
+pub struct InputProps {
+    /// Native input type used for editing and validation.
+    pub input_type: &'static str,
+    /// Name used to identify this value in forms or component state.
+    pub name: String,
+    /// DOM identifier used to associate this element with labels and controls.
+    pub id: String,
+    /// Prompt displayed while the input has no value.
+    pub placeholder: String,
+    /// Current value used to render the component.
+    pub value: String,
+    /// Size token used to choose dimensions, spacing, or typography.
+    pub size: &'static str,
+    /// Disabled, read-only, and related interaction settings for the input.
+    pub interaction: InputInteraction,
+    /// Validation feedback configuration shown with the input.
+    pub feedback: InputFeedback,
+    /// Validation message displayed for an invalid value.
+    pub error_message: String,
+    /// Whether the component stretches to the full width of its container.
     pub full_width: bool,
+    /// Additional CSS classes merged into the rendered element's class list.
     pub class: String,
+    /// Additional named HTML attributes available to the renderer.
     pub attributes: BTreeMap<String, String>,
+    /// Accessible name supplied to assistive technology.
     pub aria_label: String,
+    /// IDs of elements that provide an accessible description.
     pub aria_described_by: String,
+    /// Whether assistive technology should treat the field value as invalid.
     pub aria_invalid: bool,
+    /// Lower bound used by the control or value calculation.
     pub min: String,
+    /// Upper bound used by the control or value calculation.
     pub max: String,
+    /// Increment used when choosing or changing the value.
     pub step: String,
+    /// Pattern used when rendering this component.
     pub pattern: String,
+    /// Autocomplete used when rendering this component.
     pub autocomplete: String,
 }
 
 impl Default for InputProps {
+    /// Creates the initial property values with `size = shared::SIZE_MD`, `full_width = false`, `aria_invalid = false`.
     fn default() -> Self {
         Self {
             input_type: INPUT_TYPE_TEXT,
@@ -133,13 +202,9 @@ impl Default for InputProps {
             placeholder: String::new(),
             value: String::new(),
             size: shared::SIZE_MD,
-            disabled: false,
-            read_only: false,
-            required: false,
-            error: false,
-            success: false,
+            interaction: InputInteraction::default(),
+            feedback: InputFeedback::default(),
             error_message: String::new(),
-            show_error: true,
             full_width: false,
             class: String::new(),
             attributes: BTreeMap::new(),
@@ -157,133 +222,158 @@ impl Default for InputProps {
 
 impl InputProps {
     #[must_use]
+    /// Sets `input_type` and returns the updated properties. Native input type used for editing and validation.
     pub const fn with_type(mut self, value: &'static str) -> Self {
         self.input_type = value;
         self
     }
     #[must_use]
+    /// Sets `name` and returns the updated properties. Name used to identify this value in forms or component state.
     pub fn with_name(mut self, value: impl Into<String>) -> Self {
         self.name = value.into();
         self
     }
     #[must_use]
+    /// Sets `id` and returns the updated properties. DOM identifier used to associate this element with labels and controls.
     pub fn with_id(mut self, value: impl Into<String>) -> Self {
         self.id = value.into();
         self
     }
     #[must_use]
+    /// Sets `placeholder` and returns the updated properties. Prompt displayed while the input has no value.
     pub fn with_placeholder(mut self, value: impl Into<String>) -> Self {
         self.placeholder = value.into();
         self
     }
     #[must_use]
+    /// Sets `value` and returns the updated properties. Current value used to render the component.
     pub fn with_value(mut self, value: impl Into<String>) -> Self {
         self.value = value.into();
         self
     }
     #[must_use]
+    /// Sets `size` and returns the updated properties. Size token used to choose dimensions, spacing, or typography.
     pub const fn with_size(mut self, value: &'static str) -> Self {
         self.size = value;
         self
     }
     #[must_use]
+    /// Sets `interaction.disabled` and returns the updated properties.
     pub const fn with_disabled(mut self, value: bool) -> Self {
-        self.disabled = value;
+        self.interaction.disabled = value;
         self
     }
     #[must_use]
+    /// Sets `interaction.read_only` and returns the updated properties.
     pub const fn with_read_only(mut self, value: bool) -> Self {
-        self.read_only = value;
+        self.interaction.read_only = value;
         self
     }
     #[must_use]
+    /// Sets `interaction.required` and returns the updated properties.
     pub const fn with_required(mut self, value: bool) -> Self {
-        self.required = value;
+        self.interaction.required = value;
         self
     }
     #[must_use]
+    /// Sets `error_message`, `aria_invalid` and returns the updated properties.
     pub fn with_error(mut self, error: bool, message: impl Into<String>) -> Self {
-        self.error = error;
+        self.feedback.error = error;
         self.error_message = message.into();
         self.aria_invalid = error;
         self
     }
     #[must_use]
+    /// Sets `feedback.success` and returns the updated properties.
     pub const fn with_success(mut self, value: bool) -> Self {
-        self.success = value;
+        self.feedback.success = value;
         self
     }
     #[must_use]
+    /// Sets `feedback.show_error` and returns the updated properties.
     pub const fn with_show_error(mut self, value: bool) -> Self {
-        self.show_error = value;
+        self.feedback.show_error = value;
         self
     }
     #[must_use]
+    /// Sets `full_width` and returns the updated properties. Whether the component stretches to the full width of its container.
     pub const fn with_full_width(mut self, value: bool) -> Self {
         self.full_width = value;
         self
     }
     #[must_use]
+    /// Sets `class` and returns the updated properties. Additional CSS classes merged into the rendered element's class list.
     pub fn with_class(mut self, value: impl Into<String>) -> Self {
         self.class = value.into();
         self
     }
     #[must_use]
+    /// Adds or replaces one named attribute and returns the updated properties.
     pub fn with_attribute(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
         self.attributes.insert(name.into(), value.into());
         self
     }
     #[must_use]
+    /// Sets `aria_label` and returns the updated properties. Accessible name supplied to assistive technology.
     pub fn with_aria_label(mut self, value: impl Into<String>) -> Self {
         self.aria_label = value.into();
         self
     }
     #[must_use]
+    /// Sets `aria_described_by` and returns the updated properties. IDs of elements that provide an accessible description.
     pub fn with_aria_described_by(mut self, value: impl Into<String>) -> Self {
         self.aria_described_by = value.into();
         self
     }
     #[must_use]
+    /// Sets `aria_invalid` and returns the updated properties. Whether assistive technology should treat the field value as invalid.
     pub const fn with_aria_invalid(mut self, value: bool) -> Self {
         self.aria_invalid = value;
         self
     }
     #[must_use]
+    /// Sets `min` and returns the updated properties. Lower bound used by the control or value calculation.
     pub fn with_min(mut self, value: impl Into<String>) -> Self {
         self.min = value.into();
         self
     }
     #[must_use]
+    /// Sets `max` and returns the updated properties. Upper bound used by the control or value calculation.
     pub fn with_max(mut self, value: impl Into<String>) -> Self {
         self.max = value.into();
         self
     }
     #[must_use]
+    /// Sets `step` and returns the updated properties. Increment used when choosing or changing the value.
     pub fn with_step(mut self, value: impl Into<String>) -> Self {
         self.step = value.into();
         self
     }
     #[must_use]
+    /// Sets `pattern` and returns the updated properties.
     pub fn with_pattern(mut self, value: impl Into<String>) -> Self {
         self.pattern = value.into();
         self
     }
     #[must_use]
+    /// Sets `autocomplete` and returns the updated properties.
     pub fn with_autocomplete(mut self, value: impl Into<String>) -> Self {
         self.autocomplete = value.into();
         self
     }
 
     #[must_use]
+    /// Computes base classes for the selected configuration.
     pub const fn base_classes(&self) -> &'static str {
         "flex w-full border border-input bg-transparent shadow-sm placeholder:text-muted-foreground input-hover-border focus-visible:outline-none focus-visible:border-ring focus-visible:shadow-[0_0_0_2px_var(--ring)] disabled:cursor-not-allowed disabled:opacity-50 transition-[border-color,box-shadow] duration-150"
     }
 
     #[must_use]
+    /// Computes state classes from `feedback`.
     pub const fn state_classes(&self) -> &'static str {
-        if self.error {
+        if self.feedback.error {
             "border-2 border-destructive focus-visible:shadow-[0_0_0_2px_var(--destructive)] animate-shake"
-        } else if self.success {
+        } else if self.feedback.success {
             "border-2 border-success focus-visible:shadow-[0_0_0_2px_var(--success)]"
         } else {
             ""
@@ -291,6 +381,7 @@ impl InputProps {
     }
 
     #[must_use]
+    /// Computes classes from `base_classes`, `size`, `state_classes`, `full_width`, `class`.
     pub fn build_classes(&self) -> String {
         shared::build_classes(&[
             self.base_classes(),
@@ -302,11 +393,13 @@ impl InputProps {
     }
 
     #[must_use]
+    /// Computes wrapper classes from `full_width`.
     pub fn build_wrapper_classes(&self) -> String {
         shared::build_classes(&["relative", if self.full_width { "w-full" } else { "" }])
     }
 
     #[must_use]
+    /// Computes textarea classes from `base_classes`, `size`, `state_classes`, `full_width`, `class`.
     pub fn build_textarea_classes(&self) -> String {
         shared::build_classes(&[
             self.base_classes(),
@@ -319,6 +412,7 @@ impl InputProps {
     }
 
     #[must_use]
+    /// Builds attributes from component configuration and supplied attribute values.
     pub fn build_attributes(&self) -> BTreeMap<String, String> {
         let mut attrs = self.attributes.clone();
         if !self.min.is_empty() {
@@ -352,6 +446,7 @@ impl InputProps {
     }
 
     #[must_use]
+    /// Returns error id for the current component configuration.
     pub fn get_error_id(&self) -> String {
         if self.id.is_empty() {
             String::new()
@@ -362,6 +457,7 @@ impl InputProps {
 }
 
 #[must_use]
+/// Renders date picker props from input markup.
 pub fn DatePickerPropsFromInput(props: &InputProps) -> DatePickerProps {
     let id = if props.id.is_empty() {
         props
@@ -379,13 +475,12 @@ pub fn DatePickerPropsFromInput(props: &InputProps) -> DatePickerProps {
         placeholder: props.placeholder.clone(),
         value: props.value.clone(),
         size: props.size,
-        disabled: props.disabled,
-        read_only: props.read_only,
-        required: props.required,
-        error: props.error,
-        success: props.success,
+        interaction: props.interaction,
+        feedback: InputFeedback {
+            show_error: true,
+            ..props.feedback
+        },
         error_message: props.error_message.clone(),
-        show_error: true,
         full_width: props.full_width,
         class: props.class.clone(),
         attributes: props.attributes.clone(),
@@ -398,23 +493,30 @@ pub fn DatePickerPropsFromInput(props: &InputProps) -> DatePickerProps {
     }
 }
 
-fn optional(value: &str) -> Option<&str> {
+/// Computes optional for the component's markup or client-side bindings.
+const fn optional(value: &str) -> Option<&str> {
     if value.is_empty() { None } else { Some(value) }
 }
 
 #[must_use]
+/// Computes label classes for the selected configuration.
 pub fn label_classes(props: &InputProps) -> String {
     shared::build_classes(&[
         "text-sm font-medium leading-none peer-disabled:cursor-not-allowed peer-disabled:opacity-70",
-        if props.error { "text-destructive" } else { "" },
+        if props.feedback.error {
+            "text-destructive"
+        } else {
+            ""
+        },
     ])
 }
 
+/// Computes attrs described by for the component's markup or client-side bindings.
 fn attrs_described_by<'a>(
     props: &'a InputProps,
     attrs: &'a BTreeMap<String, String>,
 ) -> Option<String> {
-    if props.error && !props.get_error_id().is_empty() {
+    if props.feedback.error && !props.get_error_id().is_empty() {
         Some(props.get_error_id())
     } else {
         shared::attr_value(attrs, "aria-describedby").map(str::to_string)
@@ -422,10 +524,24 @@ fn attrs_described_by<'a>(
 }
 
 #[must_use]
+/// Renders input markup.
 pub fn Input(props: &InputProps) -> Markup {
+    render_input::<&str>(props, None)
+}
+
+/// Render an additional borrowed/formatted attribute without an owned value copy.
+#[must_use]
+pub fn InputWithAttribute<V: maud::Render>(props: &InputProps, name: &str, value: &V) -> Markup {
+    render_input(props, Some((name, value)))
+}
+/// Render input for the component's rendered output.
+fn render_input<V: maud::Render>(props: &InputProps, extra: Option<(&str, &V)>) -> Markup {
     let mut attrs = props.build_attributes();
-    if let Some(value)=attrs_described_by(props,&attrs){attrs.insert("aria-describedby".into(),value);}
-    crate::html! {
+    if let Some(value) = attrs_described_by(props, &attrs) {
+        attrs.insert("aria-describedby".into(), value);
+    }
+    let slots = crate::html_spread::AttributeSlots::default();
+    let markup = crate::html! {
         div class=(props.build_wrapper_classes()) {
             input
                 type=(props.input_type)
@@ -434,19 +550,21 @@ pub fn Input(props: &InputProps) -> Markup {
                 placeholder=[optional(&props.placeholder)]
                 value=[optional(&props.value)]
                 class=(props.build_classes())
-                disabled[props.disabled]
-                readonly[props.read_only]
-                required[props.required]
-                ..(&attrs)
+                disabled[props.interaction.disabled]
+                readonly[props.interaction.read_only]
+                required[props.interaction.required]
+                data-web-components-spread=(slots.spread_rendered(crate::html_spread::override_attribute(&attrs, extra)))
             {}
         }
-        @if props.error && props.show_error && !props.error_message.is_empty() {
+        @if props.feedback.error && props.feedback.show_error && !props.error_message.is_empty() {
             p id=(props.get_error_id()) class="mt-1.5 text-xs text-destructive" role="alert" { (&props.error_message) }
         }
-    }
+    };
+    slots.finish(markup)
 }
 
 #[must_use]
+/// Renders input with label markup.
 pub fn InputWithLabel(
     props: &InputProps,
     label: impl Into<String>,
@@ -459,7 +577,7 @@ pub fn InputWithLabel(
             @if !label.is_empty() {
                 label for=[optional(&props.id)] class=(label_classes(props)) {
                     (&label)
-                    @if props.required {
+                    @if props.interaction.required {
                         span class="text-destructive ml-1" aria-label=(shared::default_strings().input_required_aria_label) {
                             (shared::default_strings().input_required_symbol)
                         }
@@ -467,7 +585,7 @@ pub fn InputWithLabel(
                 }
             }
             (Input(props))
-            @if !helper_text.is_empty() && !props.error {
+            @if !helper_text.is_empty() && !props.feedback.error {
                 p class="text-xs text-muted-foreground" { (&helper_text) }
             }
         }
@@ -475,35 +593,44 @@ pub fn InputWithLabel(
 }
 
 #[must_use]
+/// Computes floating group classes for the component's markup or client-side bindings.
 pub fn floatingGroupClasses(props: &InputProps) -> String {
     shared::build_classes(&[
         "floating-input-group",
-        if props.error { "is-invalid" } else { "" },
+        if props.feedback.error {
+            "is-invalid"
+        } else {
+            ""
+        },
     ])
 }
 
 #[must_use]
+/// Computes floating input classes for the component's markup or client-side bindings.
 pub fn floatingInputClasses(props: &InputProps) -> String {
     shared::build_classes(&["floating-input-field", "pl-3", props.class.as_str()])
 }
 
 #[must_use]
+/// Computes floating input with icon classes for the component's markup or client-side bindings.
 pub fn floatingInputWithIconClasses(props: &InputProps) -> String {
     shared::build_classes(&["floating-input-field", "pl-11", props.class.as_str()])
 }
 
+/// Computes floating error and helper for the component's markup or client-side bindings.
 fn floating_error_and_helper(props: &InputProps, helper_text: &str) -> Markup {
     html! {
-        @if !helper_text.is_empty() && !props.error {
+        @if !helper_text.is_empty() && !props.feedback.error {
             p class="text-xs text-muted-foreground mt-1.5" { (helper_text) }
         }
-        @if props.error && props.show_error && !props.error_message.is_empty() {
+        @if props.feedback.error && props.feedback.show_error && !props.error_message.is_empty() {
             p id=(props.get_error_id()) class="mt-1.5 text-xs text-destructive" role="alert" { (&props.error_message) }
         }
     }
 }
 
 #[must_use]
+/// Renders floating input markup.
 pub fn FloatingInput(
     props: &InputProps,
     label: impl Into<String>,
@@ -521,9 +648,9 @@ pub fn FloatingInput(
                 placeholder=" "
                 value=[optional(&props.value)]
                 class=(floatingInputClasses(props))
-                disabled[props.disabled]
-                readonly[props.read_only]
-                required[props.required]
+                disabled[props.interaction.disabled]
+                readonly[props.interaction.read_only]
+                required[props.interaction.required]
                 aria-describedby=[attrs_described_by(props, &attrs)]
                 min=[shared::attr_value(&attrs, "min")]
                 max=[shared::attr_value(&attrs, "max")]
@@ -535,7 +662,7 @@ pub fn FloatingInput(
             @if !label.is_empty() {
                 label for=[optional(&props.id)] class="floating-input-label" {
                     (&label)
-                    @if props.required {
+                    @if props.interaction.required {
                         span class="text-destructive ml-0.5" aria-label=(shared::default_strings().input_required_aria_label) {
                             (shared::default_strings().input_required_symbol)
                         }
@@ -548,12 +675,14 @@ pub fn FloatingInput(
 }
 
 #[must_use]
+/// Renders floating input with icon markup.
 pub fn FloatingInputWithIcon(
     props: &InputProps,
     label: impl Into<String>,
     helper_text: impl Into<String>,
-    icon: Markup,
+    icon: impl std::borrow::Borrow<Markup>,
 ) -> Markup {
+    let icon = icon.borrow();
     let label = label.into();
     let helper_text = helper_text.into();
     let attrs = props.build_attributes();
@@ -567,16 +696,16 @@ pub fn FloatingInputWithIcon(
                 placeholder=" "
                 value=[optional(&props.value)]
                 class=(floatingInputWithIconClasses(props))
-                disabled[props.disabled]
-                readonly[props.read_only]
-                required[props.required]
+                disabled[props.interaction.disabled]
+                readonly[props.interaction.read_only]
+                required[props.interaction.required]
                 aria-describedby=[attrs_described_by(props, &attrs)]
                 autocomplete=[shared::attr_value(&attrs, "autocomplete")]
             {}
             @if !label.is_empty() {
                 label for=[optional(&props.id)] class="floating-input-label" style="left: 2.75rem;" {
                     (&label)
-                    @if props.required {
+                    @if props.interaction.required {
                         span class="text-destructive ml-0.5" aria-label=(shared::default_strings().input_required_aria_label) {
                             (shared::default_strings().input_required_symbol)
                         }
@@ -589,11 +718,13 @@ pub fn FloatingInputWithIcon(
 }
 
 #[must_use]
+/// Computes password signal init for the component's markup or client-side bindings.
 pub fn passwordSignalInit(signal_name: &str) -> String {
     format!("{{ {signal_name}: false }}")
 }
 
 #[must_use]
+/// Computes password input attributes for the component's markup or client-side bindings.
 pub fn passwordInputAttributes(props: &InputProps, signal_name: &str) -> BTreeMap<String, String> {
     let mut attrs = props.build_attributes();
     attrs.insert(
@@ -604,6 +735,7 @@ pub fn passwordInputAttributes(props: &InputProps, signal_name: &str) -> BTreeMa
 }
 
 #[must_use]
+/// Renders floating password input markup. Initializes the client-side signals used by its bindings. Emits client-side event bindings for its controls.
 pub fn FloatingPasswordInput(
     props: &InputProps,
     label: impl Into<String>,
@@ -630,9 +762,9 @@ pub fn FloatingPasswordInput(
                 placeholder=" "
                 value=[optional(&props.value)]
                 class=(shared::build_classes(&[floatingInputWithIconClasses(props).as_str(), "pr-11"]))
-                disabled[props.disabled]
-                readonly[props.read_only]
-                required[props.required]
+                disabled[props.interaction.disabled]
+                readonly[props.interaction.read_only]
+                required[props.interaction.required]
                 aria-describedby=[attrs_described_by(props, &attrs)]
                 autocomplete=[shared::attr_value(&attrs, "autocomplete")]
                 data-attr:type=[shared::attr_value(&attrs, "data-attr:type")]
@@ -640,7 +772,7 @@ pub fn FloatingPasswordInput(
             @if !label.is_empty() {
                 label for=[optional(&props.id)] class="floating-input-label" style="left: 2.75rem;" {
                     (&label)
-                    @if props.required {
+                    @if props.interaction.required {
                         span class="text-destructive ml-0.5" aria-label=(shared::default_strings().input_required_aria_label) {
                             (shared::default_strings().input_required_symbol)
                         }
@@ -665,9 +797,13 @@ pub fn FloatingPasswordInput(
 }
 
 #[must_use]
-pub fn TextArea(props: &InputProps, rows: i32) -> Markup {
+/// Renders text area markup.
+pub fn TextArea(props: &InputProps, rows: impl Into<i64>) -> Markup {
+    let rows: i64 = rows.into();
     let mut attrs = props.build_attributes();
-    if let Some(value)=attrs_described_by(props,&attrs){attrs.insert("aria-describedby".into(),value);}
+    if let Some(value) = attrs_described_by(props, &attrs) {
+        attrs.insert("aria-describedby".into(), value);
+    }
     crate::html! {
         div class=(props.build_wrapper_classes()) {
             textarea
@@ -675,25 +811,26 @@ pub fn TextArea(props: &InputProps, rows: i32) -> Markup {
                 id=[optional(&props.id)]
                 placeholder=[optional(&props.placeholder)]
                 class=(props.build_textarea_classes())
-                disabled[props.disabled]
-                readonly[props.read_only]
-                required[props.required]
+                disabled[props.interaction.disabled]
+                readonly[props.interaction.read_only]
+                required[props.interaction.required]
                 rows=(rows)
                 ..(&attrs)
             { (&props.value) }
         }
-        @if props.error && props.show_error && !props.error_message.is_empty() {
+        @if props.feedback.error && props.feedback.show_error && !props.error_message.is_empty() {
             p id=(props.get_error_id()) class="mt-1.5 text-xs text-destructive" role="alert" { (&props.error_message) }
         }
     }
 }
 
 #[must_use]
+/// Renders text area with label markup.
 pub fn TextAreaWithLabel(
     props: &InputProps,
     label: impl Into<String>,
     helper_text: impl Into<String>,
-    rows: i32,
+    rows: impl Into<i64>,
 ) -> Markup {
     let label = label.into();
     let helper_text = helper_text.into();
@@ -702,7 +839,7 @@ pub fn TextAreaWithLabel(
             @if !label.is_empty() {
                 label for=[optional(&props.id)] class=(label_classes(props)) {
                     (&label)
-                    @if props.required {
+                    @if props.interaction.required {
                         span class="text-destructive ml-1" aria-label=(shared::default_strings().input_required_aria_label) {
                             (shared::default_strings().input_required_symbol)
                         }
@@ -710,7 +847,7 @@ pub fn TextAreaWithLabel(
                 }
             }
             (TextArea(props, rows))
-            @if !helper_text.is_empty() && !props.error {
+            @if !helper_text.is_empty() && !props.feedback.error {
                 p class="text-xs text-muted-foreground" { (&helper_text) }
             }
         }
@@ -718,7 +855,13 @@ pub fn TextAreaWithLabel(
 }
 
 #[must_use]
-pub fn InputWithIcon(props: &InputProps, icon_position: &str, icon: Markup) -> Markup {
+/// Renders input with icon markup.
+pub fn InputWithIcon(
+    props: &InputProps,
+    icon_position: &str,
+    icon: impl std::borrow::Borrow<Markup>,
+) -> Markup {
+    let icon = icon.borrow();
     let attrs = props.build_attributes();
     let icon_left = icon_position == "left";
     html! {
@@ -733,9 +876,9 @@ pub fn InputWithIcon(props: &InputProps, icon_position: &str, icon: Markup) -> M
                 placeholder=[optional(&props.placeholder)]
                 value=[optional(&props.value)]
                 class=(shared::build_classes(&[props.build_classes().as_str(), if icon_left { "pl-10" } else { "pr-10" }]))
-                disabled[props.disabled]
-                readonly[props.read_only]
-                required[props.required]
+                disabled[props.interaction.disabled]
+                readonly[props.interaction.read_only]
+                required[props.interaction.required]
                 aria-describedby=[attrs_described_by(props, &attrs)]
                 autocomplete=[shared::attr_value(&attrs, "autocomplete")]
             {}
@@ -743,13 +886,14 @@ pub fn InputWithIcon(props: &InputProps, icon_position: &str, icon: Markup) -> M
                 div class="absolute right-3 top-1/2 -translate-y-1/2 pointer-events-none" { (icon) }
             }
         }
-        @if props.error && props.show_error && !props.error_message.is_empty() {
+        @if props.feedback.error && props.feedback.show_error && !props.error_message.is_empty() {
             p id=(props.get_error_id()) class="mt-1.5 text-xs text-destructive" role="alert" { (&props.error_message) }
         }
     }
 }
 
 #[must_use]
+/// Renders search input markup.
 pub fn SearchInput(id: &str, name: &str, placeholder: &str, size: &'static str) -> Markup {
     html! {
         div class="relative" {
@@ -772,6 +916,7 @@ pub fn SearchInput(id: &str, name: &str, placeholder: &str, size: &'static str) 
 }
 
 #[must_use]
+/// Renders email input markup.
 pub fn EmailInput(id: &str, name: &str, placeholder: &str, required: bool) -> Markup {
     InputWithLabel(
         &InputProps::default()
@@ -787,6 +932,7 @@ pub fn EmailInput(id: &str, name: &str, placeholder: &str, required: bool) -> Ma
 }
 
 #[must_use]
+/// Renders password input markup.
 pub fn PasswordInput(id: &str, name: &str, placeholder: &str, required: bool) -> Markup {
     InputWithLabel(
         &InputProps::default()
@@ -802,6 +948,7 @@ pub fn PasswordInput(id: &str, name: &str, placeholder: &str, required: bool) ->
 }
 
 #[must_use]
+/// Renders number input markup.
 pub fn NumberInput(
     id: &str,
     name: &str,
@@ -823,6 +970,7 @@ pub fn NumberInput(
 }
 
 #[must_use]
+/// Renders urlinput markup.
 pub fn URLInput(id: &str, name: &str, placeholder: &str) -> Markup {
     html! {
         div class="relative" {
@@ -841,6 +989,7 @@ pub fn URLInput(id: &str, name: &str, placeholder: &str) -> Markup {
 }
 
 #[must_use]
+/// Renders tel input markup.
 pub fn TelInput(id: &str, name: &str, placeholder: &str) -> Markup {
     html! {
         div class="relative" {
@@ -861,6 +1010,7 @@ pub fn TelInput(id: &str, name: &str, placeholder: &str) -> Markup {
 }
 
 #[must_use]
+/// Renders normalize comma separated values markup.
 pub fn NormalizeCommaSeparatedValues(raw: &str) -> Vec<String> {
     let mut values = Vec::new();
     for part in raw.split(',') {
@@ -874,21 +1024,25 @@ pub fn NormalizeCommaSeparatedValues(raw: &str) -> Vec<String> {
 }
 
 #[must_use]
+/// Renders comma separated value string markup.
 pub fn CommaSeparatedValueString(raw: &str) -> String {
     NormalizeCommaSeparatedValues(raw).join(", ")
 }
 
 #[must_use]
+/// Renders comma separated entry id markup.
 pub fn CommaSeparatedEntryID(props: &InputProps) -> String {
     format!("{}-entry", commaSeparatedBaseID(props))
 }
 
 #[must_use]
+/// Renders comma separated hidden id markup.
 pub fn CommaSeparatedHiddenID(props: &InputProps) -> String {
     format!("{}-hidden", commaSeparatedBaseID(props))
 }
 
 #[must_use]
+/// Renders comma separated container classes markup.
 pub fn CommaSeparatedContainerClasses(props: &InputProps) -> String {
     shared::build_classes(&[
         props.base_classes(),
@@ -900,6 +1054,7 @@ pub fn CommaSeparatedContainerClasses(props: &InputProps) -> String {
 }
 
 #[must_use]
+/// Renders comma separated entry classes markup.
 pub fn CommaSeparatedEntryClasses(props: &InputProps) -> String {
     let size_class = match props.size {
         shared::SIZE_LG => "text-base",
@@ -913,21 +1068,25 @@ pub fn CommaSeparatedEntryClasses(props: &InputProps) -> String {
 }
 
 #[must_use]
+/// Renders comma separated values signal markup.
 pub fn CommaSeparatedValuesSignal(props: &InputProps) -> String {
     format!("{}_values", commaSeparatedSignalStem(props))
 }
 
 #[must_use]
+/// Renders comma separated draft signal markup.
 pub fn CommaSeparatedDraftSignal(props: &InputProps) -> String {
     format!("{}_draft", commaSeparatedSignalStem(props))
 }
 
 #[must_use]
+/// Renders comma separated csvsignal markup.
 pub fn CommaSeparatedCSVSignal(props: &InputProps) -> String {
     format!("{}_csv", commaSeparatedSignalStem(props))
 }
 
 #[must_use]
+/// Renders comma separated signals markup.
 pub fn CommaSeparatedSignals(props: &InputProps) -> String {
     let values = NormalizeCommaSeparatedValues(&props.value)
         .into_iter()
@@ -945,6 +1104,7 @@ pub fn CommaSeparatedSignals(props: &InputProps) -> String {
 }
 
 #[must_use]
+/// Renders comma separated root attributes markup. Initializes the client-side signals used by its bindings.
 pub fn CommaSeparatedRootAttributes(props: &InputProps) -> BTreeMap<String, String> {
     let mut attrs = BTreeMap::from([
         ("data-comma-token-input".to_string(), "true".to_string()),
@@ -958,13 +1118,14 @@ pub fn CommaSeparatedRootAttributes(props: &InputProps) -> BTreeMap<String, Stri
             ),
         ),
     ]);
-    if props.disabled || props.read_only {
+    if props.interaction.disabled || props.interaction.read_only {
         attrs.insert("data-comma-token-locked".to_string(), "true".to_string());
     }
     attrs
 }
 
 #[must_use]
+/// Renders comma separated hidden attributes markup.
 pub fn CommaSeparatedHiddenAttributes(props: &InputProps) -> BTreeMap<String, String> {
     let mut attrs = props.build_attributes();
     attrs.insert("data-bind".to_string(), CommaSeparatedCSVSignal(props));
@@ -972,6 +1133,7 @@ pub fn CommaSeparatedHiddenAttributes(props: &InputProps) -> BTreeMap<String, St
 }
 
 #[must_use]
+/// Renders comma separated shell attributes markup. Emits client-side event bindings for its controls.
 pub fn CommaSeparatedShellAttributes(props: &InputProps) -> BTreeMap<String, String> {
     BTreeMap::from([
         ("data-comma-token-shell".to_string(), "true".to_string()),
@@ -983,6 +1145,7 @@ pub fn CommaSeparatedShellAttributes(props: &InputProps) -> BTreeMap<String, Str
 }
 
 #[must_use]
+/// Renders comma separated list attributes markup.
 pub fn CommaSeparatedListAttributes(props: &InputProps) -> BTreeMap<String, String> {
     BTreeMap::from([
         ("data-comma-token-list".to_string(), "true".to_string()),
@@ -994,6 +1157,7 @@ pub fn CommaSeparatedListAttributes(props: &InputProps) -> BTreeMap<String, Stri
 }
 
 #[must_use]
+/// Renders comma separated entry attributes markup. Emits client-side event bindings for its controls.
 pub fn CommaSeparatedEntryAttributes(props: &InputProps) -> BTreeMap<String, String> {
     let mut attrs = BTreeMap::from([
         ("data-comma-token-entry".to_string(), "true".to_string()),
@@ -1013,16 +1177,17 @@ pub fn CommaSeparatedEntryAttributes(props: &InputProps) -> BTreeMap<String, Str
         ("autocomplete".to_string(), "off".to_string()),
         ("spellcheck".to_string(), "false".to_string()),
     ]);
-    if props.error && !props.get_error_id().is_empty() {
+    if props.feedback.error && !props.get_error_id().is_empty() {
         attrs.insert("aria-describedby".to_string(), props.get_error_id());
     }
-    if props.error {
+    if props.feedback.error {
         attrs.insert("aria-invalid".to_string(), "true".to_string());
     }
     attrs
 }
 
 #[must_use]
+/// Computes comma separated base id for the component's markup or client-side bindings.
 pub fn commaSeparatedBaseID(props: &InputProps) -> String {
     let id = props.id.trim();
     if !id.is_empty() {
@@ -1036,6 +1201,7 @@ pub fn commaSeparatedBaseID(props: &InputProps) -> String {
 }
 
 #[must_use]
+/// Computes comma separated signal stem for the component's markup or client-side bindings.
 pub fn commaSeparatedSignalStem(props: &InputProps) -> String {
     let mut result = String::new();
     for ch in commaSeparatedBaseID(props).chars() {
@@ -1061,6 +1227,7 @@ pub fn commaSeparatedSignalStem(props: &InputProps) -> String {
 }
 
 #[must_use]
+/// Computes comma separated shell click expr for the component's markup or client-side bindings.
 pub fn commaSeparatedShellClickExpr(props: &InputProps) -> String {
     let values_signal = format!("${}", CommaSeparatedValuesSignal(props));
     let values_expr = commaSeparatedNormalizedValuesExpr(props);
@@ -1070,6 +1237,7 @@ pub fn commaSeparatedShellClickExpr(props: &InputProps) -> String {
 }
 
 #[must_use]
+/// Computes comma separated entry keydown expr for the component's markup or client-side bindings.
 pub fn commaSeparatedEntryKeydownExpr(props: &InputProps) -> String {
     let values_signal = format!("${}", CommaSeparatedValuesSignal(props));
     let draft_signal = format!("${}", CommaSeparatedDraftSignal(props));
@@ -1081,6 +1249,7 @@ pub fn commaSeparatedEntryKeydownExpr(props: &InputProps) -> String {
 }
 
 #[must_use]
+/// Computes comma separated entry input expr for the component's markup or client-side bindings.
 pub fn commaSeparatedEntryInputExpr(props: &InputProps) -> String {
     format!(
         "if (/[,\\n]/.test(String(evt.target.value || ''))) {{ {} }}",
@@ -1089,11 +1258,13 @@ pub fn commaSeparatedEntryInputExpr(props: &InputProps) -> String {
 }
 
 #[must_use]
+/// Computes comma separated entry blur expr for the component's markup or client-side bindings.
 pub fn commaSeparatedEntryBlurExpr(props: &InputProps) -> String {
     commaSeparatedCommitExpr(props, "evt.target.value")
 }
 
 #[must_use]
+/// Computes comma separated commit expr for the component's markup or client-side bindings.
 pub fn commaSeparatedCommitExpr(props: &InputProps, source_expr: &str) -> String {
     let values_signal = format!("${}", CommaSeparatedValuesSignal(props));
     let draft_signal = format!("${}", CommaSeparatedDraftSignal(props));
@@ -1104,6 +1275,7 @@ pub fn commaSeparatedCommitExpr(props: &InputProps, source_expr: &str) -> String
 }
 
 #[must_use]
+/// Computes comma separated render effect expr for the component's markup or client-side bindings.
 pub fn commaSeparatedRenderEffectExpr(props: &InputProps) -> String {
     let values_expr = commaSeparatedNormalizedValuesExpr(props);
     format!(
@@ -1112,14 +1284,15 @@ pub fn commaSeparatedRenderEffectExpr(props: &InputProps) -> String {
 }
 
 #[must_use]
+/// Computes comma separated normalized values expr for the component's markup or client-side bindings.
 pub fn commaSeparatedNormalizedValuesExpr(props: &InputProps) -> String {
     let values_signal = format!("${}", CommaSeparatedValuesSignal(props));
     format!(
-        "(Array.isArray({0}) ? {0} : String({0} || '').split(',').map((value) => value.trim()).filter((value) => value !== ''))",
-        values_signal
+        "(Array.isArray({values_signal}) ? {values_signal} : String({values_signal} || '').split(',').map((value) => value.trim()).filter((value) => value !== ''))"
     )
 }
 
+/// Computes js string content for the component's markup or client-side bindings.
 fn js_string_content(value: &str) -> String {
     value
         .replace('\\', "\\\\")
@@ -1128,6 +1301,7 @@ fn js_string_content(value: &str) -> String {
 }
 
 #[must_use]
+/// Renders comma separated input with label markup.
 pub fn CommaSeparatedInputWithLabel(
     props: &InputProps,
     label: impl Into<String>,
@@ -1145,7 +1319,7 @@ pub fn CommaSeparatedInputWithLabel(
             @if !label.is_empty() {
                 label for=(CommaSeparatedEntryID(props)) class=(label_classes(props)) {
                     (&label)
-                    @if props.required {
+                    @if props.interaction.required {
                         span class="text-destructive ml-1" aria-label=(shared::default_strings().input_required_aria_label) {
                             (shared::default_strings().input_required_symbol)
                         }
@@ -1177,8 +1351,8 @@ pub fn CommaSeparatedInputWithLabel(
                         id=(CommaSeparatedEntryID(props))
                         class=(CommaSeparatedEntryClasses(props))
                         placeholder=[optional(&props.placeholder)]
-                        disabled[props.disabled]
-                        readonly[props.read_only]
+                        disabled[props.interaction.disabled]
+                        readonly[props.interaction.read_only]
                         aria-label=(&label)
                 ..(&entry_attrs)
                     {}
@@ -1192,10 +1366,10 @@ pub fn CommaSeparatedInputWithLabel(
                     }
                 }
             }
-            @if !helper_text.is_empty() && !props.error {
+            @if !helper_text.is_empty() && !props.feedback.error {
                 p class="text-xs text-muted-foreground" { (&helper_text) }
             }
-            @if props.error && props.show_error && !props.error_message.is_empty() {
+            @if props.feedback.error && props.feedback.show_error && !props.error_message.is_empty() {
                 p id=(props.get_error_id()) class="mt-1.5 text-xs text-destructive" role="alert" { (&props.error_message) }
             }
         }
@@ -1203,19 +1377,22 @@ pub fn CommaSeparatedInputWithLabel(
 }
 
 #[cfg(test)]
+/// Rendering and property contract checks for this module.
 mod tests {
     use super::*;
 
+    /// Computes html icon for the component's markup or client-side bindings.
     fn html_icon() -> Markup {
         html! { span class="icon" { "I" } }
     }
 
     #[test]
+    /// Verifies input props helpers cover defaults states attrs and labels.
     fn input_props_helpers_cover_defaults_states_attrs_and_labels() {
         let props = InputProps::default();
         assert_eq!(props.input_type, INPUT_TYPE_TEXT);
         assert_eq!(props.size, shared::SIZE_MD);
-        assert!(props.show_error);
+        assert!(props.feedback.show_error);
         assert_eq!(
             props.base_classes(),
             "flex w-full border border-input bg-transparent shadow-sm placeholder:text-muted-foreground input-hover-border focus-visible:outline-none focus-visible:border-ring focus-visible:shadow-[0_0_0_2px_var(--ring)] disabled:cursor-not-allowed disabled:opacity-50 transition-[border-color,box-shadow] duration-150"
@@ -1292,11 +1469,11 @@ mod tests {
         assert_eq!(date_props.placeholder, "Age");
         assert_eq!(date_props.value, "42");
         assert_eq!(date_props.size, shared::SIZE_LG);
-        assert!(date_props.disabled);
-        assert!(date_props.read_only);
-        assert!(date_props.required);
-        assert!(date_props.error);
-        assert!(date_props.show_error);
+        assert!(date_props.interaction.disabled);
+        assert!(date_props.interaction.read_only);
+        assert!(date_props.interaction.required);
+        assert!(date_props.feedback.error);
+        assert!(date_props.feedback.show_error);
         assert!(date_props.full_width);
         assert_eq!(date_props.class, "extra");
         assert_eq!(date_props.aria_label, "Age field");
@@ -1325,6 +1502,7 @@ mod tests {
     }
 
     #[test]
+    /// Verifies input textarea and labeled variations render real html.
     fn input_textarea_and_labeled_variations_render_real_html() {
         let props = InputProps::default()
             .with_type(INPUT_TYPE_EMAIL)
@@ -1382,6 +1560,7 @@ mod tests {
     }
 
     #[test]
+    /// Verifies floating icon password and convenience inputs render expected html.
     fn floating_icon_password_and_convenience_inputs_render_expected_html() {
         let props = InputProps::default()
             .with_id("pwd")
@@ -1466,6 +1645,7 @@ mod tests {
     }
 
     #[test]
+    /// Verifies icon input variations render left right and errors.
     fn icon_input_variations_render_left_right_and_errors() {
         let props = InputProps::default()
             .with_id("search")
@@ -1483,6 +1663,7 @@ mod tests {
     }
 
     #[test]
+    /// Verifies comma separated helpers cover normalization signals attrs and expressions.
     fn comma_separated_helpers_cover_normalization_signals_attrs_and_expressions() {
         let props = InputProps::default()
             .with_id("Team Tags")
@@ -1583,6 +1764,7 @@ mod tests {
     }
 
     #[test]
+    /// Verifies comma separated component renders all interactive datastar parts.
     fn comma_separated_component_renders_all_interactive_datastar_parts() {
         let props = InputProps::default()
             .with_name("tags")
@@ -1629,29 +1811,86 @@ mod tests {
 }
 
 /// Reusable command-key search input and shortcut state.
-#[derive(Clone,Debug,Default)]
-pub struct CommandSearchInputProps{
-    pub id:String,pub name:String,pub value:String,pub placeholder:String,pub aria_label:String,pub bind_signal:String,
-    pub size:&'static str,pub shortcut_label:String,pub prefix:String,pub enable_global_shortcut:bool,pub full_width:bool,
-    pub class:String,pub input_class:String,pub shortcut_class:String,pub attributes:BTreeMap<String,String>,pub input_attributes:BTreeMap<String,String>,
+#[derive(Clone, Debug, Default)]
+pub struct CommandSearchInputProps {
+    /// DOM identifier used to associate this element with labels and controls.
+    pub id: String,
+    /// Name used to identify this value in forms or component state.
+    pub name: String,
+    /// Current value used to render the component.
+    pub value: String,
+    /// Prompt displayed while the input has no value.
+    pub placeholder: String,
+    /// Accessible name supplied to assistive technology.
+    pub aria_label: String,
+    /// Client-side signal bound to the input value.
+    pub bind_signal: String,
+    /// Size token used to choose dimensions, spacing, or typography.
+    pub size: &'static str,
+    /// Displayed shortcut label.
+    pub shortcut_label: String,
+    /// Prefix used when rendering this component.
+    pub prefix: String,
+    /// Whether to enable enable global shortcut for this component.
+    pub enable_global_shortcut: bool,
+    /// Whether the component stretches to the full width of its container.
+    pub full_width: bool,
+    /// Additional CSS classes merged into the rendered element's class list.
+    pub class: String,
+    /// Additional CSS classes for the input element.
+    pub input_class: String,
+    /// Additional CSS classes for the shortcut element.
+    pub shortcut_class: String,
+    /// Additional named HTML attributes available to the renderer.
+    pub attributes: BTreeMap<String, String>,
+    /// Named HTML attributes supplied for the input element.
+    pub input_attributes: BTreeMap<String, String>,
 }
-pub fn CommandSearchInputID(p:&CommandSearchInputProps)->String{
-    if !p.id.trim().is_empty(){p.id.trim().into()}else if !p.name.trim().is_empty(){format!("{}-search",p.name.trim())}else{"command-search".into()}
+#[must_use]
+/// Renders command search input id markup.
+pub fn CommandSearchInputID(p: &CommandSearchInputProps) -> String {
+    if !p.id.trim().is_empty() {
+        p.id.trim().into()
+    } else if !p.name.trim().is_empty() {
+        format!("{}-search", p.name.trim())
+    } else {
+        "command-search".into()
+    }
 }
-pub fn CommandSearchInputAttributes(p:&CommandSearchInputProps)->BTreeMap<String,String>{
-    let mut attrs=p.input_attributes.clone();attrs.insert("aria-keyshortcuts".into(),"Control+K Meta+K".into());
-    if !p.bind_signal.trim().is_empty(){attrs.insert("data-bind".into(),p.bind_signal.trim().into());}
+#[must_use]
+/// Renders command search input attributes markup. Emits client-side event bindings for its controls.
+pub fn CommandSearchInputAttributes(p: &CommandSearchInputProps) -> BTreeMap<String, String> {
+    let mut attrs = p.input_attributes.clone();
+    attrs.insert("aria-keyshortcuts".into(), "Control+K Meta+K".into());
+    if !p.bind_signal.trim().is_empty() {
+        attrs.insert("data-bind".into(), p.bind_signal.trim().into());
+    }
     attrs.entry("data-on:keydown".into()).or_insert_with(||"if (evt.key === 'Enter') { evt.preventDefault(); evt.currentTarget.form?.requestSubmit(); }".into());
-    if p.enable_global_shortcut{
-        let id=CommandSearchInputID(p).replace('\\',"\\\\").replace('\'',"\\'").replace('\n',"\\n").replace('\r',"\\r");
+    if p.enable_global_shortcut {
+        let id = CommandSearchInputID(p)
+            .replace('\\', "\\\\")
+            .replace('\'', "\\'")
+            .replace('\n', "\\n")
+            .replace('\r', "\\r");
         attrs.insert("data-on:keydown__window".into(),format!("if ((evt.ctrlKey || evt.metaKey) && evt.key && evt.key.toLowerCase() === 'k') {{ evt.preventDefault(); document.getElementById('{id}')?.focus(); }}"));
-    }attrs
+    }
+    attrs
 }
-pub fn CommandSearchInput(p:&CommandSearchInputProps)->Markup{
-    let attrs=CommandSearchInputAttributes(p);
-    let size=if matches!(p.size,shared::SIZE_LG|shared::SIZE_XL){"h-12 text-sm"}else{"h-10 text-sm"};
-    let classes=shared::build_classes(&[size,"w-full min-w-0 rounded-xl border border-[var(--control-border,var(--input))] bg-card pl-10 pr-10 font-mono text-foreground caret-primary shadow-sm transition-[border-color,box-shadow,background-color] duration-150 placeholder:text-muted-foreground hover:border-ring focus:border-ring focus:outline-none focus:ring-0 focus:shadow-[0_0_0_2px_var(--ring)] focus-visible:border-ring focus-visible:outline-none focus-visible:ring-0 focus-visible:shadow-[0_0_0_2px_var(--ring)] disabled:cursor-not-allowed disabled:opacity-50 sm:pr-28",&p.input_class]);
-    crate::html!{div class=(shared::build_classes(&["group relative min-w-0",if p.full_width{"w-full"}else{"max-w-xl"},&p.class])) ..(&p.attributes) {
+#[must_use]
+/// Renders command search input markup.
+pub fn CommandSearchInput(p: &CommandSearchInputProps) -> Markup {
+    let attrs = CommandSearchInputAttributes(p);
+    let size = if matches!(p.size, shared::SIZE_LG | shared::SIZE_XL) {
+        "h-12 text-sm"
+    } else {
+        "h-10 text-sm"
+    };
+    let classes = shared::build_classes(&[
+        size,
+        "w-full min-w-0 rounded-xl border border-[var(--control-border,var(--input))] bg-card pl-10 pr-10 font-mono text-foreground caret-primary shadow-sm transition-[border-color,box-shadow,background-color] duration-150 placeholder:text-muted-foreground hover:border-ring focus:border-ring focus:outline-none focus:ring-0 focus:shadow-[0_0_0_2px_var(--ring)] focus-visible:border-ring focus-visible:outline-none focus-visible:ring-0 focus-visible:shadow-[0_0_0_2px_var(--ring)] disabled:cursor-not-allowed disabled:opacity-50 sm:pr-28",
+        &p.input_class,
+    ]);
+    crate::html! {div class=(shared::build_classes(&["group relative min-w-0",if p.full_width{"w-full"}else{"max-w-xl"},&p.class])) ..(&p.attributes) {
         span aria-hidden="true" class="pointer-events-none absolute left-4 top-1/2 -translate-y-1/2 select-none font-mono text-lg font-bold leading-none text-primary" {(if p.prefix.trim().is_empty(){">"}else{p.prefix.trim()})}
         input type="search" name=[optional(&p.name)] id=(CommandSearchInputID(p)) value=[optional(&p.value)] placeholder=[optional(&p.placeholder)] class=(classes) autocomplete="off" aria-label=(if p.aria_label.is_empty(){"Search"}else{&p.aria_label}) ..(&attrs);
         div class="pointer-events-none absolute right-3 top-1/2 -translate-y-1/2 flex items-center gap-1" {

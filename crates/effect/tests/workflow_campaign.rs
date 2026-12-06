@@ -1,6 +1,10 @@
 use serde_json::json;
+extern crate effect as fx;
 #[path = "support/campaign_report.rs"]
 mod campaign_report;
+#[allow(dead_code)]
+#[path = "support/scope_memory.rs"]
+mod scope_memory;
 
 use effect::workflow::{
     EncodedWorkflowOutcome, MemoryWorkflowEngine, WorkflowActivityId, WorkflowDefinitionId,
@@ -17,6 +21,133 @@ impl KeyDomain for CampaignDomain {
     const TAG: &'static str = "workflow-campaign";
 }
 
+struct RaceEnvironment {
+    engine: Arc<MemoryWorkflowEngine>,
+}
+
+impl effect::workflow::HasWorkflowEngine for RaceEnvironment {
+    type Engine = MemoryWorkflowEngine;
+
+    fn workflow_engine(&self) -> Arc<Self::Engine> {
+        Arc::clone(&self.engine)
+    }
+}
+
+impl effect::HasTaskSpawner for RaceEnvironment {
+    type Tasks = Self;
+
+    fn task_spawner(&self) -> &Self::Tasks {
+        self
+    }
+}
+
+impl effect::TaskSpawner for RaceEnvironment {
+    fn spawn(&self, task: effect::ScheduledTask) -> Result<(), effect::Defect> {
+        std::thread::Builder::new()
+            .spawn(move || block_on(task))
+            .map(|_| ())
+            .map_err(effect::Defect::from_io)
+    }
+}
+
+#[test]
+/// Verify durable races record before returning and replay without executing branches again.
+fn durable_race_records_before_return_and_replays_without_rerunning_branches() -> Result<(), String>
+{
+    use effect::workflow::{DurableBranch, DurableRace, WorkflowRaceId};
+    use std::num::NonZeroUsize;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let namespace = KeyNamespace::<CampaignDomain>::new("durable-race")
+        .map_err(|error| format!("{error:?}"))?;
+    let run_id = WorkflowRunId::from_stable(key(&namespace, 0)?);
+    let race_id = WorkflowRaceId::from_stable(key(&namespace, 1)?);
+    let definition =
+        WorkflowDefinitionId::new("durable-race").map_err(|error| format!("{error:?}"))?;
+    let version = WorkflowVersion::new(NonZeroU32::MIN);
+    let engine = Arc::new(MemoryWorkflowEngine::new());
+    run(engine.register(WorkflowRegistration {
+        id: definition.clone(),
+        version,
+        compatibility: Arc::from(&b"v1"[..]),
+    }))?
+    .map_err(|error| format!("register: {error:?}"))?;
+    run(engine.start(
+        WorkflowHandle {
+            run: run_id.clone(),
+            definition,
+            version,
+        },
+        Arc::from(&b""[..]),
+    ))?
+    .map_err(|error| format!("start: {error:?}"))?;
+
+    let size = NonZeroUsize::MIN.saturating_add(63);
+    let calls = Arc::new(AtomicUsize::new(0));
+    let branch = |index, value: &'static str| -> Result<_, String> {
+        let activity = effect::activity_definition! {
+            id: WorkflowActivityId::from_stable(key(&namespace, index)?),
+            success: effect::json_string(),
+            error: effect::json_string(),
+            limits: effect::ParseLimits {
+                bytes: size, nodes: size, depth: size, collection: size, issues: size,
+            },
+        };
+        let calls = Arc::clone(&calls);
+        Ok(DurableBranch::new(activity, move || {
+            calls.fetch_add(1, Ordering::SeqCst);
+            let body: Effect<Result<String, String>, (), RaceEnvironment> =
+                effect::effect_sync! { body: move || Ok(value.to_owned()), };
+            body
+        }))
+    };
+    let left = branch(2, "left")?;
+    let right = branch(3, "right")?;
+    let left_id = left.id().clone();
+    let right_id = right.id().clone();
+    let scopes =
+        scope_memory::ScopeMemory::prepare_parallel(4, 2).map_err(|error| error.to_string())?;
+    let storage = scopes
+        .construction(|error| panic!("race capacity refused: {error}"))
+        .map_err(|error| error.to_string())?;
+    let program = DurableRace::first(
+        &storage,
+        &scopes.execution,
+        run_id.clone(),
+        race_id.clone(),
+        NonZeroU32::MIN,
+        left,
+        right,
+    );
+    let env = Arc::new(RaceEnvironment {
+        engine: Arc::clone(&engine),
+    });
+    let execute = || {
+        let frames = scopes
+            .frames
+            .try_clone()
+            .map_err(|error| error.to_string())?;
+        match block_on(program.clone().run_with_frames(Arc::clone(&env), frames)) {
+            Exit::Success(Ok(value)) => Ok(value),
+            other => Err(format!("race exit: {other:?}")),
+        }
+    };
+    let winner = execute()?;
+    let recorded = run(engine.inspect_race(run_id, race_id))?
+        .map_err(|error| format!("inspect race: {error:?}"))?
+        .ok_or("race returned before its winner was recorded")?;
+    assert_eq!(
+        recorded.winner,
+        if winner == "left" { left_id } else { right_id }
+    );
+    let first_run_calls = calls.load(Ordering::SeqCst);
+    assert!(first_run_calls > 0);
+    assert_eq!(execute()?, winner);
+    assert_eq!(calls.load(Ordering::SeqCst), first_run_calls);
+    Ok(())
+}
+
+/// Constructs a stable workflow identity from one unsigned segment.
 fn key(
     namespace: &KeyNamespace<CampaignDomain>,
     segment: u64,
@@ -25,6 +156,7 @@ fn key(
         .map_err(|error| format!("stable identity: {error:?}"))
 }
 
+/// Drives the workflow operation and keeps application errors distinct from fixture failures.
 fn run<A: Send + 'static, E: Send + 'static>(
     program: Effect<A, E>,
 ) -> Result<Result<A, E>, String> {
@@ -37,6 +169,7 @@ fn run<A: Send + 'static, E: Send + 'static>(
     }
 }
 
+/// Looks up an unsigned workflow campaign setting by its configuration path.
 fn number(config: &JsonValue, path: &[&str]) -> Result<u64, String> {
     path.iter()
         .try_fold(config, |value, field| {
@@ -48,6 +181,7 @@ fn number(config: &JsonValue, path: &[&str]) -> Result<u64, String> {
         .ok_or_else(|| format!("campaign integer: {path:?}"))
 }
 
+/// Advances the seeded xorshift generator used to choose workflow operations.
 fn next(state: &mut u64) -> u64 {
     *state ^= *state << 13;
     *state ^= *state >> 7;
@@ -56,6 +190,7 @@ fn next(state: &mut u64) -> u64 {
 }
 
 #[test]
+/// Verify configured workflow histories agree with replay and lifecycle transition models.
 fn configured_workflow_histories_match_replay_and_transition_model() -> Result<(), String> {
     let configured = std::env::var_os("EFFECT_CAMPAIGN_CONFIG")
         .map(std::fs::read_to_string)

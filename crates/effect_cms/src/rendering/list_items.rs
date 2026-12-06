@@ -13,9 +13,9 @@ use maud::Markup;
 
 use crate::definitions::{
     RESOURCE_LIST_LAYOUT_FEATURED, RESOURCE_SECTION_KEY_FEATURED, RESOURCE_SECTION_KEY_GRID,
-    RESOURCE_SECTION_KEY_RESULTS, RESOURCE_SECTION_KEY_SECONDARY, Registry,
-    ResourceListItemDefinition, ResourceListDefinition,
-    ResourceListSectionDefinition, ResourceSectionKey, SharedList, find_resource_definition,
+    RESOURCE_SECTION_KEY_RESULTS, RESOURCE_SECTION_KEY_SECONDARY, Registry, ResourceListDefinition,
+    ResourceListItemDefinition, ResourceListSectionDefinition, ResourceSectionKey, SharedList,
+    find_resource_definition,
 };
 use crate::localization::TranslateKeyFunc;
 use crate::queries::first_non_blank;
@@ -61,7 +61,7 @@ pub struct ResourceListItemState {
     /// Actions.
     pub actions: Vec<ResourceItemActionVM>,
     /// Nested child items.
-    pub children: Vec<ResourceListItemState>,
+    pub children: Vec<Self>,
 }
 
 /// One supplied section override.
@@ -107,7 +107,9 @@ pub fn resource_meta_state_link(value: &str, href: &str) -> ResourceListItemMeta
 
 /// Copy supplied metadata values in order.
 #[must_use]
-pub fn resource_list_meta_states(values: Vec<ResourceListItemMetaState>) -> Vec<ResourceListItemMetaState> {
+pub const fn resource_list_meta_states(
+    values: Vec<ResourceListItemMetaState>,
+) -> Vec<ResourceListItemMetaState> {
     values
 }
 
@@ -127,16 +129,21 @@ pub fn build_resource_list_items(
         }
         items.push(ResourceListItemVM {
             key: key.to_owned(),
-            title: state.title.trim().to_owned(),
-            summary: state.summary.trim().to_owned(),
+            title: state.title.trim(),
+            summary: state.summary.trim(),
             detail_href: state.detail_href.trim().to_owned(),
             external_href: state.external_href.trim().to_owned(),
             status: state.status.trim().to_owned(),
-            image_url: state.image_url.trim().to_owned(),
+            image_url: state.image_url.trim(),
             action_label: state.action_label.trim().to_owned(),
             action_href: state.action_href.trim().to_owned(),
             actions: detached_nonempty(clone_item_actions(&state.actions)),
-            children: Some(SharedList::new(build_resource_list_items(definition, &state.children, request, translate_key))),
+            children: Some(SharedList::new(build_resource_list_items(
+                definition,
+                &state.children,
+                request,
+                translate_key,
+            ))),
             meta: detached_nonempty(build_resource_list_item_meta(
                 definition,
                 &state.meta,
@@ -205,14 +212,18 @@ pub fn build_resource_list_sections(
         return Vec::new();
     }
     let declared = definition.sections.to_vec();
-    let section = match declared.first() {
-        Some(section) => section.clone(),
-        None => ResourceListSectionDefinition {
+    let section = declared.first().map_or_else(
+        || ResourceListSectionDefinition {
             key: ResourceSectionKey::new(RESOURCE_SECTION_KEY_RESULTS),
             ..ResourceListSectionDefinition::default()
         },
-    };
-    let override_state = state.sections.get(&section.key).cloned().unwrap_or_default();
+        Clone::clone,
+    );
+    let override_state = state
+        .sections
+        .get(&section.key)
+        .cloned()
+        .unwrap_or_default();
     vec![build_resource_list_section(
         &section,
         &override_state,
@@ -343,19 +354,33 @@ pub fn resource_split_list_sections(
 
 /// Copy list items with their metadata, actions and children detached.
 fn clone_list_items(items: &[ResourceListItemVM]) -> Vec<ResourceListItemVM> {
-    items.iter().map(|item| {
-        let mut item = item.clone();
-        item.meta = item.meta.as_ref().and_then(|values| detached_nonempty(values.to_vec()));
-        item.actions = item.actions.as_ref().and_then(|values| detached_nonempty(values.to_vec()));
-        item.children = item.children.as_ref().and_then(|values| {
-            detached_nonempty(clone_list_items(&values.to_vec()))
-        });
-        item
-    }).collect()
+    items
+        .iter()
+        .map(|item| {
+            let mut item = item.clone();
+            item.meta = item
+                .meta
+                .as_ref()
+                .and_then(|values| detached_nonempty(values.to_vec()));
+            item.actions = item
+                .actions
+                .as_ref()
+                .and_then(|values| detached_nonempty(values.to_vec()));
+            item.children = item
+                .children
+                .as_ref()
+                .and_then(|values| detached_nonempty(clone_list_items(&values.to_vec())));
+            item
+        })
+        .collect()
 }
 
 fn detached_nonempty<T>(values: Vec<T>) -> Option<SharedList<T>> {
-    if values.is_empty() { None } else { Some(SharedList::new(values)) }
+    if values.is_empty() {
+        None
+    } else {
+        Some(SharedList::new(values))
+    }
 }
 
 /// Copy item actions.
@@ -369,8 +394,8 @@ fn list_builder_text(
     translate_key: Option<&TranslateKeyFunc<Request>>,
     key: &str,
 ) -> String {
-    match translate_key {
-        Some(translate) => translate(request, key),
-        None => key.trim().to_owned(),
-    }
+    translate_key.map_or_else(
+        || key.trim().to_owned(),
+        |translate| translate(request, key),
+    )
 }

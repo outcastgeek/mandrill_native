@@ -6,21 +6,37 @@
 //! `R` capability and need not use Cluster. A memory engine can reconstruct
 //! supplied snapshots but does not guarantee crash recovery. Where physical
 //! durability matters, provider marker traits express the required warranty.
+//! Supply [`HasWorkflowEngine`] in `R` and pass a stable [`WorkflowRunId`] to
+//! [`WorkflowDefinition::execute`]. [`WorkflowRunResult`] preserves the domain
+//! outcome and run state. `queue_coffee_orders` shows a queued workflow signal.
 
+/// Typed activity definitions and execution.
 mod activity;
+/// Recorded compensation identities and outcomes.
 mod compensation;
+/// Durable workflow operation binding.
 mod durable;
+/// Parent-child workflow identities and propagation.
 mod durable_child;
+/// Named recoverable workflow deadlines.
 mod durable_clock;
+/// Typed durable signals and completion tokens.
 mod durable_deferred;
+/// Recorded bounded parallelism and races.
 mod durable_parallel;
+/// Persisted-queue handoff to workflow completion.
 mod durable_queue;
+/// Stable encodings of workflow identities and records.
 mod encoding;
 #[path = "workflow.rs"]
 mod execution;
+/// Independent in-memory execution and replay.
 mod memory_workflow_engine;
+/// Workflow engine control and storage contracts.
 mod workflow_engine;
+/// Typed workflow control protocol derivation.
 mod workflow_proxy;
+/// Execution identities, states, and typed outcomes.
 mod workflow_types;
 
 pub use activity::{ActivityRunError, TypedWorkflowActivity, WorkflowActivity, WorkflowCodecError};
@@ -48,7 +64,10 @@ pub use workflow_engine::{
     CancellationOutcome, ChildWait, DeadlineClear, DeadlineWait, DeadlineWake,
     DurableWorkflowEngine, HasWorkflowEngine, SignalWait, WorkflowEngine, WorkflowEngineError,
 };
-pub use workflow_proxy::{WorkflowCommand, WorkflowProxy, WorkflowProxyError, WorkflowReply};
+pub use workflow_proxy::{
+    HasWorkflowReplyStorage, WorkflowCommand, WorkflowProxy, WorkflowProxyError, WorkflowReply,
+    WorkflowSnapshotReply,
+};
 pub use workflow_types::{
     CompensationState, EncodedWorkflowOutcome, RecordedActivity, RecordedChild,
     RecordedCompensation, RecordedDeadline, RecordedRace, RecordedSignal, WorkflowActivityId,

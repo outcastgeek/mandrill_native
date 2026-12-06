@@ -2,32 +2,37 @@
 
 use super::prepared_shutdown::{PreparedLifecycleError, PreparedShutdown};
 use super::{
-    BorrowedProviders, LifecycleError, ProviderFactories, ShutdownPolicy, build_providers,
+    BorrowedProviders, LifecycleError, ProviderAccess, ProviderFactories, ShutdownPolicy,
+    build_providers,
 };
 use crate::{effect_future, effect_scope_acquire, effect_try_blocking, effect_uninterruptible};
-use effect::memory::{Bytes, MemoryError, PreparedMemory, RegionId};
+use effect::memory::{
+    Bytes, FramePool, FrameReservation, MemoryError, MetadataLock, PreparedMemory, RegionId,
+    SharedFrameValue,
+};
 use effect::prepared_provider::ProviderWorkingSet;
 use effect::{
     AdmissionCapacity, Defect, Effect, Exit, HasBlockingExecutor, LibraryDefect, PreparedDeferred,
     PreparedDeferredError, PreparedDeferredWait, PreparedProviderAdmission, PreparedProviderDrain,
     ResourceValue, Scope,
 };
-use std::fmt;
 use std::num::NonZeroUsize;
-use std::sync::{Arc, Mutex, PoisonError, atomic::Ordering};
+use std::sync::Arc;
+use std::{alloc::Layout, fmt};
 
 /// Selected SDK acquisition, cleanup, or observation failure.
 #[derive(Debug)]
 pub enum PreparedProviderLifecycleError {
     /// The original acquisition and partial rollback error.
-    Acquire(LifecycleError),
+    Acquire(#[doc = "Original typed cause retained for this failure."] LifecycleError),
     /// The canonical receipt of the dedicated shutdown worker.
-    Close(PreparedLifecycleError),
+    Close(#[doc = "Original typed cause retained for this failure."] PreparedLifecycleError),
     /// Refusal to add another observer of the already-admitted cleanup.
-    Observe(MemoryError),
+    Observe(#[doc = "Original typed cause retained for this failure."] MemoryError),
 }
 
 impl fmt::Display for PreparedProviderLifecycleError {
+    /// Format this adapter value while preserving its retained diagnostic and ownership state.
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Acquire(error) => error.fmt(formatter),
@@ -39,39 +44,66 @@ impl fmt::Display for PreparedProviderLifecycleError {
 
 impl std::error::Error for PreparedProviderLifecycleError {}
 
+/// Shared prepared completion holding the final provider shutdown result.
 type Completion = PreparedDeferred<(), PreparedLifecycleError>;
+/// Admitted observer waiting for the prepared provider shutdown result.
 type CloseWait = PreparedDeferredWait<(), PreparedLifecycleError>;
 
+/// One-shot prepared shutdown command and its separately admitted completion observer.
 struct CloseStart<D: ProviderWorkingSet> {
+    /// One-shot prepared shutdown command retained until close is requested.
     shutdown: PreparedShutdown<D>,
+    /// Completion publication capability retained until the native command settles.
     publish: Completion,
+    /// Admitted observer waiting for native completion or provider drain.
     wait: CloseWait,
+    /// Accepted-work drain retained until native shutdown can proceed.
     drain: PreparedProviderDrain,
 }
 
 /// One selected provider installation. All close controls are held before
 /// SDK acquisition, including a dedicated first-closer observer.
 pub struct PreparedProviderLifecycle<D: ProviderWorkingSet> {
+    /// Native provider constructors used during ordered lifecycle acquisition.
     factories: ProviderFactories,
-    admission: Arc<PreparedProviderAdmission>,
+    /// Admission control retained until accepted work settles.
+    admission: PreparedProviderAdmission,
+    /// Admission capability shared with borrowers while the lifecycle owner remains open.
+    borrowed_admission: PreparedProviderAdmission,
+    /// Independent admission reserved for native shutdown work.
+    shutdown_admission: PreparedProviderAdmission,
+    /// Retained owner keeping the native resource alive through current use.
+    owner: FrameReservation<'static, Lifecycle<D>>,
+    /// Shared terminal result observed after native work settles.
     completion: Completion,
+    /// One-shot native startup or close command retained before handoff.
     start: CloseStart<D>,
 }
 
 impl<D: ProviderWorkingSet> PreparedProviderLifecycle<D> {
     /// Regional access/drain and canonical completion controls. The independent
     /// worker, its diagnostics, and allocator overhead are provisioned separately.
+    ///
+    /// # Errors
+    /// Returns an arithmetic or layout error if observer and lifecycle backing
+    /// cannot be represented.
     pub fn storage_bytes(additional_observers: usize) -> Result<Bytes, MemoryError> {
-        PreparedProviderAdmission::storage_bytes(1)?.checked_add(Completion::storage_bytes(
-            additional_observers
-                .checked_add(1)
-                .ok_or(MemoryError::ArithmeticOverflow)?,
-        )?)
+        PreparedProviderAdmission::storage_bytes(1)?
+            .checked_add(Completion::storage_bytes(
+                additional_observers
+                    .checked_add(1)
+                    .ok_or(MemoryError::ArithmeticOverflow)?,
+            )?)?
+            .checked_add(FramePool::storage_bytes(1, Layout::new::<Lifecycle<D>>())?)
     }
 
     /// Prepare checked access, retain the exact selected factories, and prehold
     /// all resources needed by the first close. If these factories already
     /// specify a stricter native access capacity, retain that limit.
+    ///
+    /// # Errors
+    /// Returns the actual arithmetic, regional allocation, admission, observer,
+    /// or ownership refusal before native provider startup.
     pub fn prepare(
         memory: &PreparedMemory<'static>,
         region: RegionId,
@@ -87,19 +119,21 @@ impl<D: ProviderWorkingSet> PreparedProviderLifecycle<D> {
             AdmissionCapacity::Unbounded => native_access,
             AdmissionCapacity::Bounded(selected) => native_access.min(selected),
         };
-        let admission = Arc::new(PreparedProviderAdmission::prepare(
-            memory,
-            region,
-            native_access,
-            1,
-        )?);
+        let admission = PreparedProviderAdmission::prepare(memory, region, native_access, 1)?;
+        let borrowed_admission = admission.try_clone()?;
+        let shutdown_admission = admission.try_clone()?;
         let drain = admission.admit_drain()?;
+        let owners = memory.frames(region, 1, Layout::new::<Lifecycle<D>>())?;
+        let owner = owners.reserve::<Lifecycle<D>>()?;
         let completion = Completion::prepare(memory, region, additional)?;
         let publish = completion.try_clone()?;
         let wait = completion.wait()?;
         Ok(Self {
             factories,
             admission,
+            borrowed_admission,
+            shutdown_admission,
+            owner,
             completion,
             start: CloseStart {
                 shutdown,
@@ -111,25 +145,33 @@ impl<D: ProviderWorkingSet> PreparedProviderLifecycle<D> {
     }
 }
 
+/// Shared provider state retaining live-span drain and the exactly-once close handoff.
 struct Lifecycle<D: ProviderWorkingSet> {
+    /// Native provider capabilities retained together for ordered shutdown.
     providers: BorrowedProviders,
-    admission: Arc<PreparedProviderAdmission>,
+    /// Admission control retained until accepted work settles.
+    admission: PreparedProviderAdmission,
+    /// Explicit storage, parsing, or metric policy selected for this adapter.
     policy: ShutdownPolicy,
+    /// Shared terminal result observed after native work settles.
     completion: Completion,
-    start: Mutex<Option<CloseStart<D>>>,
+    /// One-shot native startup or close command retained before handoff.
+    start: MetadataLock<Option<(CloseStart<D>, BorrowedProviders)>>,
 }
 
 /// A selected SDK owner with a canonical prepared close. Live admitted operations
 /// hold the same access owner that the dedicated shutdown command drains.
-pub struct PreparedOwnedProviders<D: ProviderWorkingSet>(Arc<Lifecycle<D>>);
-
-impl<D: ProviderWorkingSet> Clone for PreparedOwnedProviders<D> {
-    fn clone(&self) -> Self {
-        Self(Arc::clone(&self.0))
-    }
-}
+pub struct PreparedOwnedProviders<D: ProviderWorkingSet>(#[doc = "Shared region frame retaining the initialized native resource."] SharedFrameValue<Lifecycle<D>>);
 
 impl<D: ProviderWorkingSet> PreparedOwnedProviders<D> {
+    /// Retain the same lifecycle without allocating a new owner.
+    ///
+    /// # Errors
+    /// Returns the actual memory refusal if lifecycle ownership cannot be retained.
+    pub fn try_clone(&self) -> Result<Self, MemoryError> {
+        Ok(Self(self.0.try_clone()?))
+    }
+
     /// Acquire native SDK providers after the independent close is already
     /// admitted. The existing blocking capability runs startup and partial
     /// rollback within the same accepted startup job.
@@ -144,15 +186,24 @@ impl<D: ProviderWorkingSet> PreparedOwnedProviders<D> {
             program: effect_try_blocking! {
                 once;
                 body: move |_| {
-                    let mut providers = build_providers(&prepared.factories, policy)
+                    let native = build_providers(&prepared.factories, policy)
                         .map_err(PreparedProviderLifecycleError::Acquire)?;
-                    providers.prepared_admission = Some(Arc::clone(&prepared.admission));
-                    Ok(Self(Arc::new(Lifecycle {
+                    // Both access aliases were admitted before native factories.
+                    // SDK handle clones reuse their existing native controls.
+                    let shutdown_providers = BorrowedProviders::with_access(
+                        native.clone(),
+                        ProviderAccess::Prepared(prepared.shutdown_admission),
+                    );
+                    let providers = BorrowedProviders::with_access(
+                        native,
+                        ProviderAccess::Prepared(prepared.borrowed_admission),
+                    );
+                    Ok(Self(prepared.owner.initialize_shared(Lifecycle {
                         providers,
                         admission: prepared.admission,
                         policy,
                         completion: prepared.completion,
-                        start: Mutex::new(Some(prepared.start)),
+                        start: MetadataLock::new(Some((prepared.start, shutdown_providers))),
                     })))
                 },
             },
@@ -168,17 +219,21 @@ impl<D: ProviderWorkingSet> PreparedOwnedProviders<D> {
     where
         R: HasBlockingExecutor + Send + Sync + 'static,
     {
-        effect_scope_acquire! {
+        let acquired = effect_scope_acquire! {
             scope: scope,
             acquire: crate::otel! { start_prepared; prepared: prepared, shutdown: policy, },
             release: |providers| crate::otel! { close; source: providers, },
-        }
+        };
+        drop(scope);
+        acquired
     }
 
     /// Share handles without transferring provider shutdown authority.
-    #[must_use]
-    pub fn borrowed(&self) -> BorrowedProviders {
-        self.0.providers.clone()
+    ///
+    /// # Errors
+    /// Returns the actual memory refusal if provider admission cannot be retained.
+    pub fn borrowed(&self) -> Result<BorrowedProviders, MemoryError> {
+        self.0.value().providers.try_clone()
     }
 
     /// Close once, finish already admitted work, and join the same outcome.
@@ -188,13 +243,25 @@ impl<D: ProviderWorkingSet> PreparedOwnedProviders<D> {
     where
         R: Send + Sync + 'static,
     {
-        let lifecycle = Arc::clone(&self.0);
+        let lifecycle = match self.0.try_clone() {
+            Ok(lifecycle) => lifecycle,
+            Err(error) => {
+                return effect::effect_fail! {
+                    error: PreparedProviderLifecycleError::Observe(error),
+                };
+            }
+        };
         effect_uninterruptible! {
             program: effect_future! {
                 exit_with_context;
                 body: move |_: Arc<R>, _| {
-                    let lifecycle = Arc::clone(&lifecycle);
-                    async move { lifecycle.close().await }
+                    let lifecycle = lifecycle.try_clone();
+                    async move {
+                        match lifecycle {
+                            Ok(lifecycle) => lifecycle.value().close().await,
+                            Err(error) => Exit::Fail(PreparedProviderLifecycleError::Observe(error)),
+                        }
+                    }
                 },
             },
         }
@@ -202,23 +269,14 @@ impl<D: ProviderWorkingSet> PreparedOwnedProviders<D> {
 }
 
 impl<D: ProviderWorkingSet> Lifecycle<D> {
+    /// Coordinate exactly-once provider closure and observe the retained shared shutdown outcome.
     async fn close(&self) -> Exit<(), PreparedProviderLifecycleError> {
-        let start = self
-            .start
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .take();
-        if let Some(start) = start {
-            if let Some(open) = &self.providers.open {
-                open.store(false, Ordering::Release);
-            }
+        let start = self.start.with(Option::take);
+        if let Some((start, providers)) = start {
             self.admission.stop_now();
-            let _ = start.shutdown.submit(
-                self.providers.clone(),
-                self.policy,
-                start.drain,
-                start.publish,
-            );
+            let _ = start
+                .shutdown
+                .submit(providers, self.policy, start.drain, start.publish);
             start.wait.await;
         } else {
             if let Some(outcome) = self.outcome() {
@@ -236,6 +294,7 @@ impl<D: ProviderWorkingSet> Lifecycle<D> {
         self.outcome().unwrap_or_else(missing_outcome)
     }
 
+    /// Read the retained terminal shutdown outcome when it has been published.
     fn outcome(&self) -> Option<Exit<(), PreparedProviderLifecycleError>> {
         let shared = match self.completion.try_share() {
             Ok(Some(shared)) => shared,
@@ -264,6 +323,7 @@ impl<D: ProviderWorkingSet> Lifecycle<D> {
     }
 }
 
+/// Produce a defect exit when a completed close has no available retained outcome.
 fn missing_outcome() -> Exit<(), PreparedProviderLifecycleError> {
     Exit::Die(Defect::from(LibraryDefect::DeferredOutcomeConsumed))
 }

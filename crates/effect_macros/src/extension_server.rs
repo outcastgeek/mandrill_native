@@ -18,7 +18,7 @@ struct Entry {
     field: bool,
 }
 /// Ordered domain syntax keeps duplicate fields distinct from valid repeated operations.
-struct Entries(Vec<Entry>);
+struct Entries(#[doc = "Server configuration entries in their original written order."] Vec<Entry>);
 impl Parse for Entries {
     /// Parse call-shaped operations, colon fields and inline callback bodies at source spans.
     fn parse(input: ParseStream<'_>) -> syn::Result<Self> {
@@ -113,7 +113,7 @@ impl Entry {
     fn callback(&self, path: &TokenStream, count: usize) -> syn::Result<TokenStream> {
         match &self.inline {
             Some((patterns, body)) if patterns.len() == count => {
-                let effect = crate::extension_support::effect_body_once(body.stmts.clone(), path);
+                let effect = crate::extension_support::effect_body_once(&body.stmts, path);
                 Ok(quote!(move |#(#patterns),*| #effect))
             }
             Some(_) => Err(syn::Error::new(
@@ -135,7 +135,7 @@ fn unknown(entry: &Entry) -> syn::Error {
     )
 }
 /// Dispatch each required public macro onto the corresponding typed domain lowering.
-pub(crate) fn expand(name: &str, input: TokenStream) -> syn::Result<TokenStream> {
+pub fn expand(name: &str, input: TokenStream) -> syn::Result<TokenStream> {
     let path = crate::extension_support::crate_path("effect-server")?;
     match name {
         "endpoint" => endpoint(input, &path),
@@ -146,7 +146,9 @@ pub(crate) fn expand(name: &str, input: TokenStream) -> syn::Result<TokenStream>
             let (mode, entries) = mode_entries.parse2(input)?;
             match mode {
                 None => router(entries, &path),
-                Some(mode) if mode == "configure" => configure_source(entries, &["include", "pipe_through", "on_error"]),
+                Some(mode) if mode == "configure" => {
+                    configure_source(entries, &["include", "pipe_through", "on_error"])
+                }
                 Some(mode) => Err(syn::Error::new(mode.span(), "unknown router mode")),
             }
         }
@@ -176,12 +178,16 @@ fn mode_entries(input: ParseStream<'_>) -> syn::Result<(Option<Ident>, Entries)>
     Ok((mode, input.parse()?))
 }
 
+/// Require the expected named entry at its ordered position and retain its diagnostic span.
 fn require_entry<'a>(entries: &'a [Entry], position: usize, name: &str) -> syn::Result<&'a Entry> {
     let entry = entries
         .get(position)
         .ok_or_else(|| syn::Error::new(Span::call_site(), format!("missing {name}")))?;
     if entry.name != name {
-        return Err(syn::Error::new(entry.name.span(), format!("expected {name}")));
+        return Err(syn::Error::new(
+            entry.name.span(),
+            format!("expected {name}"),
+        ));
     }
     Ok(entry)
 }
@@ -190,30 +196,42 @@ fn require_entry<'a>(entries: &'a [Entry], position: usize, name: &str) -> syn::
 fn configure_source(Entries(entries): Entries, allowed: &[&str]) -> syn::Result<TokenStream> {
     let source = require_entry(&entries, 0, "source")?.value()?;
     let configured = Ident::new("__configured", Span::mixed_site());
-    let operations = entries.iter().skip(1).map(|entry| {
-        let name = entry.name.to_string();
-        if !allowed.contains(&name.as_str()) {
-            return Err(unknown(entry));
-        }
-        let method = Ident::new(&name, Span::mixed_site());
-        let callback = entry.value()?;
-        Ok(quote!(let #configured = #configured.#method(#callback);))
-    }).collect::<syn::Result<Vec<_>>>()?;
+    let operations = entries
+        .iter()
+        .skip(1)
+        .map(|entry| {
+            let name = entry.name.to_string();
+            if !allowed.contains(&name.as_str()) {
+                return Err(unknown(entry));
+            }
+            let method = Ident::new(&name, Span::mixed_site());
+            let callback = entry.value()?;
+            Ok(quote!(let #configured = #configured.#method(#callback);))
+        })
+        .collect::<syn::Result<Vec<_>>>()?;
     Ok(quote!({ let #configured = #source; #(#operations)* #configured }))
 }
 
 /// Typed host and request/policy boundaries without inserting another interpreter.
-fn server_operation(mode: &Ident, entries: Entries, path: &TokenStream) -> syn::Result<TokenStream> {
+fn server_operation(
+    mode: &Ident,
+    entries: Entries,
+    path: &TokenStream,
+) -> syn::Result<TokenStream> {
     let values = &entries.0;
     let output = match mode.to_string().as_str() {
-        "with_host" if values.len() == 2 => {
+        "with_host" if values.len() == 4 => {
             let source = require_entry(values, 0, "source")?.value()?;
-            let body = require_entry(values, 1, "body")?.callback(path, 1)?;
-            quote!((#source).with_host(#body))
+            let storage = require_entry(values, 1, "storage")?.value()?;
+            let execution = require_entry(values, 2, "execution")?.value()?;
+            let body = require_entry(values, 3, "body")?.callback(path, 1)?;
+            quote!((#source).with_host(#storage, #execution, #body))
         }
-        "run" if values.len() == 1 => {
+        "run" if values.len() == 3 => {
             let source = require_entry(values, 0, "source")?.value()?;
-            quote!((#source).run())
+            let storage = require_entry(values, 1, "storage")?.value()?;
+            let execution = require_entry(values, 2, "execution")?.value()?;
+            quote!((#source).run(#storage, #execution))
         }
         "request" if values.is_empty() => quote!({
             fn __server_request<E, R>() -> #path::__private::effect::Effect<#path::Request, E, R>
@@ -221,22 +239,41 @@ fn server_operation(mode: &Ident, entries: Entries, path: &TokenStream) -> syn::
                 E: Send + 'static,
                 R: #path::HasRequest + Send + Sync + 'static,
             {
-                #path::__private::effect::Effect::service(|env: &R| env.request().clone())
+                #path::__private::effect::__private::service_exit(|env: &R| {
+                    match env.request().try_clone() {
+                        Ok(request) => #path::__private::effect::Exit::Success(request),
+                        Err(error) => #path::__private::effect::Exit::Die(
+                            #path::__private::effect::Defect::from(error),
+                        ),
+                    }
+                })
             }
             __server_request()
         }),
         "prepared_configure" if values.len() == 2 => {
             let source = require_entry(values, 0, "source")?.value()?;
-            let operation = &values[1];
+            let operation = values.get(1).ok_or_else(|| {
+                syn::Error::new(mode.span(), "expected prepared configuration operation")
+            })?;
             let name = operation.name.to_string();
             let arity = match name.as_str() {
                 "request_queue" => 2,
                 "body_channels" => 5,
                 "connection_tasks" => 7,
-                "http_timeouts" | "response_limits" | "http_limits" | "http2_reset_limits"
-                | "native_bytes_pool" | "json_writer_pool" | "native_tasks" | "request_storage"
-                | "request_byte_pools" | "request_control_admission" | "body_completion_admission"
-                | "connection_admission" | "observer_batch_admission" | "terminal_admission"
+                "http_timeouts"
+                | "response_limits"
+                | "http_limits"
+                | "http2_reset_limits"
+                | "native_bytes_pool"
+                | "json_writer_pool"
+                | "native_tasks"
+                | "request_storage"
+                | "request_byte_pools"
+                | "request_control_admission"
+                | "body_completion_admission"
+                | "connection_admission"
+                | "observer_batch_admission"
+                | "terminal_admission"
                 | "response_headers_pool" => 1,
                 _ => return Err(unknown(operation)),
             };
@@ -258,7 +295,12 @@ fn server_operation(mode: &Ident, entries: Entries, path: &TokenStream) -> syn::
             let on_error = require_entry(values, 3, "on_error")?.value()?;
             quote!(#path::ServerPolicy::new(#body, #host, #native_error, #on_error))
         }
-        _ => return Err(syn::Error::new(mode.span(), "unsupported or incomplete server mode")),
+        _ => {
+            return Err(syn::Error::new(
+                mode.span(),
+                "unsupported or incomplete server mode",
+            ));
+        }
     };
     Ok(output)
 }
@@ -272,152 +314,7 @@ fn endpoint(input: TokenStream, path: &TokenStream) -> syn::Result<TokenStream> 
     if let Ok(Entries(entries)) = &descriptor
         && entries.iter().any(|entry| entry.name == "prepared")
     {
-        let effect = crate::expand::effect_crate_path()?;
-        let mut program = None;
-        let mut contract = None;
-        let mut cleanup = None;
-        let mut panic_diagnostics = None;
-        let mut on_capacity = None;
-        let mut capacity = None;
-        let mut byte_pools = None;
-        let mut input_pattern = None;
-        let mut bindings = Vec::new();
-        let mut bind = |value: &Expr, ty: TokenStream| {
-            let local = Ident::new(
-                &format!("__prepared_endpoint_field_{}", bindings.len()),
-                Span::mixed_site(),
-            );
-            bindings.push(quote!(let #local: #ty = #value;));
-            local
-        };
-        for entry in entries {
-            match entry.name.to_string().as_str() {
-                "prepared" => {
-                    if program.is_some() {
-                        return Err(syn::Error::new(
-                            entry.name.span(),
-                            "duplicate prepared endpoint body",
-                        ));
-                    }
-                    let expression = if let Some((patterns, block)) = &entry.inline {
-                        if patterns.len() > 1 {
-                            return Err(syn::Error::new(
-                                entry.name.span(),
-                                "prepared endpoint body accepts at most one input pattern",
-                            ));
-                        }
-                        input_pattern = patterns.first().cloned();
-                        syn::parse2(quote!(#effect::effect! #block))?
-                    } else {
-                        entry.value()?.clone()
-                    };
-                    program = Some(crate::prepared_program_expand::root(expression, &effect)?);
-                }
-                "contract" => {
-                    if contract.is_some() {
-                        return Err(syn::Error::new(
-                            entry.name.span(),
-                            "duplicate prepared endpoint contract",
-                        ));
-                    }
-                    contract = Some(bind(entry.value()?, quote!(#effect::DynamicRunContract)));
-                }
-                "panic_diagnostics" => {
-                    if panic_diagnostics.is_some() {
-                        return Err(syn::Error::new(
-                            entry.name.span(),
-                            "duplicate prepared endpoint panic diagnostics",
-                        ));
-                    }
-                    panic_diagnostics = Some(bind(entry.value()?, quote!(#effect::PreparedPanicPool)));
-                }
-                "cleanup" => {
-                    if cleanup.is_some() {
-                        return Err(syn::Error::new(
-                            entry.name.span(),
-                            "duplicate prepared endpoint cleanup",
-                        ));
-                    }
-                    cleanup = Some(bind(entry.value()?, quote!(#effect::PreparedCleanupConfig<_>)));
-                }
-                "on_capacity" => {
-                    if on_capacity.is_some() {
-                        return Err(syn::Error::new(
-                            entry.name.span(),
-                            "duplicate prepared endpoint capacity reply",
-                        ));
-                    }
-                    on_capacity = Some(bind(entry.value()?, quote!(#path::StaticOverloadReply)));
-                }
-                "capacity" => {
-                    if capacity.is_some() {
-                        return Err(syn::Error::new(
-                            entry.name.span(),
-                            "duplicate prepared endpoint capacity",
-                        ));
-                    }
-                    let types = [
-                        quote!(&#effect::memory::PreparedMemory<'static>),
-                        quote!(#effect::memory::RegionId),
-                        quote!(usize),
-                        quote!(#effect::memory::FramePool<'static>),
-                    ];
-                    capacity = Some(entry.arguments(4)?.iter().zip(types)
-                        .map(|(argument, ty)| bind(argument, ty))
-                        .collect::<Vec<_>>());
-                }
-                "byte_pools" => {
-                    if byte_pools.is_some() {
-                        return Err(syn::Error::new(
-                            entry.name.span(),
-                            "duplicate prepared endpoint byte pools",
-                        ));
-                    }
-                    byte_pools = Some(bind(
-                        entry.value()?,
-                        quote!(::std::sync::Arc<#path::PreparedEndpointBytePools>),
-                    ));
-                }
-                _ => return Err(unknown(entry)),
-            }
-        }
-        let program = program
-            .ok_or_else(|| syn::Error::new(Span::call_site(), "missing prepared endpoint body"))?;
-        let contract = contract.ok_or_else(|| {
-            syn::Error::new(
-                Span::call_site(),
-                "missing prepared endpoint execution contract",
-            )
-        })?;
-        let plan = match input_pattern {
-            Some(input) => {
-                quote!(#path::PreparedInputEndpointPlan::from_graph(#effect::__private::prepared_graph::PreparedGraphPlan::new_with_input(move |#input| {#program}, #contract)))
-            }
-            None => {
-                quote!(#path::PreparedEndpointPlan::from_graph(#effect::__private::prepared_graph::PreparedGraphPlan::new(move || {#program}, #contract)))
-            }
-        };
-        let plan = match cleanup {
-            Some(cleanup) => quote!((#plan).with_cleanup(#cleanup)),
-            None => plan,
-        };
-        let plan = match panic_diagnostics {
-            Some(diagnostics) => quote!((#plan).with_panic_diagnostics(#diagnostics)),
-            None => plan,
-        };
-        let plan = match on_capacity {
-            Some(reply) => quote!((#plan).on_capacity(#reply)),
-            None => plan,
-        };
-        let plan = match byte_pools {
-            Some(pools) => quote!((#plan).with_byte_pools(#pools)),
-            None => plan,
-        };
-        let endpoint = match capacity {
-            Some(args) => quote!((#plan).prepare(#(#args),*)),
-            None => plan,
-        };
-        return Ok(quote!({ #(#bindings)* #endpoint }));
+        return prepared_endpoint(entries, path);
     }
     if let Ok(Entries(entries)) = descriptor
         && entries.iter().any(|entry| {
@@ -427,102 +324,333 @@ fn endpoint(input: TokenStream, path: &TokenStream) -> syn::Result<TokenStream> 
             )
         })
     {
-        let mut body = None;
-        let mut config = Vec::new();
-        let mut bindings = Vec::new();
-        for entry in entries {
-            match entry.name.to_string().as_str() {
-                "source" => {
-                    if body.is_some() {
-                        return Err(syn::Error::new(
-                            entry.name.span(),
-                            "endpoint source/body/effect are mutually exclusive",
-                        ));
-                    }
-                    let source = entry.value()?;
-                    bindings.push(quote!(let #endpoint_body_ident=#source;));
-                    body = Some(quote!(#endpoint_body_ident));
-                }
-                "body" => {
-                    if body.is_some() {
-                        return Err(syn::Error::new(
-                            entry.name.span(),
-                            "endpoint body/effect are mutually exclusive",
-                        ));
-                    }
-                    let Some((patterns, block)) = &entry.inline else {
-                        let callback = entry.value()?;
-                        bindings.push(
-                            quote!(let #endpoint_body_ident=#path::Endpoint::from_body(#callback);),
-                        );
-                        body = Some(quote!(#endpoint_body_ident));
-                        continue;
-                    };
-                    if !patterns.is_empty() {
-                        return Err(syn::Error::new(
-                            entry.name.span(),
-                            "endpoint body has no callback parameters",
-                        ));
-                    }
-                    let callback = crate::context_expand::reusable_callback(block.stmts.clone());
-                    bindings.push(
-                        quote!(let #endpoint_body_ident=#path::Endpoint::from_body(#callback);),
-                    );
-                    body = Some(quote!(#endpoint_body_ident));
-                }
-                "effect" => {
-                    if body.is_some() {
-                        return Err(syn::Error::new(
-                            entry.name.span(),
-                            "endpoint body/effect are mutually exclusive",
-                        ));
-                    }
-                    let effect = entry.value()?;
-                    bindings.push(
-                        quote!(let #endpoint_body_ident=#path::Endpoint::from_effect(#effect);),
-                    );
-                    body = Some(quote!(#endpoint_body_ident));
-                }
-                "pipe_through" => {
-                    let value = entry.value()?;
-                    let local = Ident::new(
-                        &format!("__endpoint_config_{}", bindings.len()),
-                        Span::mixed_site(),
-                    );
-                    bindings.push(quote!(let #local=#value;));
-                    config.push(quote!(let #endpoint_ident=#endpoint_ident.pipe_through(#local);));
-                }
-                "on_error" => {
-                    let value = entry.callback(path, 1)?;
-                    let local = Ident::new(
-                        &format!("__endpoint_config_{}", bindings.len()),
-                        Span::mixed_site(),
-                    );
-                    bindings.push(quote!(let #local=#value;));
-                    config.push(quote!(let #endpoint_ident=#endpoint_ident.on_error(#local);));
-                }
-                "preconditions" => {
-                    let args = entry.arguments(2)?;
-                    let first = args.first().ok_or_else(|| unknown(&entry))?;
-                    let second = args.get(1).ok_or_else(|| unknown(&entry))?;
-                    let local = Ident::new(
-                        &format!("__endpoint_config_{}", bindings.len()),
-                        Span::mixed_site(),
-                    );
-                    bindings.push(quote!(let #local=(#first,#second);));
-                    config.push(quote!(let #endpoint_ident=#endpoint_ident.preconditions(#local.0,#local.1);));
-                }
-                _ => return Err(unknown(&entry)),
-            }
-        }
-        let body =
-            body.ok_or_else(|| syn::Error::new(Span::call_site(), "missing endpoint body"))?;
-        return Ok(quote!({#(#bindings)* let #endpoint_ident=#body;#(#config)* #endpoint_ident}));
+        return configured_endpoint(entries, path, &endpoint_ident, &endpoint_body_ident);
     }
     let statements = syn::Block::parse_within.parse2(input)?;
     let callback = crate::context_expand::reusable_callback(statements);
     Ok(quote!(#path::Endpoint::from_body(#callback)))
 }
+/// Bind an endpoint input once with the selected type and a hygienic identifier.
+fn endpoint_binding(value: &Expr, ty: &TokenStream, bindings: &mut Vec<TokenStream>) -> Ident {
+    let local = Ident::new(
+        &format!("__prepared_endpoint_field_{}", bindings.len()),
+        Span::mixed_site(),
+    );
+    bindings.push(quote!(let #local: #ty = #value;));
+    local
+}
+
+/// Add a selected prepared-endpoint field to its ordered typed bindings.
+fn assign_prepared_endpoint_binding(
+    slot: &mut Option<Ident>,
+    entry: &Entry,
+    ty: &TokenStream,
+    bindings: &mut Vec<TokenStream>,
+    message: &str,
+) -> syn::Result<()> {
+    if slot.is_some() {
+        return Err(syn::Error::new(entry.name.span(), message));
+    }
+    *slot = Some(endpoint_binding(entry.value()?, ty, bindings));
+    Ok(())
+}
+
+/// Lower a prepared endpoint body using the selected request and environment contract.
+fn prepared_endpoint_body(
+    entry: &Entry,
+    effect: &TokenStream,
+) -> syn::Result<(TokenStream, Option<syn::Pat>)> {
+    let mut input_pattern = None;
+    let expression = if let Some((patterns, block)) = &entry.inline {
+        if patterns.len() > 1 {
+            return Err(syn::Error::new(
+                entry.name.span(),
+                "prepared endpoint body accepts at most one input pattern",
+            ));
+        }
+        input_pattern = patterns.first().cloned();
+        syn::parse2(quote!(#effect::effect! #block))?
+    } else {
+        entry.value()?.clone()
+    };
+    Ok((
+        crate::prepared_program_expand::root(&expression, effect)?,
+        input_pattern,
+    ))
+}
+
+/// Lower the prepared endpoint's explicit capacity-refusal callback.
+fn prepared_endpoint_capacity(
+    entry: &Entry,
+    effect: &TokenStream,
+    bindings: &mut Vec<TokenStream>,
+) -> syn::Result<Vec<Ident>> {
+    let types = [
+        quote!(&#effect::memory::PreparedMemory<'static>),
+        quote!(#effect::memory::RegionId),
+        quote!(usize),
+        quote!(#effect::memory::FramePool<'static>),
+    ];
+    Ok(entry
+        .arguments(4)?
+        .iter()
+        .zip(types)
+        .map(|(argument, ty)| endpoint_binding(argument, &ty, bindings))
+        .collect())
+}
+
+/// Construct an endpoint plan using explicit contract, ownership and prepared body fields.
+fn prepared_endpoint(entries: &[Entry], path: &TokenStream) -> syn::Result<TokenStream> {
+    let effect = crate::expand::effect_crate_path()?;
+    let mut program = None;
+    let mut contract = None;
+    let mut cleanup = None;
+    let mut panic_diagnostics = None;
+    let mut on_capacity = None;
+    let mut capacity = None;
+    let mut byte_pools = None;
+    let mut input_pattern = None;
+    let mut bindings = Vec::new();
+
+    for entry in entries {
+        match entry.name.to_string().as_str() {
+            "prepared" => {
+                if program.is_some() {
+                    return Err(syn::Error::new(
+                        entry.name.span(),
+                        "duplicate prepared endpoint body",
+                    ));
+                }
+                let (body, pattern) = prepared_endpoint_body(entry, &effect)?;
+                input_pattern = pattern;
+                program = Some(body);
+            }
+            "contract" => {
+                assign_prepared_endpoint_binding(
+                    &mut contract,
+                    entry,
+                    &quote!(#effect::DynamicRunContract),
+                    &mut bindings,
+                    "duplicate prepared endpoint contract",
+                )?;
+            }
+            "panic_diagnostics" => {
+                assign_prepared_endpoint_binding(
+                    &mut panic_diagnostics,
+                    entry,
+                    &quote!(#effect::PreparedPanicPool),
+                    &mut bindings,
+                    "duplicate prepared endpoint panic diagnostics",
+                )?;
+            }
+            "cleanup" => {
+                assign_prepared_endpoint_binding(
+                    &mut cleanup,
+                    entry,
+                    &quote!(#effect::PreparedCleanupConfig<_>),
+                    &mut bindings,
+                    "duplicate prepared endpoint cleanup",
+                )?;
+            }
+            "on_capacity" => {
+                assign_prepared_endpoint_binding(
+                    &mut on_capacity,
+                    entry,
+                    &quote!(#path::StaticOverloadReply),
+                    &mut bindings,
+                    "duplicate prepared endpoint capacity reply",
+                )?;
+            }
+            "capacity" => {
+                if capacity.is_some() {
+                    return Err(syn::Error::new(
+                        entry.name.span(),
+                        "duplicate prepared endpoint capacity",
+                    ));
+                }
+                capacity = Some(prepared_endpoint_capacity(entry, &effect, &mut bindings)?);
+            }
+            "byte_pools" => {
+                assign_prepared_endpoint_binding(
+                    &mut byte_pools,
+                    entry,
+                    &quote!(::std::sync::Arc<#path::PreparedEndpointBytePools>),
+                    &mut bindings,
+                    "duplicate prepared endpoint byte pools",
+                )?;
+            }
+            _ => return Err(unknown(entry)),
+        }
+    }
+    let program = program
+        .ok_or_else(|| syn::Error::new(Span::call_site(), "missing prepared endpoint body"))?;
+    let contract = require_prepared_endpoint_contract(contract)?;
+    let plan = input_pattern.map_or_else(
+        || quote!(#path::PreparedEndpointPlan::from_graph(#effect::__private::prepared_graph::PreparedGraphPlan::new(move || {#program}, #contract))),
+        |input| quote!(#path::PreparedInputEndpointPlan::from_graph(#effect::__private::prepared_graph::PreparedGraphPlan::new_with_input(move |#input| {#program}, #contract))),
+    );
+    let endpoint = finish_prepared_endpoint_plan(
+        plan,
+        cleanup,
+        panic_diagnostics,
+        on_capacity,
+        byte_pools,
+        capacity,
+    );
+    Ok(quote!({ #(#bindings)* #endpoint }))
+}
+
+/// Reject a prepared endpoint missing its explicit contract selection.
+fn require_prepared_endpoint_contract(contract: Option<Ident>) -> syn::Result<Ident> {
+    contract.ok_or_else(|| {
+        syn::Error::new(
+            Span::call_site(),
+            "missing prepared endpoint execution contract",
+        )
+    })
+}
+
+/// Emit the prepared endpoint plan with the selected typed fields and bounds.
+fn finish_prepared_endpoint_plan(
+    plan: TokenStream,
+    cleanup: Option<Ident>,
+    panic_diagnostics: Option<Ident>,
+    on_capacity: Option<Ident>,
+    byte_pools: Option<Ident>,
+    capacity: Option<Vec<Ident>>,
+) -> TokenStream {
+    let plan = match cleanup {
+        Some(cleanup) => quote!((#plan).with_cleanup(#cleanup)),
+        None => plan,
+    };
+    let plan = match panic_diagnostics {
+        Some(diagnostics) => quote!((#plan).with_panic_diagnostics(#diagnostics)),
+        None => plan,
+    };
+    let plan = match on_capacity {
+        Some(reply) => quote!((#plan).on_capacity(#reply)),
+        None => plan,
+    };
+    let plan = match byte_pools {
+        Some(pools) => quote!((#plan).with_byte_pools(#pools)),
+        None => plan,
+    };
+    match capacity {
+        Some(args) => quote!((#plan).prepare(#(#args),*)),
+        None => plan,
+    }
+}
+
+/// Lower an endpoint body using its selected native or Effect callback convention.
+fn endpoint_body(
+    entry: &Entry,
+    path: &TokenStream,
+    endpoint_body_ident: &Ident,
+    bindings: &mut Vec<TokenStream>,
+) -> syn::Result<TokenStream> {
+    let Some((patterns, block)) = &entry.inline else {
+        let callback = entry.value()?;
+        bindings.push(quote!(let #endpoint_body_ident=#path::Endpoint::from_body(#callback);));
+        return Ok(quote!(#endpoint_body_ident));
+    };
+    if !patterns.is_empty() {
+        return Err(syn::Error::new(
+            entry.name.span(),
+            "endpoint body has no callback parameters",
+        ));
+    }
+    let callback = crate::context_expand::reusable_callback(block.stmts.clone());
+    bindings.push(quote!(let #endpoint_body_ident=#path::Endpoint::from_body(#callback);));
+    Ok(quote!(#endpoint_body_ident))
+}
+
+/// Construct an endpoint from ordered configuration entries and its selected body.
+fn configured_endpoint(
+    entries: Vec<Entry>,
+    path: &TokenStream,
+    endpoint_ident: &Ident,
+    endpoint_body_ident: &Ident,
+) -> syn::Result<TokenStream> {
+    let mut body = None;
+    let mut config = Vec::new();
+    let mut bindings = Vec::new();
+    for entry in entries {
+        match entry.name.to_string().as_str() {
+            "source" => {
+                if body.is_some() {
+                    return Err(syn::Error::new(
+                        entry.name.span(),
+                        "endpoint source/body/effect are mutually exclusive",
+                    ));
+                }
+                let source = entry.value()?;
+                bindings.push(quote!(let #endpoint_body_ident=#source;));
+                body = Some(quote!(#endpoint_body_ident));
+            }
+            "body" => {
+                if body.is_some() {
+                    return Err(syn::Error::new(
+                        entry.name.span(),
+                        "endpoint body/effect are mutually exclusive",
+                    ));
+                }
+                body = Some(endpoint_body(
+                    &entry,
+                    path,
+                    endpoint_body_ident,
+                    &mut bindings,
+                )?);
+            }
+            "effect" => {
+                if body.is_some() {
+                    return Err(syn::Error::new(
+                        entry.name.span(),
+                        "endpoint body/effect are mutually exclusive",
+                    ));
+                }
+                let effect = entry.value()?;
+                bindings
+                    .push(quote!(let #endpoint_body_ident=#path::Endpoint::from_effect(#effect);));
+                body = Some(quote!(#endpoint_body_ident));
+            }
+            "pipe_through" => {
+                let value = entry.value()?;
+                let local = Ident::new(
+                    &format!("__endpoint_config_{}", bindings.len()),
+                    Span::mixed_site(),
+                );
+                bindings.push(quote!(let #local=#value;));
+                config.push(quote!(let #endpoint_ident=#endpoint_ident.pipe_through(#local);));
+            }
+            "on_error" => {
+                let value = entry.callback(path, 1)?;
+                let local = Ident::new(
+                    &format!("__endpoint_config_{}", bindings.len()),
+                    Span::mixed_site(),
+                );
+                bindings.push(quote!(let #local=#value;));
+                config.push(quote!(let #endpoint_ident=#endpoint_ident.on_error(#local);));
+            }
+            "preconditions" => {
+                let args = entry.arguments(2)?;
+                let first = args.first().ok_or_else(|| unknown(&entry))?;
+                let second = args.get(1).ok_or_else(|| unknown(&entry))?;
+                let local = Ident::new(
+                    &format!("__endpoint_config_{}", bindings.len()),
+                    Span::mixed_site(),
+                );
+                bindings.push(quote!(let #local=(#first,#second);));
+                config.push(
+                    quote!(let #endpoint_ident=#endpoint_ident.preconditions(#local.0,#local.1);),
+                );
+            }
+            _ => return Err(unknown(&entry)),
+        }
+    }
+    let body = body.ok_or_else(|| syn::Error::new(Span::call_site(), "missing endpoint body"))?;
+    Ok(quote!({#(#bindings)* let #endpoint_ident=#body;#(#config)* #endpoint_ident}))
+}
+
 /// Enforce exactly one terminal reply and validated body/status relationships statically.
 fn reply(Entries(entries): Entries, path: &TokenStream) -> syn::Result<TokenStream> {
     let draft_ident = Ident::new("__reply_draft", Span::mixed_site());
@@ -563,8 +691,8 @@ fn reply(Entries(entries): Entries, path: &TokenStream) -> syn::Result<TokenStre
                 operations.push(quote!(let #draft_ident=#draft_ident.#method(#(#args),*);));
             }
             "text" | "html" | "render" | "json" | "json_codec" | "problem" | "validation"
-            | "bytes" | "stream" | "sse" | "negotiate" | "native" | "native_owned" | "redirect" | "file_path"
-            | "no_content" | "empty" | "source" | "finite" | "lease" | "frame" => {
+            | "bytes" | "stream" | "sse" | "negotiate" | "native" | "native_owned" | "redirect"
+            | "file_path" | "no_content" | "empty" | "source" | "finite" | "lease" | "frame" => {
                 if terminal.is_some() {
                     return Err(syn::Error::new(
                         entry.name.span(),
@@ -643,11 +771,11 @@ fn route(Entries(entries): Entries, path: &TokenStream) -> syn::Result<TokenStre
                         "literal requires a native absolute path without captures",
                     ));
                 }
-                if !initialized {
+                if initialized {
+                    operations.push(quote!(let #route_ident=#route_ident.segment(#value)?;));
+                } else {
                     operations.push(quote!(let #route_ident=#path::Route::literal(#value)?;));
                     initialized = true;
-                } else {
-                    operations.push(quote!(let #route_ident=#route_ident.segment(#value)?;));
                 }
             }
             "prefix" => {
@@ -691,19 +819,7 @@ fn route(Entries(entries): Entries, path: &TokenStream) -> syn::Result<TokenStre
                 {
                     return Err(syn::Error::new_spanned(value, "duplicate route capture"));
                 }
-                let method = match (name.as_str(), captured) {
-                    ("capture", false) => "capture_first",
-                    ("capture_constrained", false) => "constrained_first",
-                    ("optional_capture", false) => "optional_first",
-                    ("default_capture", false) => "default_first",
-                    ("catch_all", false) => "catch_all_first",
-                    ("capture", true) => "capture",
-                    ("capture_constrained", true) => "capture_constrained",
-                    ("optional_capture", true) => "optional_capture",
-                    ("default_capture", true) => "default_capture",
-                    ("catch_all", true) => "catch_all",
-                    _ => return Err(unknown(&entry)),
-                };
+                let method = route_capture_method(&name, captured, &entry)?;
                 let method = Ident::new(method, entry.name.span().resolved_at(Span::mixed_site()));
                 operations.push(quote!(let #route_ident=#route_ident.#method(#(#args),*)?;));
                 captured = true;
@@ -713,17 +829,9 @@ fn route(Entries(entries): Entries, path: &TokenStream) -> syn::Result<TokenStre
                 );
             }
             "name" | "tags" | "configure" => {
-                let value = entry.value()?;
-                let method = Ident::new(
-                    &entry.name.to_string(),
-                    entry.name.span().resolved_at(Span::mixed_site()),
-                );
-                let local = Ident::new(
-                    &format!("__route_metadata_{}", metadata.len()),
-                    Span::mixed_site(),
-                );
-                operations.push(quote!(let #local=#value;));
-                metadata.push(quote!(let #route_ident=#route_ident.#method(#local);));
+                let (binding, apply) = route_metadata(&entry, metadata.len(), &route_ident)?;
+                operations.push(binding);
+                metadata.push(apply);
             }
             _ => return Err(unknown(&entry)),
         }
@@ -742,7 +850,7 @@ fn route(Entries(entries): Entries, path: &TokenStream) -> syn::Result<TokenStre
 fn router(Entries(entries): Entries, path: &TokenStream) -> syn::Result<TokenStream> {
     let router_ident = Ident::new("__router", Span::mixed_site());
     let value_ident = Ident::new("__value", Span::mixed_site());
-    let values_ident = Ident::new("__values", Span::mixed_site());
+    let collection_ident = Ident::new("__values", Span::mixed_site());
     let make_ident = Ident::new("__make", Span::mixed_site());
 
     let mut operations = Vec::new();
@@ -815,7 +923,7 @@ fn router(Entries(entries): Entries, path: &TokenStream) -> syn::Result<TokenStr
                 let args = entry.arguments(2)?;
                 let values = args.first().ok_or_else(|| unknown(&entry))?;
                 let make = args.get(1).ok_or_else(|| unknown(&entry))?;
-                operations.push(quote!(let mut #router_ident=#router_ident;let #values_ident=#values;let #make_ident=#make;for #value_ident in #values_ident {#router_ident=#router_ident.include(#path::IntoRouter::into_router(#make_ident(#value_ident))?);}));
+                operations.push(quote!(let mut #router_ident=#router_ident;let #collection_ident=#values;let #make_ident=#make;for #value_ident in #collection_ident {#router_ident=#router_ident.include(#path::IntoRouter::into_router(#make_ident(#value_ident))?);}));
             }
             _ => return Err(unknown(&entry)),
         }
@@ -858,7 +966,7 @@ fn pipeline(Entries(entries): Entries, path: &TokenStream) -> syn::Result<TokenS
                     Some((patterns, block)) if patterns.len() == 2 => {
                         let (prefix, body) =
                             crate::context_expand::split_prefix(block.stmts.clone());
-                        let effect = crate::extension_support::effect_body_once(body, path);
+                        let effect = crate::extension_support::effect_body_once(&body, path);
                         quote!(move |#(#patterns),*| {#(#prefix)* #path::__private::effect::Release::from_effect(#effect)})
                     }
                     Some(_) => {
@@ -889,7 +997,8 @@ fn pipeline(Entries(entries): Entries, path: &TokenStream) -> syn::Result<TokenS
             }
             "prepared_stage" => {
                 let callback = entry.callback(path, 2)?;
-                operations.push(quote!(let #pipeline_ident=#pipeline_ident.prepared_stage(#callback);));
+                operations
+                    .push(quote!(let #pipeline_ident=#pipeline_ident.prepared_stage(#callback);));
             }
             "include" => {
                 let value = entry.value()?;
@@ -1108,18 +1217,7 @@ fn server(Entries(entries): Entries, path: &TokenStream) -> syn::Result<TokenStr
             | "websockets"
             | "http1_header_timeout"
             | "overload" => {
-                if name == "overload" && std::mem::replace(&mut overload, true) {
-                    return Err(syn::Error::new(entry.name.span(), "duplicate server overload"));
-                }
-                let method_name = match name.as_str() {
-                    "http1_header_timeout" => "with_http1_header_timeout",
-                    "overload" => "with_overload_reply",
-                    _ => &name,
-                };
-                let method = Ident::new(
-                    method_name,
-                    entry.name.span().resolved_at(Span::mixed_site()),
-                );
+                let method = server_configuration_method(&name, &entry, &mut overload)?;
                 if source.is_some() {
                     // The existing Server supplies E/R at the native callback
                     // boundary; an untyped closure local would lose inference.
@@ -1132,17 +1230,71 @@ fn server(Entries(entries): Entries, path: &TokenStream) -> syn::Result<TokenStr
             _ => return Err(unknown(&entry)),
         }
     }
+    finish_server(
+        &fields,
+        &prepared,
+        &bindings,
+        &operations,
+        source,
+        &server_ident,
+        path,
+    )
+}
+
+/// Select the server builder method corresponding to a configuration entry.
+fn server_configuration_method(
+    name: &str,
+    entry: &Entry,
+    overload: &mut bool,
+) -> syn::Result<Ident> {
+    if name == "overload" && std::mem::replace(overload, true) {
+        return Err(syn::Error::new(
+            entry.name.span(),
+            "duplicate server overload",
+        ));
+    }
+    let method_name = match name {
+        "http1_header_timeout" => "with_http1_header_timeout",
+        "overload" => "with_overload_reply",
+        _ => name,
+    };
+    Ok(Ident::new(
+        method_name,
+        entry.name.span().resolved_at(Span::mixed_site()),
+    ))
+}
+
+/// Finish construction after the original source-ordered server fields are bound.
+fn finish_server(
+    fields: &std::collections::BTreeMap<String, Ident>,
+    prepared: &std::collections::BTreeMap<String, Ident>,
+    bindings: &[TokenStream],
+    operations: &[TokenStream],
+    source: Option<Ident>,
+    server_ident: &Ident,
+    path: &TokenStream,
+) -> syn::Result<TokenStream> {
     let finish = if prepared.is_empty() {
         quote!(::core::result::Result::<_,#path::ServerError>::Ok(#server_ident))
     } else {
-        let args = ["memory", "region", "capacity", "result_frames", "cleanup", "request_controls"]
-            .into_iter()
-            .map(|name| {
-                prepared.get(name).ok_or_else(|| {
-                    syn::Error::new(Span::call_site(), format!("prepared server requires {name}"))
-                })
+        let args = [
+            "memory",
+            "region",
+            "capacity",
+            "result_frames",
+            "cleanup",
+            "request_controls",
+        ]
+        .into_iter()
+        .map(|name| {
+            prepared.get(name).ok_or_else(|| {
+                syn::Error::new(
+                    Span::call_site(),
+                    format!("prepared server requires {name}"),
+                )
             })
-            .collect::<syn::Result<Vec<_>>>()?;
+        })
+        .collect::<syn::Result<Vec<_>>>()?;
         let prepare = quote!(#path::PreparedServer::prepare_with_request_controls(#server_ident,#(#args),*)
             .map_err(#path::ServerError::Memory));
         match prepared.get("admission") {
@@ -1190,37 +1342,17 @@ fn server(Entries(entries): Entries, path: &TokenStream) -> syn::Result<TokenStr
         quote!((|| {#(#bindings)* let #server_ident=#path::Server::new(#policy,#path::IntoRequestBinding::into_binding(#environment),#listen,#protocols,#path::IntoRouter::into_router(#routes)?);#(#operations)* #finish})()),
     )
 }
+
 /// Connect inline/extracted writer callbacks to common Effect and scoped stream production semantics.
 /// Inline bodies prepare explicit captures in the reusable factory before a one-shot future owns them.
 /// The writer parameter retains its native type so prefix method calls infer before the body future.
-/// The immediately invoked binder closure names MacroContext explicitly for the same receiver inference.
+/// The immediately invoked binder closure names `MacroContext` explicitly for the same receiver inference.
 fn stream(input: TokenStream, path: &TokenStream) -> syn::Result<TokenStream> {
-    if crate::restricted_expand::has_mode(&input, &["sse", "flush", "write", "write_lease", "write_frame"]) {
-        let input: crate::callback_expand::Input = syn::parse2(input)?;
-        let mode = input.mode(&["sse", "flush", "write", "write_lease", "write_frame"], "flush")?;
-        let mut fields = input.fields;
-        let writer = fields.transform("writer", |value, _| Ok(quote!(&(#value))))?;
-        let output = match mode.as_str() {
-            "sse" => {
-                let record = fields.take("record")?;
-                let policy = fields.take("policy")?;
-                quote!((#writer).sse(#record, #policy))
-            }
-            "write" => {
-                let bytes = fields.take("bytes")?;
-                quote!((#writer).write(#bytes))
-            }
-            "write_lease" => {
-                let view = fields.take("view")?;
-                quote!((#writer).write_lease(#view))
-            }
-            "write_frame" => {
-                let frame = fields.take("frame")?;
-                quote!((#writer).write_frame(#frame))
-            }
-            _ => quote!((#writer).flush()),
-        };
-        return fields.finish(output);
+    if crate::restricted_expand::has_mode(
+        &input,
+        &["sse", "flush", "write", "write_lease", "write_frame"],
+    ) {
+        return stream_writer(input);
     }
     let source_ident = Ident::new("__server_source", Span::mixed_site());
     let writer_ident = Ident::new("__server_writer", Span::mixed_site());
@@ -1228,22 +1360,8 @@ fn stream(input: TokenStream, path: &TokenStream) -> syn::Result<TokenStream> {
     let context_ident = Ident::new("__context", Span::mixed_site());
 
     let Entries(entries) = syn::parse2(input)?;
-    if let Some(owned) = entries
-        .iter()
-        .find(|entry| matches!(entry.name.to_string().as_str(), "leases" | "frames"))
-    {
-        if entries.len() != 1 {
-            return Err(syn::Error::new(
-                owned.name.span(),
-                "stream leases or frames must be the only operation",
-            ));
-        }
-        let source = owned.value()?;
-        let method = Ident::new(
-            &owned.name.to_string(),
-            owned.name.span().resolved_at(Span::mixed_site()),
-        );
-        return Ok(quote!(#path::BodyProgram::#method(#source)));
+    if let Some(owned) = owned_stream(&entries, path)? {
+        return Ok(owned);
     }
     let mut source = None;
     let mut writer = None;
@@ -1300,32 +1418,13 @@ fn stream(input: TokenStream, path: &TokenStream) -> syn::Result<TokenStream> {
                     body = Some(quote!(#body_ident));
                     continue;
                 };
-                if patterns.len() != 1 {
-                    return Err(syn::Error::new(
-                        entry.name.span(),
-                        "stream body requires one writer parameter",
-                    ));
-                }
-                let writer_name = patterns
-                    .first()
-                    .ok_or_else(|| syn::Error::new(entry.name.span(), "missing writer"))?;
-                let (prefix, statements) = crate::context_expand::split_prefix(block.stmts);
-                let mut callback: syn::ExprClosure =
-                    syn::parse2(crate::context_expand::callback(statements))?;
-                let argument = callback.inputs.first_mut().ok_or_else(|| {
-                    syn::Error::new(entry.name.span(), "missing stream body context")
-                })?;
-                *argument = syn::Pat::Type(syn::PatType {
-                    attrs: Vec::new(),
-                    pat: Box::new(argument.clone()),
-                    colon_token: Default::default(),
-                    ty: Box::new(parse_quote!(
-                        #path::__private::effect::__private::MacroContext<_,_>
-                    )),
-                });
-                body = Some(
-                    quote!(#path::BodyProgram::from_body(move |#writer_name: #path::BodyWriter<_,_>,#context_ident| {#(#prefix)* (#callback)(#context_ident)})),
-                );
+                body = Some(inline_stream_body(
+                    &entry.name,
+                    &patterns,
+                    block,
+                    &context_ident,
+                    path,
+                )?);
             }
             _ => return Err(unknown(&entry)),
         }
@@ -1345,4 +1444,129 @@ fn stream(input: TokenStream, path: &TokenStream) -> syn::Result<TokenStream> {
             "stream requires source+write or one body; forms are mutually exclusive",
         )),
     }
+}
+
+/// Recognize stream forms carrying explicitly selected owned source state.
+fn owned_stream(entries: &[Entry], path: &TokenStream) -> syn::Result<Option<TokenStream>> {
+    if let Some(owned) = entries
+        .iter()
+        .find(|entry| matches!(entry.name.to_string().as_str(), "leases" | "frames"))
+    {
+        if entries.len() != 1 {
+            return Err(syn::Error::new(
+                owned.name.span(),
+                "stream leases or frames must be the only operation",
+            ));
+        }
+        let source = owned.value()?;
+        let method = Ident::new(
+            &owned.name.to_string(),
+            owned.name.span().resolved_at(Span::mixed_site()),
+        );
+        return Ok(Some(quote!(#path::BodyProgram::#method(#source))));
+    }
+    Ok(None)
+}
+
+/// Select the route capture method for the named capture and ownership form.
+fn route_capture_method(name: &str, captured: bool, entry: &Entry) -> syn::Result<&'static str> {
+    Ok(match (name, captured) {
+        ("capture", false) => "capture_first",
+        ("capture_constrained", false) => "constrained_first",
+        ("optional_capture", false) => "optional_first",
+        ("default_capture", false) => "default_first",
+        ("catch_all", false) => "catch_all_first",
+        ("capture", true) => "capture",
+        ("capture_constrained", true) => "capture_constrained",
+        ("optional_capture", true) => "optional_capture",
+        ("default_capture", true) => "default_capture",
+        ("catch_all", true) => "catch_all",
+        _ => return Err(unknown(entry)),
+    })
+}
+
+/// Lower a stream writer with its selected writer and body fields.
+fn stream_writer(input: TokenStream) -> syn::Result<TokenStream> {
+    let input: crate::callback_expand::Input = syn::parse2(input)?;
+    let mode = input.mode(
+        &["sse", "flush", "write", "write_lease", "write_frame"],
+        "flush",
+    )?;
+    let mut fields = input.fields;
+    let writer = fields.transform("writer", |value, _| Ok(quote!(&(#value))))?;
+    let output = match mode.as_str() {
+        "sse" => {
+            let record = fields.take("record")?;
+            let policy = fields.take("policy")?;
+            quote!((#writer).sse(#record, #policy))
+        }
+        "write" => {
+            let bytes = fields.take("bytes")?;
+            quote!((#writer).write(#bytes))
+        }
+        "write_lease" => {
+            let view = fields.take("view")?;
+            quote!((#writer).write_lease(#view))
+        }
+        "write_frame" => {
+            let frame = fields.take("frame")?;
+            quote!((#writer).write_frame(#frame))
+        }
+        _ => quote!((#writer).flush()),
+    };
+    fields.finish(output)
+}
+
+/// Lower an inline stream body while retaining its explicit callback inputs.
+fn inline_stream_body(
+    name: &Ident,
+    patterns: &[syn::Pat],
+    block: syn::Block,
+    context_ident: &Ident,
+    path: &TokenStream,
+) -> syn::Result<TokenStream> {
+    if patterns.len() != 1 {
+        return Err(syn::Error::new(
+            name.span(),
+            "stream body requires one writer parameter",
+        ));
+    }
+    let writer_name = patterns
+        .first()
+        .ok_or_else(|| syn::Error::new(name.span(), "missing writer"))?;
+    let (prefix, statements) = crate::context_expand::split_prefix(block.stmts);
+    let mut callback: syn::ExprClosure = syn::parse2(crate::context_expand::callback(statements))?;
+    let argument = callback
+        .inputs
+        .first_mut()
+        .ok_or_else(|| syn::Error::new(name.span(), "missing stream body context"))?;
+    *argument = syn::Pat::Type(syn::PatType {
+        attrs: Vec::new(),
+        pat: Box::new(argument.clone()),
+        colon_token: syn::token::Colon::default(),
+        ty: Box::new(parse_quote!(
+            #path::__private::effect::__private::MacroContext<_,_>
+        )),
+    });
+    Ok(
+        quote!(#path::BodyProgram::from_body(move |#writer_name: #path::BodyWriter<_,_>,#context_ident| {#(#prefix)* (#callback)(#context_ident)})),
+    )
+}
+
+/// Emit route metadata operations from the explicitly selected entries.
+fn route_metadata(
+    entry: &Entry,
+    index: usize,
+    route_ident: &Ident,
+) -> syn::Result<(TokenStream, TokenStream)> {
+    let value = entry.value()?;
+    let method = Ident::new(
+        &entry.name.to_string(),
+        entry.name.span().resolved_at(Span::mixed_site()),
+    );
+    let local = Ident::new(&format!("__route_metadata_{index}"), Span::mixed_site());
+    Ok((
+        quote!(let #local=#value;),
+        quote!(let #route_ident=#route_ident.#method(#local);),
+    ))
 }

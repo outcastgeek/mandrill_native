@@ -16,24 +16,36 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Barrier, Mutex, mpsc};
 use std::time::Duration;
 
+#[path = "support/owned_run_frames.rs"]
+mod owned_run_frames;
+#[path = "support/scope_memory.rs"]
+mod scope_memory;
+
 #[path = "support/drive.rs"]
 mod drive;
 #[path = "support/suspended.rs"]
 mod suspension;
 #[path = "support/task_cases.rs"]
+/// Independent task provider and scope backing used by parallel integration tests.
 pub mod tasks;
 use tasks::Environment;
 
 // Fixture deadlock detection, not a production scheduling/latency policy.
 const DEADLOCK_DEADLINE: Duration = Duration::from_secs(5);
 
+/// Drives one effect on a separate thread and uses a deadline to detect deadlock.
 fn run<A: Send + 'static, E: Send + 'static, R: Send + Sync + 'static>(
     program: Effect<A, E, R>,
     env: Arc<R>,
 ) -> Result<Exit<A, E>, String> {
     let (send, receive) = mpsc::channel();
     let owner = std::thread::spawn(move || {
-        assert!(send.send(block_on(program.run(env))).is_ok());
+        assert!(
+            send.send(block_on(
+                program.run_with_frames(env, owned_run_frames::frames())
+            ))
+            .is_ok()
+        );
     });
     let outcome = receive
         .recv_timeout(DEADLOCK_DEADLINE)
@@ -42,6 +54,7 @@ fn run<A: Send + 'static, E: Send + 'static, R: Send + Sync + 'static>(
     Ok(outcome)
 }
 
+/// Constructs the nonzero worker limit used in traversal and race tests.
 fn limit(value: usize) -> NonZeroUsize {
     assert!(value > 0, "fixture concurrency must be positive");
     NonZeroUsize::MIN.saturating_add(value - 1)
@@ -57,13 +70,17 @@ enum Error {
 }
 
 #[test]
+/// Checks that fixed workers execute independently while traversal returns results in input order.
 fn fixed_workers_run_synchronous_bodies_independently_and_keep_input_order() -> Result<(), String> {
+    let parallel =
+        scope_memory::ScopeMemory::prepare_parallel(8, 20).expect("parallel fixture authority");
+
     const WORKERS: usize = 4; // Four actual barrier participants, as in the source regression.
     const WAVES: usize = 2; // Reuse the same worker set for two complete barrier rounds.
     let inputs: Vec<_> = (0..WORKERS * WAVES).collect();
     let barrier = Arc::new(Barrier::new(WORKERS));
-    let env = Arc::new(Environment::default());
-    let program: Effect<Vec<(Value, std::thread::ThreadId)>, Error, Environment> = effect_for_each_concurrent! { concurrency: limit(WORKERS), values: inputs, body: move |input| {
+    let env = Arc::new(Environment::try_default().map_err(|error| error.to_string())?);
+    let program: Effect<Vec<(Value, std::thread::ThreadId)>, Error, Environment> = effect_for_each_concurrent! { storage: &parallel.construction(owned_run_frames::unexpected_capacity).unwrap(), execution: &parallel.execution, concurrency: limit(WORKERS), values: inputs, body: move |input| {
         let input = *input;
         let barrier = Arc::clone(&barrier);
         effect_sync! { body: move || {
@@ -91,11 +108,24 @@ fn fixed_workers_run_synchronous_bodies_independently_and_keep_input_order() -> 
 }
 
 #[test]
-fn bounded_reservations_do_not_exceed_limit_and_late_results_keep_order() {
+/// Checks that the worker limit bounds reservations even when completion order differs from input order.
+fn bounded_reservations_do_not_exceed_limit_and_late_results_keep_order()
+-> Result<(), Box<dyn std::error::Error>> {
+    let parallel =
+        scope_memory::ScopeMemory::prepare_parallel(8, 20).expect("parallel fixture authority");
+
     const WORKERS: usize = 2; // Two concurrent jobs, each with its own explicit completion gate.
-    let env = Arc::new(Environment::default());
-    let entered: Arc<Vec<_>> = Arc::new((0..WORKERS).map(|_| Cancellation::new()).collect());
-    let gates: Arc<Vec<_>> = Arc::new((0..WORKERS).map(|_| Cancellation::new()).collect());
+    let env = Arc::new(Environment::try_default()?);
+    let entered: Arc<Vec<_>> = Arc::new(
+        (0..WORKERS)
+            .map(|_| Cancellation::try_new())
+            .collect::<Result<_, _>>()?,
+    );
+    let gates: Arc<Vec<_>> = Arc::new(
+        (0..WORKERS)
+            .map(|_| Cancellation::try_new())
+            .collect::<Result<_, _>>()?,
+    );
     let active = Arc::new(AtomicUsize::new(0));
     let maximum = Arc::new(AtomicUsize::new(0));
     let started = Arc::new(AtomicUsize::new(0));
@@ -104,7 +134,7 @@ fn bounded_reservations_do_not_exceed_limit_and_late_results_keep_order() {
     let a = Arc::clone(&active);
     let m = Arc::clone(&maximum);
     let s = Arc::clone(&started);
-    let program: Effect<Vec<Value>, Error, Environment> = effect_for_each_concurrent! { concurrency: limit(WORKERS), values: vec![0, 1, 2, 3], body: move |input| {
+    let program: Effect<Vec<Value>, Error, Environment> = effect_for_each_concurrent! { storage: &parallel.construction(owned_run_frames::unexpected_capacity).unwrap(), execution: &parallel.execution, concurrency: limit(WORKERS), values: vec![0, 1, 2, 3], body: move |input| {
         let input = *input;
         let e = Arc::clone(&e);
         let g = Arc::clone(&g);
@@ -129,7 +159,13 @@ fn bounded_reservations_do_not_exceed_limit_and_late_results_keep_order() {
             }
         }, }
     }, };
-    let (mut driver, observer) = program.owned_run(Arc::clone(&env));
+    let (mut driver, observer) = program
+        .try_owned_run_with_frames(
+            Arc::clone(&env),
+            owned_run_frames::frames(),
+            owned_run_frames::unexpected_capacity,
+        )
+        .expect("owned-run handles");
     drive::until(std::pin::Pin::new(&mut driver), || {
         entered.iter().all(Cancellation::is_requested)
     });
@@ -149,18 +185,23 @@ fn bounded_reservations_do_not_exceed_limit_and_late_results_keep_order() {
     assert_eq!(maximum.load(Ordering::SeqCst), WORKERS);
     assert_eq!(active.load(Ordering::SeqCst), 0);
     env.tasks.finish();
+    Ok(())
 }
 
 #[test]
+/// Checks that runs borrow the same non-cloneable inputs and each produce independent owned outputs.
 fn shared_non_clone_inputs_are_borrowed_and_runs_create_fresh_owned_results() -> Result<(), String>
 {
+    let parallel =
+        scope_memory::ScopeMemory::prepare_parallel(8, 20).expect("parallel fixture authority");
+
     struct Input(String); // No Clone: callbacks must borrow the shared collection.
-    let env = Arc::new(Environment::default());
+    let env = Arc::new(Environment::try_default().map_err(|error| error.to_string())?);
     let inputs = vec![Input(String::from("one")), Input(String::from("second"))];
     let expected: Vec<_> = inputs.iter().map(|input| input.0.len()).collect();
     let addresses = Arc::new(Mutex::new(Vec::new()));
     let witness = Arc::clone(&addresses);
-    let program: Effect<Vec<Value>, Error, Environment> = effect_for_each_concurrent! { concurrency: NonZeroUsize::MIN, values: inputs, body: move |input| {
+    let program: Effect<Vec<Value>, Error, Environment> = effect_for_each_concurrent! { storage: &parallel.construction(owned_run_frames::unexpected_capacity).unwrap(), execution: &parallel.execution, concurrency: NonZeroUsize::MIN, values: inputs, body: move |input| {
         witness
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -190,11 +231,15 @@ fn shared_non_clone_inputs_are_borrowed_and_runs_create_fresh_owned_results() ->
 }
 
 #[test]
+/// Checks that the first failure prevents construction and admission of later inputs.
 fn first_failure_stops_reservation_without_creating_later_callbacks() -> Result<(), String> {
+    let parallel =
+        scope_memory::ScopeMemory::prepare_parallel(8, 20).expect("parallel fixture authority");
+
     let called = Arc::new(Mutex::new(Vec::new()));
     let witness = Arc::clone(&called);
-    let env = Arc::new(Environment::default());
-    let program: Effect<Vec<Value>, Error, Environment> = effect_for_each_concurrent! { concurrency: NonZeroUsize::MIN, values: vec![0, 1, 2], body: move |input| {
+    let env = Arc::new(Environment::try_default().map_err(|error| error.to_string())?);
+    let program: Effect<Vec<Value>, Error, Environment> = effect_for_each_concurrent! { storage: &parallel.construction(owned_run_frames::unexpected_capacity).unwrap(), execution: &parallel.execution, concurrency: NonZeroUsize::MIN, values: vec![0, 1, 2], body: move |input| {
         witness
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -221,12 +266,17 @@ fn first_failure_stops_reservation_without_creating_later_callbacks() -> Result<
 }
 
 #[test]
-fn concurrent_failure_cancels_and_joins_started_sibling_release() {
+/// Checks that failure waits for release on an already-started sibling before returning.
+fn concurrent_failure_cancels_and_joins_started_sibling_release()
+-> Result<(), Box<dyn std::error::Error>> {
+    let parallel =
+        scope_memory::ScopeMemory::prepare_parallel(8, 20).expect("parallel fixture authority");
+
     const WORKERS: usize = 2;
-    let env = Arc::new(Environment::default());
-    let entered = Cancellation::new();
-    let releasing = Cancellation::new();
-    let finish = Cancellation::new();
+    let env = Arc::new(Environment::try_default()?);
+    let entered = Cancellation::try_new()?;
+    let releasing = Cancellation::try_new()?;
+    let finish = Cancellation::try_new()?;
     let start = entered.clone();
     let release = releasing.clone();
     let gate = finish.clone();
@@ -254,9 +304,14 @@ fn concurrent_failure_cancels_and_joins_started_sibling_release() {
             Err::<Value, _>(Error::Body(Cell::new(3)))
         }
     }, on_error: |error| error, };
-    let program =
-        effect_all_concurrent! { concurrency: limit(WORKERS), items: vec![sibling, failure], };
-    let (mut driver, observer) = program.owned_run(Arc::clone(&env));
+    let program = effect_all_concurrent! { storage: &parallel.construction(owned_run_frames::unexpected_capacity).unwrap(), execution: &parallel.execution, concurrency: limit(WORKERS), items: vec![sibling, failure], };
+    let (mut driver, observer) = program
+        .try_owned_run_with_frames(
+            Arc::clone(&env),
+            owned_run_frames::frames(),
+            owned_run_frames::unexpected_capacity,
+        )
+        .expect("owned-run handles");
     drive::until(std::pin::Pin::new(&mut driver), || releasing.is_requested());
     suspension::suspended(std::pin::Pin::new(&mut driver));
     assert!(finish.request());
@@ -270,21 +325,26 @@ fn concurrent_failure_cancels_and_joins_started_sibling_release() {
         })
     );
     env.tasks.finish();
+    Ok(())
 }
 
 #[test]
-fn parent_cancellation_joins_all_concurrent_resources() {
+/// Checks that parent cancellation waits for cleanup of every started concurrent resource.
+fn parent_cancellation_joins_all_concurrent_resources() -> Result<(), Box<dyn std::error::Error>> {
+    let parallel =
+        scope_memory::ScopeMemory::prepare_parallel(8, 20).expect("parallel fixture authority");
+
     const WORKERS: usize = 2;
-    let env = Arc::new(Environment::default());
+    let env = Arc::new(Environment::try_default()?);
     let entered = Arc::new(AtomicUsize::new(0));
     let releasing = Arc::new(AtomicUsize::new(0));
     let released = Arc::new(AtomicUsize::new(0));
-    let finish = Cancellation::new();
+    let finish = Cancellation::try_new()?;
     let start = Arc::clone(&entered);
     let release = Arc::clone(&releasing);
     let done = Arc::clone(&released);
     let gate = finish.clone();
-    let program: Effect<Vec<Value>, Error, Environment> = effect_for_each_concurrent! { concurrency: limit(WORKERS), values: (0..WORKERS).collect(), body: move |input| {
+    let program: Effect<Vec<Value>, Error, Environment> = effect_for_each_concurrent! { storage: &parallel.construction(owned_run_frames::unexpected_capacity).unwrap(), execution: &parallel.execution, concurrency: limit(WORKERS), values: (0..WORKERS).collect::<Vec<_>>(), body: move |input| {
                 let input = *input;
                 let start = Arc::clone(&start);
                 let release = Arc::clone(&release);
@@ -308,7 +368,13 @@ fn parent_cancellation_joins_all_concurrent_resources() {
                 }, }; move |_| __dsl_cleanup.clone() },
     }
             }, };
-    let (mut driver, observer) = program.owned_run_cancellable(Arc::clone(&env));
+    let (mut driver, observer) = program
+        .try_owned_run_cancellable_with_frames(
+            Arc::clone(&env),
+            owned_run_frames::frames(),
+            owned_run_frames::unexpected_capacity,
+        )
+        .expect("owned-run handles");
     drive::until(std::pin::Pin::new(&mut driver), || {
         entered.load(Ordering::SeqCst) == WORKERS
     });
@@ -322,12 +388,17 @@ fn parent_cancellation_joins_all_concurrent_resources() {
     assert_eq!(block_on(observer), Exit::Interrupted);
     assert_eq!(released.load(Ordering::SeqCst), WORKERS);
     env.tasks.finish();
+    Ok(())
 }
 
 #[test]
+/// Checks that synchronous race competitors can each make progress on their own worker.
 fn synchronous_race_competitors_progress_on_independent_workers() -> Result<(), String> {
+    let parallel =
+        scope_memory::ScopeMemory::prepare_parallel(8, 20).expect("parallel fixture authority");
+
     const COMPETITORS: usize = 2;
-    let env = Arc::new(Environment::default());
+    let env = Arc::new(Environment::try_default().map_err(|error| error.to_string())?);
     let barrier = Arc::new(Barrier::new(COMPETITORS));
     let seen = Arc::new(Mutex::new(Vec::new()));
     let contender = |input| {
@@ -345,7 +416,7 @@ fn synchronous_race_competitors_progress_on_independent_workers() -> Result<(), 
         }
     };
     let outcome = run(
-        effect_race! { program: contender(1), right: contender(2), },
+        effect_race! { storage: &parallel.construction(owned_run_frames::unexpected_capacity).unwrap(), execution: &parallel.execution, program: contender(1), right: contender(2), },
         Arc::clone(&env),
     )?;
     assert!(matches!(outcome, Exit::Success(ref value) if [1, 2].contains(&value.0.get())));
@@ -359,11 +430,16 @@ fn synchronous_race_competitors_progress_on_independent_workers() -> Result<(), 
 }
 
 #[test]
-fn race_selects_terminal_failure_then_joins_loser_before_returning() {
-    let env = Arc::new(Environment::default());
-    let entered = Cancellation::new();
-    let releasing = Cancellation::new();
-    let finish = Cancellation::new();
+/// Checks that a terminal failure can win a race and that loser cleanup finishes before return.
+fn race_selects_terminal_failure_then_joins_loser_before_returning()
+-> Result<(), Box<dyn std::error::Error>> {
+    let parallel =
+        scope_memory::ScopeMemory::prepare_parallel(8, 20).expect("parallel fixture authority");
+
+    let env = Arc::new(Environment::try_default()?);
+    let entered = Cancellation::try_new()?;
+    let releasing = Cancellation::try_new()?;
+    let finish = Cancellation::try_new()?;
     let start = entered.clone();
     let release = releasing.clone();
     let gate = finish.clone();
@@ -391,8 +467,14 @@ fn race_selects_terminal_failure_then_joins_loser_before_returning() {
             Err::<Value, _>(Error::Body(Cell::new(3)))
         }
     }, on_error: |error| error, };
-    let program = effect_race! { program: loser, right: winner, };
-    let (mut driver, observer) = program.owned_run(Arc::clone(&env));
+    let program = effect_race! { storage: &parallel.construction(owned_run_frames::unexpected_capacity).unwrap(), execution: &parallel.execution, program: loser, right: winner, };
+    let (mut driver, observer) = program
+        .try_owned_run_with_frames(
+            Arc::clone(&env),
+            owned_run_frames::frames(),
+            owned_run_frames::unexpected_capacity,
+        )
+        .expect("owned-run handles");
     drive::until(std::pin::Pin::new(&mut driver), || releasing.is_requested());
     suspension::suspended(std::pin::Pin::new(&mut driver));
     assert!(finish.request());
@@ -406,13 +488,19 @@ fn race_selects_terminal_failure_then_joins_loser_before_returning() {
         })
     );
     env.tasks.finish();
+    Ok(())
 }
 
 #[test]
-fn race_discards_loser_ordinary_error_but_retains_its_cleanup_error() {
-    let env = Arc::new(Environment::default());
-    let entered = Cancellation::new();
-    let gate = Cancellation::new();
+/// Checks that a race retains the loser's cleanup failure without reporting its ordinary application error.
+fn race_discards_loser_ordinary_error_but_retains_its_cleanup_error()
+-> Result<(), Box<dyn std::error::Error>> {
+    let parallel =
+        scope_memory::ScopeMemory::prepare_parallel(8, 20).expect("parallel fixture authority");
+
+    let env = Arc::new(Environment::try_default()?);
+    let entered = Cancellation::try_new()?;
+    let gate = Cancellation::try_new()?;
     let finish = gate.clone();
     let child_token = Arc::new(Mutex::new(None::<Cancellation>));
     let token_witness = Arc::clone(&child_token);
@@ -445,8 +533,14 @@ fn race_discards_loser_ordinary_error_but_retains_its_cleanup_error() {
             Value(Cell::new(3))
         }
     }, };
-    let program = effect_race! { program: winner, right: loser, };
-    let (mut driver, observer) = program.owned_run(Arc::clone(&env));
+    let program = effect_race! { storage: &parallel.construction(owned_run_frames::unexpected_capacity).unwrap(), execution: &parallel.execution, program: winner, right: loser, };
+    let (mut driver, observer) = program
+        .try_owned_run_with_frames(
+            Arc::clone(&env),
+            owned_run_frames::frames(),
+            owned_run_frames::unexpected_capacity,
+        )
+        .expect("owned-run handles");
     drive::until(std::pin::Pin::new(&mut driver), || {
         child_token
             .lock()
@@ -466,6 +560,7 @@ fn race_discards_loser_ordinary_error_but_retains_its_cleanup_error() {
         })
     );
     env.tasks.finish();
+    Ok(())
 }
 
 #[derive(Clone, Copy)]
@@ -491,8 +586,12 @@ impl HasTaskSpawner for Faulty {
 }
 
 #[test]
+/// Checks that losing an accepted worker settles the traversal and reports each ownership defect.
 fn accepted_worker_loss_settles_traversal_and_preserves_every_ownership_defect()
 -> Result<(), String> {
+    let parallel =
+        scope_memory::ScopeMemory::prepare_parallel(8, 20).expect("parallel fixture authority");
+
     const WORKERS: usize = 2;
     let programs = vec![
         {
@@ -504,7 +603,7 @@ fn accepted_worker_loss_settles_traversal_and_preserves_every_ownership_defect()
     ];
     assert_eq!(
         run(
-            effect_all_concurrent! { concurrency: limit(WORKERS), items: programs, },
+            effect_all_concurrent! { storage: &parallel.construction(owned_run_frames::unexpected_capacity).unwrap(), execution: &parallel.execution, concurrency: limit(WORKERS), items: programs, },
             Arc::new(Faulty(Fault::Lose))
         )?,
         Exit::FinalizationFailed(Finalization {
@@ -519,7 +618,11 @@ fn accepted_worker_loss_settles_traversal_and_preserves_every_ownership_defect()
 }
 
 #[test]
+/// Checks that driver loss wakes race selection and preserves the loser's ownership failure.
 fn race_driver_loss_wakes_selection_and_retains_loser_ownership_failure() -> Result<(), String> {
+    let parallel =
+        scope_memory::ScopeMemory::prepare_parallel(8, 20).expect("parallel fixture authority");
+
     let left = {
         let __dsl_program: Effect<Value, Error, Faulty> =
             effect_sync! { body: || Value(Cell::new(1)), };
@@ -528,7 +631,7 @@ fn race_driver_loss_wakes_selection_and_retains_loser_ownership_failure() -> Res
     let right = effect_sync! { body: || Value(Cell::new(2)), };
     assert_eq!(
         run(
-            effect_race! { program: left, right: right, },
+            effect_race! { storage: &parallel.construction(owned_run_frames::unexpected_capacity).unwrap(), execution: &parallel.execution, program: left, right: right, },
             Arc::new(Faulty(Fault::Lose))
         )?,
         Exit::FinalizationFailed(Finalization {
@@ -543,7 +646,11 @@ fn race_driver_loss_wakes_selection_and_retains_loser_ownership_failure() -> Res
 }
 
 #[test]
+/// Checks that a rejected submission reports one primary failure and runs no job body.
 fn rejected_submission_reports_one_primary_failure_without_running_jobs() -> Result<(), String> {
+    let parallel =
+        scope_memory::ScopeMemory::prepare_parallel(8, 20).expect("parallel fixture authority");
+
     let called = Arc::new(AtomicBool::new(false));
     let witness = Arc::clone(&called);
     let job: Effect<Value, Error, Faulty> = effect_sync! { body: move || {
@@ -552,14 +659,14 @@ fn rejected_submission_reports_one_primary_failure_without_running_jobs() -> Res
     }, };
     assert_eq!(
         run(
-            effect_all_concurrent! { concurrency: NonZeroUsize::MIN, items: vec![job.clone()], },
+            effect_all_concurrent! { storage: &parallel.construction(owned_run_frames::unexpected_capacity).unwrap(), execution: &parallel.execution, concurrency: NonZeroUsize::MIN, items: vec![job.clone()], },
             Arc::new(Faulty(Fault::Reject))
         )?,
         Exit::Die(Defect::library(LibraryDefect::TaskSubmissionRejected))
     );
     assert_eq!(
         run(
-            effect_race! { program: job.clone(), right: job, },
+            effect_race! { storage: &parallel.construction(owned_run_frames::unexpected_capacity).unwrap(), execution: &parallel.execution, program: job.clone(), right: job, },
             Arc::new(Faulty(Fault::Reject))
         )?,
         Exit::Die(Defect::library(LibraryDefect::TaskSubmissionRejected))
@@ -569,11 +676,15 @@ fn rejected_submission_reports_one_primary_failure_without_running_jobs() -> Res
 }
 
 #[test]
+/// Checks that panicking during transformation produces a defect and skips inputs not yet reserved.
 fn transform_panics_are_defects_and_skip_unreserved_inputs() -> Result<(), String> {
-    let env = Arc::new(Environment::default());
+    let parallel =
+        scope_memory::ScopeMemory::prepare_parallel(8, 20).expect("parallel fixture authority");
+
+    let env = Arc::new(Environment::try_default().map_err(|error| error.to_string())?);
     let called = Arc::new(AtomicUsize::new(0));
     let witness = Arc::clone(&called);
-    let program: Effect<Vec<Value>, Error, Environment> = effect_for_each_concurrent! { concurrency: NonZeroUsize::MIN, values: vec![1, 2], body: move |_| {
+    let program: Effect<Vec<Value>, Error, Environment> = effect_for_each_concurrent! { storage: &parallel.construction(owned_run_frames::unexpected_capacity).unwrap(), execution: &parallel.execution, concurrency: NonZeroUsize::MIN, values: vec![1, 2], body: move |_| {
         let _ = witness.fetch_add(1, Ordering::SeqCst);
         std::panic::resume_unwind(Box::new("intentional transform panic"))
     }, };
@@ -586,10 +697,13 @@ fn transform_panics_are_defects_and_skip_unreserved_inputs() -> Result<(), Strin
 }
 
 #[test]
+/// Checks that an empty traversal succeeds without consulting the rejecting task provider.
 fn empty_traversal_needs_no_task_submission_even_with_rejecting_provider() -> Result<(), String> {
+    let parallel =
+        scope_memory::ScopeMemory::prepare_parallel(8, 20).expect("parallel fixture authority");
+
     let program = {
-        let __dsl_program: Effect<Vec<Value>, Error, Faulty> =
-            effect_all_concurrent! { concurrency: NonZeroUsize::MIN, items: Vec::new(), };
+        let __dsl_program: Effect<Vec<Value>, Error, Faulty> = effect_all_concurrent! { storage: &parallel.construction(owned_run_frames::unexpected_capacity).unwrap(), execution: &parallel.execution, concurrency: NonZeroUsize::MIN, items: Vec::new(), };
         __dsl_program
     };
     assert_eq!(
@@ -603,8 +717,11 @@ fn empty_traversal_needs_no_task_submission_even_with_rejecting_provider() -> Re
 mod portable;
 
 #[test]
-fn external_provider_supports_shared_inputs_descriptions_and_races() {
-    block_on(portable::parallel_cases());
+/// Exercises shared inputs, reusable descriptions, and races through an external task provider.
+fn external_provider_supports_shared_inputs_descriptions_and_races()
+-> Result<(), Box<dyn std::error::Error>> {
+    block_on(portable::parallel_cases())?;
+    Ok(())
 }
 
 #[derive(Clone, Copy)]
@@ -612,11 +729,15 @@ enum Boundary {
     Root,
     ScopedFiber,
 }
-fn cancel_after_winner(boundary: Boundary) -> Exit<(), Error> {
-    let env = Arc::new(Environment::default());
-    let entered = Cancellation::new();
-    let releasing = Cancellation::new();
-    let finish = Cancellation::new();
+/// Cancels at the supplied boundary after a race has selected its winner.
+fn cancel_after_winner(boundary: Boundary) -> Result<Exit<(), Error>, effect::memory::MemoryError> {
+    let parallel =
+        scope_memory::ScopeMemory::prepare_parallel(8, 20).expect("parallel fixture authority");
+
+    let env = Arc::new(Environment::try_default()?);
+    let entered = Cancellation::try_new()?;
+    let releasing = Cancellation::try_new()?;
+    let finish = Cancellation::try_new()?;
     let start = entered.clone();
     let release = releasing.clone();
     let gate = finish.clone();
@@ -641,21 +762,27 @@ fn cancel_after_winner(boundary: Boundary) -> Exit<(), Error> {
             Err::<Value, _>(Error::Body(Cell::new(2)))
         }
     }, on_error: |error| error, }, };
-    let race = effect_race! { program: winner, right: loser, };
+    let race = effect_race! { storage: &parallel.construction(owned_run_frames::unexpected_capacity).unwrap(), execution: &parallel.execution, program: winner, right: loser, };
+    let scope_memory =
+        scope_memory::ScopeMemory::prepare_parallel(4, 2).expect("parallel fixture scope");
     let program = match boundary {
         Boundary::Root => effect_map! { program: race, map: drop, },
         Boundary::ScopedFiber => effect_scope! {
-        body: move |scope| {
-                    effect! {
-         bind;
-         program: scope
-                        .fork(race.clone()),
-         body: |_| effect_future! { body: |token| async move { token.cancelled().await }, },
-         }
-                },
+            storage: &parallel.construction(owned_run_frames::unexpected_capacity).unwrap(), execution: &scope_memory.execution,
+            body: move |scope| effect! {
+                bind;
+                program: effect_scope! { fork; scope: scope, program: race.clone(), },
+                body: |_| effect_future! { body: |token| async move { token.cancelled().await }, },
+            },
         },
     };
-    let (mut driver, observer) = program.owned_run_cancellable(Arc::clone(&env));
+    let (mut driver, observer) = program
+        .try_owned_run_cancellable_with_frames(
+            Arc::clone(&env),
+            owned_run_frames::frames(),
+            owned_run_frames::unexpected_capacity,
+        )
+        .expect("owned-run handles");
     drive::until(std::pin::Pin::new(&mut driver), || releasing.is_requested());
     assert!(env.cancellation.request());
     suspension::suspended(std::pin::Pin::new(&mut driver));
@@ -663,28 +790,38 @@ fn cancel_after_winner(boundary: Boundary) -> Exit<(), Error> {
     block_on(driver);
     let outcome = block_on(observer);
     env.tasks.finish();
-    outcome
+    Ok(outcome)
 }
 
 #[test]
-fn root_race_publishes_interruption_when_parent_cancels_during_loser_join() {
-    assert_eq!(cancel_after_winner(Boundary::Root), Exit::Interrupted);
+/// Checks that cancelling the root during loser cleanup publishes interruption.
+fn root_race_publishes_interruption_when_parent_cancels_during_loser_join()
+-> Result<(), Box<dyn std::error::Error>> {
+    assert_eq!(cancel_after_winner(Boundary::Root)?, Exit::Interrupted);
+    Ok(())
 }
 
 #[test]
-fn nested_race_retains_protected_winner_failure_for_its_cancelled_fiber_owner() {
+/// Checks that a cancelled fiber still owns its nested race's protected winning failure.
+fn nested_race_retains_protected_winner_failure_for_its_cancelled_fiber_owner()
+-> Result<(), Box<dyn std::error::Error>> {
     assert_eq!(
-        cancel_after_winner(Boundary::ScopedFiber),
+        cancel_after_winner(Boundary::ScopedFiber)?,
         Exit::FinalizationFailed(Finalization {
             primary: PrimaryOutcome::WasInterrupted,
             first: CleanupFailure::ReleaseFailure(Error::Body(Cell::new(2))),
             rest: effect::CleanupFailures::default(),
         })
     );
+    Ok(())
 }
 
 #[test]
+/// Checks that polling the left status first does not replace an already committed right winner.
 fn committed_right_winner_is_not_replaced_by_left_biased_status_polling() {
+    let parallel =
+        scope_memory::ScopeMemory::prepare_parallel(8, 20).expect("parallel fixture authority");
+
     // Admission remains owned while the fixture pauses driving. Resumed tasks
     // run on independent workers; the parent is deliberately not polled while
     // the right completion commits, followed by the left completion.
@@ -713,8 +850,14 @@ fn committed_right_winner_is_not_replaced_by_left_biased_status_polling() {
         __dsl_program
     };
     let right = effect_sync! { body: || Value(Cell::new(2)), };
-    let program = effect_race! { program: left, right: right, };
-    let (mut driver, observer) = program.owned_run(Arc::clone(&env));
+    let program = effect_race! { storage: &parallel.construction(owned_run_frames::unexpected_capacity).unwrap(), execution: &parallel.execution, program: left, right: right, };
+    let (mut driver, observer) = program
+        .try_owned_run_with_frames(
+            Arc::clone(&env),
+            owned_run_frames::frames(),
+            owned_run_frames::unexpected_capacity,
+        )
+        .expect("owned-run handles");
     drive::until(std::pin::Pin::new(&mut driver), || {
         env.0
             .lock()
@@ -743,7 +886,12 @@ fn committed_right_winner_is_not_replaced_by_left_biased_status_polling() {
 }
 
 #[test]
-fn cleanup_groups_commit_in_order_before_discarded_primary_destructors() {
+/// Checks that cleanup groups publish their outcomes before destructors run on discarded primary results.
+fn cleanup_groups_commit_in_order_before_discarded_primary_destructors()
+-> Result<(), Box<dyn std::error::Error>> {
+    let parallel =
+        scope_memory::ScopeMemory::prepare_parallel(8, 20).expect("parallel fixture authority");
+
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     enum Label {
         FirstBody,
@@ -792,16 +940,16 @@ fn cleanup_groups_commit_in_order_before_discarded_primary_destructors() {
         }
     }
     const WORKERS: usize = 3; // First terminal error, then two ordered cleanup groups.
-    let env = Arc::new(Environment::default());
+    let env = Arc::new(Environment::try_default()?);
     let drop_gate = Arc::new(DropGate {
-        entered: Cancellation::new(),
+        entered: Cancellation::try_new()?,
         allowed: Mutex::new(false),
         changed: std::sync::Condvar::new(),
     });
     let started = Arc::new(AtomicUsize::new(0));
-    let all_entered = Cancellation::new();
-    let second = Cancellation::new();
-    let third = Cancellation::new();
+    let all_entered = Cancellation::try_new()?;
+    let second = Cancellation::try_new()?;
+    let third = Cancellation::try_new()?;
     let group_token = Arc::new(Mutex::new(None::<Cancellation>));
     let token = Arc::clone(&group_token);
     let count = Arc::clone(&started);
@@ -809,7 +957,7 @@ fn cleanup_groups_commit_in_order_before_discarded_primary_destructors() {
     let second_gate = second.clone();
     let third_gate = third.clone();
     let blocked = Arc::clone(&drop_gate);
-    let jobs: Effect<Vec<Value>, Failure, Environment> = effect_for_each_concurrent! { concurrency: limit(WORKERS), values: vec![Label::FirstBody, Label::SecondBody, Label::ThirdBody], body: move |label| {
+    let jobs: Effect<Vec<Value>, Failure, Environment> = effect_for_each_concurrent! { storage: &parallel.construction(owned_run_frames::unexpected_capacity).unwrap(), execution: &parallel.execution, concurrency: limit(WORKERS), values: vec![Label::FirstBody, Label::SecondBody, Label::ThirdBody], body: move |label| {
                 let label = *label;
                 let count = Arc::clone(&count);
                 let ready = ready.clone();
@@ -870,14 +1018,23 @@ fn cleanup_groups_commit_in_order_before_discarded_primary_destructors() {
      }
             }, };
     // Fiber publication preserves protected expected errors after group cancel.
+    let scope_memory =
+        scope_memory::ScopeMemory::prepare_parallel(4, 2).expect("parallel fixture scope");
     let program = effect_scope! {
-    body: move |scope| effect! {
-     bind;
-     program: scope.fork(jobs.clone()),
-     body: |fiber| fiber.join(),
-     },
+        storage: &parallel.construction(owned_run_frames::unexpected_capacity).unwrap(), execution: &scope_memory.execution,
+        body: move |scope| effect! {
+            bind;
+            program: effect_scope! { fork; scope: scope, program: jobs.clone(), },
+            body: |fiber| effect_scope! { join; fiber: fiber, },
+        },
     };
-    let (mut driver, observer) = program.owned_run(Arc::clone(&env));
+    let (mut driver, observer) = program
+        .try_owned_run_with_frames(
+            Arc::clone(&env),
+            owned_run_frames::frames(),
+            owned_run_frames::unexpected_capacity,
+        )
+        .expect("owned-run handles");
     drive::until(std::pin::Pin::new(&mut driver), || {
         all_entered.is_requested()
             && group_token
@@ -916,14 +1073,21 @@ fn cleanup_groups_commit_in_order_before_discarded_primary_destructors() {
             rest: vec![CleanupFailure::ReleaseFailure(Failure {
                 label: Label::ThirdCleanup,
                 gate: None
-            })].into(),
+            })]
+            .into(),
         })
     );
     env.tasks.finish();
+    Ok(())
 }
 
 #[test]
-fn projected_task_provider_overrides_one_subtree_without_replacing_root_cancellation() {
+/// Checks that a subtree can select a different task provider while sharing root cancellation.
+fn projected_task_provider_overrides_one_subtree_without_replacing_root_cancellation()
+-> Result<(), Box<dyn std::error::Error>> {
+    let parallel =
+        scope_memory::ScopeMemory::prepare_parallel(8, 20).expect("parallel fixture authority");
+
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     enum Tag {
         Parent,
@@ -985,8 +1149,8 @@ fn projected_task_provider_overrides_one_subtree_without_replacing_root_cancella
             threads: tasks::Threads::default(),
             calls: AtomicUsize::new(0),
         }),
-        cancellation: Cancellation::new(),
-        projected_cancellation: Cancellation::new(),
+        cancellation: Cancellation::try_new()?,
+        projected_cancellation: Cancellation::try_new()?,
         root_reads: AtomicUsize::new(0),
         projected_reads: Arc::new(AtomicUsize::new(0)),
     });
@@ -997,16 +1161,15 @@ fn projected_task_provider_overrides_one_subtree_without_replacing_root_cancella
         token.cancelled().await;
         Tag::Projected
     }, };
-    let projected = effect_provide_some! { program: effect_race! { program: projected, right: loser, }, project: |parent: &Parent| Projected {
+    let projected = effect_provide_some! { program: effect_race! { storage: &parallel.construction(owned_run_frames::unexpected_capacity).unwrap(), execution: &parallel.execution, program: projected, right: loser, }, project: |parent: &Parent| Projected {
         tasks: Arc::clone(&parent.projected_tasks),
         cancellation: parent.projected_cancellation.clone(),
         reads: Arc::clone(&parent.projected_reads),
     }, };
     const BRANCHES: usize = 2; // One parent branch and one projected race subtree.
-    let program =
-        effect_all_concurrent! { concurrency: limit(BRANCHES), items: vec![parent, projected], };
+    let program = effect_all_concurrent! { storage: &parallel.construction(owned_run_frames::unexpected_capacity).unwrap(), execution: &parallel.execution, concurrency: limit(BRANCHES), items: vec![parent, projected], };
     assert_eq!(
-        block_on(program.run_cancellable(Arc::clone(&env))),
+        block_on(program.run_cancellable_with_frames(Arc::clone(&env), owned_run_frames::frames())),
         Exit::Success(vec![Tag::Parent, Tag::Projected])
     );
     assert_eq!(env.root_reads.load(Ordering::SeqCst), 1);
@@ -1015,4 +1178,5 @@ fn projected_task_provider_overrides_one_subtree_without_replacing_root_cancella
     assert_eq!(env.projected_tasks.calls.load(Ordering::SeqCst), BRANCHES);
     env.tasks.threads.finish();
     env.projected_tasks.threads.finish();
+    Ok(())
 }

@@ -33,6 +33,9 @@ impl OperationId {
     ///
     /// # Returns
     /// Type: `Result<Self, OperationIdError>`.
+    ///
+    /// # Errors
+    /// Returns an empty-identity or invalid-character error for an unsupported operation identifier.
     pub fn new(value: impl Into<Arc<str>>) -> Result<Self, OperationIdError> {
         let value = value.into();
         Self::validate(&value)?;
@@ -43,7 +46,7 @@ impl OperationId {
         if value.trim().is_empty() {
             return Err(OperationIdError::Empty);
         }
-        if value.chars().any(|character| character.is_control()) {
+        if value.chars().any(char::is_control) {
             return Err(OperationIdError::InvalidCharacter);
         }
         Ok(())
@@ -122,9 +125,11 @@ pub enum RpcRegistryError {
     },
 }
 
-/// Registration validates identities before any call reaches dispatch. The
-/// typed handler map built on this registry must keep its erased representation
-/// private, so consumers never downcast request or response values.
+/// Registration validates identities before any call reaches dispatch.
+///
+/// The typed handler map built on this registry must keep its erased
+/// representation private, so consumers never downcast request or response
+/// values.
 #[derive(Clone)]
 pub struct RpcRegistry {
     operations: BTreeMap<(OperationId, RpcVersion), RpcOperationKind>,
@@ -136,7 +141,7 @@ impl RpcRegistry {
     ///
     /// # Returns
     /// Type: `Self`.
-    pub fn new() -> Self {
+    pub const fn new() -> Self {
         Self {
             operations: BTreeMap::new(),
         }
@@ -149,6 +154,9 @@ impl RpcRegistry {
     ///
     /// # Returns
     /// Type: `Result<(), RpcRegistryError>`.
+    ///
+    /// # Errors
+    /// Returns duplicate-operation or operation-kind conflict for an already registered operation/version.
     pub fn register(&mut self, spec: &RpcOperationSpec) -> Result<(), RpcRegistryError> {
         let key = (spec.id.clone(), spec.version);
         match self.operations.get(&key) {
@@ -311,7 +319,7 @@ impl<Q: Send + 'static, A: Send + 'static, E: Send + 'static> RpcOperation<Q, A,
     ///
     /// # Returns
     /// Type: `&RpcOperationSpec`.
-    pub fn spec(&self) -> &RpcOperationSpec {
+    pub const fn spec(&self) -> &RpcOperationSpec {
         &self.spec
     }
 
@@ -325,7 +333,7 @@ impl<Q: Send + 'static, A: Send + 'static, E: Send + 'static> RpcOperation<Q, A,
     ///
     /// # Returns
     /// Type: `&PureCodec<Q, JsonValue>`.
-    pub fn request_codec(&self) -> &PureCodec<Q, JsonValue> {
+    pub const fn request_codec(&self) -> &PureCodec<Q, JsonValue> {
         &self.request
     }
 
@@ -339,7 +347,7 @@ impl<Q: Send + 'static, A: Send + 'static, E: Send + 'static> RpcOperation<Q, A,
     ///
     /// # Returns
     /// Type: `&PureCodec<A, JsonValue>`.
-    pub fn success_codec(&self) -> &PureCodec<A, JsonValue> {
+    pub const fn success_codec(&self) -> &PureCodec<A, JsonValue> {
         &self.success
     }
 
@@ -353,7 +361,7 @@ impl<Q: Send + 'static, A: Send + 'static, E: Send + 'static> RpcOperation<Q, A,
     ///
     /// # Returns
     /// Type: `&PureCodec<E, JsonValue>`.
-    pub fn error_codec(&self) -> &PureCodec<E, JsonValue> {
+    pub const fn error_codec(&self) -> &PureCodec<E, JsonValue> {
         &self.domain_error
     }
 
@@ -381,6 +389,9 @@ impl<Q: Send + 'static, A: Send + 'static, E: Send + 'static> RpcOperation<Q, A,
     ///
     /// # Returns
     /// Type: `Result<Option<Arc<[u8]>>, SchemaIssue>`.
+    ///
+    /// # Errors
+    /// Returns the selected idempotency-key callback's original schema error.
     pub fn idempotency_key(&self, request: &Q) -> Result<Option<Arc<[u8]>>, SchemaIssue> {
         self.idempotency_key
             .as_ref()
@@ -498,7 +509,7 @@ where
     ///
     /// # Returns
     /// Type: `&RpcOperation<Q, A, E>`.
-    pub fn operation(&self) -> &RpcOperation<Q, A, E> {
+    pub const fn operation(&self) -> &RpcOperation<Q, A, E> {
         &self.operation
     }
 

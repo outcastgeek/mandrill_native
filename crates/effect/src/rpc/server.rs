@@ -19,6 +19,8 @@ type DecodedRequest<Q> = (Q, RpcCallId, BTreeMap<Arc<str>, Arc<str>>);
 /// # Type parameters
 /// - `E`: Domain-error type.
 pub enum RpcServerError<E> {
+    /// Caller-selected construction, evaluation or cleanup storage was refused.
+    Memory(crate::memory::MemoryError),
     /// RPC framing or envelope validation failed. Retains the `RpcWireError` detail.
     Wire(RpcWireError),
     /// The operation differs from the required or recorded value.
@@ -39,9 +41,10 @@ pub enum RpcServerError<E> {
     InputConsumed,
 }
 
-/// One typed unary handler executed in the caller's R. Framing, schema and
-/// domain failures remain distinct; transport accept loops belong to an
-/// application-supplied service, not to this server description.
+/// One typed unary handler executed in the caller's R.
+///
+/// Framing, schema and domain failures remain distinct; transport accept loops
+/// belong to an application-supplied service, not to this server description.
 ///
 /// # Type parameters
 /// - `Q`: Request type.
@@ -99,7 +102,7 @@ where
     ///
     /// # Returns
     /// Type: `Self`.
-    pub fn new(handler: RpcHandler<Q, A, E, R>, policy: RpcEnvelopePolicy) -> Self {
+    pub const fn new(handler: RpcHandler<Q, A, E, R>, policy: RpcEnvelopePolicy) -> Self {
         Self { handler, policy }
     }
 
@@ -134,6 +137,84 @@ where
             }, on_error: std::convert::identity, };
             effect! { let server = server.clone(); let decoded = __dsl_program.clone()?; server.execute(decoded)? }
         }
+    }
+
+    /// Decode and invoke the normal unary handler with caller-funded control
+    /// storage. The returned handler effect must carry a structural cleanup
+    /// bound fitting `cleanup`; unknown bounds refuse before handler polling.
+    pub fn handle_with_storage(
+        &self,
+        storage: &crate::EffectConstruction<R, RpcServerError<E>>,
+        cleanup: &crate::PreparedCleanupConfig<RpcServerError<E>>,
+        bytes: Vec<u8>,
+    ) -> Effect<FrameParts, RpcServerError<E>, R> {
+        let cleanup = match cleanup.try_clone() {
+            Ok(cleanup) => cleanup,
+            Err(error) => return Effect::construction_refused(storage, error),
+        };
+        let bound = cleanup.retained_entries();
+        let handler = self.handler.clone();
+        let policy = self.policy;
+        let pending = crate::internal::destruction::MetadataLock::new(Some(bytes));
+        let on_capacity = storage.on_capacity;
+        crate::effect_future! {exit_with_context;storage:storage,
+            body:move |environment:Arc<R>,native:crate::NativeContext| {
+                let admitted = (|| {
+                    let execution_context = native.admitted()?.try_capture()?;
+                    let mapper = crate::effect_future! {exit_mapper_admit;cleanup:&cleanup,}?;
+                    let terminal = crate::internal::runtime::PreparedNestedReservation::<A,E>::reserve(
+                        native.admitted()?.frames().ok_or(crate::memory::MemoryError::MissingRuntimeStorage)?
+                    )?;
+                    let cleanup = cleanup.try_clone()?;
+                    Ok::<_,crate::memory::MemoryError>((execution_context,mapper,terminal,cleanup))
+                })();
+                let bytes = if admitted.is_ok() {pending.lock().take()} else {None};
+                let handler = handler.clone();
+                async move {
+                    let (execution_context,mapper,terminal,cleanup) = match admitted {
+                        Ok(admitted) => admitted,
+                        Err(error) => return crate::Exit::Fail(on_capacity(error)),
+                    };
+                    let Some(bytes) = bytes else { return crate::Exit::Fail(RpcServerError::InputConsumed); };
+                    let (request,call,metadata) = match native.run_sync(||decode_request(&handler,&bytes,policy)).into_failure() {
+                        Ok(decoded) => decoded,
+                        Err(failure) => return failure,
+                    };
+                    let operation = handler.operation().clone();
+                    let program = handler.call(request);
+                    let Some(source_bound) = program.cleanup_bound() else {
+                        return crate::Exit::Fail(on_capacity(crate::memory::MemoryError::UnsupportedRunContract));
+                    };
+                    if let Err(error) = crate::PreparedExitMapper::validate_bound(&cleanup,source_bound) {
+                        return crate::Exit::Fail(on_capacity(error));
+                    }
+                    let origin = match native.admitted() { Ok(context) => context, Err(error) => return crate::Exit::Fail(on_capacity(error)) };
+                    let outcome = crate::internal::runtime::evaluate_context_reserved(origin,terminal,
+                        |finish|program.execute(environment,execution_context,finish)).await;
+                    let outcome = match crate::effect_future! {exit_mapper_map;mapper:mapper,outcome:outcome,on_error:RpcServerError::Handler,} {
+                        crate::Exit::Success(value) => Ok(value),
+                        crate::Exit::Fail(RpcServerError::Handler(error)) => Err(error),
+                        crate::Exit::Fail(error) => return crate::Exit::Fail(error),
+                        crate::Exit::Die(defect) => return crate::Exit::Die(defect),
+                        crate::Exit::Interrupted => return crate::Exit::Interrupted,
+                        crate::Exit::FinalizationFailed(failure) => return crate::Exit::FinalizationFailed(failure),
+                    };
+                    native.run_sync(|| {
+                        let payload = match &outcome {
+                            Ok(value) => operation.success_codec().encode_ref(value),
+                            Err(error) => operation.error_codec().encode_ref(error),
+                        }.map_err(RpcServerError::ResponseSchema)?;
+                        crate::schema::internal::parser::check_limits(&payload,&operation.limits())
+                            .map_err(RpcServerError::ResponseSchema)?;
+                        RpcEnvelope {
+                            operation:operation.spec().id.clone(),version:operation.spec().version,
+                            call,kind:if outcome.is_ok() {RpcEnvelopeKind::Success} else {RpcEnvelopeKind::DomainError},
+                            sequence:None,payload,metadata,
+                        }.encode(policy).map_err(RpcServerError::Wire)
+                    })
+                }
+            },
+        }.with_cleanup_bound(Some(bound))
     }
 
     /// Use an envelope already validated by an encoded protocol dispatcher.

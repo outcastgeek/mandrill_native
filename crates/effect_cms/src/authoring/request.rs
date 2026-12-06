@@ -7,28 +7,38 @@ use effect::{Effect, effect, effect_future, effect_sync, effect_try_sync};
 use effect_server::{ByteFormData, Request, ServerError};
 use std::sync::Arc;
 
-pub(crate) enum AuthoringForm {
+/// Decoded authoring input held in an ordinary owned form or a prepared regional snapshot.
+pub enum AuthoringForm {
+    /// Owned decoded values with an optional retained native parsing diagnostic.
     Ordinary {
+        /// Merged decoded fields retaining repeated value order and exact input bytes.
         values: ByteFormData,
+        /// Recoverable or terminal native form diagnostic recorded while obtaining this snapshot.
         error: Option<ServerError>,
     },
-    Prepared(PreparedMergedForm),
+    /// Region-backed form snapshot retaining its workspace lease.
+    Prepared(
+        /// Admitted decoded form and its optional parsing diagnostic.
+        PreparedMergedForm,
+    ),
 }
 impl AuthoringForm {
+    /// Copy the first matching field value without trimming, returning empty bytes when absent.
     pub(crate) fn first(&self, key: &str) -> InputBytes {
         self.values(key.as_bytes())
             .next()
-            .map(InputBytes::from)
-            .unwrap_or_default()
+            .map_or_default(InputBytes::from)
     }
-    pub(crate) fn error(&self) -> Option<&ServerError> {
+    /// Borrow the retained native form diagnostic from either storage representation.
+    pub(crate) const fn error(&self) -> Option<&ServerError> {
         match self {
             Self::Ordinary { error, .. } => error.as_ref(),
             Self::Prepared(form) => form.diagnostic(),
         }
     }
 
-    fn take_diagnostic(&mut self) -> Option<ServerError> {
+    /// Remove the retained native form diagnostic from either storage representation.
+    const fn take_diagnostic(&mut self) -> Option<ServerError> {
         match self {
             Self::Ordinary { error, .. } => error.take(),
             Self::Prepared(form) => form.take_diagnostic(),
@@ -36,10 +46,13 @@ impl AuthoringForm {
     }
 }
 
+/// Byte-valued repeated-field access shared by ordinary and prepared authoring input.
 trait AuthoringValues {
+    /// Borrow matching repeated field values in the snapshot's established order.
     fn values<'a>(&'a self, key: &'a [u8]) -> impl Iterator<Item = &'a [u8]> + 'a;
 }
 impl AuthoringValues for AuthoringForm {
+    /// Borrow matching repeated field values in the snapshot's established order.
     fn values<'a>(&'a self, key: &'a [u8]) -> impl Iterator<Item = &'a [u8]> + 'a {
         let ordinary = match self {
             Self::Ordinary { values, .. } => values.values.get(key),
@@ -57,6 +70,7 @@ impl AuthoringValues for AuthoringForm {
     }
 }
 impl AuthoringValues for PreparedMergedForm {
+    /// Borrow matching repeated field values in the snapshot's established order.
     fn values<'a>(&'a self, key: &'a [u8]) -> impl Iterator<Item = &'a [u8]> + 'a {
         self.values(key)
     }
@@ -65,9 +79,14 @@ impl AuthoringValues for PreparedMergedForm {
 /// The original native form diagnostic.
 #[derive(Debug)]
 pub enum AuthoringTranslationRequestError {
-    Form(ServerError),
+    /// Native authoring form admission or parsing failure.
+    Form(
+        /// Original server form failure preserved without conversion to text.
+        ServerError,
+    ),
 }
 impl std::fmt::Display for AuthoringTranslationRequestError {
+    /// Display the original native form diagnostic.
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Form(error) => std::fmt::Display::fmt(error, f),
@@ -75,6 +94,7 @@ impl std::fmt::Display for AuthoringTranslationRequestError {
     }
 }
 impl std::error::Error for AuthoringTranslationRequestError {
+    /// Expose the original native form diagnostic as the error source.
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Form(error) => Some(error),
@@ -82,7 +102,8 @@ impl std::error::Error for AuthoringTranslationRequestError {
     }
 }
 
-pub(crate) fn read_authoring_form<E, R>(
+/// Reuse supplied decoded values or read the merged form, retaining parsing failures alongside available fields.
+pub fn read_authoring_form<E, R>(
     request: Request,
     policy: MergedFormPolicy,
     form: Option<Arc<ByteFormData>>,
@@ -93,33 +114,40 @@ where
     R: Send + Sync + 'static,
 {
     effect_future! {
-        body: move |_| {
-            let request=request.clone();let form=form.clone();
+        exit_with_context; body: move |_, _| {
+            let request = request.try_clone();
+            let form = form.clone();
             async move {
-                if let Some(form)=form { return AuthoringForm::Ordinary {values:ByteFormData { values:form.values.clone() },error:None}; }
-                match initialize_merged_form_inner(&request,policy,mode).await {
-                    Ok((values,error))=>AuthoringForm::Ordinary {values,error},
-                    Err(error)=>AuthoringForm::Ordinary {values:ByteFormData {values:Default::default()},error:Some(error)},
-                }
+                let request = match request { Ok(request) => request, Err(error) => return effect::Exit::Die(effect::Defect::from(error)) };
+                let form = if let Some(form) = form {
+                    AuthoringForm::Ordinary { values: ByteFormData { values: form.values.clone() }, error: None }
+                } else {
+                    match initialize_merged_form_inner(&request, policy, mode).await {
+                        Ok((values, error)) => AuthoringForm::Ordinary { values, error },
+                        Err(error) => AuthoringForm::Ordinary { values: ByteFormData { values: std::collections::BTreeMap::default() }, error: Some(error) },
+                    }
+                };
+                effect::Exit::Success(form)
             }
         },
     }
 }
 
-pub(crate) fn parse_authoring_translation_request(
+/// Project scope, widget, languages, and paired field-name/value columns without performing request I/O.
+pub fn parse_authoring_translation_request(
     form: &AuthoringForm,
     widget_key_field_name: &str,
 ) -> AuthoringTranslationRequest {
     project(form, widget_key_field_name)
 }
 
+/// Trim request identity/format fields while preserving target language entries and field values exactly.
 fn project(form: &impl AuthoringValues, widget_key: &str) -> AuthoringTranslationRequest {
     let first_trimmed = |key: &[u8]| {
         form.values(key)
             .next()
             .map(crate::validation::trim_unicode_whitespace)
-            .map(InputBytes::from)
-            .unwrap_or_default()
+            .map_or_default(InputBytes::from)
     };
     let mut formats = form.values(b"field_format");
     AuthoringTranslationRequest {
@@ -139,8 +167,7 @@ fn project(form: &impl AuthoringValues, widget_key: &str) -> AuthoringTranslatio
                 format: formats
                     .next()
                     .map(crate::validation::trim_unicode_whitespace)
-                    .map(InputBytes::from)
-                    .unwrap_or_default(),
+                    .map_or_default(InputBytes::from),
             })
             .collect(),
     }
@@ -174,14 +201,17 @@ pub fn parse_authoring_translation_request_prepared<R: Send + Sync + 'static>(
 }
 
 /// Project an already admitted form into the existing consumer request.
+///
+/// # Errors
+/// Returns the already-recorded form diagnostic, if present, before projecting request fields.
 pub fn project_prepared_authoring_request(
     mut form: PreparedMergedForm,
     widget_key_field_name: &str,
 ) -> Result<AuthoringTranslationRequest, AuthoringTranslationRequestError> {
-    match form.take_diagnostic() {
-        Some(error) => Err(AuthoringTranslationRequestError::Form(error)),
-        None => Ok(project(&form, widget_key_field_name)),
-    }
+    form.take_diagnostic().map_or_else(
+        || Ok(project(&form, widget_key_field_name)),
+        |error| Err(AuthoringTranslationRequestError::Form(error)),
+    )
 }
 
 /// Parse a request with explicit URL-encoded and multipart limits.
@@ -208,10 +238,10 @@ where
     let name = widget_key_field_name.to_owned();
     effect! {
         bind;
-        program:read_authoring_form(request.clone(),policy,form,InitializeForm::ParseForm),
-        body:move |mut form: AuthoringForm| match form.take_diagnostic() {
-            Some(error)=>effect_try_sync! { once; body: move || Err::<AuthoringTranslationRequest,_>(AuthoringTranslationRequestError::Form(error)), },
-            None=>{ let parsed=parse_authoring_translation_request(&form,&name);effect_sync! {once;body:move || parsed} },
-        },
+        program:read_authoring_form(match request.try_clone() { Ok(request) => request, Err(error) => return effect::effect_die! { defect: effect::Defect::from(error), } },policy,form,InitializeForm::ParseForm),
+        body:move |mut form: AuthoringForm| form.take_diagnostic().map_or_else(
+            || { let parsed=parse_authoring_translation_request(&form,&name);effect_sync! {once;body:move || parsed} },
+            |error| effect_try_sync! { once; body: move || Err::<AuthoringTranslationRequest,_>(AuthoringTranslationRequestError::Form(error)), },
+        ),
     }
 }

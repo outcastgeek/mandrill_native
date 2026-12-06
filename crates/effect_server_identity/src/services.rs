@@ -1,4 +1,5 @@
 //! Provider-neutral contracts for selected extension persistence capabilities.
+//!
 //! Native crypto/tickets stay native types; reads distinguish absence from failure,
 //! and revisions describe acknowledged writes rather than authentication proof.
 
@@ -27,21 +28,21 @@ pub trait ConsentStore: StorageBound {
     /// Actual application-selected private document representation.
     type Document: Send + 'static;
     /// Read one owner's selected preference; failures cannot become default state.
-    fn read<'a>(
-        &'a self,
+    fn read(
+        &self,
         owner: UserId,
         key: Uuid,
         now: OffsetDateTime,
-    ) -> impl Future<Output = Result<Option<VersionedDocument<Self::Document>>, IdentityError>> + Send + 'a;
+    ) -> impl Future<Output = Result<Option<VersionedDocument<Self::Document>>, IdentityError>> + Send + '_;
     /// Create or replace exactly the supplied revision and acknowledge before returning.
-    fn write<'a>(
-        &'a self,
+    fn write(
+        &self,
         owner: UserId,
         key: Uuid,
         expected: Option<Uuid>,
         expires_at: Option<OffsetDateTime>,
         value: Self::Document,
-    ) -> impl Future<Output = Result<Uuid, IdentityError>> + Send + 'a;
+    ) -> impl Future<Output = Result<Uuid, IdentityError>> + Send + '_;
 }
 /// Configuration-owned stored mode; independent of native cookie/stamp mode.
 pub trait StoredSessions: StorageBound {
@@ -54,19 +55,19 @@ pub trait StoredSessions: StorageBound {
         ticket: &'a AuthenticationTicket,
     ) -> impl Future<Output = Result<Uuid, IdentityError>> + Send + 'a;
     /// Native protection/expiry validation follows the current unrevoked durable read.
-    fn load<'a>(
-        &'a self,
+    fn load(
+        &self,
         owner: UserId,
         id: Uuid,
         now: OffsetDateTime,
-    ) -> impl Future<Output = Result<Option<AuthenticationTicket>, IdentityError>> + Send + 'a;
+    ) -> impl Future<Output = Result<Option<AuthenticationTicket>, IdentityError>> + Send + '_;
     /// Revoke exactly an acknowledged owner/revision, preserving uncertainty.
-    fn revoke<'a>(
-        &'a self,
+    fn revoke(
+        &self,
         owner: UserId,
         id: Uuid,
         expected: Uuid,
-    ) -> impl Future<Output = Result<bool, IdentityError>> + Send + 'a;
+    ) -> impl Future<Output = Result<bool, IdentityError>> + Send + '_;
 }
 /// Security snapshot metadata used to enforce exact native owner/version binding.
 /// This is an internal persistence contract and never a public account-view codec.
@@ -82,7 +83,7 @@ pub struct VersionedSnapshot<A, V> {
     pub revision: V,
 }
 /// Optional complete account aggregate and its exact selected provider revision.
-/// Absence remains distinct from an IdentityError in the surrounding result.
+/// Absence remains distinct from an `IdentityError` in the surrounding result.
 pub type AccountSnapshot<S> =
     Option<VersionedSnapshot<<S as AccountSnapshots>::Snapshot, <S as AccountSnapshots>::Revision>>;
 
@@ -93,28 +94,32 @@ pub trait AccountSnapshots: StorageBound {
     /// Actual provider acknowledgment/CAS representation.
     type Revision: Send + 'static;
     /// Read one consistent complete aggregate, preserving full provider outcomes.
-    fn load<'a>(
-        &'a self,
+    fn load(
+        &self,
         id: UserId,
-    ) -> impl Future<Output = Result<AccountSnapshot<Self>, IdentityError>> + Send + 'a;
+    ) -> impl Future<Output = Result<AccountSnapshot<Self>, IdentityError>> + Send + '_;
     /// Replace exactly an expected full aggregate revision atomically.
-    fn replace<'a>(
-        &'a self,
+    fn replace(
+        &self,
         expected: Self::Revision,
         snapshot: Self::Snapshot,
-    ) -> impl Future<Output = Result<Self::Revision, IdentityError>> + Send + 'a;
+    ) -> impl Future<Output = Result<Self::Revision, IdentityError>> + Send + '_;
     /// Delete exactly one expected complete aggregate; absence/conflict remains failure.
-    fn delete<'a>(
-        &'a self,
+    fn delete(
+        &self,
         id: UserId,
         expected: Self::Revision,
-    ) -> impl Future<Output = Result<(), IdentityError>> + Send + 'a;
+    ) -> impl Future<Output = Result<(), IdentityError>> + Send + '_;
 }
 /// Atomic account capability access on the exact installed D17 generation.
 pub trait AccountSelection: StoreSelection {
     /// Actual selected aggregate provider.
     type Accounts: AccountSnapshots;
     /// Missing atomic capability does not silently substitute granular operations.
+    ///
+    /// # Errors
+    ///
+    /// Returns the selected storage capability error; missing atomic capability is not replaced with granular operations.
     fn accounts_store(&self) -> Result<&Self::Accounts, IdentityError>;
 }
 /// Request persistence domain, independently selected from any transport/executor.
@@ -143,35 +148,39 @@ pub trait DurableRequests: StorageBound {
     /// Exact selected persistence partition, preventing accidental cross-slot wiring.
     fn domain(&self) -> RequestDomain;
     /// Persist before an application-supplied callback may receive the request.
-    fn accept<'a>(
-        &'a self,
+    fn accept(
+        &self,
         owner: UserId,
         id: Uuid,
         expires_at: Option<OffsetDateTime>,
         value: Self::Request,
-    ) -> impl Future<Output = Result<AcceptedDocument<Self::Request>, IdentityError>> + Send + 'a;
+    ) -> impl Future<Output = Result<AcceptedDocument<Self::Request>, IdentityError>> + Send + '_;
     /// Inspect durable state after uncertain acknowledgment or callback failure.
-    fn find<'a>(
-        &'a self,
+    fn find(
+        &self,
         owner: UserId,
         id: Uuid,
         now: OffsetDateTime,
-    ) -> impl Future<Output = Result<Option<VersionedDocument<Self::Request>>, IdentityError>> + Send + 'a;
+    ) -> impl Future<Output = Result<Option<VersionedDocument<Self::Request>>, IdentityError>> + Send + '_;
     /// Acknowledge a caller-defined state transition at its exact previous revision.
-    fn update<'a>(
-        &'a self,
+    fn update(
+        &self,
         owner: UserId,
         id: Uuid,
         expected: Uuid,
         expires_at: Option<OffsetDateTime>,
         value: Self::Request,
-    ) -> impl Future<Output = Result<Uuid, IdentityError>> + Send + 'a;
+    ) -> impl Future<Output = Result<Uuid, IdentityError>> + Send + '_;
 }
 /// Access to the exact installed delivery capability.
 pub trait DeliverySelection: StoreSelection {
     /// Actual selected durable acceptance/state service.
     type Delivery: DurableRequests;
     /// Missing selection remains a typed result.
+    ///
+    /// # Errors
+    ///
+    /// Returns the selected storage capability error; missing atomic capability is not replaced with granular operations.
     fn delivery_store(&self) -> Result<&Self::Delivery, IdentityError>;
 }
 /// Access to the exact installed notification capability.
@@ -179,6 +188,10 @@ pub trait NotificationSelection: StoreSelection {
     /// Actual selected durable acceptance/state service.
     type Notifications: DurableRequests;
     /// Missing selection remains a typed result.
+    ///
+    /// # Errors
+    ///
+    /// Returns the selected storage capability error; missing atomic capability is not replaced with granular operations.
     fn notification_store(&self) -> Result<&Self::Notifications, IdentityError>;
 }
 /// Access to the exact installed export/delete request capability.
@@ -186,6 +199,10 @@ pub trait JobSelection: StoreSelection {
     /// Actual selected durable request/state service; no job engine is implied.
     type Jobs: DurableRequests;
     /// Missing selection remains a typed result.
+    ///
+    /// # Errors
+    ///
+    /// Returns the selected storage capability error; missing atomic capability is not replaced with granular operations.
     fn job_store(&self) -> Result<&Self::Jobs, IdentityError>;
 }
 impl<B: crate::capabilities::NativeBackend, A, S, K, Ro, P, Ch, Q, Au, Co, D, N, J, Pd, Uq, Rq>
@@ -195,6 +212,7 @@ where
     D: CapabilitySlot,
     D::Service: DurableRequests,
 {
+    /// The delivery service selected in this storage bundle.
     type Delivery = D::Service;
     /// Borrow the actual durable delivery acceptance service or preserve typed absence.
     fn delivery_store(&self) -> Result<&Self::Delivery, IdentityError> {
@@ -208,6 +226,7 @@ where
     N: CapabilitySlot,
     N::Service: DurableRequests,
 {
+    /// The notification service selected in this storage bundle.
     type Notifications = N::Service;
     /// Borrow the actual durable notification acceptance service or preserve typed absence.
     fn notification_store(&self) -> Result<&Self::Notifications, IdentityError> {
@@ -221,6 +240,7 @@ where
     J: CapabilitySlot,
     J::Service: DurableRequests,
 {
+    /// The job request service selected in this storage bundle.
     type Jobs = J::Service;
     /// Borrow the actual durable request/state capability or preserve typed absence.
     fn job_store(&self) -> Result<&Self::Jobs, IdentityError> {
@@ -234,6 +254,7 @@ where
     A: CapabilitySlot,
     A::Service: AccountSnapshots,
 {
+    /// The atomic account-snapshot service selected in this storage bundle.
     type Accounts = A::Service;
     /// Borrow the exact selected atomic account snapshot service or preserve typed absence.
     fn accounts_store(&self) -> Result<&Self::Accounts, IdentityError> {
@@ -245,6 +266,10 @@ pub trait ConsentSelection: StoreSelection {
     /// Actual selected application persistence implementation.
     type Consent: ConsentStore;
     /// Missing selection remains the precise D17 expected result.
+    ///
+    /// # Errors
+    ///
+    /// Returns the selected storage capability error; missing atomic capability is not replaced with granular operations.
     fn consent_store(&self) -> Result<&Self::Consent, IdentityError>;
 }
 /// Stored-session capability access on a typed D17 bundle.
@@ -252,6 +277,10 @@ pub trait SessionSelection: StoreSelection {
     /// Actual selected stored native ticket implementation.
     type Sessions: StoredSessions;
     /// Native cookie mode cannot masquerade as selected stored mode.
+    ///
+    /// # Errors
+    ///
+    /// Returns the selected storage capability error; missing atomic capability is not replaced with granular operations.
     fn sessions_store(&self) -> Result<&Self::Sessions, IdentityError>;
 }
 impl<B: crate::capabilities::NativeBackend, A, S, K, Ro, P, Ch, Q, Au, Co, D, N, J, Pd, Uq, Rq>
@@ -261,6 +290,7 @@ where
     Co: CapabilitySlot,
     Co::Service: ConsentStore,
 {
+    /// The consent persistence service selected in this storage bundle.
     type Consent = Co::Service;
     /// Borrow the configuration-owned consent service or preserve typed absence.
     fn consent_store(&self) -> Result<&Self::Consent, IdentityError> {
@@ -274,7 +304,9 @@ where
     S: CapabilitySlot,
     S::Service: StoredSessions,
 {
+    /// The stored-session service selected in this storage bundle.
     type Sessions = S::Service;
+    /// Borrow the selected stored-session repository or preserve typed missing capability.
     fn sessions_store(&self) -> Result<&Self::Sessions, IdentityError> {
         self.sessions()
     }
@@ -283,6 +315,7 @@ where
 impl<A: Send + 'static, C: crate::store::records::RecordCodec<A>> ConsentStore
     for crate::store::records::SqlRecordAdapter<A, C>
 {
+    /// The original typed consent payload retained by the record adapter.
     type Document = A;
     /// Read the exact current owner/key through the selected adapter; absence remains distinct from failure.
     async fn read(
@@ -367,6 +400,7 @@ impl<T: identity_rs::identity::ticket::AuthenticationTicketFormat + 'static> Sto
 impl<A: Send + 'static, C: crate::store::records::RecordCodec<A>> DurableRequests
     for crate::store::auxiliary::RequestRepository<A, C>
 {
+    /// The original typed request payload retained by the durable repository.
     type Request = A;
     /// Return the originally selected durable request partition without inferring it from payloads.
     fn domain(&self) -> RequestDomain {

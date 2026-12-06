@@ -3,6 +3,7 @@ use crate::memory::{
     Bytes, FixedVector, MemoryError, PreparedMemory, RegionId, SlotLease, SlotPool,
 };
 use crate::{Exit, PrimaryOutcomeRef};
+use futures_util::FutureExt;
 use futures_util::future::{Either, select};
 use std::alloc::Layout;
 use std::future::Future;
@@ -10,15 +11,22 @@ use std::num::NonZeroUsize;
 use std::pin::pin;
 
 /// Reusable storage for a finite number of independently retained stream batches.
+///
 /// Slots hold inline items. A byte batch uses `PreparedChunkPool<u8>`; items
 /// with their own backing retain that backing through their own owners.
 pub struct PreparedChunkPool<A: Send + 'static> {
+    /// Reusable fixed-capacity batches, each independently checked out by a consumer or stage.
     slots: SlotPool<'static, FixedVector<'static, A>>,
 }
 
 impl<A: Send + 'static> PreparedChunkPool<A> {
     /// Slot controls and actual element storage, excluding region allocator
     /// headers and alignment overhead.
+    ///
+    /// # Errors
+    ///
+    /// Returns invalid layout or arithmetic overflow if the selected typed batch
+    /// and item capacities cannot be represented.
     pub fn storage_bytes(batches: NonZeroUsize, items: NonZeroUsize) -> Result<Bytes, MemoryError> {
         let layout = Layout::array::<A>(items.get()).map_err(|_| MemoryError::InvalidLayout)?;
         SlotPool::<FixedVector<'static, A>>::storage_bytes(batches.get())?
@@ -26,6 +34,11 @@ impl<A: Send + 'static> PreparedChunkPool<A> {
     }
 
     /// Prepare every reusable batch in the supplied region before sealing.
+    ///
+    /// # Errors
+    ///
+    /// Propagates selected-region layout, allocation and batch-pool preparation
+    /// failures.
     pub fn prepare(
         memory: &PreparedMemory<'static>,
         region: RegionId,
@@ -40,6 +53,11 @@ impl<A: Send + 'static> PreparedChunkPool<A> {
     }
 
     /// Retain the same storage without creating new batches.
+    ///
+    /// # Errors
+    ///
+    /// Returns the selected regional ownership refusal. The original handle
+    /// and its stored recipe or value remain unchanged.
     pub fn try_clone(&self) -> Result<Self, MemoryError> {
         Ok(Self {
             slots: self.slots.try_clone()?,
@@ -47,6 +65,10 @@ impl<A: Send + 'static> PreparedChunkPool<A> {
     }
 
     /// Reserve an empty batch. Refusal leaves the upstream source untouched.
+    ///
+    /// # Errors
+    ///
+    /// Returns the physical batch checkout refusal before upstream work starts.
     pub fn try_checkout(&self) -> Result<PreparedChunkValues<A>, MemoryError> {
         self.slots
             .try_checkout()
@@ -57,39 +79,51 @@ impl<A: Send + 'static> PreparedChunkPool<A> {
 /// An affine batch owner. The slot and its contents survive the stream and
 /// return to the pool when the downstream owner drops this batch.
 pub struct PreparedChunkValues<A: Send + 'static> {
+    /// Exclusive backing that retains initialized items through consumption and retirement.
     values: SlotLease<'static, FixedVector<'static, A>>,
 }
 
 impl<A: Send + 'static> PreparedChunkValues<A> {
     #[must_use]
+    /// Return the fixed number of values this admitted batch can hold.
     pub fn capacity(&self) -> usize {
         self.values.capacity()
     }
 
     #[must_use]
+    /// Return the number of initialized values retained by this batch.
     pub fn len(&self) -> usize {
         self.values.len()
     }
 
     #[must_use]
+    /// Report whether this batch currently retains no values.
     pub fn is_empty(&self) -> bool {
         self.values.is_empty()
     }
 
     #[must_use]
+    /// Borrow initialized batch values without releasing their physical cell.
     pub fn as_slice(&self) -> &[A] {
         self.values.as_slice()
     }
 
+    /// Borrow initialized items mutably through this batch's exclusive lease.
     pub(crate) fn as_mut_slice(&mut self) -> &mut [A] {
         self.values.as_mut_slice()
     }
 
+    /// Transfer the selected item out and retain the order of the rest.
     pub(crate) fn remove_at(&mut self, index: usize) -> Option<A> {
         self.values.remove_at(index)
     }
 
     /// Append one value, returning ownership of it if the batch is full.
+    ///
+    /// # Errors
+    ///
+    /// Returns the original item if this admitted batch has no remaining
+    /// capacity; its initialized contents remain unchanged.
     pub fn try_push(&mut self, value: A) -> Result<(), A> {
         self.values.push(value)
     }
@@ -113,24 +147,77 @@ impl<A: Send + 'static> PreparedChunkValues<A> {
 }
 
 impl<A: Send + 'static> Drop for PreparedChunkValues<A> {
+    /// Destroy initialized items before the slot can be issued to another caller.
     fn drop(&mut self) {
         self.values.clear();
     }
 }
 
+/// An owned ordered iterator retaining the same affine output slot. Dropping
+/// it retires unread values before returning the physical slot.
+pub struct PreparedChunkIntoIter<A: Send + 'static> {
+    /// Batch owner that keeps unread items and their backing alive during iteration.
+    values: PreparedChunkValues<A>,
+}
+impl<A: Send + 'static> Iterator for PreparedChunkIntoIter<A> {
+    /// Owned value removed from the front of the retained batch.
+    type Item = A;
+    /// Move the next value out while retaining backing for the remaining values.
+    fn next(&mut self) -> Option<A> {
+        self.values.pop_front()
+    }
+    /// Report the exact number of unread items.
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        let length = self.values.len();
+        (length, Some(length))
+    }
+}
+impl<A: Send + 'static> ExactSizeIterator for PreparedChunkIntoIter<A> {}
+impl<A: Send + 'static> std::iter::FusedIterator for PreparedChunkIntoIter<A> {}
+impl<A: Send + 'static> IntoIterator for PreparedChunkValues<A> {
+    /// Owned item yielded by consuming a batch.
+    type Item = A;
+    /// Iterator retaining the batch slot until all values are consumed or dropped.
+    type IntoIter = PreparedChunkIntoIter<A>;
+    /// Transfer the slot and its unread values to the owned iterator.
+    fn into_iter(self) -> Self::IntoIter {
+        PreparedChunkIntoIter { values: self }
+    }
+}
+impl<A: Send + 'static> std::ops::Deref for PreparedChunkValues<A> {
+    /// Initialized slice retained by the batch lease.
+    type Target = [A];
+    /// Borrow the values without relinquishing the slot.
+    fn deref(&self) -> &[A] {
+        self.as_slice()
+    }
+}
+impl<A: Send + 'static> AsRef<[A]> for PreparedChunkValues<A> {
+    /// Borrow the initialized portion of the batch.
+    fn as_ref(&self) -> &[A] {
+        self.as_slice()
+    }
+}
+
 /// A prepared batch or a successful end of input.
 pub enum PreparedChunk<A: Send + 'static> {
-    Values(PreparedChunkValues<A>),
+    /// Owned batch retaining its admitted physical backing.
+    Values(/** Admitted values whose backing follows the batch into downstream consumers. */ PreparedChunkValues<A>),
+    /// Successful terminal observation with no further values.
     End,
 }
 
-/// A serial, typed pull interface for admitted native futures. The mutable
-/// borrow permits one outstanding pull. Concrete pull futures can compose
-/// inside the caller's existing prepared future frame without boxing.
+/// A serial, typed pull interface for admitted native futures.
+///
+/// The mutable borrow permits one outstanding pull. Concrete pull futures can compose inside
+/// the caller's existing prepared future frame without boxing.
 pub trait PreparedStreamPull: Send {
+    /// Value type transferred in each admitted batch.
     type Item: Send + 'static;
+    /// Expected source or transformation error type.
     type Error: Send + 'static;
 
+    /// Pull one batch or terminal outcome while exclusively borrowing the source.
     fn pull(&mut self)
     -> impl Future<Output = Exit<PreparedChunk<Self::Item>, Self::Error>> + Send;
 }
@@ -138,11 +225,13 @@ pub trait PreparedStreamPull: Send {
 /// A prepared pull pipeline with its source and pending batch state owned by
 /// the enclosing invocation. Dropping it releases any upstream batch it holds.
 pub struct PreparedStream<P> {
+    /// Pull source, including the state retained by any composed pipeline stages.
     source: P,
 }
 
 impl<P> PreparedStream<P> {
     #[must_use]
+    /// Wrap an already owned pull source without allocating adapter storage.
     pub const fn new(source: P) -> Self {
         Self { source }
     }
@@ -173,6 +262,7 @@ impl PreparedStream<()> {
 }
 
 impl<P: PreparedStreamPull> PreparedStream<P> {
+    /// Await the next admitted batch or terminal outcome from the source.
     pub async fn pull(&mut self) -> Exit<PreparedChunk<P::Item>, P::Error> {
         self.source.pull().await
     }
@@ -244,14 +334,19 @@ impl<P: PreparedStreamPull> PreparedStream<P> {
     }
 }
 
+/// Pull stage that uses its enclosing invocation's existing cancellation observer.
 struct ContextualPull<P: PreparedStreamPull> {
+    /// Source and admitted context while pulls are active; interruption clears both.
     active: Option<(P, FutureContext<P::Error>)>,
 }
 
 impl<P: PreparedStreamPull> PreparedStreamPull for ContextualPull<P> {
+    /// Item passed through from the context-bound source.
     type Item = P::Item;
+    /// Error produced by the underlying source.
     type Error = P::Error;
 
+    /// Race the pull against the retained cancellation listener and preserve an observed failure.
     async fn pull(&mut self) -> Exit<PreparedChunk<P::Item>, P::Error> {
         let Some((source, context)) = &mut self.active else {
             return Exit::Interrupted;
@@ -277,13 +372,18 @@ impl<P: PreparedStreamPull> PreparedStreamPull for ContextualPull<P> {
     }
 }
 
+/// Adapter that fills prepared batches directly from an owned iterator.
 struct PreparedIterator<I: Iterator, M>
 where
     I::Item: Send + 'static,
 {
+    /// Iterator advanced only after a destination batch has been admitted.
     iterator: I,
+    /// Physical batch pool selected for every pull.
     memory: PreparedChunkPool<I::Item>,
+    /// Maps destination admission refusal to the stream's expected error.
     on_capacity: M,
+    /// Remembers iterator exhaustion so subsequent pulls complete without checkout.
     ended: bool,
 }
 
@@ -294,38 +394,50 @@ where
     M: Fn(MemoryError) -> E + Send,
     E: Send + 'static,
 {
+    /// Item moved directly out of the iterator.
     type Item = I::Item;
+    /// Error type selected by the caller's capacity mapper.
     type Error = E;
 
-    async fn pull(&mut self) -> Exit<PreparedChunk<Self::Item>, E> {
-        if self.ended {
-            return Exit::Success(PreparedChunk::End);
-        }
-        let mut output = match self.memory.try_checkout() {
-            Ok(output) => output,
-            Err(error) => return Exit::Fail((self.on_capacity)(error)),
-        };
-        for _ in 0..output.capacity() {
-            let Some(value) = self.iterator.next() else {
-                self.ended = true;
-                break;
+    /// Reserve destination storage before advancing the iterator for this batch.
+    fn pull(&mut self) -> impl Future<Output = Exit<PreparedChunk<Self::Item>, E>> + Send {
+        std::future::ready(self).map(|this| {
+            if this.ended {
+                return Exit::Success(PreparedChunk::End);
+            }
+            let mut output = match this.memory.try_checkout() {
+                Ok(output) => output,
+                Err(error) => return Exit::Fail((this.on_capacity)(error)),
             };
-            output.push_reserved(value);
-        }
-        if output.is_empty() {
-            Exit::Success(PreparedChunk::End)
-        } else {
-            Exit::Success(PreparedChunk::Values(output))
-        }
+            for _ in 0..output.capacity() {
+                let Some(value) = this.iterator.next() else {
+                    this.ended = true;
+                    break;
+                };
+                output.push_reserved(value);
+            }
+            if output.is_empty() {
+                Exit::Success(PreparedChunk::End)
+            } else {
+                Exit::Success(PreparedChunk::Values(output))
+            }
+        })
     }
 }
 
+/// Maps admitted input batches into independently owned output batches.
 struct PreparedMap<P: PreparedStreamPull, B: Send + 'static, F, M> {
+    /// Upstream source pulled when no input is already pending.
     source: P,
+    /// Destination checked out before pulling input or invoking a transformation.
     memory: PreparedChunkPool<B>,
+    /// Asynchronous transformation invoked serially in source order.
     transform: F,
+    /// Maps physical checkout and batch-width refusals.
     on_capacity: M,
+    /// Oversized input retained without invoking the transformation.
     pending: Option<PreparedChunkValues<P::Item>>,
+    /// Remembers successful end of upstream input.
     ended: bool,
 }
 
@@ -337,9 +449,12 @@ where
     Fut: Future<Output = Exit<B, P::Error>> + Send,
     M: Fn(MemoryError) -> P::Error + Send,
 {
+    /// Value produced by the asynchronous transformation.
     type Item = B;
+    /// Expected upstream and transformation error.
     type Error = P::Error;
 
+    /// Map each item in one retained input batch and publish only a complete result.
     async fn pull(&mut self) -> Exit<PreparedChunk<B>, P::Error> {
         if self.ended {
             return Exit::Success(PreparedChunk::End);
@@ -374,11 +489,17 @@ where
     }
 }
 
+/// Demand-driven adapter that splits source batches to fit the destination pool.
 struct Rechunk<P: PreparedStreamPull, M> {
+    /// Source pulled only once the retained remainder has drained.
     source: P,
+    /// Pool whose batch capacity determines each downstream chunk size.
     memory: PreparedChunkPool<P::Item>,
+    /// Maps physical output checkout refusal into the expected stream error.
     on_capacity: M,
+    /// Remainder of the last source batch, still in source order.
     pending: Option<PreparedChunkValues<P::Item>>,
+    /// Remembers terminal upstream completion.
     ended: bool,
 }
 
@@ -387,9 +508,12 @@ where
     P: PreparedStreamPull,
     M: Fn(MemoryError) -> P::Error + Send,
 {
+    /// Source item moved into the smaller downstream batch.
     type Item = P::Item;
+    /// Expected source or mapped capacity error.
     type Error = P::Error;
 
+    /// Move the longest available prefix that fits into the next admitted batch.
     async fn pull(&mut self) -> Exit<PreparedChunk<P::Item>, P::Error> {
         if self.ended {
             return Exit::Success(PreparedChunk::End);

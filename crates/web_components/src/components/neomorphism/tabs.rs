@@ -1,3 +1,5 @@
+//! Neomorphic tabs markup built on the unstyled component contracts.
+
 #![allow(non_snake_case)]
 #![allow(clippy::needless_pass_by_value)]
 
@@ -12,6 +14,7 @@ pub use base::{
     TabsProps, VerticalTabs,
 };
 
+/// Registry entries identifying the renderers exported by this module.
 pub const COMPONENTS: &[ComponentInfo] = &[
     ComponentInfo {
         family: "neomorphism",
@@ -61,6 +64,7 @@ pub const COMPONENTS: &[ComponentInfo] = &[
 ];
 
 #[must_use]
+/// Clones the base properties and merges component classes with the caller's classes.
 fn addListNeomorphClasses(props: &TabListProps) -> TabListProps {
     let mut props = props.clone();
     props.class = shared::build_classes(&[props.class.as_str(), "neomorph-flat"]);
@@ -68,6 +72,7 @@ fn addListNeomorphClasses(props: &TabListProps) -> TabListProps {
 }
 
 #[must_use]
+/// Clones the base properties and merges component classes with the caller's classes.
 fn addTriggerNeomorphClasses(props: &TabTriggerProps) -> TabTriggerProps {
     let mut props = props.clone();
     let neomorph_class = if props.disabled {
@@ -80,21 +85,25 @@ fn addTriggerNeomorphClasses(props: &TabTriggerProps) -> TabTriggerProps {
 }
 
 #[must_use]
+/// Renders `TabList` using the base markup with this family's styling applied.
 pub fn TabList(props: &TabListProps, children: Markup) -> Markup {
     let neo_props = addListNeomorphClasses(props);
     base::TabList(&neo_props, children)
 }
 
 #[must_use]
+/// Renders `TabTrigger` using the base markup with this family's styling applied.
 pub fn TabTrigger(props: &TabTriggerProps, children: Markup) -> Markup {
     let neo_props = addTriggerNeomorphClasses(props);
     base::TabTrigger(&neo_props, children)
 }
 
 #[cfg(test)]
+/// Rendering and property contract checks for this module.
 mod tests {
     use super::*;
     use maud::html;
+    /// Asserts no placeholder markers in rendered HTML, reporting the output on failure.
     fn assert_no_placeholder_markers(html: &str) {
         assert!(
             !html.contains("data-family="),
@@ -111,6 +120,7 @@ mod tests {
     }
 
     #[test]
+    /// Verifies registry matches neomorphism source components.
     fn registry_matches_neomorphism_source_components() {
         assert_eq!(COMPONENTS.len(), 9);
         assert!(
@@ -162,6 +172,7 @@ mod tests {
     }
 
     #[test]
+    /// Verifies wrapped components render unstyled html with neomorphism classes.
     fn wrapped_components_render_unstyled_html_with_neomorphism_classes() {
         let html = TabList(&TabListProps::default(), html! { "child" }).into_string();
         assert_no_placeholder_markers(&html);

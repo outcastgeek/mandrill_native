@@ -5,9 +5,12 @@ use crate::byte_text::BufferWriter;
 use effect::memory::{
     Buffer, Bytes, FixedVector, MemoryError, PreparedMemory, RegionId, SlotLease, SlotPool,
 };
+use std::mem::{ManuallyDrop, MaybeUninit};
 use std::num::NonZeroUsize;
 
 /// Append stored media JSON to a prepared destination, rolling back on refusal.
+/// # Errors
+/// Returns a JSON encoding or prepared output-capacity error. On failure the original output prefix is restored.
 pub fn write_content_media_json(
     items: &[ContentMediaItem],
     output: &mut Buffer<'_>,
@@ -16,6 +19,8 @@ pub fn write_content_media_json(
 }
 
 /// Append hero-video JSON with the existing HTML-safe string escapes.
+/// # Errors
+/// Returns a JSON encoding or prepared output-capacity error. On failure the original output prefix is restored.
 pub fn write_content_video_json(
     video: &ContentVideo,
     output: &mut Buffer<'_>,
@@ -23,6 +28,7 @@ pub fn write_content_video_json(
     write_json(video, output)
 }
 
+/// Appends serialized media JSON and rolls back to the original length on error.
 fn write_json<T: serde::Serialize + ?Sized>(
     value: &T,
     output: &mut Buffer<'_>,
@@ -39,6 +45,7 @@ fn write_json<T: serde::Serialize + ?Sized>(
     Ok(())
 }
 
+/// Writes media JSON using the HTML-safe string formatter.
 pub(super) fn encode_json<T: serde::Serialize + ?Sized>(
     value: &T,
     writer: impl std::io::Write,
@@ -49,8 +56,10 @@ pub(super) fn encode_json<T: serde::Serialize + ?Sized>(
     ))
 }
 
+/// JSON formatter that escapes characters unsafe in inline HTML script data.
 struct HtmlSafeStrings;
 impl serde_json::ser::Formatter for HtmlSafeStrings {
+    /// Escapes HTML delimiters and Unicode line separators in unescaped string fragments.
     fn write_string_fragment<W: std::io::Write + ?Sized>(
         &mut self,
         writer: &mut W,
@@ -86,9 +95,15 @@ impl serde_json::ser::Formatter for HtmlSafeStrings {
 #[derive(Debug)]
 pub enum PreparedMediaError {
     /// A byte limit or prepared item slot could not be acquired.
-    Memory(MemoryError),
+    Memory(
+        /// Memory refusal while admitting the serialized media record.
+        MemoryError,
+    ),
     /// The stored document was not accepted by the existing media decoder.
-    Json(serde_json::Error),
+    Json(
+        /// JSON decoding failure from the media adapter.
+        serde_json::Error,
+    ),
 }
 
 /// Selected working set for a stored media document.
@@ -108,6 +123,7 @@ pub struct MediaDecodeLimits {
 /// One leased item table. Its field payloads are bounded by the admitted document.
 #[must_use]
 pub struct PreparedContentMedia {
+    /// Retained prepared item slots that keep every decoded record alive.
     items: SlotLease<'static, FixedVector<'static, ContentMediaItem>>,
 }
 
@@ -120,6 +136,7 @@ impl PreparedContentMedia {
 }
 
 impl Drop for PreparedContentMedia {
+    /// Clears initialized records before returning the prepared table slot.
     fn drop(&mut self) {
         self.items.clear();
     }
@@ -128,35 +145,51 @@ impl Drop for PreparedContentMedia {
 /// A hero video record retaining its prepared result cell.
 #[must_use]
 pub struct PreparedContentVideo {
-    video: SlotLease<'static, Option<ContentVideo>>,
+    /// Result slot initialized exactly once before publishing the retained video owner.
+    video: ManuallyDrop<SlotLease<'static, MaybeUninit<ContentVideo>>>,
 }
 impl std::ops::Deref for PreparedContentVideo {
+    /// Initialized hero video borrowed from the retained result slot.
     type Target = ContentVideo;
 
-    #[expect(
-        clippy::expect_used,
-        reason = "a result owner is published only after the video is installed"
-    )]
+    /// Borrows the video after publication has initialized the slot.
     fn deref(&self) -> &Self::Target {
-        self.video.as_ref().expect("prepared hero-video record")
+        // SAFETY: video initializes the unique lease before publishing this owner;
+        // only this owner's destructor consumes the initialized record.
+        unsafe { self.video.assume_init_ref() }
     }
 }
 impl Drop for PreparedContentVideo {
+    /// Drops the initialized video before returning the slot, including on unwind.
     fn drop(&mut self) {
-        drop(self.video.take());
+        // SAFETY: this destructor takes the unique lease once. ManuallyDrop
+        // prevents its field destructor from returning the same lease again.
+        let video = unsafe { ManuallyDrop::take(&mut self.video) };
+        // SAFETY: publication initializes the slot, and no consuming read is
+        // exposed before this destructor takes the stored record.
+        let value = unsafe { video.assume_init_read() };
+        // Return the now-uninitialized slot even if record destruction unwinds.
+        let _retire = std::mem::DropGuard::new(video, drop);
+        drop(value);
     }
 }
 
 /// The selected physical working buffers and retained item tables.
 pub struct PreparedMediaDecoder {
+    /// Pool of temporary buffers used while normalizing input JSON.
     scratch: SlotPool<'static, Buffer<'static>>,
+    /// Pool of fixed item tables retained by decoded media results.
     items: SlotPool<'static, FixedVector<'static, ContentMediaItem>>,
-    videos: SlotPool<'static, Option<ContentVideo>>,
+    /// Pool of slots that each hold one initialized video after publication.
+    videos: SlotPool<'static, MaybeUninit<ContentVideo>>,
+    /// Selected limits checked before decoding or growing the result.
     limits: MediaDecodeLimits,
 }
 
 impl PreparedMediaDecoder {
     /// Size the actual regional tables and normalization buffers.
+    /// # Errors
+    /// Returns a memory error if a table layout or combined decoder payload size overflows.
     pub fn storage_bytes(
         calls: NonZeroUsize,
         limits: MediaDecodeLimits,
@@ -164,7 +197,7 @@ impl PreparedMediaDecoder {
         let items = std::alloc::Layout::array::<ContentMediaItem>(limits.items.get())
             .map_err(|_| MemoryError::InvalidLayout)?;
         SlotPool::<Buffer<'static>>::storage_bytes(calls.get())?
-            .checked_add(SlotPool::<Option<ContentVideo>>::storage_bytes(
+            .checked_add(SlotPool::<MaybeUninit<ContentVideo>>::storage_bytes(
                 calls.get(),
             )?)?
             .checked_add(
@@ -178,6 +211,8 @@ impl PreparedMediaDecoder {
     }
 
     /// Prepare the reusable document workspaces and their item slots.
+    /// # Errors
+    /// Returns a memory error if the layout or selected region cannot provide the decoder tables and normalization buffers.
     pub fn prepare(
         memory: &PreparedMemory<'static>,
         region: RegionId,
@@ -194,12 +229,14 @@ impl PreparedMediaDecoder {
             items: memory.slots(region, calls.get(), |_| {
                 FixedVector::prepare(memory.allocator(region)?, limits.items.get())
             })?,
-            videos: memory.slots(region, calls.get(), |_| Ok(None))?,
+            videos: memory.slots(region, calls.get(), |_| Ok(MaybeUninit::uninit()))?,
             limits,
         })
     }
 
     /// Decode retained items after admitting the full item table and scratch.
+    /// # Errors
+    /// Returns a media error for input limits, unavailable prepared slots, normalization capacity or invalid stored JSON.
     pub fn items(&self, raw: &[u8]) -> Result<Option<PreparedContentMedia>, PreparedMediaError> {
         self.check_input(raw)?;
         if crate::validation::trim_unicode_whitespace(raw).is_empty() {
@@ -215,12 +252,14 @@ impl PreparedMediaDecoder {
             .scratch
             .try_checkout()
             .map_err(PreparedMediaError::Memory)?;
-        let document = self.document(raw, &mut scratch)?;
+        let document = Self::document(raw, &mut scratch)?;
         let present = decode::fixed_items(document, &mut result.items)?;
         Ok(present.then_some(result))
     }
 
     /// Decode the existing hero-video shape using a bounded document workspace.
+    /// # Errors
+    /// Returns a media error for input limits, unavailable prepared slots, normalization capacity or invalid stored JSON.
     pub fn video(
         &self,
         raw: Option<&[u8]>,
@@ -238,15 +277,18 @@ impl PreparedMediaDecoder {
             .videos
             .try_checkout()
             .map_err(PreparedMediaError::Memory)?;
-        let document = self.document(raw, &mut scratch)?;
-        *result = Some(decode::bounded_video_document(
+        let document = Self::document(raw, &mut scratch)?;
+        result.write(decode::bounded_video_document(
             document,
             self.limits.video_tags.get(),
         )?);
-        Ok(Some(PreparedContentVideo { video: result }))
+        Ok(Some(PreparedContentVideo {
+            video: ManuallyDrop::new(result),
+        }))
     }
 
-    fn check_input(&self, raw: &[u8]) -> Result<(), PreparedMediaError> {
+    /// Rejects encoded documents larger than the configured input bound.
+    const fn check_input(&self, raw: &[u8]) -> Result<(), PreparedMediaError> {
         if raw.len() > self.limits.input_bytes.get() {
             return Err(PreparedMediaError::Memory(MemoryError::ValueTooLarge {
                 requested: Bytes::new(raw.len()),
@@ -256,8 +298,8 @@ impl PreparedMediaDecoder {
         Ok(())
     }
 
+    /// Returns normalized input from scratch, or raw input so Serde reports malformed syntax.
     fn document<'a>(
-        &self,
         raw: &'a [u8],
         scratch: &'a mut Buffer<'static>,
     ) -> Result<&'a [u8], PreparedMediaError> {

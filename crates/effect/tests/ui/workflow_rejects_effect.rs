@@ -1,5 +1,5 @@
-use mandrill_effect::workflow::Durable;
-use mandrill_effect::{Effect, workflow};
+use effect::workflow::Durable;
+use effect::{Effect, workflow};
 
 fn main() {
     let _: Durable<usize, (), ()> = workflow! {

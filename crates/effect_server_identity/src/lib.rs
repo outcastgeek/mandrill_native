@@ -1,36 +1,43 @@
 //! Effect Identity persistence and explicitly selected native Identity services.
 //!
-//! With `sqlx-turso`, native managers use the local SQLx replacement stores. Each
+//! With `sqlx-turso`, native managers use the local `SQLx` replacement stores. Each
 //! mutation owns one acknowledged transaction; a manager workflow may compose
 //! multiple commits. Apply the namespaced schema through the application's shared
-//! SQLx migration catalog before serving requests. Native memory/Turso/sync stores
+//! `SQLx` migration catalog before serving requests. Native memory/Turso/sync stores
 //! are not selected by this crate.
 //!
 //! Optional record capabilities have explicit codecs, finite policy bounds and a
 //! storage configuration fence. Missing capabilities never create fallback stores.
 //! Native ticket formats, protection providers and cryptographic algorithms stay
 //! selected application services; persisted state alone does not establish proof.
+//!
+//! With `sqlx-turso`, select a backend over the application's SQL pool and
+//! initialize its schema. Use [`identity!`] to combine the selected stores,
+//! native service factory, clock, grant policy, and error mapping. Bind the
+//! resulting workflows inside an Effect. To serve them over HTTP, assemble the
+//! selected groups with [`identity_endpoints!`] and include them in the Server router.
+//! The `customer_account` example initializes storage, registers and signs in
+//! an account, and saves a preference.
 
 extern crate self as effect_server_identity;
 
 /// Typed callback blocks using this facade's existing Effect dependency.
 pub use effect::{
-    EffectEnvironment,
-    codec, effect_all, effect_all_concurrent, effect_blocking, effect_cpu, effect_die, effect_fail,
-    effect_finalizer, effect_for_each, effect_for_each_concurrent, effect_from_option, effect_from_result,
-    effect_future, effect_map, effect_map_error, effect_on_interrupt, effect_permit,
-    effect_provide_some, effect_provided, effect_race, effect_recover, effect_ref, effect_repeat,
-    effect_resource, effect_retry, effect_sandbox, effect_schema_parse, effect_scope,
-    effect_scope_acquire, effect_socket, effect_stream_for_each, effect_sync, effect_timeout,
-    effect_try_blocking, effect_try_cpu, effect_try_future, effect_try_sync,
-    effect_uninterruptible, effect_using, effect_with_layer, layer, pool, request_resolver,
-    schedule, sink, weak_cache,
+    EffectEnvironment, codec, effect_all, effect_all_concurrent, effect_blocking, effect_cpu,
+    effect_die, effect_fail, effect_finalizer, effect_for_each, effect_for_each_concurrent,
+    effect_from_option, effect_from_result, effect_future, effect_map, effect_map_error,
+    effect_on_interrupt, effect_permit, effect_provide_some, effect_provided, effect_race,
+    effect_recover, effect_ref, effect_repeat, effect_resource, effect_retry, effect_sandbox,
+    effect_schema_parse, effect_scope, effect_scope_acquire, effect_socket, effect_stream_for_each,
+    effect_sync, effect_timeout, effect_try_blocking, effect_try_cpu, effect_try_future,
+    effect_try_sync, effect_uninterruptible, effect_using, effect_with_layer, layer, pool,
+    request_resolver, schedule, sink, weak_cache,
 };
 
 /// D18 inert definition and typed callback workflows. Definition fields: `storage`,
 /// `configure_native` (typed
-/// IdentityComponents), `errors` (application mapping), `clock` (IdentityClock),
-/// `grant_policy` and `admission` (NonZeroUsize). Optional native replacements:
+/// `IdentityComponents`), `errors` (application mapping), `clock` (`IdentityClock`),
+/// `grant_policy` and `admission` (`NonZeroUsize`). Optional native replacements:
 /// `passwords`, `authenticator`, `external`, `passkeys`, `email_confirmation`,
 /// `browser`, `renderers`, `validators`, `normalizer`, `principal_factory`,
 /// `tokens`, `tickets`, `key_ring`. The factory receives this retained policy bag
@@ -82,11 +89,11 @@ pub use effect::{
 pub use effect_macros::identity;
 /// D19 inert scoped endpoint assembly. Required `identity` and `prefix`; call-shaped
 /// groups `registration`, `login`, `recovery`, `authenticator`, `passkeys`, `external`,
-/// `management`, `logout`, `refresh`, `antiforgery` accept typed IdentityGroup factories.
-/// WorkflowGroup composes selected input/native workflow/renderer Effects;
-/// WorkflowRoutes retains multiple heterogeneous routes in one semantic group.
-/// NativeHttpGroup retains public native protocol codecs and original response bodies
-/// through the definition's invocation-scoped native_http adapter. Custom
+/// `management`, `logout`, `refresh`, `antiforgery` accept typed `IdentityGroup` factories.
+/// `WorkflowGroup` composes selected input/native workflow/renderer Effects;
+/// `WorkflowRoutes` retains multiple heterogeneous routes in one semantic group.
+/// `NativeHttpGroup` retains public native protocol codecs and original response bodies
+/// through the definition's invocation-scoped `native_http` adapter. Custom
 /// `get(route, endpoint)`/`post(route, endpoint)` retain typed Server captures. Also
 /// accepts `include`, `pipe_through`, and inline/extracted Effect `on_error` renderers.
 /// `protect(native_policy, routes)` protects an entire Router collection, including
@@ -109,7 +116,7 @@ pub use effect_macros::identity;
 /// also composes with Server `pipeline!` before stages for existing route modules.
 /// Each group also accepts `login |identity| { ... }`-style native blocks returning
 /// `Result<Router<E, R>, EndpointError>`; input inference uses the installed definition.
-/// Extracted `login: helper` groups retain their existing typed IdentityGroup contract.
+/// Extracted `login: helper` groups retain their existing typed `IdentityGroup` contract.
 ///
 /// Semantic groups may instead contain one typed route:
 /// `login { method: Method::POST, path: "/login", input |request| { ... },
@@ -132,21 +139,31 @@ pub use effect_macros::identity_endpoints;
 pub use effect_macros::identity_store;
 
 #[cfg(feature = "sqlx-turso")]
+/// SQL-backed native Identity persistence with explicit schema and capability selection.
 pub mod store;
 #[cfg(feature = "sqlx-turso")]
 pub use store::{IdentityStoragePolicy, SqlxBrowserContextStore, SqlxIdentityStore};
+/// Typed Identity failures and names for explicitly selected optional capabilities.
 pub mod error;
 pub use error::{CapabilityName, IdentityError};
+/// Private grants and operation-time revalidation of selected authorization policy.
 pub mod authority;
+/// Storage-fenced capability selection without implicit fallback services.
 pub mod capabilities;
+/// Inert Identity definitions and admitted invocation-scoped native compositions.
 pub mod definition;
+/// Explicitly selected native providers and bounded Identity workflow policy.
 pub mod policies;
 pub use definition::{
     ConfiguredComponents, IdentityComponents, IdentityDefinition, PreparedIdentityInvocation,
 };
+/// Typed native service composition and shared password-work admission.
 pub mod components;
+/// Scoped HTTP route groups over the selected Identity definition and workflows.
 pub mod endpoints;
+/// Selected application delivery, notification, job and personal-data services.
 pub mod services;
+/// Effect workflows retaining native validation, store and acknowledgment boundaries.
 pub mod workflows;
 
 /// Public native interoperability retains the actual selected provider types.

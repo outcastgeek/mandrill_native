@@ -30,8 +30,8 @@ use std::fmt;
 use std::num::NonZeroUsize;
 use std::sync::Arc;
 
-use effect::{Effect, effect_try_sync};
 use effect::memory::{Buffer, BufferView, SlotPool};
+use effect::{Effect, effect_try_sync};
 use effect_server::Request;
 
 use crate::definitions::{
@@ -49,8 +49,7 @@ use super::props::SEOVM;
 use super::publication::{Prepared, publish};
 
 /// Validates one published page value.
-pub type SEOValidator<E> =
-    Arc<dyn Fn(&mut SEOVM) -> Result<(), E> + Send + Sync + 'static>;
+pub type SEOValidator<E> = Arc<dyn Fn(&mut SEOVM) -> Result<(), E> + Send + Sync + 'static>;
 
 /// Validates one published sitemap-document value.
 pub type SitemapDocumentValidator<E> =
@@ -109,9 +108,15 @@ impl<E> Clone for Options<E> {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum SEOError<E> {
     /// The requested kind is not registered.
-    UnknownKind(UnknownResourceKind),
+    UnknownKind(
+        /// Unknown kind reported by definition lookup.
+        UnknownResourceKind,
+    ),
     /// A supplied validator rejected the prepared value.
-    Validation(E),
+    Validation(
+        /// Original failure returned by the configured validator.
+        E,
+    ),
 }
 
 impl<E> fmt::Display for SEOError<E>
@@ -177,7 +182,6 @@ where
     /// The returned effect is lazy; the registry lookup, translation and canonical
     /// route callbacks run when it runs. The page validator receives the returned
     /// value and runs at most once.
-    #[must_use]
     pub fn page<R>(
         &self,
         request: &Request,
@@ -189,7 +193,10 @@ where
     {
         let resources = Arc::clone(&self.resources);
         let options = self.options.clone();
-        let request = request.clone();
+        let request = match request.try_clone() {
+            Ok(request) => request,
+            Err(error) => return effect::effect_die! { defect: effect::Defect::from(error), },
+        };
         let kind = kind.clone();
         let mode = mode.clone();
         effect_try_sync! {
@@ -211,7 +218,6 @@ where
     ///
     /// The returned effect is lazy; the registry lookup runs when it runs, and the
     /// document validator receives the returned value and runs at most once.
-    #[must_use]
     pub fn sitemap<R>(&self, kind: &ResourceKind) -> Effect<SitemapDocumentVM, SEOError<E>, R>
     where
         R: Send + Sync + 'static,
@@ -239,7 +245,6 @@ where
     /// The returned effect is lazy; the definitions are read and the index validator
     /// runs when it runs. The index validator receives the returned value and runs at
     /// most once.
-    #[must_use]
     pub fn sitemap_index<R>(&self) -> Effect<SitemapIndexVM, SEOError<E>, R>
     where
         R: Send + Sync + 'static,
@@ -347,10 +352,10 @@ fn translate_key(
     translate: Option<&TranslateKeyFunc<Request>>,
     key: &str,
 ) -> String {
-    match translate {
-        Some(translate) => translate(request, key),
-        None => key.trim().to_owned(),
-    }
+    translate.map_or_else(
+        || key.trim().to_owned(),
+        |translate| translate(request, key),
+    )
 }
 
 /// Resolve the canonical route path, falling back to the empty path.
@@ -360,8 +365,5 @@ fn canonical_route_path(
     definition: &ResourceDefinition,
     mode: &ResourceViewMode,
 ) -> String {
-    match build {
-        Some(build) => build(request, definition, mode),
-        None => String::new(),
-    }
+    build.map_or_else(String::new, |build| build(request, definition, mode))
 }

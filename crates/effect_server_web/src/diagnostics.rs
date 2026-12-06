@@ -8,15 +8,19 @@ use crate::{
     effect_die, effect_finalizer, effect_future, effect_map, effect_map_error, effect_resource,
     effect_try_blocking, effect_try_sync, effect_using,
 };
-use effect::memory::{Bytes, MemoryError, PreparedMemory, RegionId, SharedSlot, SlotPool};
+use effect::memory::{
+    Bytes, FramePool, MemoryError, MetadataLock, PreparedMemory, RegionId, SharedSlot, SlotPool,
+};
 use effect::stream;
 use effect::{
-    AdmissionCapacity, Effect, Exit, HasBlockingExecutor, HasClock, HasTaskSpawner,
-    PreparedSharedValuePool, PreparedWatchPool, PreparedWatchReceiver, ProviderAdmission,
-    PubSubError, PubSubOverflow, Scope, SharedValue, Stream, SubscriptionRef, effect,
+    AdmissionCapacity, Effect, EffectConstruction, Exit, HasBlockingExecutor, HasClock,
+    HasTaskSpawner, OrdinarySubscriptionRef, PreparedSharedValuePool, PreparedWatchPool,
+    PreparedWatchReceiver, ProviderAdmission, PubSubError, PubSubOverflow, Scope, SharedValue,
+    Stream, SubscriptionRef, effect,
 };
+use std::alloc::Layout;
 use std::num::NonZeroUsize;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
 /// A supported native measurement or a precisely documented unavailable family.
@@ -24,9 +28,15 @@ use std::time::{Duration, SystemTime};
 #[must_use]
 pub enum Measurement<A> {
     /// Actual supported process/provider observation with explicit units.
-    Available(A),
+    Available(
+        /// Value produced by the measurement source.
+        A,
+    ),
     /// This process runtime/provider does not expose the named family.
-    Unavailable(UnavailableMeasurement),
+    Unavailable(
+        /// Reason the measurement source could not report a value.
+        UnavailableMeasurement,
+    ),
 }
 /// Truthful missing-family reasons, never fabricated zero measurements.
 #[derive(Clone, Copy, Debug)]
@@ -64,24 +74,45 @@ pub struct RuntimeSnapshot {
 #[must_use]
 pub enum DiagnosticsError<E: Send + 'static> {
     /// Application-selected sampler/source failed before an initial snapshot existed.
-    Source(E),
+    Source(
+        /// Error from the configured source.
+        E,
+    ),
     /// Core bounded publication/subscription state failed.
-    Subscription(PubSubError),
+    Subscription(
+        /// Error from publishing to or subscribing through the sampler.
+        PubSubError,
+    ),
     /// Selected operational workspace could not retain a diagnostic version or subscriber.
-    Memory(MemoryError),
+    Memory(
+        /// Prepared memory refusal while retaining diagnostic state.
+        MemoryError,
+    ),
     /// Native process syscall or unit conversion failed.
-    Native(std::io::Error),
+    Native(
+        /// Original native I/O error.
+        std::io::Error,
+    ),
     /// Invalid explicit interval/admission configuration.
     Definition,
 }
 /// Real tracked operation count using the existing core reservation owner.
-#[derive(Clone)]
 #[must_use]
 pub struct OperationTracker {
     /// Core active-operation counter; no second semaphore.
     owner: ProviderAdmission,
 }
 impl OperationTracker {
+    /// Retain this operation owner before publishing another handle.
+    ///
+    /// # Errors
+    /// Returns the actual memory refusal if operation admission ownership cannot be retained.
+    pub fn try_clone(&self) -> Result<Self, effect::memory::MemoryError> {
+        Ok(Self {
+            owner: self.owner.try_clone()?,
+        })
+    }
+
     /// Construct the explicit tracked-operation capability; it imposes no admission
     /// quota because this handle measures operations rather than rejecting them.
     pub fn new() -> Self {
@@ -100,7 +131,10 @@ impl OperationTracker {
         program: Effect<A, E, R>,
         on_error: impl Fn(effect::AdmissionError) -> E + Send + Sync + 'static,
     ) -> Effect<A, E, R> {
-        let owner = self.owner.clone();
+        let owner = match self.owner.try_clone() {
+            Ok(owner) => owner,
+            Err(error) => return effect::effect_die! { defect: effect::Defect::from(error), },
+        };
         effect_using! {
             acquire: effect_try_sync! { body { owner.admit() }, on_error: on_error, },
             body: move |_permit| program.clone(),
@@ -112,20 +146,20 @@ impl OperationTracker {
         scope: Scope<E>,
         on_error: impl Fn(effect::AdmissionError) -> E + Send + Sync + 'static,
     ) -> Effect<(), E, R> {
-        let owner = self.owner.clone();
+        let owner = match self.owner.try_clone() {
+            Ok(owner) => owner,
+            Err(error) => return effect::effect_die! { defect: effect::Defect::from(error), },
+        };
         effect! {
         bind;
         program: effect_try_sync! { body: move || owner.admit(), on_error: on_error, },
         body: move |permit| {
-                   let permit = Arc::new(std::sync::Mutex::new(Some(permit)));
+                   let permit = MetadataLock::new(Some(permit));
                    effect_finalizer! {
                        release;
                        scope: scope,
                        release: move || {
-                       let permit = permit
-                           .lock()
-                           .unwrap_or_else(std::sync::PoisonError::into_inner)
-                           .take();
+                       let permit = permit.with(Option::take);
                            effect_resource! { release_sync; body: move || drop(permit) }
                        },
                    }
@@ -140,7 +174,7 @@ impl Default for OperationTracker {
     }
 }
 /// Collect actual native process data on R's blocking provider. Timestamp comes
-/// from the native observation clock, whose origin is SystemTime, not core Duration.
+/// from the native observation clock, whose origin is `SystemTime`, not core Duration.
 pub fn process<R: HasBlockingExecutor + Send + Sync + 'static>(
     tracker: OperationTracker,
 ) -> Effect<RuntimeSnapshot, std::io::Error, R> {
@@ -218,30 +252,44 @@ pub struct RuntimeStatus<E: Send + 'static> {
     /// Protected source failure, never automatically serialized in public JSON/HTML.
     pub failure: Option<SharedValue<E>>,
 }
-impl<E: Send + 'static> Clone for RuntimeStatus<E> {
+impl<E: Send + 'static> RuntimeStatus<E> {
     /// Share sample/error owners without E Clone.
-    fn clone(&self) -> Self {
-        Self {
+    ///
+    /// # Errors
+    /// Returns the actual memory refusal if the retained typed source failure cannot be shared.
+    pub fn try_clone(&self) -> Result<Self, MemoryError> {
+        Ok(Self {
             sample: self.sample.clone(),
-            failure: self.failure.clone(),
-        }
+            failure: self
+                .failure
+                .as_ref()
+                .map(SharedValue::try_clone)
+                .transpose()?,
+        })
     }
 }
-struct PreparedRuntimeVersion<E: Send + 'static> {
-    sample: RuntimeSnapshot,
-    failure: Option<SharedValue<E>>,
-}
-type RuntimeReceiver<E> = PreparedWatchReceiver<Option<PreparedRuntimeVersion<E>>>;
+/// Optional retained runtime-status publication; absence represents an uninitialized or closed source.
+type RuntimePublication<E> = Option<effect::PubSubValue<RuntimeStatus<E>>>;
+/// Prepared watch cursor over retained runtime-status publications.
+type RuntimeReceiver<E> = PreparedWatchReceiver<RuntimePublication<E>>;
 
 /// Independent latest-version and observer capacity for runtime diagnostics.
 pub struct PreparedDiagnostics<E: Send + 'static> {
-    watch: PreparedWatchPool<Option<PreparedRuntimeVersion<E>>>,
+    /// Prepared latest-status publication and subscriber capacity.
+    watch: PreparedWatchPool<RuntimePublication<E>>,
+    /// Prepared frames owning immutable runtime status versions.
+    status: FramePool<'static>,
+    /// Prepared shared cells retaining sampler failures.
     errors: PreparedSharedValuePool<E>,
+    /// Prepared independent reader-cursor slots.
     cursors: SlotPool<'static, CursorSlot<E>>,
 }
 
 impl<E: Send + 'static> PreparedDiagnostics<E> {
     /// Region layout for a host sampler, including one internal reader.
+    ///
+    /// # Errors
+    /// Returns `MemoryError::NoSlot` for fewer than two versions, or layout/arithmetic refusal for report backing.
     pub fn storage_bytes(
         subscribers: NonZeroUsize,
         versions: NonZeroUsize,
@@ -253,16 +301,19 @@ impl<E: Send + 'static> PreparedDiagnostics<E> {
             .get()
             .checked_add(1)
             .ok_or(MemoryError::ArithmeticOverflow)?;
-        PreparedWatchPool::<Option<PreparedRuntimeVersion<E>>>::storage_bytes(
-            1,
-            listeners,
-            versions.get(),
-        )?
-        .checked_add(PreparedSharedValuePool::<E>::storage_bytes(versions.get())?)?
-        .checked_add(SlotPool::<CursorSlot<E>>::storage_bytes(subscribers.get())?)
+        PreparedWatchPool::<RuntimePublication<E>>::storage_bytes(1, listeners, versions.get())?
+            .checked_add(FramePool::storage_bytes(
+                versions.get(),
+                Layout::new::<RuntimeStatus<E>>(),
+            )?)?
+            .checked_add(PreparedSharedValuePool::<E>::storage_bytes(versions.get())?)?
+            .checked_add(SlotPool::<CursorSlot<E>>::storage_bytes(listeners)?)
     }
 
     /// Provision version and observer banks before invoking the native source.
+    ///
+    /// # Errors
+    /// Returns the actual version-count, layout, arithmetic, or regional allocation refusal while preparing reports.
     pub fn prepare(
         memory: &PreparedMemory<'static>,
         region: RegionId,
@@ -276,28 +327,33 @@ impl<E: Send + 'static> PreparedDiagnostics<E> {
             .ok_or(MemoryError::ArithmeticOverflow)?;
         Ok(Self {
             watch: PreparedWatchPool::prepare(memory, region, 1, listeners, versions.get())?,
+            status: memory.frames(region, versions.get(), Layout::new::<RuntimeStatus<E>>())?,
             errors: PreparedSharedValuePool::prepare(memory, region, versions.get())?,
-            cursors: memory.slots(region, subscribers.get(), |_| Ok(Mutex::new(None)))?,
+            cursors: memory.slots(region, listeners, |_| Ok(MetadataLock::new(None)))?,
         })
     }
 }
 
+/// Ordinary subscription source or prepared watch source with its retained storage owner.
 enum RuntimeSource<E: Send + 'static> {
-    Ordinary(SubscriptionRef<RuntimeStatus<E>>),
+    Ordinary(OrdinarySubscriptionRef<RuntimeStatus<E>>),
     Prepared {
-        receiver: Arc<Mutex<RuntimeReceiver<E>>>,
+        /// Retained live watch cursor over runtime-status publications.
+        receiver: CursorOwner<E>,
+        /// Prepared publication and cursor backing retained by this runtime source.
         storage: Arc<PreparedDiagnostics<E>>,
     },
 }
-impl<E: Send + 'static> Clone for RuntimeSource<E> {
-    fn clone(&self) -> Self {
-        match self {
-            Self::Ordinary(state) => Self::Ordinary(state.clone()),
+impl<E: Send + 'static> RuntimeSource<E> {
+    /// Retain this exact runtime source or cursor without copying diagnostic payloads.
+    fn try_clone(&self) -> Result<Self, MemoryError> {
+        Ok(match self {
+            Self::Ordinary(state) => Self::Ordinary(state.try_clone()?),
             Self::Prepared { receiver, storage } => Self::Prepared {
-                receiver: receiver.clone(),
+                receiver: receiver.try_clone()?,
                 storage: storage.clone(),
             },
-        }
+        })
     }
 }
 
@@ -309,37 +365,72 @@ pub struct RuntimeSampler<E: Send + 'static> {
     /// Explicit elapsed collection period exposed to application renderers.
     pub interval: Duration,
 }
-impl<E: Send + 'static> Clone for RuntimeSampler<E> {
-    /// Share one worker and bounded hub.
-    fn clone(&self) -> Self {
-        Self {
-            state: self.state.clone(),
-            interval: self.interval,
-        }
-    }
-}
 impl<E: Send + 'static> RuntimeSampler<E> {
+    /// Share one worker and bounded hub, preserving checked owner refusal.
+    ///
+    /// # Errors
+    /// Returns the actual memory refusal if the selected diagnostics source cannot be retained.
+    pub fn try_clone(&self) -> Result<Self, MemoryError> {
+        Ok(Self {
+            state: self.state.try_clone()?,
+            interval: self.interval,
+        })
+    }
     /// Acquire an initial real sample, then own one periodic worker in the supplied
     /// scope. Latest-value eviction is the declared diagnostic subscription contract.
+    /// The run must supply linked child cancellation storage for its clock worker.
     pub fn scoped<R: HasClock + HasTaskSpawner + Send + Sync + 'static>(
+        construction: &EffectConstruction<R, DiagnosticsError<E>>,
         scope: Scope<DiagnosticsError<E>>,
         interval: Duration,
         subscription_capacity: NonZeroUsize,
         source: impl Fn() -> Effect<RuntimeSnapshot, E, R> + Send + Sync + 'static,
     ) -> Effect<Self, DiagnosticsError<E>, R> {
         if interval.is_zero() {
-            return effect::effect_fail! { error: DiagnosticsError::Definition, };
+            return effect_try_sync! {
+                storage: construction,
+                body: || Err(DiagnosticsError::Definition),
+                on_error: ::core::convert::identity,
+            };
         }
-        let source = Arc::new(source);
+        let (source, selected) = match construction
+            .capture(source)
+            .and_then(|source| construction.try_clone().map(|selected| (source, selected)))
+        {
+            Ok(owners) => owners,
+            Err(error) => return Effect::construction_refused(construction, error),
+        };
+        let sleep = effect! { sleep; storage: construction, duration: interval, };
         effect! {
-                    let source = source.clone();
-                    let scope = scope.clone();
-                    let initial_source = source.clone();
-                    let sample = effect_map_error! {
-                        program: effect! { defer; body: move || initial_source(), },
-                        map: DiagnosticsError::Source,
+                    let storage = selected.try_clone().map_err(DiagnosticsError::Memory);
+                    let sleep = sleep.try_clone_recipe().map_err(DiagnosticsError::Memory);
+                    let source = source.try_clone().map_err(DiagnosticsError::Memory);
+                    let scope = scope.try_clone().map_err(DiagnosticsError::Memory);
+                    let storage = effect::effect_from_result! { once; result: storage, }?;
+                    let sleep = effect::effect_from_result! { once; result: sleep, }?;
+                    let source = effect::effect_from_result! { once; result: source, }?;
+                    let scope = effect::effect_from_result! { once; result: scope, }?;
+                    let initial_source = effect::effect_from_result! { once; result: source.try_clone().map_err(DiagnosticsError::Memory), }?;
+                    let sample = effect_future! {
+                        exit_with_context;
+                        storage: &storage,
+                        body: move |env: Arc<R>, context| {
+                            let source = initial_source.try_clone();
+                            async move {
+                                let source = match source {
+                                    Ok(source) => source,
+                                    Err(error) => return Exit::Fail(DiagnosticsError::Memory(error)),
+                                };
+                                effect::effect! {
+                                    run_in_context;
+                                    context: context,
+                                    program: (source.value())(),
+                                    environment: env,
+                                }.await.map_error(DiagnosticsError::Source)
+                            }
+                        },
                     }?;
-                    let state = SubscriptionRef::new(
+                    let state = OrdinarySubscriptionRef::new(
                         RuntimeStatus {
                             sample: Arc::new(sample),
                             failure: None,
@@ -347,176 +438,292 @@ impl<E: Send + 'static> RuntimeSampler<E> {
                         subscription_capacity,
                         PubSubOverflow::DropOldest,
                     );
-                    let sampler = Self { state: RuntimeSource::Ordinary(state.clone()), interval };
-                    let worker_state = state.clone();
-                    let worker_source = source.clone();
-                    let worker = effect_future! {
-                        exit_with_context; body: move |env: Arc<R>, context| {
-                        let state = worker_state.clone();
-                        let source = worker_source.clone();
-                        async move {
-                            loop {
-                                let sleep = effect::effect! {
-                                    run_in_context;
-                                    context: context,
-                                    program: effect! { sleep; duration: interval, },
-                                    environment: env.clone(),
-                                }
-                                    .await;
-                                if !matches!(sleep, Exit::Success(())) {
-                                    return sleep;
-                                }
-                                let sampled = effect::effect! {
-                                    run_in_context;
-                                    context: context,
-                                    program: source(),
-                                    environment: env.clone(),
-                                }.await;
-                                let status = match sampled {
-                                    Exit::Success(sample) => RuntimeStatus {
-                                        sample: Arc::new(sample),
-                                        failure: None,
-                                    },
-                                    Exit::Fail(error) => {
-                                        let old = match effect::effect! {
-                                            run_in_context;
-                                            context: context,
-                                            program: effect! { watch_read; source: state, },
-                                            environment: env.clone(),
-                                        }
-                                            .await
-                                        {
-                                            Exit::Success(old) => old,
-                                            failure @ (Exit::Fail(_)
-                                            | Exit::Die(_)
-                                            | Exit::Interrupted
-                                            | Exit::FinalizationFailed(_)) => {
-                                                return discard_value(
-                                                    failure.map_error(DiagnosticsError::Subscription),
-                                                );
-                                            }
-                                        };
-                                        RuntimeStatus {
-                                            sample: old.sample.clone(),
-                                            failure: Some(SharedValue::new(error)),
-                                        }
-                                    }
-                                    failure @ (Exit::Die(_)
-                                    | Exit::Interrupted
-                                    | Exit::FinalizationFailed(_)) => {
-                                        return discard_value(
-                                            failure.map_error(DiagnosticsError::Source),
-                                        );
-                                    }
-                                };
-                                let published = effect::effect! {
-                                    run_in_context;
-                                    context: context,
-                                    program: effect_map_error! {
-                                            program: effect! { watch_set; source: state, value: status, }, map: DiagnosticsError::Subscription, },
-                                    environment: env.clone(),
-                                }
-                                    .await;
-                                if !matches!(published, Exit::Success(_)) {
-                                    return discard_value(published);
-                                }
-                            }
-                        }
-                    }, };
+                    let sampler_state = state.try_clone().map_err(DiagnosticsError::Memory);
+                    let worker_state = state.try_clone().map_err(DiagnosticsError::Memory);
+                    let sampler_state = effect::effect_from_result! { once; result: sampler_state, }?;
+                    let sampler = Self { state: RuntimeSource::Ordinary(sampler_state), interval };
+                    let worker_state = effect::effect_from_result! { once; result: worker_state, }?;
+                    let worker = Self::ordinary_worker(&storage, worker_state.into_subscription_ref(), sleep, source);
+                    let state = state.into_subscription_ref();
                     effect_finalizer! {
         scope: scope, body: effect_map! { program: effect_map_error! { program: effect! { watch_shutdown; source: state, mode: effect::PubSubShutdown::Discard, }, map: DiagnosticsError::Subscription, }, map: |_| (), },
         }?;
-                    effect::effect_scope! { fork; scope: scope, program: worker, }?;
+                    effect::effect_scope! {
+                        fork;
+                        scope: scope,
+                        program: worker,
+                        on_capacity: DiagnosticsError::Memory,
+                    }?;
                     sampler
                 }
     }
+    /// Refresh the ordinary runtime source using the selected sampler and clock policy.
+    fn ordinary_worker<R, F>(
+        storage: &EffectConstruction<R, DiagnosticsError<E>>,
+        worker_state: SubscriptionRef<RuntimeStatus<E>>,
+        sleep: Effect<(), DiagnosticsError<E>, R>,
+        source: effect::memory::SharedFrameValue<F>,
+    ) -> Effect<(), DiagnosticsError<E>, R>
+    where
+        R: HasClock + HasTaskSpawner + Send + Sync + 'static,
+        F: Fn() -> Effect<RuntimeSnapshot, E, R> + Send + Sync + 'static,
+    {
+        effect_future! {
+            exit_with_context;
+            storage: storage,
+            body: move |env: Arc<R>, context| {
+            let owners = (|| Ok::<_, MemoryError>((
+                worker_state.try_clone()?,
+                sleep.try_clone_recipe()?,
+                source.try_clone()?,
+            )))();
+            async move {
+                let (state, sleep, source) = match owners {
+                    Ok(owners) => owners,
+                    Err(error) => return Exit::Fail(DiagnosticsError::Memory(error)),
+                };
+                loop {
+                    let timer = match sleep.try_clone_recipe() {
+                        Ok(timer) => timer,
+                        Err(error) => return Exit::Fail(DiagnosticsError::Memory(error)),
+                    };
+                    let elapsed = effect::effect! {
+                        run_in_context;
+                        context: context,
+                        program: timer,
+                        environment: env.clone(),
+                    }.await;
+                    if !matches!(elapsed, Exit::Success(())) {
+                        return elapsed;
+                    }
+                    let observed = effect::effect! {
+                        run_in_context;
+                        context: context,
+                        program: (source.value())(),
+                        environment: env.clone(),
+                    }.await;
+                    let status = match observed {
+                        Exit::Success(sample) => RuntimeStatus {
+                            sample: Arc::new(sample),
+                            failure: None,
+                        },
+                        Exit::Fail(error) => {
+                            let old = match effect::effect! {
+                                run_in_context;
+                                context: context,
+                                program: effect! { watch_read; source: state, },
+                                environment: env.clone(),
+                            }
+                                .await
+                            {
+                                Exit::Success(old) => old,
+                                failure @ (Exit::Fail(_)
+                                | Exit::Die(_)
+                                | Exit::Interrupted
+                                | Exit::FinalizationFailed(_)) => {
+                                    return discard_value(
+                                        failure.map_error(DiagnosticsError::Subscription),
+                                    );
+                                }
+                            };
+                            RuntimeStatus {
+                                sample: old.sample.clone(),
+                                failure: Some(SharedValue::new(error)),
+                            }
+                        }
+                        failure @ (Exit::Die(_)
+                        | Exit::Interrupted
+                        | Exit::FinalizationFailed(_)) => {
+                            return discard_value(
+                                failure.map_error(DiagnosticsError::Source),
+                            );
+                        }
+                    };
+                    let published = effect::effect! {
+                        run_in_context;
+                        context: context,
+                        program: effect_map_error! {
+                                program: effect! { watch_set; source: state, value: status, }, map: DiagnosticsError::Subscription, },
+                        environment: env.clone(),
+                    }
+                        .await;
+                    if !matches!(published, Exit::Success(_)) {
+                        return discard_value(published);
+                    }
+                }
+            }
+        }, }
+    }
+
     /// Acquire a latest-value sampler with independent physical publication slots.
+    /// The run must supply linked child cancellation storage for its clock worker.
     pub fn scoped_prepared<R: HasClock + HasTaskSpawner + Send + Sync + 'static>(
+        construction: &EffectConstruction<R, DiagnosticsError<E>>,
         scope: Scope<DiagnosticsError<E>>,
         interval: Duration,
         storage: Arc<PreparedDiagnostics<E>>,
         source: impl Fn() -> Effect<RuntimeSnapshot, E, R> + Send + Sync + 'static,
     ) -> Effect<Self, DiagnosticsError<E>, R> {
         if interval.is_zero() {
-            return effect_try_sync! { body: || Err(DiagnosticsError::Definition), on_error: ::core::convert::identity, };
+            return effect_try_sync! {
+                storage: construction,
+                body: || Err(DiagnosticsError::Definition),
+                on_error: ::core::convert::identity,
+            };
         }
-        let source = Arc::new(source);
+        let (source, selected) = match construction
+            .capture(source)
+            .and_then(|source| construction.try_clone().map(|selected| (source, selected)))
+        {
+            Ok(owners) => owners,
+            Err(error) => return Effect::construction_refused(construction, error),
+        };
+        let sleep = effect! { sleep; storage: construction, duration: interval, };
         effect_future! {
-            exit_with_context; body: move |env: Arc<R>, context| {
-                let scope = scope.clone();
+            exit_with_context;
+            storage: construction,
+            body: move |env: Arc<R>, context| {
                 let storage = storage.clone();
-                let source = source.clone();
+                let owners = (|| Ok::<_, MemoryError>((
+                    scope.try_clone()?,
+                    source.try_clone()?,
+                    selected.try_clone()?,
+                    sleep.try_clone_recipe()?,
+                )))();
                 async move {
+                    let (scope, source, selected, sleep) = match owners {
+                        Ok(owners) => owners,
+                        Err(error) => return Exit::Fail(DiagnosticsError::Memory(error)),
+                    };
                     let (sender, receiver) = match storage.watch.try_watch(None) {
                         Ok(state) => state,
                         Err((error, _)) => return Exit::Fail(DiagnosticsError::Memory(error)),
+                    };
+                    let retained_reader = match storage.cursors.try_checkout() {
+                        Ok(reader) => reader,
+                        Err(error) => return Exit::Fail(DiagnosticsError::Memory(error)),
                     };
                     let publication = match sender.reserve_publication() {
                         Ok(publication) => publication,
                         Err(error) => return Exit::Fail(DiagnosticsError::Memory(error)),
                     };
+                    let status = match storage.status.reserve::<RuntimeStatus<E>>() {
+                        Ok(status) => status,
+                        Err(error) => return Exit::Fail(DiagnosticsError::Memory(error)),
+                    };
                     let sample = match effect::effect! {
                         run_in_context;
                         context: context,
-                        program: source(),
+                        program: (source.value())(),
                         environment: env.clone(),
                     }.await.into_failure() {
-                        Ok(sample) => sample,
+                        Ok(sample) => Arc::new(sample),
                         Err(failure) => return failure.map_error(DiagnosticsError::Source),
                     };
-                    publication.publish(Some(PreparedRuntimeVersion { sample: sample.clone(), failure: None }));
-                    let sender = Arc::new(sender);
+                    publication.publish(Some(effect::PubSubValue::from_prepared_owner(
+                        status.initialize_shared(RuntimeStatus { sample: Arc::clone(&sample), failure: None }),
+                    )));
                     let worker_storage = storage.clone();
-                    let worker = effect_future! {
-                        exit_with_context; body: move |env: Arc<R>, context| {
-                            let sender = sender.clone();
-                            let storage = worker_storage.clone();
-                            let source = source.clone();
-                            let mut sample = sample.clone();
-                            async move {
-                                loop {
-                                    let sleep = effect::effect! {
-                                        run_in_context;
-                                        context: context,
-                                        program: effect! { sleep; duration: interval, },
-                                        environment: env.clone(),
-                                    }.await;
-                                    if !matches!(sleep, Exit::Success(())) {
-                                        return sleep;
-                                    }
-                                    let publication = match sender.reserve_publication() {
-                                        Ok(publication) => publication,
-                                        Err(error) => return Exit::Fail(DiagnosticsError::Memory(error)),
-                                    };
-                                    let shared_error = match storage.errors.reserve() {
-                                        Ok(shared_error) => shared_error,
-                                        Err(error) => return Exit::Fail(DiagnosticsError::Memory(error)),
-                                    };
-                                    let failure = match effect::effect! {
-                                        run_in_context;
-                                        context: context,
-                                        program: source(),
-                                        environment: env.clone(),
-                                    }.await {
-                                        Exit::Success(next) => { sample = next; None },
-                                        Exit::Fail(error) => Some(shared_error.publish(error)),
-                                        failure @ (Exit::Die(_) | Exit::Interrupted | Exit::FinalizationFailed(_)) => {
-                                            return discard_value(failure.map_error(DiagnosticsError::Source));
-                                        }
-                                    };
-                                    publication.publish(Some(PreparedRuntimeVersion { sample: sample.clone(), failure }));
-                                }
-                            }
-                        },
-                    };
+                    let worker = Self::prepared_worker(
+                        &selected, worker_storage, sample, sender, source, sleep,
+                    );
                     match effect::effect! {
                         run_in_context;
                         context: context,
-                        program: effect::effect_scope! { fork; scope: scope, program: worker, },
+                        program: effect::effect_scope! {
+                            fork;
+                            scope: scope,
+                            program: worker,
+                            on_capacity: DiagnosticsError::Memory,
+                        },
                         environment: env,
                     }.await.into_failure() {
-                        Ok(_) => Exit::Success(Self { state: RuntimeSource::Prepared { receiver: Arc::new(Mutex::new(receiver)), storage }, interval }),
+                        Ok(_) => {
+                            let previous = retained_reader.with(|slot| slot.replace(PreparedCursor { first: false, receiver }));
+                            drop(previous);
+                            let receiver = CursorOwner(Some(retained_reader.share()));
+                            Exit::Success(Self {
+                                state: RuntimeSource::Prepared { receiver, storage },
+                                interval,
+                            })
+                        },
                         Err(failure) => failure,
+                    }
+                }
+            },
+        }
+    }
+
+    /// Refresh the prepared runtime source using admitted status/error publication storage.
+    fn prepared_worker<R, F>(
+        selected: &EffectConstruction<R, DiagnosticsError<E>>,
+        worker_storage: Arc<PreparedDiagnostics<E>>,
+        sample: Arc<RuntimeSnapshot>,
+        sender: effect::PreparedWatchSender<RuntimePublication<E>>,
+        source: effect::memory::SharedFrameValue<F>,
+        sleep: Effect<(), DiagnosticsError<E>, R>,
+    ) -> Effect<(), DiagnosticsError<E>, R>
+    where
+        R: HasClock + HasTaskSpawner + Send + Sync + 'static,
+        F: Fn() -> Effect<RuntimeSnapshot, E, R> + Send + Sync + 'static,
+    {
+        effect_future! {
+            exit_with_context;
+            storage: selected,
+            body: move |env: Arc<R>, context| {
+                let storage = worker_storage.clone();
+                let mut sample = sample.clone();
+                let owners = (|| Ok::<_, MemoryError>((
+                    sender.try_clone()?,
+                    source.try_clone()?,
+                    sleep.try_clone_recipe()?,
+                )))();
+                async move {
+                    let (sender, source, sleep) = match owners {
+                        Ok(owners) => owners,
+                        Err(error) => return Exit::Fail(DiagnosticsError::Memory(error)),
+                    };
+                    loop {
+                        let timer = match sleep.try_clone_recipe() {
+                            Ok(timer) => timer,
+                            Err(error) => return Exit::Fail(DiagnosticsError::Memory(error)),
+                        };
+                        let elapsed = effect::effect! {
+                            run_in_context;
+                            context: context,
+                            program: timer,
+                            environment: env.clone(),
+                        }.await;
+                        if !matches!(elapsed, Exit::Success(())) {
+                            return elapsed;
+                        }
+                        let publication = match sender.reserve_publication() {
+                            Ok(publication) => publication,
+                            Err(error) => return Exit::Fail(DiagnosticsError::Memory(error)),
+                        };
+                        let status = match storage.status.reserve::<RuntimeStatus<E>>() {
+                            Ok(status) => status,
+                            Err(error) => return Exit::Fail(DiagnosticsError::Memory(error)),
+                        };
+                        let shared_error = match storage.errors.reserve() {
+                            Ok(shared_error) => shared_error,
+                            Err(error) => return Exit::Fail(DiagnosticsError::Memory(error)),
+                        };
+                        let failure = match effect::effect! {
+                            run_in_context;
+                            context: context,
+                            program: (source.value())(),
+                            environment: env.clone(),
+                        }.await {
+                            Exit::Success(next) => { sample = Arc::new(next); None },
+                            Exit::Fail(error) => Some(shared_error.publish(error)),
+                            failure @ (Exit::Die(_) | Exit::Interrupted | Exit::FinalizationFailed(_)) => {
+                                return discard_value(failure.map_error(DiagnosticsError::Source));
+                            }
+                        };
+                        publication.publish(Some(effect::PubSubValue::from_prepared_owner(
+                            status.initialize_shared(RuntimeStatus { sample: Arc::clone(&sample), failure }),
+                        )));
                     }
                 }
             },
@@ -526,17 +733,18 @@ impl<E: Send + 'static> RuntimeSampler<E> {
     /// Read the same latest immutable status used by initial views and subscriptions.
     pub fn status<R: Send + Sync + 'static>(
         &self,
-    ) -> Effect<Arc<RuntimeStatus<E>>, DiagnosticsError<E>, R> {
+    ) -> Effect<effect::PubSubValue<RuntimeStatus<E>>, DiagnosticsError<E>, R> {
         match &self.state {
             RuntimeSource::Ordinary(state) => {
                 effect_map_error! { program: effect! { watch_read; source: state, }, map: DiagnosticsError::Subscription, }
             }
             RuntimeSource::Prepared { receiver, .. } => {
-                let state = receiver.clone();
+                let state = receiver.try_clone();
                 effect_try_sync! {
                     body: move || {
-                        let mut state = state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-                        latest(&mut state)
+                        let view = state.as_ref().map_err(|error| *error)?
+                            .with_receiver(RuntimeReceiver::borrow_and_update)?;
+                        publication(view)
                     },
                     on_error: DiagnosticsError::Memory,
                 }
@@ -548,7 +756,7 @@ impl<E: Send + 'static> RuntimeSampler<E> {
     #[must_use]
     pub fn changes<R: Send + Sync + 'static>(
         &self,
-    ) -> Stream<Arc<RuntimeStatus<E>>, DiagnosticsError<E>, R> {
+    ) -> Stream<effect::PubSubValue<RuntimeStatus<E>>, DiagnosticsError<E>, R> {
         self.changes_with(|error| error)
     }
     /// Map publication errors at the explicit domain boundary while preserving the
@@ -556,11 +764,11 @@ impl<E: Send + 'static> RuntimeSampler<E> {
     pub fn changes_with<F: Send + 'static, R: Send + Sync + 'static>(
         &self,
         inject: impl Fn(DiagnosticsError<E>) -> F + Send + Sync + 'static,
-    ) -> Stream<Arc<RuntimeStatus<E>>, F, R> {
+    ) -> Stream<effect::PubSubValue<RuntimeStatus<E>>, F, R> {
         let state = match &self.state {
             RuntimeSource::Ordinary(state) => state,
             RuntimeSource::Prepared { receiver, storage } => {
-                return prepared_changes(receiver.clone(), storage.clone(), Arc::new(inject));
+                return prepared_changes(receiver.try_clone(), storage.clone(), Arc::new(inject));
             }
         };
         let inject = Arc::new(inject);
@@ -571,24 +779,18 @@ impl<E: Send + 'static> RuntimeSampler<E> {
             pull: effect_map! {
                 program: effect_map_error! {
                 program: effect! { watch_subscribe; source: state, }, map: move |error| acquire_inject(DiagnosticsError::Subscription(error)), }, map: |snapshot| Cursor {
-                    initial: std::sync::Mutex::new(Some(snapshot.value)),
+                    initial: MetadataLock::new(Some(snapshot.value)),
                     subscription: snapshot.subscription,
                 }, },
             read: move |resource| {
                 let inject = pull_inject.clone();
                 match resource.with(|cursor| {
-                    match cursor
-                        .initial
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner)
-                        .take()
-                    {
-                        Some(initial) => {
-                            effect::effect_from_result! { once; result: Ok(effect::Chunk::Values(vec![initial])), }
-                        }
-                        None => effect_map_error! {
-                            program: effect! { subscription_pull_chunk; source: cursor.subscription, }, map: move |error| inject(DiagnosticsError::Subscription(error)), },
-                    }
+                    cursor.initial.with(Option::take).map_or_else(
+                        || effect_map_error! {
+                            program: effect! { subscription_pull_chunk; source: cursor.subscription, }, map: move |error| inject(DiagnosticsError::Subscription(error)),
+                        },
+                        |initial| effect::effect_from_result! { once; result: Ok(effect::Chunk::One(initial)), },
+                    )
                 }) {
                     Ok(pull) => pull,
                     Err(defect) => effect_die! { defect: defect, },
@@ -620,73 +822,88 @@ fn discard_value<A, E>(exit: Exit<A, E>) -> Exit<(), E> {
 /// core hub supplies later chunks, lag errors, capacity and close acknowledgment.
 struct Cursor<E: Send + 'static> {
     /// Initial current value consumed exactly once before subsequent publications.
-    initial: std::sync::Mutex<Option<Arc<RuntimeStatus<E>>>>,
+    initial: MetadataLock<Option<effect::PubSubValue<RuntimeStatus<E>>>>,
     /// Core bounded subscription retained by the request/body scope.
     subscription: effect::Subscription<RuntimeStatus<E>>,
 }
 
+/// Advance the receiver to the current version and retain its runtime-status publication.
 fn latest<E: Send + 'static>(
     receiver: &mut RuntimeReceiver<E>,
-) -> Result<Arc<RuntimeStatus<E>>, MemoryError> {
-    let view = receiver.borrow_and_update()?.ok_or(MemoryError::Closed)?;
-    let value = view.borrow().ok_or(MemoryError::Closed)?;
-    let version = value
-        .get()
-        .and_then(Option::as_ref)
-        .ok_or(MemoryError::Closed)?;
-    Ok(Arc::new(RuntimeStatus {
-        sample: Arc::new(version.sample.clone()),
-        failure: version.failure.clone(),
-    }))
+) -> Result<effect::PubSubValue<RuntimeStatus<E>>, MemoryError> {
+    publication(receiver.borrow_and_update()?)
 }
 
+/// Require a live watch view and value before retaining the published status; absence becomes Closed.
+fn publication<E: Send + 'static>(
+    view: Option<effect::PreparedWatchView<RuntimePublication<E>>>,
+) -> Result<effect::PubSubValue<RuntimeStatus<E>>, MemoryError> {
+    let view = view.ok_or(MemoryError::Closed)?;
+    let value = view.borrow().ok_or(MemoryError::Closed)?;
+    value
+        .get()
+        .and_then(Option::as_ref)
+        .ok_or(MemoryError::Closed)?
+        .try_clone()
+}
+
+/// Prepared subscriber cursor with one initial-current-value emission flag.
 struct PreparedCursor<E: Send + 'static> {
+    /// Whether this cursor must emit its current initial snapshot before waiting for changes.
     first: bool,
+    /// Retained live watch cursor over runtime-status publications.
     receiver: RuntimeReceiver<E>,
 }
 
-type CursorSlot<E> = Mutex<Option<PreparedCursor<E>>>;
+/// Metadata-protected optional live prepared runtime cursor.
+type CursorSlot<E> = MetadataLock<Option<PreparedCursor<E>>>;
 
+/// Shared cursor slot cleared only when its final subscriber owner retires.
 struct CursorOwner<E: Send + 'static>(Option<SharedSlot<'static, CursorSlot<E>>>);
-impl<E: Send + 'static> Clone for CursorOwner<E> {
-    #[allow(clippy::expect_used)] // A live cursor retains its slot; only the owner-count bound can fail.
-    fn clone(&self) -> Self {
-        Self(Some(
-            self.shared()
-                .try_clone()
-                .expect("diagnostic cursor owner limit"),
-        ))
-    }
-}
 impl<E: Send + 'static> CursorOwner<E> {
-    #[allow(clippy::expect_used)] // Retirement consumes the live owner.
-    fn shared(&self) -> &SharedSlot<'static, CursorSlot<E>> {
-        self.0.as_ref().expect("live diagnostic cursor")
+    /// Retain this exact runtime source or cursor without copying diagnostic payloads.
+    fn try_clone(&self) -> Result<Self, MemoryError> {
+        Ok(Self(Some(self.shared()?.try_clone()?)))
+    }
+    /// Access the live receiver under the cursor slot's short metadata gate.
+    fn with_receiver<T>(
+        &self,
+        read: impl FnOnce(&mut RuntimeReceiver<E>) -> Result<T, MemoryError>,
+    ) -> Result<T, MemoryError> {
+        self.shared()?.with(|slot| {
+            let cursor = slot.as_mut().ok_or(MemoryError::Closed)?;
+            read(&mut cursor.receiver)
+        })
+    }
+
+    /// Borrow the retained cursor slot or return Closed after owner retirement.
+    fn shared(&self) -> Result<&SharedSlot<'static, CursorSlot<E>>, MemoryError> {
+        self.0.as_ref().ok_or(MemoryError::Closed)
     }
 }
 impl<E: Send + 'static> Drop for CursorOwner<E> {
+    /// Remove the cursor value on its final shared owner before its prepared slot is reused.
     fn drop(&mut self) {
-        if let Some(mut slot) = self.0.take().and_then(SharedSlot::into_last) {
-            drop(
-                slot.get_mut()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .take(),
-            );
+        if let Some(slot) = self.0.take().and_then(SharedSlot::into_last) {
+            drop(slot.with(Option::take));
         }
     }
 }
 
+/// Acquire an independent prepared watch cursor within the stream scope and emit retained status changes.
 fn prepared_changes<E: Send + 'static, F: Send + 'static, R: Send + Sync + 'static>(
-    root: Arc<Mutex<RuntimeReceiver<E>>>,
+    root: Result<CursorOwner<E>, MemoryError>,
     storage: Arc<PreparedDiagnostics<E>>,
     inject: Arc<impl Fn(DiagnosticsError<E>) -> F + Send + Sync + 'static>,
-) -> Stream<Arc<RuntimeStatus<E>>, F, R> {
+) -> Stream<effect::PubSubValue<RuntimeStatus<E>>, F, R> {
     let acquire_inject = inject.clone();
     let acquire = effect_try_sync! {
         body: move || {
-            let mut slot = storage.cursors.try_checkout()?;
-            let receiver = root.lock().unwrap_or_else(std::sync::PoisonError::into_inner).try_clone()?;
-            *slot.get_mut().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(PreparedCursor { first: true, receiver });
+            let root = root.as_ref().map_err(|error| *error)?;
+            let slot = storage.cursors.try_checkout()?;
+            let receiver = root.with_receiver(|reader| reader.try_clone())?;
+            let previous = slot.with(|slot| slot.replace(PreparedCursor { first: true, receiver }));
+            drop(previous);
             Ok(CursorOwner(Some(slot.share())))
         },
         on_error: move |error| acquire_inject(DiagnosticsError::Memory(error)),
@@ -694,29 +911,38 @@ fn prepared_changes<E: Send + 'static, F: Send + 'static, R: Send + Sync + 'stat
     stream! {
         pull: acquire,
         read: move |resource| {
-            let state = match resource.with(CursorOwner::clone) {
+            let state = match resource.with(CursorOwner::try_clone) {
                 Ok(state) => state,
                 Err(defect) => return effect_die! { defect: defect, },
             };
             let inject = inject.clone();
             effect_future! {
                 exit_with_context; body: move |_, _| {
-                    let state = state.clone();
+                    let state = state.as_ref().map_err(|error| *error).and_then(CursorOwner::try_clone);
                     let inject = inject.clone();
                     async move {
-                        let cursor = state.shared().lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
+                        let state = match state {
+                            Ok(state) => state,
+                            Err(error) => return Exit::Fail(inject(DiagnosticsError::Memory(error))),
+                        };
+                        let shared = match state.shared() {
+                            Ok(shared) => shared,
+                            Err(error) => return Exit::Fail(inject(DiagnosticsError::Memory(error))),
+                        };
+                        let cursor = shared.with(Option::take);
                         let Some(cursor) = cursor else {
                             return Exit::Fail(inject(DiagnosticsError::Memory(MemoryError::Busy)));
                         };
                         let mut cursor = std::mem::DropGuard::new(cursor, |cursor| {
-                            *state.shared().lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(cursor);
+                            let previous = shared.with(|slot| slot.replace(cursor));
+                            drop(previous);
                         });
                         if !cursor.first && cursor.receiver.changed().await.is_err() {
                             return Exit::Success(effect::Chunk::End);
                         }
                         cursor.first = false;
                         match latest(&mut cursor.receiver) {
-                            Ok(value) => Exit::Success(effect::Chunk::Values(vec![value])),
+                            Ok(value) => Exit::Success(effect::Chunk::One(value)),
                             Err(error) => Exit::Fail(inject(DiagnosticsError::Memory(error))),
                         }
                     }

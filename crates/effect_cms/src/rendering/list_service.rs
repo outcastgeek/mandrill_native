@@ -35,7 +35,6 @@ use super::list_vms::{
 };
 
 /// The resolved definition stage.
-#[derive(Clone)]
 pub(super) struct ListDefinitionResolved {
     /// Request context.
     request: Request,
@@ -48,7 +47,6 @@ pub(super) struct ListDefinitionResolved {
 }
 
 /// The resolved mode stage.
-#[derive(Clone)]
 pub(super) struct ListModeResolved {
     /// The definition stage.
     definition: ListDefinitionResolved,
@@ -57,12 +55,31 @@ pub(super) struct ListModeResolved {
 }
 
 /// The resolved SEO stage.
-#[derive(Clone)]
 pub(super) struct ListSeoResolved {
     /// The mode stage.
     mode: ListModeResolved,
     /// Published SEO value.
     seo: SEOVM,
+}
+
+impl ListDefinitionResolved {
+    fn try_clone(&self) -> Result<Self, effect::memory::MemoryError> {
+        let request = self.request.try_clone()?;
+        Ok(Self {
+            request,
+            kind: self.kind.clone(),
+            query: self.query.clone(),
+            definition: self.definition.clone(),
+        })
+    }
+}
+impl ListModeResolved {
+    fn try_clone(&self) -> Result<Self, effect::memory::MemoryError> {
+        Ok(Self {
+            definition: self.definition.try_clone()?,
+            mode: self.mode.clone(),
+        })
+    }
 }
 
 /// Produces list page view models.
@@ -111,7 +128,6 @@ where
     /// The returned effect is lazy and reusable. It resolves the definition, decides
     /// the surface, resolves SEO, assembles the page and invokes the validator in
     /// that order when it runs.
-    #[must_use]
     pub fn list_page<R>(
         &self,
         request: &Request,
@@ -124,16 +140,19 @@ where
         let resources = Arc::clone(&self.resources);
         let seo = self.seo.clone();
         let options = self.options.clone();
-        let request = request.clone();
+        let request = match request.try_clone() {
+            Ok(request) => request,
+            Err(error) => return effect::effect_die! { defect: effect::Defect::from(error), },
+        };
         let kind = kind.clone();
         effect! {
-            let request = request.clone();
             let kind = kind.clone();
             let query = query.clone();
             let resources = Arc::clone(&resources);
             let seo = seo.clone();
             let options = options.clone();
             let kind_for_definition = kind.clone();
+            let request = match request.try_clone() { Ok(request) => request, Err(error) => effect::effect_die! { defect: effect::Defect::from(error), }? };
             let definition = effect_try_sync! {
                 once;
                 body: move || {
@@ -149,7 +168,7 @@ where
             let mode = decide_list_mode(&definition, management);
             let mode_stage = ListModeResolved {
                 definition: ListDefinitionResolved {
-                    request: request.clone(),
+                    request,
                     kind: kind.clone(),
                     query: query.clone(),
                     definition,
@@ -183,24 +202,16 @@ where
     E: Send + 'static,
     R: Send + Sync + 'static,
 {
-    let request = mode.definition.request.clone();
-    let kind = mode.definition.kind.clone();
-    let view_mode = mode.mode.clone();
     let seo = seo.clone();
     effect! {
-        let mode = mode.clone();
-        let request = request.clone();
-        let kind = kind.clone();
-        let view_mode = view_mode.clone();
+        let mode = mode.try_clone();
         let seo = seo.clone();
+        let mode = match mode { Ok(mode) => mode, Err(error) => effect::effect_die! { defect: effect::Defect::from(error), }? };
         let seo_vm = effect_map_error! {
-            program: seo.page::<R>(&request, &kind, &view_mode),
+            program: seo.page::<R>(&mode.definition.request, &mode.definition.kind, &mode.mode),
             map |error| { RenderingError::Seo(error) },
         }?;
-        ListSeoResolved {
-            mode,
-            seo: seo_vm,
-        }
+        ListSeoResolved { mode, seo: seo_vm }
     }
 }
 
@@ -296,15 +307,17 @@ fn stage_list_path<E: Send + 'static>(
     definition: &ResourceDefinition,
     options: &ListPageOptions<E>,
 ) -> String {
-    let routes = match options.route_set_for_request.as_ref() {
-        Some(resolve) => resolve(request, definition),
-        None => ResourceRouteSet::default(),
-    };
+    let routes = options
+        .route_set_for_request
+        .as_ref()
+        .map_or_else(ResourceRouteSet::default, |resolve| {
+            resolve(request, definition)
+        });
     let route = first_non_blank(&[routes.list, definition.public_routes.list.clone()]);
-    match options.route_path.as_ref() {
-        Some(build) => build(request, &route, &[]),
-        None => route.trim().to_owned(),
-    }
+    options.route_path.as_ref().map_or_else(
+        || route.trim().to_owned(),
+        |build| build(request, &route, &[]),
+    )
 }
 
 /// Resolve the routes for the selected surface.
@@ -313,10 +326,9 @@ fn route_set_for_mode(
     definition: &ResourceDefinition,
     mode: &ResourceViewMode,
 ) -> ResourceRouteSet {
-    match resolve {
-        Some(resolve) => resolve(definition, mode),
-        None => ResourceRouteSet::default(),
-    }
+    resolve.map_or_else(ResourceRouteSet::default, |resolve| {
+        resolve(definition, mode)
+    })
 }
 
 /// Build the declared filter options in declaration/option order.
@@ -342,11 +354,7 @@ fn build_filter_options<E: Send + 'static>(
                 active: filter_option_active(query, &filter, &option_value, &active_value),
                 value: option_value,
                 href,
-                label: translate_key(
-                    request,
-                    options.translate_key.as_ref(),
-                    &option.label_key,
-                ),
+                label: translate_key(request, options.translate_key.as_ref(), &option.label_key),
             });
         }
     }
@@ -354,12 +362,14 @@ fn build_filter_options<E: Send + 'static>(
 }
 
 /// Resolve the active filter value used by single-value options.
-fn filter_active_value(filter: &ResourceFilterDefinition, query: &ResourceListQuery) -> crate::commands::InputBytes {
+fn filter_active_value(
+    filter: &ResourceFilterDefinition,
+    query: &ResourceListQuery,
+) -> crate::commands::InputBytes {
     let active = query
         .filters
         .get(&filter.key)
-        .map(|value| value.trim().to_owned())
-        .unwrap_or_default();
+        .map_or_default(crate::commands::InputBytes::trim);
     match filter.key.as_str() {
         RESOURCE_FILTER_SEARCH => query.search.clone(),
         RESOURCE_FILTER_SORT => query.sort.clone(),
@@ -403,10 +413,7 @@ fn filter_option_href(
     } else {
         query.insert(param.into(), vec![option_value.into()]);
     }
-    query.insert(
-        crate::queries::PAGE_QUERY_PARAM.into(),
-        vec!["1".into()],
-    );
+    query.insert(crate::queries::PAGE_QUERY_PARAM.into(), vec!["1".into()]);
     if query.is_empty() {
         base_list_path.to_owned()
     } else {
@@ -436,10 +443,10 @@ fn translate_key(
     translate: Option<&crate::localization::TranslateKeyFunc<Request>>,
     key: &str,
 ) -> String {
-    match translate {
-        Some(translate) => translate(request, key),
-        None => key.trim().to_owned(),
-    }
+    translate.map_or_else(
+        || key.trim().to_owned(),
+        |translate| translate(request, key),
+    )
 }
 
 /// Construct the list page service.

@@ -11,6 +11,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::task::Poll;
 
 #[test]
+/// Verify each run constructs a fresh native future and executes it inline.
 fn fresh_futures_per_run_and_inline_execution() {
     let calls = Arc::new(AtomicUsize::new(0));
     let witness = Arc::clone(&calls);
@@ -29,8 +30,10 @@ fn fresh_futures_per_run_and_inline_execution() {
 }
 
 #[test]
-fn every_registered_waiter_and_late_waiter_observes_cancellation() {
-    let token = Cancellation::new();
+/// Verify cancellation reaches all registered waiters and is retained for late waiters.
+fn every_registered_waiter_and_late_waiter_observes_cancellation()
+-> Result<(), Box<dyn std::error::Error>> {
+    let token = Cancellation::try_new()?;
     let witnesses = (0..32).map(|_| token.clone()).collect::<Vec<_>>();
     let waiters = witnesses.iter().map(Cancellation::cancelled);
     let requester = token.clone();
@@ -40,10 +43,13 @@ fn every_registered_waiter_and_late_waiter_observes_cancellation() {
     assert_eq!(results.len(), 32);
     assert!(!token.request());
     block_on(token.cancelled());
+    Ok(())
 }
 
 #[test]
-fn concurrent_request_and_registration_cannot_lose_a_wakeup() {
+/// Verify racing cancellation requests and listener registration cannot lose notification.
+fn concurrent_request_and_registration_cannot_lose_a_wakeup()
+-> Result<(), Box<dyn std::error::Error>> {
     use std::future::Future;
     use std::sync::Barrier;
     use std::task::{Context, Wake, Waker};
@@ -59,7 +65,7 @@ fn concurrent_request_and_registration_cannot_lose_a_wakeup() {
     }
 
     for _ in 0..256 {
-        let token = Cancellation::new();
+        let token = Cancellation::try_new()?;
         let requester = token.clone();
         let start = Arc::new(Barrier::new(2));
         let other = Arc::clone(&start);
@@ -79,15 +85,17 @@ fn concurrent_request_and_registration_cannot_lose_a_wakeup() {
             assert!(wait.as_mut().poll(&mut context).is_ready());
         }
     }
+    Ok(())
 }
 
 #[test]
-fn cooperative_async_cancellation_waits_for_settlement() {
-    let token = Cancellation::new();
+/// Verify cooperative async cancellation publishes interruption after native work settles.
+fn cooperative_async_cancellation_waits_for_settlement() -> Result<(), Box<dyn std::error::Error>> {
+    let token = Cancellation::try_new()?;
     let requested = token.clone();
     let settled = Arc::new(AtomicUsize::new(0));
     let witness = Arc::clone(&settled);
-    let entered = Cancellation::new();
+    let entered = Cancellation::try_new()?;
     let entered_witness = entered.clone();
     let program: Effect<(), ()> = effect_future! { body: move |token| {
         let _ = entered_witness.request();
@@ -107,10 +115,12 @@ fn cooperative_async_cancellation_waits_for_settlement() {
     ));
     assert_eq!(outcome, Exit::Interrupted);
     assert_eq!(settled.load(Ordering::SeqCst), 1);
+    Ok(())
 }
 
 #[test]
-fn unwinding_panics_are_defects_at_each_user_boundary() {
+/// Verify panics at each native callback boundary become effect defects.
+fn unwinding_panics_are_defects_at_each_user_boundary() -> Result<(), Box<dyn std::error::Error>> {
     let factory: Effect<(), ()> = effect_future! { body: |_| -> futures_util::future::Ready<()> {
         std::panic::resume_unwind(Box::new("factory"))
     }, };
@@ -134,7 +144,7 @@ fn unwinding_panics_are_defects_at_each_user_boundary() {
         block_on(mapping.run(Arc::new(()))),
         Exit::Die(Defect::from_panic(Box::new("next")))
     );
-    let token = Cancellation::new();
+    let token = Cancellation::try_new()?;
     let requester = token.clone();
     let panicking: Effect<(), ()> = effect_sync! { body: move || {
         let _ = requester.request();
@@ -147,9 +157,11 @@ fn unwinding_panics_are_defects_at_each_user_boundary() {
         ),
         Exit::Die(Defect::from_panic(Box::new("cancel and panic")))
     );
+    Ok(())
 }
 
 #[test]
+/// Verify native result mapping and recovery mapper panics preserve defect outcomes.
 fn mapped_native_result_and_recovery_mapper_defects() {
     let program: Effect<usize, String> = effect_try_future! { body: |_| async { Err::<usize, _>(7) }, on_error: |value| format!("error-{value}"), };
     assert_eq!(

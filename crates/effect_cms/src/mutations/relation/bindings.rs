@@ -14,8 +14,8 @@ use crate::definitions::ResourceKind;
 use crate::validation::ValidatedRelationRows;
 
 use super::observation::{
-    RelationBeforeObservation, RelationMutationContractError,
-    RelationMutationObservation, RelationMutationRequest,
+    RelationBeforeObservation, RelationMutationContractError, RelationMutationObservation,
+    RelationMutationRequest,
 };
 
 /// The decoded input for one relation mutation.
@@ -53,8 +53,10 @@ where
     R: Send + Sync + 'static,
 {
     /// Observe one validated draft before execution.
-    fn before(&self, draft: crate::validation::RelationRowsDraft)
-    -> Effect<RelationBeforeObservation<E>, E, R>;
+    fn before(
+        &self,
+        draft: crate::validation::RelationRowsDraft,
+    ) -> Effect<RelationBeforeObservation<E>, E, R>;
 }
 
 impl<E, R, F> RelationBefore<E, R> for F
@@ -98,17 +100,13 @@ pub(super) struct RelationMutationBindingValue<E: Send + 'static, R: Send + Sync
     execute: RelationExecuteFunc<E, R>,
 }
 
-impl<E: Send + 'static, R: Send + Sync + 'static> Default
-    for RelationMutationBinding<E, R>
-{
+impl<E: Send + 'static, R: Send + Sync + 'static> Default for RelationMutationBinding<E, R> {
     fn default() -> Self {
         Self { value: None }
     }
 }
 
-impl<E: Send + 'static, R: Send + Sync + 'static> Clone
-    for RelationMutationBinding<E, R>
-{
+impl<E: Send + 'static, R: Send + Sync + 'static> Clone for RelationMutationBinding<E, R> {
     fn clone(&self) -> Self {
         Self {
             value: self.value.clone(),
@@ -147,21 +145,21 @@ pub fn new_relation_mutation_binding<E: Send + 'static, R: Send + Sync + 'static
 impl<E: Send + 'static, R: Send + Sync + 'static> RelationMutationBinding<E, R> {
     /// Whether this binding was admitted by its constructor.
     #[must_use]
-    pub fn is_valid(&self) -> bool {
+    pub const fn is_valid(&self) -> bool {
         self.value.is_some()
     }
 
-    pub(super) fn value(&self) -> Option<&Arc<RelationMutationBindingValue<E, R>>> {
+    pub(super) const fn value(&self) -> Option<&Arc<RelationMutationBindingValue<E, R>>> {
         self.value.as_ref()
     }
 }
 
 impl<E: Send + 'static, R: Send + Sync + 'static> RelationMutationBindingValue<E, R> {
-    pub(super) fn source(&self) -> &ResourceKind {
+    pub(super) const fn source(&self) -> &ResourceKind {
         &self.source
     }
 
-    pub(super) fn relation(&self) -> &str {
+    pub(super) const fn relation(&self) -> &str {
         self.relation.as_str()
     }
 
@@ -182,9 +180,7 @@ pub struct RelationMutationService<E: Send + 'static, R: Send + Sync + 'static> 
     binding: Option<RelationMutationBinding<E, R>>,
 }
 
-impl<E: Send + 'static, R: Send + Sync + 'static> Default
-    for RelationMutationService<E, R>
-{
+impl<E: Send + 'static, R: Send + Sync + 'static> Default for RelationMutationService<E, R> {
     fn default() -> Self {
         Self { binding: None }
     }
@@ -209,9 +205,7 @@ impl<E: Send + 'static, R: Send + Sync + 'static> RelationMutationService<E, R> 
         })
     }
 
-    pub(super) fn binding_value(
-        &self,
-    ) -> Option<&Arc<RelationMutationBindingValue<E, R>>> {
+    pub(super) fn binding_value(&self) -> Option<&Arc<RelationMutationBindingValue<E, R>>> {
         self.binding.as_ref().and_then(|binding| binding.value())
     }
 }

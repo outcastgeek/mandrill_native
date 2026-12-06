@@ -1,3 +1,5 @@
+//! Neomorphic text markup built on the unstyled component contracts.
+
 #![allow(non_snake_case)]
 #![allow(clippy::needless_pass_by_value)]
 
@@ -8,6 +10,7 @@ use maud::{Markup, html};
 
 pub use base::TextProps;
 
+/// Registry entries identifying the renderers exported by this module.
 pub const COMPONENTS: &[ComponentInfo] = &[
     ComponentInfo {
         family: "neomorphism",
@@ -62,6 +65,7 @@ pub const COMPONENTS: &[ComponentInfo] = &[
 ];
 
 #[must_use]
+/// Clones the base properties and merges component classes with the caller's classes.
 fn addNeomorphClasses(props: &TextProps) -> TextProps {
     let mut props = props.clone();
     props.class = shared::build_classes(&[props.class.as_str(), "antialiased"]);
@@ -69,12 +73,14 @@ fn addNeomorphClasses(props: &TextProps) -> TextProps {
 }
 
 #[must_use]
+/// Renders `Text` using the base markup with this family's styling applied.
 pub fn Text(props: &TextProps, children: Markup) -> Markup {
     let neo_props = addNeomorphClasses(props);
     base::Text(&neo_props, children)
 }
 
 #[must_use]
+/// Renders `Paragraph` using the base markup with this family's styling applied.
 pub fn Paragraph(
     size: &'static str,
     variant: &'static str,
@@ -91,6 +97,7 @@ pub fn Paragraph(
 }
 
 #[must_use]
+/// Renders `Span` using the base markup with this family's styling applied.
 pub fn Span(
     size: &'static str,
     variant: &'static str,
@@ -101,16 +108,19 @@ pub fn Span(
 }
 
 #[must_use]
+/// Renders `MutedText` using the base markup with this family's styling applied.
 pub fn MutedText(size: &'static str, class: impl Into<String>, children: Markup) -> Markup {
     base::MutedText(size, class, children)
 }
 
 #[must_use]
+/// Renders `SmallText` using the base markup with this family's styling applied.
 pub fn SmallText(variant: &'static str, class: impl Into<String>, children: Markup) -> Markup {
     base::SmallText(variant, class, children)
 }
 
 #[must_use]
+/// Renders `LeadText` using the base markup with this family's styling applied.
 pub fn LeadText(class: impl Into<String>, children: Markup) -> Markup {
     let class = class.into();
     base::LeadText(
@@ -120,11 +130,13 @@ pub fn LeadText(class: impl Into<String>, children: Markup) -> Markup {
 }
 
 #[must_use]
+/// Renders `TruncatedText` using the base markup with this family's styling applied.
 pub fn TruncatedText(size: &'static str, class: impl Into<String>, children: Markup) -> Markup {
     base::TruncatedText(size, class, children)
 }
 
 #[must_use]
+/// Renders `ClampedText` using the base markup with this family's styling applied.
 pub fn ClampedText(
     lines: i32,
     size: &'static str,
@@ -135,19 +147,23 @@ pub fn ClampedText(
 }
 
 #[must_use]
+/// Renders neomorphic description markup.
 pub fn NeomorphicDescription(text: &str) -> Markup {
     Paragraph("md", "muted", "leading-relaxed", html! { (text) })
 }
 
 #[must_use]
+/// Renders neomorphic caption markup.
 pub fn NeomorphicCaption(text: &str) -> Markup {
     SmallText("muted", "italic", html! { (text) })
 }
 
 #[cfg(test)]
+/// Rendering and property contract checks for this module.
 mod tests {
     use super::*;
     use maud::html;
+    /// Asserts no placeholder markers in rendered HTML, reporting the output on failure.
     fn assert_no_placeholder_markers(html: &str) {
         assert!(
             !html.contains("data-family="),
@@ -164,6 +180,7 @@ mod tests {
     }
 
     #[test]
+    /// Verifies registry matches neomorphism source components.
     fn registry_matches_neomorphism_source_components() {
         assert_eq!(COMPONENTS.len(), 10);
         assert!(
@@ -216,6 +233,7 @@ mod tests {
     }
 
     #[test]
+    /// Verifies wrapped components render unstyled html with neomorphism classes.
     fn wrapped_components_render_unstyled_html_with_neomorphism_classes() {
         let html = Text(&TextProps::default(), html! { "child" }).into_string();
         assert_no_placeholder_markers(&html);
@@ -224,6 +242,7 @@ mod tests {
     }
 
     #[test]
+    /// Verifies neomorphism only components render html without generated stub markers.
     fn neomorphism_only_components_render_html_without_generated_stub_markers() {
         let html = Span("sm", "primary", "inline-extra", html! { "span child" }).into_string();
         assert_no_placeholder_markers(&html);

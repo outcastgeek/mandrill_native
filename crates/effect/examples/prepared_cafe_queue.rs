@@ -1,6 +1,9 @@
 //! A finite café batch moves through a prepared queue, counters and a broadcast hub.
 //! The capacities below are illustrative application choices. Native runtime,
 //! allocator headers and application-owned data remain separately accounted.
+#[path = "support/program_memory.rs"]
+mod program_memory;
+
 use effect::memory::{Bytes, MemoryError, RegionId};
 use effect::{
     DynamicRunContract, Exit, PanicMessageOverflow, PreparedAtomicRef, PreparedCleanupConfig,
@@ -56,6 +59,7 @@ fn enqueue_order(
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let backing = program_memory::initialize(64 * 1024 * 1024)?;
     let batch_position = Arc::new(AtomicUsize::new(0));
     let plan = effect_prepare! {
         graph;
@@ -179,7 +183,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let total_bytes = metadata_bytes
         .checked_add(orders_bytes)?
         .checked_add(Bytes::new(256 * 1024))?;
-    let memory = memory! { total: total_bytes, mode: prepared, metadata: metadata, partition metadata: metadata_bytes, partition orders: orders_bytes, }?.prepare()?;
+    let memory = memory! { total: total_bytes, mode: prepared, metadata: metadata, partition metadata: metadata_bytes, partition orders: orders_bytes, }?.prepare_in(backing)?;
     let metadata = RegionId::named("metadata");
     let region = RegionId::named("orders");
     let panics = PreparedPanicPool::prepare(

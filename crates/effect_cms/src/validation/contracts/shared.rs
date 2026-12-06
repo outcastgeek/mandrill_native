@@ -8,6 +8,7 @@ use super::codec::{
     string_min,
 };
 
+/// Allowed presentation modes for published content and SEO data.
 const CONTENT_VIEW_MODES: &[&str] = &[
     "list",
     "detail",
@@ -17,6 +18,7 @@ const CONTENT_VIEW_MODES: &[&str] = &[
     "public",
     "manage",
 ];
+/// Allowed command actions in a content contract.
 const CONTENT_ACTIONS: &[&str] = &[
     "create",
     "update",
@@ -26,12 +28,14 @@ const CONTENT_ACTIONS: &[&str] = &[
     "attach",
     "translate",
 ];
+/// Validation status codes supported by rendered form documents.
 const VALIDATION_CODES: &[&str] = &[
     "valid",
     "invalid-request",
     "invalid-query",
     "unsupported-action",
 ];
+/// Allowed list and content filter names.
 const CONTENT_FILTER_KEYS: &[&str] = &[
     "search",
     "status",
@@ -43,6 +47,7 @@ const CONTENT_FILTER_KEYS: &[&str] = &[
     "kind",
     "sort",
 ];
+/// Allowed keys identifying the purpose of a rendered resource section.
 const RESOURCE_SECTION_KEYS: &[&str] = &[
     "identity",
     "localized-description",
@@ -57,6 +62,7 @@ const RESOURCE_SECTION_KEYS: &[&str] = &[
     "metrics",
     "tools",
 ];
+/// Allowed kind tags for published resource field editors.
 const RESOURCE_FIELD_KINDS: &[&str] = &[
     "text",
     "textarea",
@@ -70,53 +76,67 @@ const RESOURCE_FIELD_KINDS: &[&str] = &[
     "url",
     "collection",
 ];
+/// Action kind tags allowed on a resource list item.
 const RESOURCE_ITEM_ACTION_KINDS: &[&str] = &["edit", "delete", "external-link"];
+/// Sitemap change-frequency values accepted by the built-in contract.
 const SITEMAP_CHANGE_FREQUENCIES: &[&str] = &["always", "hourly", "daily", "weekly", "monthly"];
 
+/// Requires a nonempty resource kind.
 pub(super) fn content_resource_kind() -> Result<ContractCodec, SchemaIssue> {
     string_min(1)
 }
 
+/// Constrains view modes to the published content vocabulary.
 pub(super) fn content_view_mode() -> Result<ContractCodec, SchemaIssue> {
     one_of(CONTENT_VIEW_MODES)
 }
 
+/// Constrains command actions to the published content vocabulary.
 pub(super) fn content_action() -> Result<ContractCodec, SchemaIssue> {
     one_of(CONTENT_ACTIONS)
 }
 
+/// Constrains validation status codes to the supported values.
 pub(super) fn validation_code() -> Result<ContractCodec, SchemaIssue> {
     one_of(VALIDATION_CODES)
 }
 
+/// Restricts filter keys to the declared content filter names.
 pub(super) fn content_filter_key() -> Result<ContractCodec, SchemaIssue> {
     one_of(CONTENT_FILTER_KEYS)
 }
 
+/// Restricts section keys to the declared resource section names.
 pub(super) fn resource_section_key() -> Result<ContractCodec, SchemaIssue> {
     one_of(RESOURCE_SECTION_KEYS)
 }
 
+/// Requires a nonempty rendered field key.
 pub(super) fn resource_field_key() -> Result<ContractCodec, SchemaIssue> {
     string_min(1)
 }
 
+/// Restricts field kind tags to the supported editor vocabulary.
 pub(super) fn resource_field_kind() -> Result<ContractCodec, SchemaIssue> {
     one_of(RESOURCE_FIELD_KINDS)
 }
 
+/// Restricts list item actions to the supported action kinds.
 pub(super) fn resource_item_action_kind() -> Result<ContractCodec, SchemaIssue> {
     one_of(RESOURCE_ITEM_ACTION_KINDS)
 }
 
+/// Requires a nonempty SEO page type.
 pub(super) fn seo_page_type() -> Result<ContractCodec, SchemaIssue> {
     string_min(1)
 }
 
+/// Restricts a sitemap entry's change frequency to known values.
 pub(super) fn sitemap_change_frequency() -> Result<ContractCodec, SchemaIssue> {
     one_of(SITEMAP_CHANGE_FREQUENCIES)
 }
 
+/// Checks a validation issue's identity fields and requires a nonempty message.
 pub(super) fn validation_issue_vm(policy: ParsePolicy) -> Result<ContractCodec, SchemaIssue> {
     object(
         vec![
@@ -132,10 +152,12 @@ pub(super) fn validation_issue_vm(policy: ParsePolicy) -> Result<ContractCodec, 
     )
 }
 
+/// Accepts either null or a list of validated issue records.
 pub(super) fn validation_issue_vm_list(policy: ParsePolicy) -> Result<ContractCodec, SchemaIssue> {
     Ok(nullable(array(policy, validation_issue_vm(policy)?)))
 }
 
+/// Checks optional management route names and an optional auxiliary string map.
 pub(super) fn resource_route_set(policy: ParsePolicy) -> Result<ContractCodec, SchemaIssue> {
     object(
         vec![
@@ -153,6 +175,7 @@ pub(super) fn resource_route_set(policy: ParsePolicy) -> Result<ContractCodec, S
     )
 }
 
+/// Requires destination route, dashboard label and current-page label for a management breadcrumb.
 pub(super) fn management_breadcrumb(policy: ParsePolicy) -> Result<ContractCodec, SchemaIssue> {
     object(
         vec![
@@ -165,6 +188,7 @@ pub(super) fn management_breadcrumb(policy: ParsePolicy) -> Result<ContractCodec
     )
 }
 
+/// Checks the allowed command action and required label of a submit control.
 pub(super) fn submit_action(policy: ParsePolicy) -> Result<ContractCodec, SchemaIssue> {
     object(
         vec![
@@ -175,6 +199,7 @@ pub(super) fn submit_action(policy: ParsePolicy) -> Result<ContractCodec, Schema
     )
 }
 
+/// Requires both the localized widget key and its translation scope.
 pub(super) fn localized_widget(policy: ParsePolicy) -> Result<ContractCodec, SchemaIssue> {
     object(
         vec![
@@ -185,6 +210,7 @@ pub(super) fn localized_widget(policy: ParsePolicy) -> Result<ContractCodec, Sch
     )
 }
 
+/// Checks a filter option's declared key, target link, active flag and label.
 pub(super) fn resource_filter_option(policy: ParsePolicy) -> Result<ContractCodec, SchemaIssue> {
     object(
         vec![
@@ -198,6 +224,7 @@ pub(super) fn resource_filter_option(policy: ParsePolicy) -> Result<ContractCode
     )
 }
 
+/// Checks a selected filter chip, including its removal link and accessible label.
 pub(super) fn resource_filter_chip(policy: ParsePolicy) -> Result<ContractCodec, SchemaIssue> {
     object(
         vec![
@@ -213,6 +240,7 @@ pub(super) fn resource_filter_chip(policy: ParsePolicy) -> Result<ContractCodec,
     )
 }
 
+/// Checks an individual pagination link with a positive page and current-page flag.
 pub(super) fn list_page_link(policy: ParsePolicy) -> Result<ContractCodec, SchemaIssue> {
     object(
         vec![
@@ -224,6 +252,7 @@ pub(super) fn list_page_link(policy: ParsePolicy) -> Result<ContractCodec, Schem
     )
 }
 
+/// Checks page and item counts, navigation flags and links for a list paginator.
 pub(super) fn list_pagination(policy: ParsePolicy) -> Result<ContractCodec, SchemaIssue> {
     object(
         vec![
@@ -241,6 +270,7 @@ pub(super) fn list_pagination(policy: ParsePolicy) -> Result<ContractCodec, Sche
     )
 }
 
+/// Checks SEO page identity, labels, canonical route and inclusion flags.
 pub(super) fn seo(policy: ParsePolicy) -> Result<ContractCodec, SchemaIssue> {
     object(
         vec![
@@ -257,6 +287,7 @@ pub(super) fn seo(policy: ParsePolicy) -> Result<ContractCodec, SchemaIssue> {
     )
 }
 
+/// Checks a rendered field option's value, label and selection state.
 pub(super) fn resource_field_option(policy: ParsePolicy) -> Result<ContractCodec, SchemaIssue> {
     object(
         vec![
@@ -269,6 +300,7 @@ pub(super) fn resource_field_option(policy: ParsePolicy) -> Result<ContractCodec
     )
 }
 
+/// Checks field editor shape, options and optional localized or media companion data.
 pub(super) fn resource_field(policy: ParsePolicy) -> Result<ContractCodec, SchemaIssue> {
     object(
         vec![
@@ -300,6 +332,7 @@ pub(super) fn resource_field(policy: ParsePolicy) -> Result<ContractCodec, Schem
     )
 }
 
+/// Checks a resource form section and its ordered field descriptors.
 pub(super) fn resource_form_section(policy: ParsePolicy) -> Result<ContractCodec, SchemaIssue> {
     object(
         vec![
@@ -312,6 +345,7 @@ pub(super) fn resource_form_section(policy: ParsePolicy) -> Result<ContractCodec
     )
 }
 
+/// Checks form status, validation issues and the submission and rehydration flags.
 pub(super) fn form_status(policy: ParsePolicy) -> Result<ContractCodec, SchemaIssue> {
     object(
         vec![
@@ -325,6 +359,7 @@ pub(super) fn form_status(policy: ParsePolicy) -> Result<ContractCodec, SchemaIs
     )
 }
 
+/// Checks the list toolbar action and its search and sort parameter values.
 pub(super) fn list_toolbar(policy: ParsePolicy) -> Result<ContractCodec, SchemaIssue> {
     object(
         vec![
@@ -338,6 +373,7 @@ pub(super) fn list_toolbar(policy: ParsePolicy) -> Result<ContractCodec, SchemaI
     )
 }
 
+/// Checks the array of selectable options in a resource filter collection.
 pub(super) fn list_filters(policy: ParsePolicy) -> Result<ContractCodec, SchemaIssue> {
     object(
         vec![required(
@@ -348,6 +384,7 @@ pub(super) fn list_filters(policy: ParsePolicy) -> Result<ContractCodec, SchemaI
     )
 }
 
+/// Checks the text and destination associated with a list item metadata entry.
 pub(super) fn resource_meta(policy: ParsePolicy) -> Result<ContractCodec, SchemaIssue> {
     object(
         vec![
@@ -359,6 +396,7 @@ pub(super) fn resource_meta(policy: ParsePolicy) -> Result<ContractCodec, Schema
     )
 }
 
+/// Checks an item action's published kind, label, target and confirmation text.
 pub(super) fn resource_item_action(policy: ParsePolicy) -> Result<ContractCodec, SchemaIssue> {
     object(
         vec![
@@ -371,6 +409,7 @@ pub(super) fn resource_item_action(policy: ParsePolicy) -> Result<ContractCodec,
     )
 }
 
+/// Builds a recursive contract for list entries and their nested children.
 pub(super) fn resource_list_item(policy: ParsePolicy) -> Result<ContractCodec, SchemaIssue> {
     codec! {
         recursive_pure;
@@ -398,6 +437,7 @@ pub(super) fn resource_list_item(policy: ParsePolicy) -> Result<ContractCodec, S
     }
 }
 
+/// Checks a labeled list section and its resource items.
 pub(super) fn resource_list_section(policy: ParsePolicy) -> Result<ContractCodec, SchemaIssue> {
     object(
         vec![
@@ -410,6 +450,7 @@ pub(super) fn resource_list_section(policy: ParsePolicy) -> Result<ContractCodec
     )
 }
 
+/// Checks section body, HTML flag, field editors and item entries for a detail page.
 pub(super) fn resource_detail_section(policy: ParsePolicy) -> Result<ContractCodec, SchemaIssue> {
     object(
         vec![
@@ -425,6 +466,7 @@ pub(super) fn resource_detail_section(policy: ParsePolicy) -> Result<ContractCod
     )
 }
 
+/// Checks the optional named link groups attached to a detail page.
 pub(super) fn resource_detail_extras(policy: ParsePolicy) -> Result<ContractCodec, SchemaIssue> {
     object(
         vec![optional(
@@ -435,6 +477,7 @@ pub(super) fn resource_detail_extras(policy: ParsePolicy) -> Result<ContractCode
     )
 }
 
+/// Checks link label and destination fields and the optional media and metadata members.
 pub(super) fn resource_link(policy: ParsePolicy) -> Result<ContractCodec, SchemaIssue> {
     object(
         vec![
@@ -451,6 +494,7 @@ pub(super) fn resource_link(policy: ParsePolicy) -> Result<ContractCodec, Schema
     )
 }
 
+/// Requires a nonempty key, label and value for a dashboard metric.
 pub(super) fn resource_dashboard_metric(policy: ParsePolicy) -> Result<ContractCodec, SchemaIssue> {
     object(
         vec![
@@ -463,6 +507,7 @@ pub(super) fn resource_dashboard_metric(policy: ParsePolicy) -> Result<ContractC
     )
 }
 
+/// Checks the record identifiers and locale for a detail query.
 pub(super) fn resource_detail_query(policy: ParsePolicy) -> Result<ContractCodec, SchemaIssue> {
     object(
         vec![
@@ -475,6 +520,7 @@ pub(super) fn resource_detail_query(policy: ParsePolicy) -> Result<ContractCodec
     )
 }
 
+/// Checks list pagination, search, sort and declared single- and multi-valued filters.
 pub(super) fn resource_list_query(policy: ParsePolicy) -> Result<ContractCodec, SchemaIssue> {
     object(
         vec![

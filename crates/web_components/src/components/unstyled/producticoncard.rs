@@ -1,3 +1,5 @@
+//! Producticoncard markup, configuration, and rendering helpers.
+
 #![allow(non_snake_case)]
 
 use crate::components::unstyled::iconbox::{IconBox, IconBoxProps};
@@ -5,6 +7,7 @@ use crate::components::{ComponentInfo, shared};
 use maud::{Markup, html};
 use std::collections::BTreeMap;
 
+/// Registry entries identifying the renderers exported by this module.
 pub const COMPONENTS: &[ComponentInfo] = &[
     ComponentInfo {
         family: "unstyled",
@@ -19,20 +22,32 @@ pub const COMPONENTS: &[ComponentInfo] = &[
 ];
 
 #[derive(Clone, Debug)]
+/// Configuration for rendering product icon card markup.
 pub struct ProductIconCardProps {
+    /// Optional icon; `None` leaves this content or override unset.
     pub icon: Option<Markup>,
+    /// Emoji used when rendering this component.
     pub emoji: String,
+    /// Source URL used to load the image.
     pub image_url: String,
+    /// Name used to identify this value in forms or component state.
     pub name: String,
+    /// Gradient from used when rendering this component.
     pub gradient_from: String,
+    /// Gradient to used when rendering this component.
     pub gradient_to: String,
+    /// Whether animation classes are applied to the rendered indicator.
     pub animated: bool,
+    /// Animation delay used when rendering this component.
     pub animation_delay: String,
+    /// Additional CSS classes merged into the rendered element's class list.
     pub class: String,
+    /// Additional named HTML attributes available to the renderer.
     pub attributes: BTreeMap<String, String>,
 }
 
 impl Default for ProductIconCardProps {
+    /// Creates the initial property values with `animated = false`.
     fn default() -> Self {
         Self {
             icon: None,
@@ -51,30 +66,35 @@ impl Default for ProductIconCardProps {
 
 impl ProductIconCardProps {
     #[must_use]
+    /// Sets `icon` and returns the updated properties.
     pub fn with_icon(mut self, icon: Markup) -> Self {
         self.icon = Some(icon);
         self
     }
 
     #[must_use]
+    /// Sets `emoji` and returns the updated properties.
     pub fn with_emoji(mut self, emoji: impl Into<String>) -> Self {
         self.emoji = emoji.into();
         self
     }
 
     #[must_use]
+    /// Sets `image_url` and returns the updated properties.
     pub fn with_image_url(mut self, url: impl Into<String>) -> Self {
         self.image_url = url.into();
         self
     }
 
     #[must_use]
+    /// Sets `name` and returns the updated properties. Name used to identify this value in forms or component state.
     pub fn with_name(mut self, name: impl Into<String>) -> Self {
         self.name = name.into();
         self
     }
 
     #[must_use]
+    /// Sets `gradient_from`, `gradient_to` and returns the updated properties.
     pub fn with_gradient(mut self, from: impl Into<String>, to: impl Into<String>) -> Self {
         self.gradient_from = from.into();
         self.gradient_to = to.into();
@@ -82,6 +102,7 @@ impl ProductIconCardProps {
     }
 
     #[must_use]
+    /// Sets `animated`, `animation_delay` and returns the updated properties.
     pub fn with_animation(mut self, delay: impl Into<String>) -> Self {
         self.animated = true;
         self.animation_delay = delay.into();
@@ -89,18 +110,21 @@ impl ProductIconCardProps {
     }
 
     #[must_use]
+    /// Sets `class` and returns the updated properties. Additional CSS classes merged into the rendered element's class list.
     pub fn with_class(mut self, class: impl Into<String>) -> Self {
         self.class = class.into();
         self
     }
 
     #[must_use]
+    /// Adds or replaces one named attribute and returns the updated properties.
     pub fn with_attribute(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
         self.attributes.insert(name.into(), value.into());
         self
     }
 
     #[must_use]
+    /// Computes classes from `animated`, `class`.
     pub fn build_classes(&self) -> String {
         shared::build_classes(&[
             "flex flex-col items-center gap-2 p-4 rounded-2xl",
@@ -110,6 +134,7 @@ impl ProductIconCardProps {
     }
 
     #[must_use]
+    /// Returns styles for the current component configuration.
     pub fn build_styles(&self) -> String {
         if self.animated && !self.animation_delay.is_empty() {
             format!("animation-delay: {};", self.animation_delay)
@@ -119,12 +144,14 @@ impl ProductIconCardProps {
     }
 
     #[must_use]
+    /// Builds attributes from component configuration and supplied attribute values.
     pub fn build_attributes(&self) -> BTreeMap<String, String> {
         self.attributes.clone()
     }
 }
 
 #[must_use]
+/// Renders product icon card markup.
 pub fn ProductIconCard(props: &ProductIconCardProps) -> Markup {
     let attrs = props.build_attributes();
     let style = props.build_styles();
@@ -163,6 +190,7 @@ pub fn ProductIconCard(props: &ProductIconCardProps) -> Markup {
 }
 
 #[must_use]
+/// Renders simple product icon card markup.
 pub fn SimpleProductIconCard(emoji: impl Into<String>, name: impl Into<String>) -> Markup {
     ProductIconCard(
         &ProductIconCardProps::default()
@@ -172,10 +200,12 @@ pub fn SimpleProductIconCard(emoji: impl Into<String>, name: impl Into<String>) 
 }
 
 #[cfg(test)]
+/// Rendering and property contract checks for this module.
 mod tests {
     use super::*;
 
     #[test]
+    /// Verifies defaults match go defaults.
     fn defaults_match_go_defaults() {
         let props = ProductIconCardProps::default();
         assert_eq!(props.gradient_from, "blue-500");
@@ -184,6 +214,7 @@ mod tests {
     }
 
     #[test]
+    /// Verifies helpers cover animation styles attrs and builders.
     fn helpers_cover_animation_styles_attrs_and_builders() {
         let props = ProductIconCardProps::default()
             .with_emoji("!")
@@ -207,6 +238,7 @@ mod tests {
     }
 
     #[test]
+    /// Verifies product icon card renders emoji icon name attrs and convenience.
     fn product_icon_card_renders_emoji_icon_name_attrs_and_convenience() {
         let emoji = ProductIconCard(
             &ProductIconCardProps::default()

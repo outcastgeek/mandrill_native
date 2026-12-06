@@ -34,8 +34,11 @@
 //! this child owner; this module is its deliberate public surface, re-exported by
 //! the mutations owner.
 
+/// Relation-mutation input, consumer capabilities and service construction.
 mod bindings;
+/// The relation-mutation progression.
 mod execution;
+/// Relation-mutation requests, consumer observations and classified outcomes.
 mod observation;
 
 pub use self::bindings::{
@@ -58,20 +61,23 @@ pub use self::observation::{
 const _: fn() = || {
     use effect::Effect;
 
+    type RelationMutationConstructor<E, R> =
+        fn(
+            RelationMutationBinding<E, R>,
+        ) -> Result<RelationMutationService<E, R>, RelationMutationContractError>;
+    type RelationMutationExecutor<E, R> = fn(
+        &RelationMutationService<E, R>,
+        RelationMutationInput,
+    )
+        -> Effect<Option<RelationMutationOutcome<E>>, E, R>;
+
     fn witness<E, R>()
     where
         E: Send + 'static,
         R: Send + Sync + 'static,
     {
-        let _: fn(
-            RelationMutationBinding<E, R>,
-        ) -> Result<RelationMutationService<E, R>, RelationMutationContractError> =
-            new_relation_mutation_service::<E, R>;
-        let _: fn(
-            &RelationMutationService<E, R>,
-            RelationMutationInput,
-        ) -> Effect<Option<RelationMutationOutcome<E>>, E, R> =
-            RelationMutationService::execute;
+        let _: RelationMutationConstructor<E, R> = new_relation_mutation_service::<E, R>;
+        let _: RelationMutationExecutor<E, R> = RelationMutationService::execute;
         let _: fn(&RelationMutationRequest, String) -> RelationMutationObservation<E> =
             observe_relation_mutation_applied::<E>;
     }

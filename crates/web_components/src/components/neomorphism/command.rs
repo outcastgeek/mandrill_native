@@ -1,3 +1,5 @@
+//! Neomorphic command markup built on the unstyled component contracts.
+
 #![allow(non_snake_case)]
 #![allow(clippy::needless_pass_by_value)]
 
@@ -11,6 +13,7 @@ pub use base::{
     CommandProps,
 };
 
+/// Registry entries identifying the renderers exported by this module.
 pub const COMPONENTS: &[ComponentInfo] = &[
     ComponentInfo {
         family: "neomorphism",
@@ -45,6 +48,7 @@ pub const COMPONENTS: &[ComponentInfo] = &[
 ];
 
 #[must_use]
+/// Clones the base properties and merges component classes with the caller's classes.
 fn addCommandClasses(props: &CommandProps) -> CommandProps {
     let mut props = props.clone();
     props.class = shared::build_classes(&[props.class.as_str(), "neomorph-flat"]);
@@ -52,12 +56,14 @@ fn addCommandClasses(props: &CommandProps) -> CommandProps {
 }
 
 #[must_use]
+/// Renders `Command` using the base markup with this family's styling applied.
 pub fn Command(props: &CommandProps, children: Markup) -> Markup {
     let neo_props = addCommandClasses(props);
     base::Command(&neo_props, children)
 }
 
 #[must_use]
+/// Clones the base properties and merges component classes with the caller's classes.
 fn addInputClasses(props: &CommandInputProps) -> CommandInputProps {
     let mut props = props.clone();
     props.class = shared::build_classes(&[props.class.as_str(), "neomorph-inset"]);
@@ -65,12 +71,14 @@ fn addInputClasses(props: &CommandInputProps) -> CommandInputProps {
 }
 
 #[must_use]
+/// Renders `CommandInput` using the base markup with this family's styling applied.
 pub fn CommandInput(props: &CommandInputProps) -> Markup {
     let neo_props = addInputClasses(props);
     base::CommandInput(&neo_props)
 }
 
 #[must_use]
+/// Clones the base properties and merges component classes with the caller's classes.
 fn addListClasses(props: &CommandListProps) -> CommandListProps {
     let mut props = props.clone();
     props.class = shared::build_classes(&[props.class.as_str(), "neomorph-flat"]);
@@ -78,12 +86,14 @@ fn addListClasses(props: &CommandListProps) -> CommandListProps {
 }
 
 #[must_use]
+/// Renders `CommandList` using the base markup with this family's styling applied.
 pub fn CommandList(props: &CommandListProps, children: Markup) -> Markup {
     let neo_props = addListClasses(props);
     base::CommandList(&neo_props, children)
 }
 
 #[must_use]
+/// Clones the base properties and merges component classes with the caller's classes.
 fn addGroupClasses(props: &CommandGroupProps) -> CommandGroupProps {
     let mut props = props.clone();
     props.class = shared::build_classes(&[props.class.as_str(), "neomorph-flat"]);
@@ -91,12 +101,14 @@ fn addGroupClasses(props: &CommandGroupProps) -> CommandGroupProps {
 }
 
 #[must_use]
+/// Renders `CommandGroup` using the base markup with this family's styling applied.
 pub fn CommandGroup(props: &CommandGroupProps, children: Markup) -> Markup {
     let neo_props = addGroupClasses(props);
     base::CommandGroup(&neo_props, children)
 }
 
 #[must_use]
+/// Clones the base properties and merges component classes with the caller's classes.
 fn addItemClasses(props: &CommandItemProps) -> CommandItemProps {
     let mut props = props.clone();
     props.class = shared::build_classes(&[props.class.as_str(), "neomorph-hover-lift"]);
@@ -104,15 +116,18 @@ fn addItemClasses(props: &CommandItemProps) -> CommandItemProps {
 }
 
 #[must_use]
+/// Renders `CommandItem` using the base markup with this family's styling applied.
 pub fn CommandItem(props: &CommandItemProps, children: Markup) -> Markup {
     let neo_props = addItemClasses(props);
     base::CommandItem(&neo_props, children)
 }
 
 #[cfg(test)]
+/// Rendering and property contract checks for this module.
 mod tests {
     use super::*;
     use maud::html;
+    /// Asserts no placeholder markers in rendered HTML, reporting the output on failure.
     fn assert_no_placeholder_markers(html: &str) {
         assert!(
             !html.contains("data-family="),
@@ -129,6 +144,7 @@ mod tests {
     }
 
     #[test]
+    /// Verifies registry matches neomorphism source components.
     fn registry_matches_neomorphism_source_components() {
         assert_eq!(COMPONENTS.len(), 6);
         assert!(COMPONENTS.iter().all(|component| component.family == "neomorphism" && component.module == "command"));
@@ -165,6 +181,7 @@ mod tests {
     }
 
     #[test]
+    /// Verifies wrapped components render unstyled html with neomorphism classes.
     fn wrapped_components_render_unstyled_html_with_neomorphism_classes() {
         let html =
             Command(&CommandProps::default().with_open(true), html! { "child" }).into_string();

@@ -1,3 +1,5 @@
+//! `SQLx` transaction/savepoint control synchronized with native transaction ownership.
+
 use sqlx_core::sql_str::SqlSafeStr;
 use sqlx_core::{
     error::Error,
@@ -10,16 +12,19 @@ use sqlx_core::{
 
 use crate::{Turso, connection::TursoConnection, executor::map_turso_error};
 
-/// SQLx-compatible transaction handle for Turso connections
+/// `SQLx`-compatible transaction handle for Turso connections
 pub type TursoTransaction<'c> = sqlx_core::transaction::Transaction<'c, Turso>;
 
-/// SQLx transaction manager for Turso connections
+/// `SQLx` transaction manager for Turso connections
 #[derive(Debug)]
 pub struct TursoTransactionManager;
 
 impl TursoTransactionManager {
-    /// Begin an operation-owned transaction through the existing SQLx manager.
+    /// Begin an operation-owned transaction through the existing `SQLx` manager.
     /// Callers must retain exclusive connection ownership until explicit settlement.
+    ///
+    /// # Errors
+    /// Returns the native begin/pending rollback error or an invalid savepoint statement error.
     pub async fn begin_owned(
         connection: &mut TursoConnection,
         immediate: bool,
@@ -33,11 +38,17 @@ impl TursoTransactionManager {
 
     /// Await commit and publish the existing driver's depth update together.
     /// A caller losing acknowledgment must quarantine its connection rather than retry.
+    ///
+    /// # Errors
+    /// Returns a native commit or pending rollback error.
     pub async fn commit_owned(connection: &mut TursoConnection) -> Result<(), Error> {
         <Self as TransactionManager>::commit(connection).await
     }
 
-    /// Await rollback using SQLx's existing frame accounting, rather than drop fallback.
+    /// Await rollback using `SQLx`'s existing frame accounting, rather than drop fallback.
+    ///
+    /// # Errors
+    /// Returns a native rollback or pending rollback error.
     pub async fn rollback_owned(connection: &mut TursoConnection) -> Result<(), Error> {
         <Self as TransactionManager>::rollback(connection).await
     }
@@ -106,6 +117,7 @@ impl TransactionManager for TursoTransactionManager {
 }
 
 #[cfg(test)]
+/// Native/`SQLx` transaction ownership, nested savepoints, drop rollback, and error settlement contracts.
 mod tests {
     use sqlx_core::{
         connection::{ConnectOptions, Connection},
@@ -117,6 +129,7 @@ mod tests {
     use crate::{TursoConnectOptions, TursoConnection};
 
     #[tokio::test]
+    /// Verify successful outer commit makes writes visible after SQLx transaction ownership ends.
     async fn commits_top_level_transaction() -> sqlx_core::Result<()> {
         let mut connection = TursoConnectOptions::new().connect().await?;
         (&mut connection)
@@ -138,6 +151,7 @@ mod tests {
     }
 
     #[tokio::test]
+    /// Verify explicit outer rollback removes writes and restores connection usability.
     async fn rolls_back_top_level_transaction() -> sqlx_core::Result<()> {
         let mut connection = TursoConnectOptions::new().connect().await?;
         (&mut connection)
@@ -159,6 +173,7 @@ mod tests {
     }
 
     #[tokio::test]
+    /// Verify rolling back a nested savepoint preserves writes belonging to its outer transaction.
     async fn supports_nested_savepoint_rollback() -> sqlx_core::Result<()> {
         let mut connection = TursoConnectOptions::new().connect().await?;
         (&mut connection)
@@ -187,6 +202,7 @@ mod tests {
     }
 
     #[tokio::test]
+    /// Verify releasing a nested savepoint retains its writes until the outer transaction settles.
     async fn supports_nested_savepoint_commit() -> sqlx_core::Result<()> {
         let mut connection = TursoConnectOptions::new().connect().await?;
         (&mut connection)
@@ -215,6 +231,7 @@ mod tests {
     }
 
     #[tokio::test]
+    /// Verify custom begin SQL is accepted at the outer transaction boundary.
     async fn supports_custom_top_level_begin() -> sqlx_core::Result<()> {
         let mut connection = TursoConnectOptions::new().connect().await?;
         (&mut connection)
@@ -236,6 +253,7 @@ mod tests {
     }
 
     #[tokio::test]
+    /// Verify custom begin SQL cannot replace the adapter's nested savepoint protocol.
     async fn rejects_custom_begin_inside_nested_transaction() -> sqlx_core::Result<()> {
         let mut connection = TursoConnectOptions::new().connect().await?;
         let mut transaction = connection.begin().await?;
@@ -258,6 +276,7 @@ mod tests {
     }
 
     #[tokio::test]
+    /// Verify transaction drop defers native rollback until the connection next executes work.
     async fn dropped_transaction_rolls_back_on_next_use() -> sqlx_core::Result<()> {
         let mut connection = TursoConnectOptions::new().connect().await?;
         (&mut connection)
@@ -280,6 +299,7 @@ mod tests {
     }
 
     #[tokio::test]
+    /// Verify deferred nested rollback returns to the correct savepoint before outer reuse.
     async fn dropped_nested_transaction_rolls_back_to_savepoint() -> sqlx_core::Result<()> {
         let mut connection = TursoConnectOptions::new().connect().await?;
         (&mut connection)
@@ -316,6 +336,7 @@ mod tests {
     }
 
     #[tokio::test]
+    /// Verify stacked dropped owners retire every pending transaction depth before ordinary reuse.
     async fn dropped_nested_and_outer_transactions_roll_back_all() -> sqlx_core::Result<()> {
         let mut connection = TursoConnectOptions::new().connect().await?;
         (&mut connection)
@@ -345,6 +366,7 @@ mod tests {
     }
 
     #[tokio::test]
+    /// Verify SQLx operations and savepoints participate inside a native-owned outer transaction.
     async fn native_owned_transaction_runs_sqlx_and_nested_savepoints() -> sqlx_core::Result<()> {
         let database = turso::Builder::new_local(":memory:")
             .build()
@@ -396,6 +418,7 @@ mod tests {
     }
 
     #[tokio::test]
+    /// Verify native connection calls share the transaction state established through SQLx.
     async fn native_operations_participate_in_sqlx_owned_transaction() -> sqlx_core::Result<()> {
         let mut connection = TursoConnectOptions::new().connect().await?;
         (&mut connection)
@@ -422,6 +445,7 @@ mod tests {
     }
 
     #[tokio::test]
+    /// Verify wrapping native transaction modes never transfers their outer settlement authority to SQLx.
     async fn native_transaction_modes_retain_outer_ownership_during_sqlx_use()
     -> sqlx_core::Result<()> {
         let database = turso::Builder::new_local(":memory:")
@@ -472,6 +496,7 @@ mod tests {
     }
 
     #[tokio::test]
+    /// Verify configured native drop behavior governs writes made through the borrowed SQLx adapter.
     async fn native_drop_behaviors_preserve_sqlx_changes_exactly() -> sqlx_core::Result<()> {
         let database = turso::Builder::new_local(":memory:")
             .build()
@@ -572,6 +597,7 @@ mod tests {
 
     #[tokio::test]
     #[should_panic(expected = "Transaction dropped unexpectedly")]
+    /// Verify native panic-on-drop policy remains observable after SQLx operations borrow the transaction.
     async fn native_panic_drop_behavior_is_preserved_across_sqlx_use() {
         let result: sqlx_core::Result<()> = async {
             let database = turso::Builder::new_local(":memory:")
@@ -607,6 +633,7 @@ mod tests {
     }
 
     #[tokio::test]
+    /// Verify direct native transaction control cannot silently invalidate an active SQLx transaction.
     async fn detects_native_control_that_ends_sqlx_transaction() -> sqlx_core::Result<()> {
         let mut connection = TursoConnectOptions::new().connect().await?;
         let mut transaction = connection.begin().await?;
@@ -630,6 +657,7 @@ mod tests {
     }
 
     #[tokio::test]
+    /// Verify the adapter forwards native concurrent transaction begin and settlement.
     async fn supports_begin_concurrent_transaction() -> sqlx_core::Result<()> {
         let path = std::env::temp_dir().join(format!(
             "sqlx-turso-begin-concurrent-{}.db",
@@ -690,6 +718,7 @@ mod tests {
     }
 
     #[tokio::test]
+    /// Verify a conflicting concurrent transaction can roll back and leave the connection reusable.
     async fn begin_concurrent_conflict_rolls_back_and_keeps_connection_usable()
     -> sqlx_core::Result<()> {
         let path = std::env::temp_dir().join(format!(
@@ -739,6 +768,7 @@ mod tests {
     }
 
     #[tokio::test]
+    /// Verify failed rollback permanently refuses later use instead of returning inconsistent transaction state.
     async fn rollback_cleanup_failure_marks_connection_unusable() -> sqlx_core::Result<()> {
         let mut connection = TursoConnectOptions::new().connect().await?;
         (&mut connection)

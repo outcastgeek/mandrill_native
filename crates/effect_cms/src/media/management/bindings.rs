@@ -21,11 +21,14 @@ use crate::definitions::{
     RESOURCE_ACTION_CREATE, RESOURCE_ACTION_DELETE, RESOURCE_ACTION_UPDATE, ResourceAction,
     ResourceKind,
 };
-use crate::media::assets::{MediaAssetFormInput, media_asset_form_input_from_prepared_request, media_asset_form_input_from_request};
 use crate::forms::PreparedMergedForms;
+use crate::media::assets::{
+    MediaAssetFormInput, media_asset_form_input_from_prepared_request,
+    media_asset_form_input_from_request,
+};
 use crate::validation::{
-    ActionValidator, Bindings, VALIDATION_ISSUE_REQUIRED,
-    ValidationError, ValidationIssue, ValidationIssueCode,
+    ActionValidator, Bindings, VALIDATION_ISSUE_REQUIRED, ValidationError, ValidationIssue,
+    ValidationIssueCode,
 };
 
 use crate::media::runtime::MediaAssetStoreRuntime;
@@ -104,7 +107,19 @@ pub struct MediaAssetValidationBindingOptions<E> {
 
 impl<E> Clone for MediaAssetValidationBindingOptions<E> {
     fn clone(&self) -> Self {
-        Self { kind: self.kind.clone(), url_required_message: self.url_required_message.clone(), invalid_request_error: self.invalid_request_error.clone(), validation_error: self.validation_error.clone(), form: self.form.clone(), on_form_error: self.on_form_error.clone(), form_policy: self.form_policy, multipart_policy: self.multipart_policy, multipart_fields: self.multipart_fields, multipart_values: self.multipart_values, file_memory: self.file_memory }
+        Self {
+            kind: self.kind.clone(),
+            url_required_message: self.url_required_message.clone(),
+            invalid_request_error: self.invalid_request_error.clone(),
+            validation_error: self.validation_error.clone(),
+            form: self.form.clone(),
+            on_form_error: self.on_form_error.clone(),
+            form_policy: self.form_policy,
+            multipart_policy: self.multipart_policy,
+            multipart_fields: self.multipart_fields,
+            multipart_values: self.multipart_values,
+            file_memory: self.file_memory,
+        }
     }
 }
 
@@ -112,10 +127,10 @@ impl<E> MediaAssetValidationBindingOptions<E> {
     /// The required-URL message for one request.
     #[must_use]
     pub fn message(&self, request: &Request) -> String {
-        match self.url_required_message.as_ref() {
-            Some(resolve) => resolve(request),
-            None => "media.form.validation.url_required".to_owned(),
-        }
+        self.url_required_message.as_ref().map_or_else(
+            || "media.form.validation.url_required".to_owned(),
+            |resolve| resolve(request),
+        )
     }
 }
 
@@ -140,9 +155,14 @@ pub fn bind_prepared_media_asset_resource_commands<E, R>(
     E: Send + 'static,
     R: Send + Sync + 'static,
 {
-    bind_media_commands(bindings, options, Some(PreparedMediaInput {
-        forms: memory.forms().clone(), on_error: Arc::new(on_error),
-    }));
+    bind_media_commands(
+        bindings,
+        options,
+        Some(PreparedMediaInput {
+            forms: memory.forms().clone(),
+            on_error: Arc::new(on_error),
+        }),
+    );
 }
 
 struct PreparedMediaInput<E> {
@@ -151,7 +171,10 @@ struct PreparedMediaInput<E> {
 }
 impl<E> Clone for PreparedMediaInput<E> {
     fn clone(&self) -> Self {
-        Self { forms: self.forms.clone(), on_error: self.on_error.clone() }
+        Self {
+            forms: self.forms.clone(),
+            on_error: self.on_error.clone(),
+        }
     }
 }
 
@@ -189,12 +212,18 @@ pub fn bind_media_asset_resource_validation<E: Send + 'static, R: Send + Sync + 
 }
 
 /// Bind the existing media validators to the selected form storage.
-pub fn bind_prepared_media_asset_resource_validation<E: Send + 'static, R: Send + Sync + 'static>(
+pub fn bind_prepared_media_asset_resource_validation<
+    E: Send + 'static,
+    R: Send + Sync + 'static,
+>(
     bindings: &Bindings<CommandInput, E, R>,
     options: MediaAssetValidationBindingOptions<E>,
     memory: &crate::PreparedCmsMemory,
 ) {
-    let prepared = PreparedMediaInput { forms: memory.forms().clone(), on_error: options.on_form_error.clone() };
+    let prepared = PreparedMediaInput {
+        forms: memory.forms().clone(),
+        on_error: options.on_form_error.clone(),
+    };
     bind_media_validation(bindings, options, Some(prepared));
 }
 
@@ -237,12 +266,16 @@ where
 {
     Arc::new(move |request, _input| {
         let options = options.clone();
-        let request = request.clone();
+        let request = match request.try_clone() {
+            Ok(request) => request,
+            Err(error) => return effect::effect_die! {defect:effect::Defect::from(error),},
+        };
         let selected = selected.clone();
         effect! {
             let options = options.clone();
-            let request = request.clone();
+            let request_capture = request.try_clone();
             let selected = selected.clone();
+            let request = crate::media::assets::checked_media_capture(request_capture)?;
             if options.runtime.assets.is_none() {
                 let invalid = options.invalid_request_error.clone();
                 effect_try_sync! {
@@ -291,13 +324,17 @@ where
 {
     Arc::new(move |request, input| {
         let options = options.clone();
-        let request = request.clone();
+        let request = match request.try_clone() {
+            Ok(request) => request,
+            Err(error) => return effect::effect_die! {defect:effect::Defect::from(error),},
+        };
         let selected = selected.clone();
         effect! {
             let options = options.clone();
-            let request = request.clone();
+            let request_capture = request.try_clone();
             let input = input.clone();
             let selected = selected.clone();
+            let request = crate::media::assets::checked_media_capture(request_capture)?;
             if options.runtime.assets.is_none() {
                 let invalid = options.invalid_request_error.clone();
                 effect_try_sync! {
@@ -383,7 +420,9 @@ fn create_validator<E: Send + 'static, R: Send + Sync + 'static>(
     options: MediaAssetValidationBindingOptions<E>,
     selected: Option<PreparedMediaInput<E>>,
 ) -> ActionValidator<CommandInput, E, R> {
-    Arc::new(move |request, _input| validate_media_asset_mutation(request, options.clone(), selected.clone()))
+    Arc::new(move |request, _input| {
+        validate_media_asset_mutation(request, options.clone(), selected.clone())
+    })
 }
 
 /// The update validator.
@@ -399,14 +438,18 @@ fn update_validator<E: Send + 'static, R: Send + Sync + 'static>(
     selected: Option<PreparedMediaInput<E>>,
 ) -> ActionValidator<CommandInput, E, R> {
     Arc::new(move |request, input| {
-        let request = request.clone();
+        let request = match request.try_clone() {
+            Ok(request) => request,
+            Err(error) => return effect::effect_die! {defect:effect::Defect::from(error),},
+        };
         let options = options.clone();
         let selected = selected.clone();
         effect! {
-            let request = request.clone();
+            let request_capture = request.try_clone();
             let options = options.clone();
             let input = input.clone();
             let selected = selected.clone();
+            let request = crate::media::assets::checked_media_capture(request_capture)?;
             let id = command_input_media_id(&input)?;
             if id.is_empty() {
                 let invalid = options.invalid_request_error.clone();
@@ -423,12 +466,16 @@ fn validate_media_asset_mutation<E: Send + 'static, R: Send + Sync + 'static>(
     options: MediaAssetValidationBindingOptions<E>,
     selected: Option<PreparedMediaInput<E>>,
 ) -> Effect<(), E, R> {
-    let request = request.clone();
+    let request = match request.try_clone() {
+        Ok(request) => request,
+        Err(error) => return effect::effect_die! {defect:effect::Defect::from(error),},
+    };
     effect! {
-        let request = request.clone();
+        let request_capture = request.try_clone();
         let options = options.clone();
         let selected = selected.clone();
         let on_error = options.on_form_error.clone();
+        let request = crate::media::assets::checked_media_capture(request_capture)?;
         let input = read_media_form::<E, R>(
             &request,
             options.form.clone(),
@@ -462,7 +509,10 @@ fn read_media_form<E: Send + 'static, R: Send + Sync + 'static>(
         (Some(selected), None) => {
             let on_error = selected.on_error;
             media_asset_form_input_from_prepared_request(
-                request, policy, &selected.forms, move |error| on_error(error),
+                request,
+                policy,
+                &selected.forms,
+                move |error| on_error(error),
             )
         }
         (Some(_), form @ Some(_)) | (None, form) => {
@@ -479,11 +529,10 @@ fn validation_issue_error(code: &str, path: &str, message: &str) -> ValidationEr
         message: message.to_owned(),
         ..ValidationIssue::default()
     };
-    match ValidationError::new(vec![issue]) {
-        Some(error) => error,
-        None => ValidationError::new(vec![ValidationIssue::default()])
-            .unwrap_or_else(|| unreachable_validation_error()),
-    }
+    ValidationError::new(vec![issue]).unwrap_or_else(|| {
+        ValidationError::new(vec![ValidationIssue::default()])
+            .unwrap_or_else(unreachable_validation_error)
+    })
 }
 
 fn unreachable_validation_error() -> ValidationError {
@@ -494,15 +543,17 @@ fn unreachable_validation_error() -> ValidationError {
         code: ValidationIssueCode::new(VALIDATION_ISSUE_REQUIRED),
         ..ValidationIssue::default()
     }])
-    .unwrap_or_else(|| unreachable_validation_error())
+    .unwrap_or_else(unreachable_validation_error)
 }
 
-fn command_input_media_id<E, R>(input: &CommandInputHandle) -> Effect<crate::commands::InputBytes, E, R>
+fn command_input_media_id<E, R>(
+    input: &CommandInputHandle,
+) -> Effect<crate::commands::InputBytes, E, R>
 where
     E: Send + 'static,
     R: Send + Sync + 'static,
 {
-    input.with(|input| input.detail_query.id.trim().to_owned())
+    input.with(|input| input.detail_query.id.trim())
 }
 
 fn mutation_result(

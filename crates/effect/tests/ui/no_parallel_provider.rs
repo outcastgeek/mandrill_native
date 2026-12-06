@@ -1,5 +1,9 @@
-use mandrill_effect::Effect;
+use effect::Effect;
 use std::num::NonZeroUsize;
+fn check(storage: &effect::EffectConstruction<(), ()>, execution: &effect::PreparedScopedExecution<()>) {
+    let _ = Effect::<usize, (), ()>::all_concurrent(storage, execution, NonZeroUsize::MIN, Vec::new());
+}
+
 fn main() {
-    let _ = Effect::<usize, (), ()>::all_concurrent(NonZeroUsize::MIN, Vec::new());
+    let _: fn(&effect::EffectConstruction<(), ()>, &effect::PreparedScopedExecution<()>) = check;
 }

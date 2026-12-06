@@ -16,18 +16,28 @@ use std::sync::Arc;
 /// Typed submitted data with its existing stable call, message and optional
 /// idempotency identity. The submitted value is borrowed through encoding.
 pub struct PreparedClusterSubmission<'a, Q> {
+    /// Destination entity address for the submitted request.
     pub address: ClusterAddress,
+    /// Store identity used to observe and acknowledge this request.
     pub request_id: ClusterRequestId,
+    /// Borrowed domain input encoded directly into the admitted payload slot.
     pub request: &'a Q,
+    /// RPC call identity used to correlate the eventual reply.
     pub call: &'a RpcCallId,
+    /// Optional stable identity used by the selected acceptance policy.
     pub idempotency_key: Option<Arc<[u8]>>,
+    /// Timestamp recorded when the store accepts the request.
     pub accepted_at: UtcMillis,
+    /// Acceptance and duplicate-handling policy applied by the store.
     pub policy: AcceptancePolicy,
 }
 
 #[derive(Debug)]
+/// Prepared submission or observation failure preserving physical admission errors.
 pub enum PreparedClusterClientError {
+    /// The selected physical storage could not admit the operation.
     Memory(MemoryError),
+    /// Store, envelope, correlation, or payload validation failure.
     Client(ClusterClientError<ClusterStoreError>),
 }
 
@@ -40,6 +50,7 @@ pub struct PreparedClusterClient<C: PreparedRpcPayloadCodec> {
 
 impl<C: PreparedRpcPayloadCodec> PreparedClusterClient<C> {
     #[must_use]
+    /// Build a client from its typed operation, envelope policy, and prepared wire workspace.
     pub const fn new(
         operation: Arc<PreparedRpcOperation<C>>,
         policy: RpcEnvelopePolicy,
@@ -55,6 +66,9 @@ impl<C: PreparedRpcPayloadCodec> PreparedClusterClient<C> {
     /// Encode directly into one pending store payload slot, then transfer it
     /// into the atomic acceptance transition. The wire workspace and actual
     /// byte slot exist before the prepared codec is invoked.
+    ///
+    /// # Errors
+    /// Returns actual admission, payload encoding, request schema, or cluster request acceptance failure before reporting submission.
     pub fn submit(
         &self,
         store: &MemoryClusterMessageStore,
@@ -100,6 +114,9 @@ impl<C: PreparedRpcPayloadCodec> PreparedClusterClient<C> {
 
     /// Observe and decode a unary result without copying the stored payload.
     /// Acknowledgement remains a separate explicit store operation.
+    ///
+    /// # Errors
+    /// Returns actual decoding/storage failure, unexpected chunks, reply correlation failure, or the selected domain outcome error.
     pub fn poll(
         &self,
         store: &MemoryClusterMessageStore,
@@ -112,17 +129,17 @@ impl<C: PreparedRpcPayloadCodec> PreparedClusterClient<C> {
             .wire
             .reserve_decode(self.policy, self.operation.limits())
             .map_err(PreparedClusterClientError::Memory)?;
-        let observed = store
+        let snapshot = store
             .observe_prepared_now(address, request, observer, None)
             .map_err(store_error)?;
-        if !observed.chunks().is_empty() {
+        if !snapshot.chunks().is_empty() {
             return Err(PreparedClusterClientError::Client(
                 ClusterClientError::UnexpectedChunks,
             ));
         }
-        let Some(reply) = observed.reply.as_ref() else {
+        let Some(reply) = snapshot.reply.as_ref() else {
             return Ok(ClusterPoll::Pending {
-                disposition: observed.disposition,
+                disposition: snapshot.disposition,
             });
         };
         let mut envelope = decoder
@@ -170,6 +187,7 @@ impl<C: PreparedRpcPayloadCodec> PreparedClusterClient<C> {
     }
 }
 
+/// Translate prepared wire errors while retaining the request or reply schema context.
 fn wire_error(
     error: PreparedRpcWireError,
     payload: impl FnOnce(SchemaIssue) -> ClusterClientError<ClusterStoreError>,
@@ -184,7 +202,8 @@ fn wire_error(
     PreparedClusterClientError::Client(error)
 }
 
-fn store_error(error: PreparedClusterStoreError) -> PreparedClusterClientError {
+/// Preserve physical store refusal separately from ordinary cluster client errors.
+const fn store_error(error: PreparedClusterStoreError) -> PreparedClusterClientError {
     match error {
         PreparedClusterStoreError::Memory(error) => PreparedClusterClientError::Memory(error),
         PreparedClusterStoreError::Store(error) => {

@@ -11,6 +11,11 @@ lowers an existing Effect DSL expression to one typed prepared description.
 It does not prepare storage, admit a run, or invoke the callback. The resulting
 description can be composed into the same prepared graph.
 
+For an owned late-input root, select `with_owned_environment` on the plan
+and call `admit_value_owned_input`. `R` moves into the prepared environment
+cell before provider selection. After admission, publish the owned input
+through the returned handle; no external environment `Arc` is required.
+
 Prepared graphs accept the existing `effect! { while_loop; ... }` factory form
 with an explicit `on_capacity: |memory_error| ...` mapper into the graph's E.
 The guard runs before each body factory, and each body must produce a prepared
@@ -167,3 +172,10 @@ When true, only a successful classification becomes `Success(Err(value))`;
 a rejected classification stays `Fail`. Defects, interruption and
 finalization outcomes pass through unchanged. This is separate from ordinary
 `.either()`, which continues to capture every expected failure.
+The indexed prepared traversal selects an external traversal pool through
+the execution environment. Its pool is sized separately for the root
+value type, provider, accumulator, and child input. The pool's chunk bound
+is runtime configuration: reserve actual child forks and protected joins
+before dispatching the first child. Include still-retained provider/result
+origins in the batch budget. Prepared loop iteration origin redirection is
+not supported for this node; it refuses before projecting any child input.

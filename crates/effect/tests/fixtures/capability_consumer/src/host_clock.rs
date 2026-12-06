@@ -1,4 +1,5 @@
 use effect::{Cancellation, Clock, ClockError, ClockFuture, ClockTick};
+use effect::memory::{FramePool, MemoryError};
 use std::future::{Future, poll_fn};
 use std::pin::pin;
 use std::sync::{
@@ -9,19 +10,28 @@ use std::task::{Poll, Waker};
 use std::thread::{self, JoinHandle, Thread};
 use std::time::{Duration, Instant};
 
+/// Shared timer state connecting the native thread and its waiting future.
 struct Signal {
+    /// Set when the worker reaches the selected deadline.
     elapsed: AtomicBool,
+    /// Set when the future retires and the worker should stop.
     stopped: AtomicBool,
+    /// Pending scheduler wake taken by the timer at the deadline.
     waker: Mutex<Option<Waker>>,
 }
 
+/// Owns the native timer thread for the duration of the sleep.
 struct TimerWorker {
+    /// Signal through which retirement asks the timer thread to stop.
     signal: Arc<Signal>,
+    /// Thread reference used to wake a parked worker early.
     thread: Thread,
+    /// Join handle consumed when the sleep retires.
     handle: Option<JoinHandle<()>>,
 }
 
 impl Drop for TimerWorker {
+    /// Requests the worker stop, unparks it, and joins it before returning.
     fn drop(&mut self) {
         self.signal.stopped.store(true, Ordering::Release);
         self.thread.unpark();
@@ -31,11 +41,14 @@ impl Drop for TimerWorker {
     }
 }
 
+/// Consumer-authored monotonic clock whose native timer worker is joined on retirement.
 pub struct HostClock {
+    /// Monotonic reference point for this clock's elapsed durations.
     origin: Instant,
 }
 
 impl HostClock {
+    /// Start a fixture clock whose elapsed time is measured from construction.
     pub fn new() -> Self {
         Self {
             origin: Instant::now(),
@@ -44,12 +57,14 @@ impl HostClock {
 }
 
 impl Clock for HostClock {
+    /// Returns the monotonic time elapsed since the fixture clock was created.
     fn now(&self) -> Duration {
         self.origin.elapsed()
     }
 
-    fn sleep(&self, duration: Duration, cancellation: Cancellation) -> ClockFuture {
-        Box::pin(async move {
+    /// Sleeps in a prepared frame and joins the timer after elapsed, interrupted, or abandoned work.
+    fn sleep(&self, duration: Duration, cancellation: Cancellation, frames: Option<&FramePool<'static>>) -> Result<ClockFuture, MemoryError> {
+        ClockFuture::in_frames(frames.ok_or(MemoryError::MissingRuntimeStorage)?, async move {
             if cancellation.is_requested() {
                 return Err(ClockError::Interrupted);
             }

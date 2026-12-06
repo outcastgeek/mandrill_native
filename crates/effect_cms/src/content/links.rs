@@ -239,14 +239,14 @@ where
 {
     /// The catalog's options.
     #[must_use]
-    pub fn options(&self) -> &ContentLinkShortcodeCatalogOptions<E, R> {
+    pub const fn options(&self) -> &ContentLinkShortcodeCatalogOptions<E, R> {
         &self.options
     }
 }
 
 /// Build the link shortcode catalog.
 #[must_use]
-pub fn new_content_link_shortcode_catalog<E, R>(
+pub const fn new_content_link_shortcode_catalog<E, R>(
     options: ContentLinkShortcodeCatalogOptions<E, R>,
 ) -> ContentLinkShortcodeCatalog<E, R>
 where
@@ -397,14 +397,14 @@ where
     E: Send + 'static,
     R: Send + Sync + 'static,
 {
-    let name = options.name.clone();
-    let value_keys = options.value_keys.clone();
-    let label_keys = options.label_keys.clone();
-    let lookup = options.lookup.clone();
-    let default_label = options.default_label.clone();
-    let href = options.href.clone();
-    let cache_key = options.cache_key.clone();
-    let block = options.block.clone();
+    let name = options.name;
+    let value_keys = options.value_keys;
+    let label_keys = options.label_keys;
+    let lookup = options.lookup;
+    let default_label = options.default_label;
+    let href = options.href;
+    let cache_key = options.cache_key;
+    let block = options.block;
     let resolve: ContentLinkShortcodeResolveFn<E, R> = Arc::new(move |request, render_options| {
         let Some(lookup) = lookup.clone() else {
             return effect_sync! { body: ContentLinkShortcodeTarget::default, };
@@ -421,7 +421,7 @@ where
             let block = block.clone();
             let request = request.clone();
             let render_options = render_options.clone();
-            let row = lookup(request.clone(), render_options.clone())?;
+            let row = lookup(request, render_options.clone())?;
             content_link_target_from_row(
                 row.as_ref(),
                 &render_options,
@@ -455,15 +455,15 @@ where
     E: Send + 'static,
     R: Send + Sync + 'static,
 {
-    let name = options.name.clone();
-    let value_keys = options.value_keys.clone();
-    let label_keys = options.label_keys.clone();
-    let rows = options.rows.clone();
-    let row_options = options.row_options.clone();
-    let default_label = options.default_label.clone();
-    let href = options.href.clone();
-    let cache_key = options.cache_key.clone();
-    let block = options.block.clone();
+    let name = options.name;
+    let value_keys = options.value_keys;
+    let label_keys = options.label_keys;
+    let rows = options.rows;
+    let row_options = options.row_options;
+    let default_label = options.default_label;
+    let href = options.href;
+    let cache_key = options.cache_key;
+    let block = options.block;
     let resolve: ContentLinkShortcodeResolveFn<E, R> = Arc::new(move |request, render_options| {
         let Some(rows) = rows.clone() else {
             return effect_sync! { body: ContentLinkShortcodeTarget::default, };
@@ -482,7 +482,7 @@ where
             let block = block.clone();
             let request = request.clone();
             let render_options = render_options.clone();
-            let collected = rows(request.clone(), render_options.clone())?;
+            let collected = rows(request, render_options.clone())?;
             let row = select_localized_row(&collected, &render_options.lang, &row_options);
             content_link_target_from_row(
                 row,
@@ -553,13 +553,19 @@ fn content_link_target_from_row<T>(
     };
     let mut target = ContentLinkShortcodeTarget::default();
     if let Some(default_label) = default_label {
-        target.default_label = default_label(row).trim().to_owned();
+        default_label(row)
+            .trim()
+            .clone_into(&mut target.default_label);
     }
     if let Some(href) = href {
-        target.href = href(row, render_options).trim().to_owned();
+        href(row, render_options)
+            .trim()
+            .clone_into(&mut target.href);
     }
     if let Some(cache_key) = cache_key {
-        target.cache_key = cache_key(row, render_options).trim().to_owned();
+        cache_key(row, render_options)
+            .trim()
+            .clone_into(&mut target.cache_key);
     }
     if let Some(block) = block {
         target.block = block(row);

@@ -10,6 +10,19 @@ use syn::{parse_quote, parse_quote_spanned};
 struct Lower {
     /// Execution-local typed context selected by the owning domain constructor.
     context: Ident,
+    /// Row contexts propagate native Exit ownership through `ControlFlow`.
+    row_control_flow: bool,
+}
+impl Lower {
+    /// Preserve the domain's selected failure carrier at loop checkpoints.
+    fn cooperate(&self) -> Stmt {
+        let context = &self.context;
+        if self.row_control_flow {
+            parse_quote!(if let ::core::ops::ControlFlow::Break(failure) = #context.cooperate().await { return Err(failure); })
+        } else {
+            parse_quote!(#context.cooperate().await?;)
+        }
+    }
 }
 impl Fold for Lower {
     /// Preserve guards, patterns and ownership while binding through the domain context.
@@ -19,35 +32,32 @@ impl Fold for Lower {
         } else if let Expr::Try(step) = expr {
             let program = self.fold_expr(*step.expr);
             let context = &self.context;
-            parse_quote_spanned!(step.question_token.span.resolved_at(proc_macro2::Span::mixed_site())=> #context.bind(#program).await?)
+            if self.row_control_flow {
+                parse_quote_spanned!(step.question_token.span.resolved_at(proc_macro2::Span::mixed_site())=> match #context.bind(#program).await {
+                    ::core::ops::ControlFlow::Continue(value) => value,
+                    ::core::ops::ControlFlow::Break(failure) => return Err(failure),
+                })
+            } else {
+                parse_quote_spanned!(step.question_token.span.resolved_at(proc_macro2::Span::mixed_site())=> #context.bind(#program).await?)
+            }
         } else if let Expr::Return(step) = expr {
             let value = step
                 .expr
-                .map(|value| self.fold_expr(*value))
-                .unwrap_or_else(|| parse_quote!(()));
+                .map_or_else(|| parse_quote!(()), |value| self.fold_expr(*value));
             parse_quote!(return Ok(#value))
         } else if let Expr::While(mut step) = expr {
             step.cond = Box::map(step.cond, |condition| self.fold_expr(condition));
             step.body = self.fold_block(step.body);
-            let context = &self.context;
-            step.body
-                .stmts
-                .insert(0, parse_quote!(#context.cooperate().await?;));
+            step.body.stmts.insert(0, self.cooperate());
             Expr::While(step)
         } else if let Expr::ForLoop(mut step) = expr {
             step.expr = Box::map(step.expr, |iterable| self.fold_expr(iterable));
             step.body = self.fold_block(step.body);
-            let context = &self.context;
-            step.body
-                .stmts
-                .insert(0, parse_quote!(#context.cooperate().await?;));
+            step.body.stmts.insert(0, self.cooperate());
             Expr::ForLoop(step)
         } else if let Expr::Loop(mut step) = expr {
             step.body = self.fold_block(step.body);
-            let context = &self.context;
-            step.body
-                .stmts
-                .insert(0, parse_quote!(#context.cooperate().await?;));
+            step.body.stmts.insert(0, self.cooperate());
             Expr::Loop(step)
         } else {
             syn::fold::fold_expr(self, expr)
@@ -61,10 +71,11 @@ impl Fold for Lower {
 
 /// Return a deferred async callback whose constructor chooses the typed binder and scope.
 /// All locals, including the pure prefix, live inside the per-evaluation future.
-pub(crate) fn callback(statements: Vec<Stmt>) -> TokenStream {
+pub fn callback(statements: Vec<Stmt>) -> TokenStream {
     let context = Ident::new("__domain_context", Span::mixed_site());
     let mut lower = Lower {
         context: context.clone(),
+        row_control_flow: false,
     };
     let body = statements
         .into_iter()
@@ -76,13 +87,11 @@ pub(crate) fn callback(statements: Vec<Stmt>) -> TokenStream {
 /// Expose a borrowed execution context inside a restricted callback's future.
 /// The original binder continues to own that context, so nested resource binds
 /// retain the activation scope/fencing owner; the user borrow cannot escape it.
-pub(crate) fn named_callback(
-    statements: Vec<Stmt>,
-    pattern: &syn::Pat,
-) -> syn::Result<TokenStream> {
+pub fn named_callback(statements: Vec<Stmt>, pattern: &syn::Pat) -> syn::Result<TokenStream> {
     let context = Ident::new("__domain_context", Span::mixed_site());
     let mut lower = Lower {
         context: context.clone(),
+        row_control_flow: false,
     };
     let body = statements
         .into_iter()
@@ -98,14 +107,14 @@ pub(crate) fn named_callback(
 }
 
 /// Wrap a body with a domain constructor resolved through the caller's Cargo dependency.
-pub(crate) fn expand(statements: Vec<Stmt>, constructor: TokenStream) -> TokenStream {
+pub fn expand(statements: Vec<Stmt>, constructor: &TokenStream) -> TokenStream {
     let callback = reusable_callback(statements);
     quote!(#constructor(#callback))
 }
 
 /// Split only native pure prefix statements so explicit shared-handle copies occur per evaluation
 /// before the future captures them. The factory is still invoked lazily by its domain owner.
-pub(crate) fn split_prefix(mut statements: Vec<Stmt>) -> (Vec<Stmt>, Vec<Stmt>) {
+pub fn split_prefix(mut statements: Vec<Stmt>) -> (Vec<Stmt>, Vec<Stmt>) {
     let length = statements
         .iter()
         .take_while(|statement| {
@@ -118,9 +127,8 @@ pub(crate) fn split_prefix(mut statements: Vec<Stmt>) -> (Vec<Stmt>, Vec<Stmt>) 
                         && crate::parse::pure(&init.expr).is_ok()
                         && !has_suspension(&init.expr)
                 }),
-                Stmt::Expr(_, Some(_)) => false,
                 Stmt::Item(_) => true,
-                Stmt::Expr(_, None) | Stmt::Macro(_) => false,
+                Stmt::Expr(_, _) | Stmt::Macro(_) => false,
             }
         })
         .count();
@@ -128,11 +136,20 @@ pub(crate) fn split_prefix(mut statements: Vec<Stmt>) -> (Vec<Stmt>, Vec<Stmt>) 
     (statements, body)
 }
 /// Prepare explicit per-evaluation captures for a reusable domain callback without payload cloning.
-pub(crate) fn reusable_callback(statements: Vec<Stmt>) -> TokenStream {
+pub fn reusable_callback(statements: Vec<Stmt>) -> TokenStream {
+    reusable_callback_with_flow(statements, false)
+}
+/// Row programs retain Result factories while binding complete native exits through `ControlFlow`.
+pub fn reusable_row_callback(statements: Vec<Stmt>) -> TokenStream {
+    reusable_callback_with_flow(statements, true)
+}
+/// Share callback capture rules while selecting the owning domain's bind carrier.
+fn reusable_callback_with_flow(statements: Vec<Stmt>, row_control_flow: bool) -> TokenStream {
     let (prefix, body) = split_prefix(statements);
     let context = Ident::new("__domain_context", Span::mixed_site());
     let mut lower = Lower {
         context: context.clone(),
+        row_control_flow,
     };
     let body = body
         .into_iter()

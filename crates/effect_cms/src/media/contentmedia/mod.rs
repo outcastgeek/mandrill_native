@@ -4,14 +4,17 @@
 //! the hero image/video and stored media-item list from presented attachment rows.
 //! It performs no I/O, owns no store and produces no HTML.
 
-use serde::{Deserialize, Serialize};
+use serde::ser::SerializeStruct;
+use serde::{Deserialize, Serialize, Serializer};
 
+/// Ordered updates for stored media JSON objects.
 mod decode;
+/// The selected storage for stored media decoding.
 mod prepared;
 
 pub use prepared::{
-    MediaDecodeLimits, PreparedContentMedia, PreparedContentVideo, PreparedMediaDecoder, PreparedMediaError,
-    write_content_media_json, write_content_video_json,
+    MediaDecodeLimits, PreparedContentMedia, PreparedContentVideo, PreparedMediaDecoder,
+    PreparedMediaError, write_content_media_json, write_content_video_json,
 };
 
 use crate::attachments::{MediaAttachmentFormItem, normalize_media_attachment_role};
@@ -33,36 +36,98 @@ pub struct ContentVideoProvider {
 }
 
 /// The stored video metadata.
-#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[derive(Clone, Debug, Default, Deserialize)]
 pub struct ContentVideoMetadata {
     /// Description.
-    #[serde(default, skip_serializing_if = "InputBytes::is_empty")]
+    #[serde(default)]
     pub description: InputBytes,
     /// Thumbnail URL.
-    #[serde(default, skip_serializing_if = "InputBytes::is_empty")]
+    #[serde(default)]
     pub thumbnail: InputBytes,
     /// Duration.
-    #[serde(default, skip_serializing_if = "is_zero")]
+    #[serde(default)]
     pub duration: i64,
     /// Width.
-    #[serde(default, skip_serializing_if = "is_zero")]
+    #[serde(default)]
     pub width: i64,
     /// Height.
-    #[serde(default, skip_serializing_if = "is_zero")]
+    #[serde(default)]
     pub height: i64,
     /// Provider identity.
-    #[serde(default, rename = "provider-id", skip_serializing_if = "String::is_empty")]
+    #[serde(default, rename = "provider-id")]
     pub provider_id: String,
     /// Provider URL.
-    #[serde(
-        default,
-        rename = "provider-url",
-        skip_serializing_if = "String::is_empty"
-    )]
+    #[serde(default, rename = "provider-url")]
     pub provider_url: String,
     /// Publication time.
-    #[serde(default, rename = "published-at", skip_serializing_if = "String::is_empty")]
+    #[serde(default, rename = "published-at")]
     pub published_at: String,
+}
+
+impl Serialize for ContentVideoMetadata {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        let has_description = !self.description.is_empty();
+        let has_thumbnail = !self.thumbnail.is_empty();
+        let has_duration = self.duration != 0;
+        let has_width = self.width != 0;
+        let has_height = self.height != 0;
+        let has_provider_id = !self.provider_id.is_empty();
+        let has_provider_url = !self.provider_url.is_empty();
+        let has_published_at = !self.published_at.is_empty();
+        let field_count = usize::from(has_description)
+            + usize::from(has_thumbnail)
+            + usize::from(has_duration)
+            + usize::from(has_width)
+            + usize::from(has_height)
+            + usize::from(has_provider_id)
+            + usize::from(has_provider_url)
+            + usize::from(has_published_at);
+        let mut state = serializer.serialize_struct("ContentVideoMetadata", field_count)?;
+        if has_description {
+            state.serialize_field("description", &self.description)?;
+        } else {
+            state.skip_field("description")?;
+        }
+        if has_thumbnail {
+            state.serialize_field("thumbnail", &self.thumbnail)?;
+        } else {
+            state.skip_field("thumbnail")?;
+        }
+        if has_duration {
+            state.serialize_field("duration", &self.duration)?;
+        } else {
+            state.skip_field("duration")?;
+        }
+        if has_width {
+            state.serialize_field("width", &self.width)?;
+        } else {
+            state.skip_field("width")?;
+        }
+        if has_height {
+            state.serialize_field("height", &self.height)?;
+        } else {
+            state.skip_field("height")?;
+        }
+        if has_provider_id {
+            state.serialize_field("provider-id", &self.provider_id)?;
+        } else {
+            state.skip_field("provider-id")?;
+        }
+        if has_provider_url {
+            state.serialize_field("provider-url", &self.provider_url)?;
+        } else {
+            state.skip_field("provider-url")?;
+        }
+        if has_published_at {
+            state.serialize_field("published-at", &self.published_at)?;
+        } else {
+            state.skip_field("published-at")?;
+        }
+        state.end()
+    }
 }
 
 /// The stored hero video.
@@ -92,13 +157,13 @@ pub struct ContentVideo {
 }
 
 /// One stored content-media item.
-#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[derive(Clone, Debug, Default, Deserialize)]
 pub struct ContentMediaItem {
     /// Asset identity.
-    #[serde(default, skip_serializing_if = "InputBytes::is_empty")]
+    #[serde(default)]
     pub id: InputBytes,
     /// Attachment role.
-    #[serde(default, skip_serializing_if = "String::is_empty")]
+    #[serde(default)]
     pub role: String,
     /// Media kind.
     #[serde(default, rename = "type")]
@@ -107,29 +172,112 @@ pub struct ContentMediaItem {
     #[serde(default)]
     pub url: InputBytes,
     /// Thumbnail URL.
-    #[serde(default, skip_serializing_if = "InputBytes::is_empty")]
+    #[serde(default)]
     pub thumbnail: InputBytes,
     /// Alternative text.
-    #[serde(default, skip_serializing_if = "InputBytes::is_empty")]
+    #[serde(default)]
     pub alt: InputBytes,
     /// Title.
-    #[serde(default, skip_serializing_if = "InputBytes::is_empty")]
+    #[serde(default)]
     pub title: InputBytes,
     /// Description.
-    #[serde(default, skip_serializing_if = "InputBytes::is_empty")]
+    #[serde(default)]
     pub description: InputBytes,
     /// Provider.
-    #[serde(default, skip_serializing_if = "InputBytes::is_empty")]
+    #[serde(default)]
     pub provider: InputBytes,
     /// Duration.
-    #[serde(default, skip_serializing_if = "is_zero")]
+    #[serde(default)]
     pub duration: i64,
     /// Width.
-    #[serde(default, skip_serializing_if = "is_zero")]
+    #[serde(default)]
     pub width: i64,
     /// Height.
-    #[serde(default, skip_serializing_if = "is_zero")]
+    #[serde(default)]
     pub height: i64,
+}
+
+impl Serialize for ContentMediaItem {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        let has_id = !self.id.is_empty();
+        let has_role = !self.role.is_empty();
+        let has_thumbnail = !self.thumbnail.is_empty();
+        let has_alt = !self.alt.is_empty();
+        let has_title = !self.title.is_empty();
+        let has_description = !self.description.is_empty();
+        let has_provider = !self.provider.is_empty();
+        let has_duration = self.duration != 0;
+        let has_width = self.width != 0;
+        let has_height = self.height != 0;
+        let field_count = 2
+            + usize::from(has_id)
+            + usize::from(has_role)
+            + usize::from(has_thumbnail)
+            + usize::from(has_alt)
+            + usize::from(has_title)
+            + usize::from(has_description)
+            + usize::from(has_provider)
+            + usize::from(has_duration)
+            + usize::from(has_width)
+            + usize::from(has_height);
+        let mut state = serializer.serialize_struct("ContentMediaItem", field_count)?;
+        if has_id {
+            state.serialize_field("id", &self.id)?;
+        } else {
+            state.skip_field("id")?;
+        }
+        if has_role {
+            state.serialize_field("role", &self.role)?;
+        } else {
+            state.skip_field("role")?;
+        }
+        state.serialize_field("type", &self.kind)?;
+        state.serialize_field("url", &self.url)?;
+        if has_thumbnail {
+            state.serialize_field("thumbnail", &self.thumbnail)?;
+        } else {
+            state.skip_field("thumbnail")?;
+        }
+        if has_alt {
+            state.serialize_field("alt", &self.alt)?;
+        } else {
+            state.skip_field("alt")?;
+        }
+        if has_title {
+            state.serialize_field("title", &self.title)?;
+        } else {
+            state.skip_field("title")?;
+        }
+        if has_description {
+            state.serialize_field("description", &self.description)?;
+        } else {
+            state.skip_field("description")?;
+        }
+        if has_provider {
+            state.serialize_field("provider", &self.provider)?;
+        } else {
+            state.skip_field("provider")?;
+        }
+        if has_duration {
+            state.serialize_field("duration", &self.duration)?;
+        } else {
+            state.skip_field("duration")?;
+        }
+        if has_width {
+            state.serialize_field("width", &self.width)?;
+        } else {
+            state.skip_field("width")?;
+        }
+        if has_height {
+            state.serialize_field("height", &self.height)?;
+        } else {
+            state.skip_field("height")?;
+        }
+        state.end()
+    }
 }
 
 /// Marshal stored media items.
@@ -137,9 +285,7 @@ pub struct ContentMediaItem {
 /// # Errors
 ///
 /// Returns the JSON serialization failure.
-pub fn marshal_content_media_json(
-    items: &[ContentMediaItem],
-) -> Result<String, serde_json::Error> {
+pub fn marshal_content_media_json(items: &[ContentMediaItem]) -> Result<String, serde_json::Error> {
     if items.is_empty() {
         return Ok("[]".to_owned());
     }
@@ -165,7 +311,9 @@ pub fn parse_content_video_json(
 pub fn parse_content_video_json_bytes(
     raw: Option<&[u8]>,
 ) -> Result<Option<ContentVideo>, serde_json::Error> {
-    let Some(raw) = raw else { return Ok(None); };
+    let Some(raw) = raw else {
+        return Ok(None);
+    };
     if crate::validation::trim_unicode_whitespace(raw).is_empty() {
         return Ok(None);
     }
@@ -201,9 +349,9 @@ pub fn marshal_content_video_json(
 fn encoded_json<T: Serialize + ?Sized>(value: &T) -> Result<String, serde_json::Error> {
     let mut bytes = Vec::new();
     prepared::encode_json(value, &mut bytes)?;
-    String::from_utf8(bytes).map_err(|error| serde_json::Error::io(std::io::Error::new(
-        std::io::ErrorKind::InvalidData, error,
-    )))
+    String::from_utf8(bytes).map_err(|error| {
+        serde_json::Error::io(std::io::Error::new(std::io::ErrorKind::InvalidData, error))
+    })
 }
 
 /// Derive the hero image and video from presented attachment rows.
@@ -249,7 +397,7 @@ pub fn content_media_items_from_attachment_items(
     let mut out = Vec::with_capacity(items.len());
     for item in items {
         out.push(ContentMediaItem {
-            id: item.asset_id.trim().to_owned(),
+            id: item.asset_id.trim(),
             role: normalize_media_attachment_role(&item.role),
             kind: item.kind.clone(),
             url: first_non_blank(&[item.url.clone(), item.resolved_url.clone()]),
@@ -279,8 +427,10 @@ fn normalize_media_provider_name(provider: &InputBytes) -> InputBytes {
     crate::byte_text::lowercase(provider.trim().as_bytes()).into()
 }
 
-fn is_zero(value: &i64) -> bool {
-    *value == 0
+fn first_non_blank(values: &[InputBytes]) -> InputBytes {
+    values
+        .iter()
+        .map(InputBytes::trim)
+        .find(|v| !v.is_empty())
+        .unwrap_or_default()
 }
-
-fn first_non_blank(values: &[InputBytes]) -> InputBytes { values.iter().map(InputBytes::trim).find(|v| !v.is_empty()).unwrap_or_default() }

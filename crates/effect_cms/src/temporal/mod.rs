@@ -44,11 +44,20 @@ use effect::{
     Effect, HasWallClock, WallClock, effect, effect_map_error, effect_provide_some, service,
 };
 
+/// Date/time validation, normalization, display parsing and localized formatting.
 mod datetime;
+/// Duration normalization and localized duration formatting.
 mod duration;
+/// Layout-string formatting and parsing for date/time values.
 mod layout;
+/// Byte-preserving duration request readers over the native merged form cache.
+/// URL-encoded body values precede query values; multipart values follow query
+/// values. Parsing diagnostics are ignored while successfully decoded pairs remain.
+/// All transport limits are supplied by the consumer.
 mod request;
+/// Explicit translation context and typed format arguments.
 mod translate;
+/// IANA time-zone resolution and civil-time projection.
 mod zone;
 
 pub use self::datetime::{

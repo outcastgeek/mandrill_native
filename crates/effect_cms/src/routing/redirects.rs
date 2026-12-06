@@ -154,15 +154,23 @@ where
         StatusCode::PERMANENT_REDIRECT
     };
     Arc::new(move |request: &Request| {
-        let target_request = request.clone();
-        let response_request = request.clone();
+        let target_request = match request.try_clone() {
+            Ok(request) => request,
+            Err(error) => return effect::effect_die! { defect: effect::Defect::from(error), },
+        };
+        let response_request = match request.try_clone() {
+            Ok(request) => request,
+            Err(error) => return effect::effect_die! { defect: effect::Defect::from(error), },
+        };
         let route_name = route_name.clone();
         let route_path = route_path.clone();
         effect! {
-            let target_request = target_request.clone();
-            let response_request = response_request.clone();
             let route_name = route_name.clone();
             let route_path = route_path.clone();
+            let target_capture = target_request.try_clone();
+            let response_capture = response_request.try_clone();
+            let target_request = match target_capture { Ok(request) => request, Err(error) => effect::effect_die! { defect: effect::Defect::from(error), }? };
+            let response_request = match response_capture { Ok(request) => request, Err(error) => effect::effect_die! { defect: effect::Defect::from(error), }? };
             let resolved = effect_sync! { once; body: move || {
                 let route_path = route_path.as_ref()?;
                 if route_name.trim().is_empty() {
@@ -175,15 +183,15 @@ where
                 }
                 Some(append_encoded_query(target, &request_query_map(&target_request)))
             }, }?;
-            let Some(target) = resolved else {
-                return not_found_reply();
-            };
-            match BodyStatus::new(status) {
-                Ok(body_status) => new_redirect_access_response(
-                    Some(Arc::new(move |_: &Request| target.clone())),
-                    body_status,
-                )(&response_request)?,
-                Err(_) => bodyless_redirect_reply(status, &response_request, target.as_str()),
+            match resolved {
+                Some(target) => match BodyStatus::new(status) {
+                    Ok(body_status) => new_redirect_access_response(
+                        Some(Arc::new(move |_: &Request| target.clone())),
+                        body_status,
+                    )(&response_request)?,
+                    Err(_) => bodyless_redirect_reply(status, &response_request, target.as_str()),
+                },
+                None => not_found_reply(),
             }
         }
     })
@@ -248,8 +256,12 @@ pub fn build_resource_sse_url(
 }
 
 /// Append an SSE route URL into admitted output using prepared query-decoding storage.
+///
 /// Existing pairs remain in sorted-key and repeated-value order and the page is
 /// replaced. A failure restores the supplied output prefix.
+///
+/// # Errors
+/// Returns a server error if request limits, prepared query decoding or output capacity refuse the URL. The existing output prefix is preserved.
 pub fn build_resource_sse_url_into(
     request: &Request,
     route_set: &ResourceRouteSet,
@@ -340,14 +352,20 @@ pub fn build_resource_sse_url_for_kind<R: Registry + ?Sized>(
     let Some(definition) = find_resource_definition(resources, kind) else {
         return build_resource_sse_url(request, &ResourceRouteSet::default(), page, route_path);
     };
-    let management_aux = !definition.management_routes.aux.with(|aux| aux.is_empty());
-    let public_aux = !definition.public_routes.aux.with(|aux| aux.is_empty());
+    let management_aux = !definition
+        .management_routes
+        .aux
+        .with(std::collections::BTreeMap::is_empty);
+    let public_aux = !definition
+        .public_routes
+        .aux
+        .with(std::collections::BTreeMap::is_empty);
     let route_set = if manage && management_aux {
-        definition.management_routes.clone()
+        definition.management_routes
     } else if public_aux {
-        definition.public_routes.clone()
+        definition.public_routes
     } else {
-        definition.management_routes.clone()
+        definition.management_routes
     };
     build_resource_sse_url(request, &route_set, page, route_path)
 }

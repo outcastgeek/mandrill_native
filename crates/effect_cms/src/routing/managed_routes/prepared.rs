@@ -33,6 +33,9 @@ pub(super) struct RouteTable<E: Send + 'static, R: Send + Sync + 'static> {
 
 impl<E: Send + 'static, R: Send + Sync + 'static> PreparedManagedRouteStorage<E, R> {
     /// Region payload needed for the retained route descriptor and slot tables.
+    ///
+    /// # Errors
+    /// Returns a memory error if a slot-table layout or total payload size overflows.
     pub fn storage_bytes(capacity: PreparedManagedRouteCapacity) -> Result<Bytes, MemoryError> {
         let rows = Layout::array::<ManagedRoute<E, R>>(capacity.routes.get())
             .map_err(|_| MemoryError::InvalidLayout)?;
@@ -43,6 +46,9 @@ impl<E: Send + 'static, R: Send + Sync + 'static> PreparedManagedRouteStorage<E,
     }
 
     /// Provision the route tables before registering any consumer callbacks.
+    ///
+    /// # Errors
+    /// Returns a memory error if the layout, region lookup, owner retention or route-table allocation fails.
     pub fn prepare(
         memory: &PreparedMemory<'static>,
         region: RegionId,
@@ -116,7 +122,11 @@ impl<E: Send + 'static, R: Send + Sync + 'static> Drop for RouteTable<E, R> {
     }
 }
 
-fn check_count(resource: usize, requested: usize, available: usize) -> Result<(), MemoryError> {
+const fn check_count(
+    resource: usize,
+    requested: usize,
+    available: usize,
+) -> Result<(), MemoryError> {
     if requested > available {
         return Err(MemoryError::CapacityExceeded {
             resource,

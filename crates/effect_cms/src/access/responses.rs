@@ -97,7 +97,10 @@ where
         StatusCode::UNAUTHORIZED => Bytes::from_static(b"Unauthorized\n"),
         StatusCode::FORBIDDEN => Bytes::from_static(b"Forbidden\n"),
         StatusCode::FOUND => Bytes::from_static(b"Found\n"),
-        status => Bytes::from(format!("{}\n", status.canonical_reason().unwrap_or_default())),
+        status => Bytes::from(format!(
+            "{}\n",
+            status.canonical_reason().unwrap_or_default()
+        )),
     };
     // The body is the status text followed by a newline.
     reply! {
@@ -114,7 +117,7 @@ where
 ///
 /// Shared with the routing owner so a body-forbidden redirection status emits the same
 /// location value as a body-bearing one.
-pub(crate) fn hex_escape_non_ascii(target: &str) -> String {
+pub fn hex_escape_non_ascii(target: &str) -> String {
     let mut escaped = String::with_capacity(target.len());
     for byte in target.bytes() {
         if byte < 0x80 {
@@ -146,10 +149,7 @@ fn translate(
     if key.is_empty() {
         return String::new();
     }
-    match translate_key {
-        Some(translate) => translate(request, key),
-        None => key.to_owned(),
-    }
+    translate_key.map_or_else(|| key.to_owned(), |translate| translate(request, key))
 }
 
 /// Redirect-target resolution.
@@ -162,7 +162,7 @@ fn translate(
 ///
 /// Shared with the routing owner, whose query-preserving and mutation-result redirects
 /// resolve their targets through this same rule for every redirection status.
-pub(crate) fn resolved_redirect_target(request: &Request, target: &str) -> String {
+pub fn resolved_redirect_target(request: &Request, target: &str) -> String {
     if !is_parsable_url(target) || has_scheme_or_host(target) {
         return target.to_owned();
     }
@@ -170,10 +170,9 @@ pub(crate) fn resolved_redirect_target(request: &Request, target: &str) -> Strin
     let oldpath = if escaped.is_empty() { "/" } else { escaped };
     let mut url = target.to_owned();
     if !url.starts_with('/') {
-        let olddir = match oldpath.rfind('/') {
-            Some(index) => oldpath.get(..=index).unwrap_or_default(),
-            None => "",
-        };
+        let olddir = oldpath
+            .rfind('/')
+            .map_or("", |index| oldpath.get(..=index).unwrap_or_default());
         url = format!("{olddir}{url}");
     }
     let (path, query) = match url.split_once('?') {
@@ -229,7 +228,8 @@ fn is_parsable_url(target: &str) -> bool {
             Some((authority, path)) => (authority, path),
             None => (authority_and_path, ""),
         };
-        let valid_userinfo = authority.rsplit_once('@')
+        let valid_userinfo = authority
+            .rsplit_once('@')
             .is_none_or(|(userinfo, _host)| crate::url_text::valid_raw_userinfo(userinfo));
         valid_userinfo && valid_percent_escapes(authority) && valid_percent_escapes(path)
     } else {
@@ -265,10 +265,9 @@ fn has_scheme_or_host(target: &str) -> bool {
         Some((authority, _path)) => authority,
         None => authority_and_path,
     };
-    let host = match authority.rfind('@') {
-        Some(index) => authority.get(index + 1..).unwrap_or_default(),
-        None => authority,
-    };
+    let host = authority.rfind('@').map_or(authority, |index| {
+        authority.get(index + 1..).unwrap_or_default()
+    });
     !host.is_empty()
 }
 
@@ -376,7 +375,10 @@ where
 {
     Arc::new(move |request: &Request| {
         let path = path.clone();
-        let request = request.clone();
+        let request = match request.try_clone() {
+            Ok(request) => request,
+            Err(error) => return effect::effect_die! { defect: effect::Defect::from(error), },
+        };
         effect_sync! { body: move || {
             let Some(path) = path.as_ref() else {
                 return fallback_status_reply(status);
@@ -437,7 +439,10 @@ where
         };
         let translate_key = translate_key.clone();
         let key = key.clone();
-        let request = request.clone();
+        let request = match request.try_clone() {
+            Ok(request) => request,
+            Err(error) => return effect::effect_die! { defect: effect::Defect::from(error), },
+        };
         effect! {
             // Translation is part of the run, not of the description: a port that
             // reads caller state observes it when the response is actually produced.
@@ -466,7 +471,10 @@ where
             return effect_sync! { body: move || fallback_status_reply(status), };
         };
         let key = key.clone();
-        let request = request.clone();
+        let request = match request.try_clone() {
+            Ok(request) => request,
+            Err(error) => return effect::effect_die! { defect: effect::Defect::from(error), },
+        };
         effect! {
             let key = key.clone();
             let reply = render(&request, status.native(), key)?;

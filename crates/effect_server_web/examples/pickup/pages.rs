@@ -124,7 +124,9 @@ const FAILURE_CLOSE: &str = failure_close!();
 
 #[derive(Clone, Copy)]
 pub(crate) struct ErrorPage {
+    /// Static safe failure message shown to the pickup customer.
     pub(crate) message: &'static str,
+    /// Pre-escaped complete static HTML response for this stock failure.
     pub(crate) html: &'static str,
 }
 

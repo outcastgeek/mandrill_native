@@ -16,9 +16,9 @@ use effect::{
     AdmissionCapacity, AdmissionError, AdmissionPermit, Effect, Exit, HasClock, HasTaskSpawner,
     ProviderAdmission, Scope,
 };
+use effect::{KeyDomain, StableKey};
 #[cfg(any(feature = "identity", feature = "otel"))]
 use effect::{PreparedAdmissionError, PreparedProviderAdmission};
-use effect::{KeyDomain, StableKey};
 use effect::{effect, effect_timeout};
 use http::{HeaderMap, HeaderValue};
 use std::num::{NonZeroU64, NonZeroUsize};
@@ -61,9 +61,11 @@ impl RetryAfter {
         Self(seconds)
     }
     /// Render the RFC delta-seconds field from the caller's explicit value.
+    ///
+    /// # Errors
+    /// This conversion is infallible: every positive `u64` renders as valid delta-seconds.
     pub fn header(self) -> Result<HeaderValue, WebError> {
-        HeaderValue::from_str(&self.0.to_string())
-            .map_err(|_| WebError::Configuration("Retry-After seconds".into()))
+        Ok(HeaderValue::from(self.0.get()))
     }
 }
 /// A typed local rejection decision, supplied to an application renderer.
@@ -79,14 +81,29 @@ pub struct MaintenanceRejection {
 }
 impl MaintenanceRejection {
     /// Apply native no-store/retry metadata after the application builds its body.
+    ///
+    /// # Errors
+    /// Returns a memory refusal if the response header map is at capacity.
     pub fn headers(self, headers: &mut HeaderMap) -> Result<(), WebError> {
-        headers.insert(
-            http::header::CACHE_CONTROL,
-            HeaderValue::from_static("no-store"),
-        );
-        headers.insert(http::header::RETRY_AFTER, self.retry_after.header()?);
+        headers
+            .try_insert(
+                http::header::CACHE_CONTROL,
+                HeaderValue::from_static("no-store"),
+            )
+            .map_err(|_| {
+                WebError::Memory(effect::memory::MemoryError::CollectionReservationFailed)
+            })?;
+        headers
+            .try_insert(http::header::RETRY_AFTER, self.retry_after.header()?)
+            .map_err(|_| {
+                WebError::Memory(effect::memory::MemoryError::CollectionReservationFailed)
+            })?;
         if self.mode == MaintenanceMode::ReadOnly {
-            headers.insert("x-write-hold", HeaderValue::from_static("active"));
+            headers
+                .try_insert("x-write-hold", HeaderValue::from_static("active"))
+                .map_err(|_| {
+                    WebError::Memory(effect::memory::MemoryError::CollectionReservationFailed)
+                })?;
         }
         Ok(())
     }
@@ -127,10 +144,13 @@ impl Maintenance {
             *control
                 .state
                 .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner) = mode
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = mode;
         }, }
     }
     /// Classify local policy without synthesizing a user-facing response.
+    ///
+    /// # Errors
+    /// Returns the selected rejection when the current mode excludes this operation class.
     pub fn decision(&self, class: AdmissionClass) -> Result<(), MaintenanceRejection> {
         let mode = self.mode();
         if class == AdmissionClass::Operational
@@ -171,13 +191,22 @@ impl Maintenance {
     }
 }
 /// Session admission delegates immediate reservation/draining to the core provider.
-#[derive(Clone)]
 #[must_use]
 pub struct SessionAdmission {
     /// Existing provider admission owner; no second semaphore.
     owner: ProviderAdmission,
 }
 impl SessionAdmission {
+    /// Retain this operation owner before publishing another handle.
+    ///
+    /// # Errors
+    /// Returns the actual memory refusal if session admission ownership cannot be retained.
+    pub fn try_clone(&self) -> Result<Self, effect::memory::MemoryError> {
+        Ok(Self {
+            owner: self.owner.try_clone()?,
+        })
+    }
+
     /// Select a positive local maximum of live sessions, with no arbitrary default.
     pub fn new(maximum: NonZeroUsize) -> Self {
         Self {
@@ -196,7 +225,10 @@ impl SessionAdmission {
         scope: Scope<E>,
         on_error: impl Fn(AdmissionError) -> E + Send + Sync + 'static,
     ) -> Effect<(), E, R> {
-        let owner = self.owner.clone();
+        let owner = match self.owner.try_clone() {
+            Ok(owner) => owner,
+            Err(error) => return effect::effect_die! { defect: effect::Defect::from(error), },
+        };
         effect! {
         bind;
         program: effect_try_sync! { body: move || owner.admit(), on_error: on_error, },
@@ -222,28 +254,41 @@ impl SessionAdmission {
     pub(crate) fn reservation<E: Send + 'static, R: Send + Sync + 'static>(
         &self,
     ) -> effect::ResourceBinding<Result<AdmissionPermit, AdmissionError>, E, R> {
-        let owner = self.owner.clone();
-        effect_using! {
-            binding;
-            acquire: effect_sync! { body: move || owner.admit() },
-        }
+        let acquire = match self.owner.try_clone() {
+            Ok(owner) => effect_sync! { body: move || owner.admit() },
+            Err(error) => effect::effect_die! { defect: effect::Defect::from(error), },
+        };
+        effect_using! { binding; acquire: acquire, }
     }
     /// Close new local sessions and join every already owned reservation.
     pub fn shutdown<E: Send + 'static, R: Send + Sync + 'static>(&self) -> Effect<(), E, R> {
-        let owner = self.owner.clone();
+        let owner = match self.owner.try_clone() {
+            Ok(owner) => owner,
+            Err(error) => return effect::effect_die! { defect: effect::Defect::from(error), },
+        };
         effect_future! {
             exit_with_context; body: move |_, _| {
             let drain = owner.stop();
             async move {
-                drain.wait().await;
-                Exit::Success(())
+                match drain {
+                    Ok(drain) => match drain.wait().await {
+                        Ok(()) => Exit::Success(()),
+                        Err(error) => Exit::Die(effect::Defect::from(error)),
+                    },
+                    Err(error) => Exit::Die(effect::Defect::from(error)),
+                }
             }
         }, }
     }
 }
 /// Apply a deadline only to deliberately finite work. Core timeout cancels and
 /// joins the loser including asynchronous cleanup; no detached native future.
+///
+/// # Errors
+/// Returns a configuration error if the finite-work deadline is zero.
 pub fn finite<A, E, R>(
+    storage: &effect::EffectConstruction<R, E>,
+    execution: &effect::PreparedScopedExecution<E>,
     program: Effect<A, E, R>,
     deadline: Duration,
     on_timeout: impl Fn() -> E + Send + Sync + 'static,
@@ -257,12 +302,15 @@ where
         return Err(WebError::Configuration("finite deadline".into()));
     }
     Ok(effect_timeout! {
+        storage: storage,
+        execution: execution,
         program: program,
         duration: deadline,
         on_timeout: on_timeout,
     })
 }
 /// A rate-limit decision through the selected core store and explicit UTC instant.
+///
 /// Denied/ImpossibleCost/AdaptationRequired invoke the selected rejection Effect. Store
 /// capacity/backend/uncertainty remain typed E via `on_error`.
 /// HTTP consumers can select a 429 response for a rate-policy rejection.
@@ -297,20 +345,38 @@ where
 /// Execute one independent finite producer with an existing core reservation held
 /// until its Effect and nested cleanup finish. Used by disabled origin caches.
 pub(crate) fn independent<A: Send + 'static, E: Send + 'static, R: Send + Sync + 'static>(
-    owner: ProviderAdmission,
+    owner: &ProviderAdmission,
     work: impl Fn() -> Effect<A, E, R> + Send + Sync + 'static,
     capacity: impl Fn(AdmissionError) -> E + Send + Sync + 'static,
 ) -> Effect<A, E, R> {
+    let owner = match owner.try_clone() {
+        Ok(owner) => owner,
+        Err(error) => return effect::effect_die! { defect: effect::Defect::from(error), },
+    };
     effect_using! {
         acquire: effect_try_sync! { body { owner.admit() }, on_error: capacity, },
         body: move |_permit| work(),
     }
 }
 
+/// Reject ownership retention before entering an operation without a domain mapper.
+pub(crate) fn retained<A: Send + 'static, E: Send + 'static, R: Send + Sync + 'static>(
+    value: Result<A, effect::memory::MemoryError>,
+) -> Effect<A, E, R> {
+    effect! { from_exit_once; exit: match value {
+        Ok(value) => Exit::Success(value),
+        Err(error) => Exit::Die(effect::Defect::from(error)),
+    }, }
+}
+
 /// Admit prepared controls before invoking the selected stage. The permit
 /// lives in the driver until the existing stage returns its complete outcome.
 #[cfg(any(feature = "identity", feature = "otel"))]
-pub(crate) fn prepared_independent<A: Send + 'static, E: Send + 'static, R: Send + Sync + 'static>(
+pub(crate) fn prepared_independent<
+    A: Send + 'static,
+    E: Send + 'static,
+    R: Send + Sync + 'static,
+>(
     owner: Arc<PreparedProviderAdmission>,
     work: impl Fn() -> Effect<A, E, R> + Clone + Send + Sync + 'static,
     capacity: impl Fn(PreparedAdmissionError) -> E + Clone + Send + Sync + 'static,

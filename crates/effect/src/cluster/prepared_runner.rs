@@ -31,6 +31,9 @@ pub struct PreparedClusterRunnerMemory {
 impl PreparedClusterRunnerMemory {
     /// Controls and retained address records, excluding caller-owned identity
     /// bytes and the partition allocator's headers and alignment.
+    ///
+    /// # Errors
+    /// Returns an invalid-layout or arithmetic-overflow error if the requested backing cannot be represented.
     pub fn storage_bytes(maximum_pending: NonZeroUsize) -> Result<Bytes, MemoryError> {
         let records = Layout::array::<Option<ClusterAddress>>(maximum_pending.get())
             .map_err(|_| MemoryError::InvalidLayout)?;
@@ -42,6 +45,9 @@ impl PreparedClusterRunnerMemory {
             )?)
     }
 
+    ///
+    /// # Errors
+    /// Returns the actual layout, arithmetic, region-selection, or allocation refusal while preparing the selected backing.
     pub fn prepare(
         memory: &PreparedMemory<'static>,
         region: RegionId,
@@ -91,6 +97,7 @@ impl PreparedClusterRunnerMemory {
                 .find(|(_, slot)| slot.is_none())
                 .ok_or(MemoryError::NoSlot)?;
             *slot = Some(address.clone());
+            drop(records);
             index
         };
         Ok(ActiveRun { active, index })
@@ -115,7 +122,9 @@ impl Drop for ActiveRun {
     }
 }
 
-/// The delivery claim and its preadmitted reply writer. A native executor
+/// The delivery claim and its preadmitted reply writer.
+///
+/// A native executor
 /// keeps this owner until its work settles, including any external cancellation
 /// handoff, and returns the same delivery when a reply is ready to record.
 pub struct PreparedClusterDelivery {
@@ -126,26 +135,35 @@ pub struct PreparedClusterDelivery {
 
 impl PreparedClusterDelivery {
     #[must_use]
-    pub fn token(&self) -> &ClaimToken {
+    /// Borrow the fenced claim token required when recording this delivery's result.
+    pub const fn token(&self) -> &ClaimToken {
         &self.claim.token
     }
 
     #[must_use]
+    /// Borrow the accepted request payload retained by the delivery claim.
     pub fn payload(&self) -> &[u8] {
         self.claim.payload.as_ref()
     }
 
     #[must_use]
+    /// Read the reply byte quota admitted before this delivery was claimed.
     pub fn reply_capacity(&self) -> Bytes {
         self.reply.capacity()
     }
 
     /// Append within the preadmitted reply size.
+    ///
+    /// # Errors
+    /// Returns actual reply byte-capacity or arithmetic refusal without partially appending input.
     pub fn append_reply(&mut self, bytes: &[u8]) -> Result<(), MemoryError> {
         self.reply.extend_from_slice(bytes)
     }
 
     /// Write a prepared RPC envelope directly to this delivery's reply slot.
+    ///
+    /// # Errors
+    /// Returns actual reply schema, envelope, frame, or prepared destination capacity refusal.
     pub fn encode_reply<'a>(
         &mut self,
         encoder: PreparedRpcEncoder,
@@ -159,15 +177,21 @@ impl PreparedClusterDelivery {
 
 /// Selects a native executor and the actual demand needed before claiming work.
 pub trait PreparedClusterExecutor: Send + Sync {
+    /// Executor-owned capacity admitted before accepted work begins.
     type Reservation: Send;
+    /// Failure returned by the native executor while processing a delivery.
     type Error: Send + 'static;
 
+    ///
+    /// # Errors
+    /// Returns the selected executor admission failure before accepted work is invoked.
     fn try_reserve(
         &self,
         owner: &ClusterOwner,
         reply_capacity: Bytes,
     ) -> Result<Self::Reservation, MemoryError>;
 
+    /// Execute a reserved delivery and return its retained owner with the reply kind.
     fn execute(
         &self,
         reservation: Self::Reservation,
@@ -178,26 +202,40 @@ pub trait PreparedClusterExecutor: Send + Sync {
 /// One fenced claim request. Multiple callers can submit independently using
 /// the same pending records and per-entity bound.
 pub struct PreparedClusterRunRequest {
+    /// Fenced cluster owner requesting the next eligible delivery.
     pub owner: ClusterOwner,
+    /// Current time used to evaluate claim eligibility.
     pub now: UtcMillis,
+    /// Expiry instant requested for the claimed delivery lease.
     pub lease_until: UtcMillis,
 }
 
 #[derive(Debug)]
+/// Claim or execution failure retaining fencing information when completion is uncertain.
 pub enum PreparedClusterRunnerError<E, C> {
     /// The prepared operation refused before claiming work.
     Memory(MemoryError),
+    /// The store failed while deciding whether a delivery was claimed.
     UncertainClaim(ClusterStoreError),
+    /// Native execution failed after a delivery claim was acquired.
     Execution {
+        /// Original fencing token retained for recovery after this failure.
         token: PreparedClusterClaimToken,
+        /// Failure reported after the delivery was claimed.
         source: E,
     },
+    /// The completion timestamp could not be obtained after execution.
     UncertainCompletionClock {
+        /// Original fencing token retained for recovery after this failure.
         token: PreparedClusterClaimToken,
+        /// Failure reported after the delivery was claimed.
         source: C,
     },
+    /// The store failed while recording the completed delivery.
     UncertainCompletion {
+        /// Original fencing token retained for recovery after this failure.
         token: PreparedClusterClaimToken,
+        /// Failure reported after the delivery was claimed.
         source: PreparedClusterStoreError,
     },
 }
@@ -207,6 +245,7 @@ pub struct PreparedClusterClaimToken(RetainedValue<ClaimToken, ()>);
 
 impl PreparedClusterClaimToken {
     #[must_use]
+    /// Borrow the original fenced claim token retained with this error.
     pub fn token(&self) -> &ClaimToken {
         &self.0
     }
@@ -248,6 +287,9 @@ impl ClusterRunner {
     /// Reserve every local delivery owner, claim one message and run its native
     /// executor. The completion clock and store transition execute together
     /// after the reply returns, with no suspension between them.
+    ///
+    /// # Errors
+    /// Returns selected delivery admission, claim, executor, reply, or settlement failure without abandoning accepted work.
     pub async fn run_next_prepared<T: PreparedClusterExecutor, C: Send + 'static>(
         store: &MemoryClusterMessageStore,
         memory: &PreparedClusterRunnerMemory,
@@ -355,7 +397,7 @@ fn claim_delivery<R, E, C>(
     }))
 }
 
-fn claim_error<E, C>(error: PreparedClusterStoreError) -> PreparedClusterRunnerError<E, C> {
+const fn claim_error<E, C>(error: PreparedClusterStoreError) -> PreparedClusterRunnerError<E, C> {
     match error {
         PreparedClusterStoreError::Memory(error) => PreparedClusterRunnerError::Memory(error),
         PreparedClusterStoreError::Store(error) => {

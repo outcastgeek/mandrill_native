@@ -1,9 +1,12 @@
+//! Dialog markup, configuration, and rendering helpers.
+
 #![allow(non_snake_case)]
 
 use crate::components::{ComponentInfo, shared};
-use maud::{Markup, html};
+use maud::{Markup, Render, html};
 use std::collections::BTreeMap;
 
+/// Registry entries identifying the renderers exported by this module.
 pub const COMPONENTS: &[ComponentInfo] = &[
     ComponentInfo {
         family: "unstyled",
@@ -68,20 +71,32 @@ pub const COMPONENTS: &[ComponentInfo] = &[
 ];
 
 #[derive(Clone, Debug, Eq, PartialEq)]
+/// Configuration for rendering dialog markup.
 pub struct DialogProps {
+    /// DOM identifier used to associate this element with labels and controls.
     pub id: String,
+    /// Whether the disclosure or overlay starts open.
     pub open: bool,
+    /// Additional CSS classes merged into the rendered element's class list.
     pub class: String,
+    /// Additional named HTML attributes available to the renderer.
     pub attributes: BTreeMap<String, String>,
+    /// Accessible name supplied to assistive technology.
     pub aria_label: String,
+    /// IDs of elements that provide an accessible description.
     pub aria_described_by: String,
+    /// IDs of elements that provide the accessible name.
     pub aria_labelled_by: String,
+    /// Semantic role used by the component.
     pub role: String,
+    /// Client-side state signal referenced by generated expressions.
     pub signal: String,
+    /// After close action used when rendering this component.
     pub after_close_action: String,
 }
 
 impl Default for DialogProps {
+    /// Creates the initial property values with `open = false`.
     fn default() -> Self {
         Self {
             id: String::new(),
@@ -99,16 +114,24 @@ impl Default for DialogProps {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
+/// Configuration for rendering dialog trigger markup.
 pub struct DialogTriggerProps {
+    /// DOM identifier for the dialog element or controlled region.
     pub dialog_id: String,
+    /// Additional CSS classes merged into the rendered element's class list.
     pub class: String,
+    /// Additional named HTML attributes available to the renderer.
     pub attributes: BTreeMap<String, String>,
+    /// Native HTML type attribute for the rendered element.
     pub type_attr: String,
+    /// Accessible name supplied to assistive technology.
     pub aria_label: String,
+    /// Client-side state signal referenced by generated expressions.
     pub signal: String,
 }
 
 impl Default for DialogTriggerProps {
+    /// Creates the initial property values used by this component.
     fn default() -> Self {
         Self {
             dialog_id: String::new(),
@@ -122,26 +145,41 @@ impl Default for DialogTriggerProps {
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
+/// Configuration for rendering dialog overlay markup.
 pub struct DialogOverlayProps {
+    /// DOM identifier for the dialog element or controlled region.
     pub dialog_id: String,
+    /// Additional CSS classes merged into the rendered element's class list.
     pub class: String,
+    /// Additional named HTML attributes available to the renderer.
     pub attributes: BTreeMap<String, String>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
+/// Configuration for rendering dialog content markup.
 pub struct DialogContentProps {
+    /// DOM identifier for the dialog element or controlled region.
     pub dialog_id: String,
+    /// Size token used to choose dimensions, spacing, or typography.
     pub size: &'static str,
+    /// Whether to enable disable full width for this component.
     pub disable_full_width: bool,
+    /// Additional CSS classes merged into the rendered element's class list.
     pub class: String,
+    /// Additional named HTML attributes available to the renderer.
     pub attributes: BTreeMap<String, String>,
+    /// Accessible name supplied to assistive technology.
     pub aria_label: String,
+    /// IDs of elements that provide an accessible description.
     pub aria_described_by: String,
+    /// IDs of elements that provide the accessible name.
     pub aria_labelled_by: String,
+    /// Semantic role used by the component.
     pub role: String,
 }
 
 impl Default for DialogContentProps {
+    /// Creates the initial property values with `size = shared::SIZE_MD`, `disable_full_width = false`.
     fn default() -> Self {
         Self {
             dialog_id: String::new(),
@@ -158,20 +196,29 @@ impl Default for DialogContentProps {
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
+/// Configuration for rendering dialog header markup.
 pub struct DialogHeaderProps {
+    /// Additional CSS classes merged into the rendered element's class list.
     pub class: String,
+    /// Additional named HTML attributes available to the renderer.
     pub attributes: BTreeMap<String, String>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
+/// Configuration for rendering dialog title markup.
 pub struct DialogTitleProps {
+    /// Level used when rendering this component.
     pub level: String,
+    /// DOM identifier used to associate this element with labels and controls.
     pub id: String,
+    /// Additional CSS classes merged into the rendered element's class list.
     pub class: String,
+    /// Additional named HTML attributes available to the renderer.
     pub attributes: BTreeMap<String, String>,
 }
 
 impl Default for DialogTitleProps {
+    /// Creates the initial property values used by this component.
     fn default() -> Self {
         Self {
             level: "h2".to_string(),
@@ -183,20 +230,29 @@ impl Default for DialogTitleProps {
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
+/// Configuration for rendering dialog description markup.
 pub struct DialogDescriptionProps {
+    /// DOM identifier used to associate this element with labels and controls.
     pub id: String,
+    /// Additional CSS classes merged into the rendered element's class list.
     pub class: String,
+    /// Additional named HTML attributes available to the renderer.
     pub attributes: BTreeMap<String, String>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
+/// Configuration for rendering dialog footer markup.
 pub struct DialogFooterProps {
+    /// Additional CSS classes merged into the rendered element's class list.
     pub class: String,
+    /// Additional named HTML attributes available to the renderer.
     pub attributes: BTreeMap<String, String>,
+    /// Alignment token for content within the available space.
     pub align: String,
 }
 
 impl Default for DialogFooterProps {
+    /// Creates the initial property values used by this component.
     fn default() -> Self {
         Self {
             class: String::new(),
@@ -207,17 +263,26 @@ impl Default for DialogFooterProps {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
+/// Configuration for rendering dialog close markup.
 pub struct DialogCloseProps {
+    /// DOM identifier for the dialog element or controlled region.
     pub dialog_id: String,
+    /// Additional CSS classes merged into the rendered element's class list.
     pub class: String,
+    /// Additional named HTML attributes available to the renderer.
     pub attributes: BTreeMap<String, String>,
+    /// Accessible name supplied to assistive technology.
     pub aria_label: String,
+    /// Whether to display icon.
     pub show_icon: bool,
+    /// Client-side state signal referenced by generated expressions.
     pub signal: String,
+    /// After close action used when rendering this component.
     pub after_close_action: String,
 }
 
 impl Default for DialogCloseProps {
+    /// Creates the initial property values with `show_icon = true`.
     fn default() -> Self {
         Self {
             dialog_id: String::new(),
@@ -233,56 +298,67 @@ impl Default for DialogCloseProps {
 
 impl DialogProps {
     #[must_use]
+    /// Sets `id` and returns the updated properties. DOM identifier used to associate this element with labels and controls.
     pub fn with_id(mut self, value: impl Into<String>) -> Self {
         self.id = value.into();
         self
     }
     #[must_use]
+    /// Sets `open` and returns the updated properties. Whether the disclosure or overlay starts open.
     pub const fn with_open(mut self, value: bool) -> Self {
         self.open = value;
         self
     }
     #[must_use]
+    /// Sets `class` and returns the updated properties. Additional CSS classes merged into the rendered element's class list.
     pub fn with_class(mut self, value: impl Into<String>) -> Self {
         self.class = value.into();
         self
     }
     #[must_use]
+    /// Adds or replaces one named attribute and returns the updated properties.
     pub fn with_attribute(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
         self.attributes.insert(name.into(), value.into());
         self
     }
     #[must_use]
+    /// Sets `aria_label` and returns the updated properties. Accessible name supplied to assistive technology.
     pub fn with_aria_label(mut self, value: impl Into<String>) -> Self {
         self.aria_label = value.into();
         self
     }
     #[must_use]
+    /// Sets `aria_described_by` and returns the updated properties. IDs of elements that provide an accessible description.
     pub fn with_aria_described_by(mut self, value: impl Into<String>) -> Self {
         self.aria_described_by = value.into();
         self
     }
     #[must_use]
+    /// Sets `aria_labelled_by` and returns the updated properties. IDs of elements that provide the accessible name.
     pub fn with_aria_labelled_by(mut self, value: impl Into<String>) -> Self {
         self.aria_labelled_by = value.into();
         self
     }
     #[must_use]
+    /// Sets `role` and returns the updated properties. Semantic role used by the component.
     pub fn with_role(mut self, value: impl Into<String>) -> Self {
         self.role = value.into();
         self
     }
     #[must_use]
+    /// Sets `signal` and returns the updated properties. Client-side state signal referenced by generated expressions.
     pub fn with_signal(mut self, value: impl Into<String>) -> Self {
         self.signal = value.into();
         self
     }
     #[must_use]
+    /// Sets `after_close_action` and returns the updated properties.
     pub fn with_after_close_action(mut self, value: impl Into<String>) -> Self {
         self.after_close_action = value.into();
         self
     }
     #[must_use]
+    /// Computes classes from `signal`, `open`, `class`.
     pub fn build_classes(&self) -> String {
         if !self.signal.is_empty() || self.open {
             shared::build_classes(&["fixed inset-0 z-50", self.class.as_str()])
@@ -291,6 +367,7 @@ impl DialogProps {
         }
     }
     #[must_use]
+    /// Builds attributes from component configuration and supplied attribute values.
     pub fn build_attributes(&self) -> BTreeMap<String, String> {
         let mut attrs = self.attributes.clone();
         if !self.id.is_empty() {
@@ -341,40 +418,48 @@ impl DialogProps {
 
 impl DialogTriggerProps {
     #[must_use]
+    /// Sets `dialog_id` and returns the updated properties.
     pub fn with_dialog_id(mut self, value: impl Into<String>) -> Self {
         self.dialog_id = value.into();
         self
     }
     #[must_use]
+    /// Sets `class` and returns the updated properties. Additional CSS classes merged into the rendered element's class list.
     pub fn with_class(mut self, value: impl Into<String>) -> Self {
         self.class = value.into();
         self
     }
     #[must_use]
+    /// Adds or replaces one named attribute and returns the updated properties.
     pub fn with_attribute(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
         self.attributes.insert(name.into(), value.into());
         self
     }
     #[must_use]
+    /// Sets `type_attr` and returns the updated properties. Native HTML type attribute for the rendered element.
     pub fn with_type(mut self, value: impl Into<String>) -> Self {
         self.type_attr = value.into();
         self
     }
     #[must_use]
+    /// Sets `aria_label` and returns the updated properties. Accessible name supplied to assistive technology.
     pub fn with_aria_label(mut self, value: impl Into<String>) -> Self {
         self.aria_label = value.into();
         self
     }
     #[must_use]
+    /// Sets `signal` and returns the updated properties. Client-side state signal referenced by generated expressions.
     pub fn with_signal(mut self, value: impl Into<String>) -> Self {
         self.signal = value.into();
         self
     }
     #[must_use]
+    /// Computes classes from `class`.
     pub fn build_classes(&self) -> String {
         shared::build_classes(&["cursor-pointer", self.class.as_str()])
     }
     #[must_use]
+    /// Builds trigger attributes from component configuration and supplied attribute values.
     pub fn build_trigger_attributes(&self) -> BTreeMap<String, String> {
         let mut attrs = self.attributes.clone();
         if !self.type_attr.is_empty() {
@@ -397,21 +482,25 @@ impl DialogTriggerProps {
 
 impl DialogOverlayProps {
     #[must_use]
+    /// Sets `dialog_id` and returns the updated properties.
     pub fn with_dialog_id(mut self, value: impl Into<String>) -> Self {
         self.dialog_id = value.into();
         self
     }
     #[must_use]
+    /// Sets `class` and returns the updated properties. Additional CSS classes merged into the rendered element's class list.
     pub fn with_class(mut self, value: impl Into<String>) -> Self {
         self.class = value.into();
         self
     }
     #[must_use]
+    /// Adds or replaces one named attribute and returns the updated properties.
     pub fn with_attribute(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
         self.attributes.insert(name.into(), value.into());
         self
     }
     #[must_use]
+    /// Computes classes from `class`.
     pub fn build_classes(&self) -> String {
         shared::build_classes(&[
             "fixed inset-0 bg-overlay-bg backdrop-blur-sm animate-overlay-in",
@@ -422,51 +511,61 @@ impl DialogOverlayProps {
 
 impl DialogContentProps {
     #[must_use]
+    /// Sets `dialog_id` and returns the updated properties.
     pub fn with_dialog_id(mut self, value: impl Into<String>) -> Self {
         self.dialog_id = value.into();
         self
     }
     #[must_use]
+    /// Sets `size` and returns the updated properties. Size token used to choose dimensions, spacing, or typography.
     pub const fn with_size(mut self, value: &'static str) -> Self {
         self.size = value;
         self
     }
     #[must_use]
+    /// Sets `disable_full_width` and returns the updated properties.
     pub const fn with_disable_full_width(mut self, value: bool) -> Self {
         self.disable_full_width = value;
         self
     }
     #[must_use]
+    /// Sets `class` and returns the updated properties. Additional CSS classes merged into the rendered element's class list.
     pub fn with_class(mut self, value: impl Into<String>) -> Self {
         self.class = value.into();
         self
     }
     #[must_use]
+    /// Adds or replaces one named attribute and returns the updated properties.
     pub fn with_attribute(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
         self.attributes.insert(name.into(), value.into());
         self
     }
     #[must_use]
+    /// Sets `aria_label` and returns the updated properties. Accessible name supplied to assistive technology.
     pub fn with_aria_label(mut self, value: impl Into<String>) -> Self {
         self.aria_label = value.into();
         self
     }
     #[must_use]
+    /// Sets `aria_described_by` and returns the updated properties. IDs of elements that provide an accessible description.
     pub fn with_aria_described_by(mut self, value: impl Into<String>) -> Self {
         self.aria_described_by = value.into();
         self
     }
     #[must_use]
+    /// Sets `aria_labelled_by` and returns the updated properties. IDs of elements that provide the accessible name.
     pub fn with_aria_labelled_by(mut self, value: impl Into<String>) -> Self {
         self.aria_labelled_by = value.into();
         self
     }
     #[must_use]
+    /// Sets `role` and returns the updated properties. Semantic role used by the component.
     pub fn with_role(mut self, value: impl Into<String>) -> Self {
         self.role = value.into();
         self
     }
     #[must_use]
+    /// Computes classes from `disable_full_width`, `size`, `class`.
     pub fn build_classes(&self) -> String {
         let mut base = "fixed left-1/2 top-1/2 z-50 -translate-x-1/2 -translate-y-1/2 rounded-lg border bg-card text-card-foreground p-6 shadow-lg animate-dialog-in dialog-mobile-sheet".to_string();
         if !self.disable_full_width {
@@ -480,6 +579,7 @@ impl DialogContentProps {
         shared::build_classes(&[base.as_str(), size, self.class.as_str()])
     }
     #[must_use]
+    /// Builds content attributes from component configuration and supplied attribute values.
     pub fn build_content_attributes(&self) -> BTreeMap<String, String> {
         let mut attrs = self.attributes.clone();
         if !self.aria_label.is_empty() {
@@ -507,16 +607,19 @@ impl DialogContentProps {
 
 impl DialogHeaderProps {
     #[must_use]
+    /// Sets `class` and returns the updated properties. Additional CSS classes merged into the rendered element's class list.
     pub fn with_class(mut self, value: impl Into<String>) -> Self {
         self.class = value.into();
         self
     }
     #[must_use]
+    /// Adds or replaces one named attribute and returns the updated properties.
     pub fn with_attribute(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
         self.attributes.insert(name.into(), value.into());
         self
     }
     #[must_use]
+    /// Computes classes from `class`.
     pub fn build_classes(&self) -> String {
         shared::build_classes(&[
             "flex flex-col space-y-1.5 text-center sm:text-left mb-4",
@@ -526,26 +629,31 @@ impl DialogHeaderProps {
 }
 impl DialogTitleProps {
     #[must_use]
+    /// Sets `level` and returns the updated properties.
     pub fn with_level(mut self, value: impl Into<String>) -> Self {
         self.level = value.into();
         self
     }
     #[must_use]
+    /// Sets `id` and returns the updated properties. DOM identifier used to associate this element with labels and controls.
     pub fn with_id(mut self, value: impl Into<String>) -> Self {
         self.id = value.into();
         self
     }
     #[must_use]
+    /// Sets `class` and returns the updated properties. Additional CSS classes merged into the rendered element's class list.
     pub fn with_class(mut self, value: impl Into<String>) -> Self {
         self.class = value.into();
         self
     }
     #[must_use]
+    /// Adds or replaces one named attribute and returns the updated properties.
     pub fn with_attribute(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
         self.attributes.insert(name.into(), value.into());
         self
     }
     #[must_use]
+    /// Computes classes from `class`.
     pub fn build_classes(&self) -> String {
         shared::build_classes(&[
             "dialog-title text-lg font-semibold leading-none tracking-tight font-heading",
@@ -555,42 +663,50 @@ impl DialogTitleProps {
 }
 impl DialogDescriptionProps {
     #[must_use]
+    /// Sets `id` and returns the updated properties. DOM identifier used to associate this element with labels and controls.
     pub fn with_id(mut self, value: impl Into<String>) -> Self {
         self.id = value.into();
         self
     }
     #[must_use]
+    /// Sets `class` and returns the updated properties. Additional CSS classes merged into the rendered element's class list.
     pub fn with_class(mut self, value: impl Into<String>) -> Self {
         self.class = value.into();
         self
     }
     #[must_use]
+    /// Adds or replaces one named attribute and returns the updated properties.
     pub fn with_attribute(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
         self.attributes.insert(name.into(), value.into());
         self
     }
     #[must_use]
+    /// Computes classes from `class`.
     pub fn build_classes(&self) -> String {
         shared::build_classes(&["text-sm text-muted-foreground", self.class.as_str()])
     }
 }
 impl DialogFooterProps {
     #[must_use]
+    /// Sets `class` and returns the updated properties. Additional CSS classes merged into the rendered element's class list.
     pub fn with_class(mut self, value: impl Into<String>) -> Self {
         self.class = value.into();
         self
     }
     #[must_use]
+    /// Sets `align` and returns the updated properties. Alignment token for content within the available space.
     pub fn with_align(mut self, value: impl Into<String>) -> Self {
         self.align = value.into();
         self
     }
     #[must_use]
+    /// Adds or replaces one named attribute and returns the updated properties.
     pub fn with_attribute(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
         self.attributes.insert(name.into(), value.into());
         self
     }
     #[must_use]
+    /// Computes classes from `align`, `class`.
     pub fn build_classes(&self) -> String {
         let align = match self.align.as_str() {
             "left" => "justify-start",
@@ -605,41 +721,49 @@ impl DialogFooterProps {
 
 impl DialogCloseProps {
     #[must_use]
+    /// Sets `dialog_id` and returns the updated properties.
     pub fn with_dialog_id(mut self, value: impl Into<String>) -> Self {
         self.dialog_id = value.into();
         self
     }
     #[must_use]
+    /// Sets `class` and returns the updated properties. Additional CSS classes merged into the rendered element's class list.
     pub fn with_class(mut self, value: impl Into<String>) -> Self {
         self.class = value.into();
         self
     }
     #[must_use]
+    /// Adds or replaces one named attribute and returns the updated properties.
     pub fn with_attribute(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
         self.attributes.insert(name.into(), value.into());
         self
     }
     #[must_use]
+    /// Sets `aria_label` and returns the updated properties. Accessible name supplied to assistive technology.
     pub fn with_aria_label(mut self, value: impl Into<String>) -> Self {
         self.aria_label = value.into();
         self
     }
     #[must_use]
+    /// Sets `show_icon` and returns the updated properties.
     pub const fn with_show_icon(mut self, value: bool) -> Self {
         self.show_icon = value;
         self
     }
     #[must_use]
+    /// Sets `signal` and returns the updated properties. Client-side state signal referenced by generated expressions.
     pub fn with_signal(mut self, value: impl Into<String>) -> Self {
         self.signal = value.into();
         self
     }
     #[must_use]
+    /// Sets `after_close_action` and returns the updated properties.
     pub fn with_after_close_action(mut self, value: impl Into<String>) -> Self {
         self.after_close_action = value.into();
         self
     }
     #[must_use]
+    /// Computes classes from `class`.
     pub fn build_classes(&self) -> String {
         shared::build_classes(&[
             "dialog-close absolute right-3 top-3 inline-flex items-center justify-center p-1.5 rounded-md border-none bg-transparent text-muted-foreground cursor-pointer transition-colors duration-150 hover:bg-muted hover:text-foreground focus-visible:outline-2 focus-visible:outline-ring focus-visible:outline-offset-2",
@@ -647,6 +771,7 @@ impl DialogCloseProps {
         ])
     }
     #[must_use]
+    /// Builds close attributes from component configuration and supplied attribute values.
     pub fn build_close_attributes(&self) -> BTreeMap<String, String> {
         let mut attrs = self.attributes.clone();
         attrs.insert("type".to_string(), "button".to_string());
@@ -664,6 +789,7 @@ impl DialogCloseProps {
 }
 
 #[must_use]
+/// Computes append display none for the component's markup or client-side bindings.
 pub fn appendDisplayNone(existing: Option<&str>) -> String {
     match existing.filter(|value| !value.is_empty()) {
         Some(value) if value.ends_with(';') => format!("{value}display:none"),
@@ -673,6 +799,7 @@ pub fn appendDisplayNone(existing: Option<&str>) -> String {
 }
 
 #[must_use]
+/// Computes build dialog close action for the component's markup or client-side bindings.
 pub fn buildDialogCloseAction(signal: &str, after: &str) -> String {
     let base = format!("${signal} = false");
     let after = after.trim();
@@ -684,6 +811,7 @@ pub fn buildDialogCloseAction(signal: &str, after: &str) -> String {
 }
 
 #[must_use]
+/// Returns dialog trigger aria label for the current component configuration.
 pub fn resolveDialogTriggerAriaLabel(props: &DialogTriggerProps) -> String {
     if props.aria_label.is_empty() {
         "Open dialog".to_string()
@@ -693,6 +821,7 @@ pub fn resolveDialogTriggerAriaLabel(props: &DialogTriggerProps) -> String {
 }
 
 #[must_use]
+/// Returns dialog close aria label for the current component configuration.
 pub fn resolveDialogCloseAriaLabel(props: &DialogCloseProps) -> String {
     if props.aria_label.is_empty() {
         shared::default_strings()
@@ -704,29 +833,71 @@ pub fn resolveDialogCloseAriaLabel(props: &DialogCloseProps) -> String {
 }
 
 #[must_use]
+/// Renders dialog markup.
 pub fn Dialog(props: &DialogProps, children: Markup) -> Markup {
     let attrs = props.build_attributes();
+    render_dialog(
+        props,
+        &attrs,
+        shared::attr_value(&attrs, "aria-labelledby"),
+        shared::attr_value(&attrs, "aria-describedby"),
+        children,
+    )
+}
+/// Render borrowed/formatted accessibility identifiers into the same dialog markup.
+#[must_use]
+pub fn DialogWithAccessibility<L: Render, D: Render>(
+    props: &DialogProps,
+    labelled_by: Option<L>,
+    described_by: Option<D>,
+    children: Markup,
+) -> Markup {
+    let attrs = props.build_attributes();
+    // Match the renderer's identifier retirement order, including unwinding.
+    let identifiers = (described_by, labelled_by);
+    render_dialog(
+        props,
+        &attrs,
+        identifiers.1.as_ref(),
+        identifiers.0.as_ref(),
+        children,
+    )
+}
+/// Render dialog for the component's rendered output.
+fn render_dialog<L: Render + ?Sized, D: Render + ?Sized>(
+    props: &DialogProps,
+    attrs: &BTreeMap<String, String>,
+    labelled_by: Option<&L>,
+    described_by: Option<&D>,
+    children: impl std::borrow::Borrow<Markup>,
+) -> Markup {
+    let children = children.borrow();
     html! {
         div
             class=(props.build_classes())
-            id=[shared::attr_value(&attrs, "id")]
-            aria-label=[shared::attr_value(&attrs, "aria-label")]
-            aria-describedby=[shared::attr_value(&attrs, "aria-describedby")]
-            aria-labelledby=[shared::attr_value(&attrs, "aria-labelledby")]
-            role=[shared::attr_value(&attrs, "role")]
-            data-dialog=[shared::attr_value(&attrs, "data-dialog")]
-            aria-modal=[shared::attr_value(&attrs, "aria-modal")]
-            data-show=[shared::attr_value(&attrs, "data-show")]
-            style=[shared::attr_value(&attrs, "style")]
-            aria-hidden=[shared::attr_value(&attrs, "aria-hidden")]
-            data-on:keydown__window=[shared::attr_value(&attrs, "data-on:keydown__window")]
-            data-testid=[shared::attr_value(&attrs, "data-testid")]
+            id=[shared::attr_value(attrs, "id")]
+            aria-label=[shared::attr_value(attrs, "aria-label")]
+            aria-describedby=[described_by]
+            aria-labelledby=[labelled_by]
+            role=[shared::attr_value(attrs, "role")]
+            data-dialog=[shared::attr_value(attrs, "data-dialog")]
+            aria-modal=[shared::attr_value(attrs, "aria-modal")]
+            data-show=[shared::attr_value(attrs, "data-show")]
+            style=[shared::attr_value(attrs, "style")]
+            aria-hidden=[shared::attr_value(attrs, "aria-hidden")]
+            data-on:keydown__window=[shared::attr_value(attrs, "data-on:keydown__window")]
+            data-testid=[shared::attr_value(attrs, "data-testid")]
         { (children) }
     }
 }
 
 #[must_use]
-pub fn DialogTrigger(props: &DialogTriggerProps, children: Markup) -> Markup {
+/// Renders dialog trigger markup. Emits client-side event bindings for its controls.
+pub fn DialogTrigger(
+    props: &DialogTriggerProps,
+    children: impl std::borrow::Borrow<Markup>,
+) -> Markup {
+    let children = children.borrow();
     let attrs = props.build_trigger_attributes();
     let label = resolveDialogTriggerAriaLabel(props);
     html! {
@@ -745,6 +916,7 @@ pub fn DialogTrigger(props: &DialogTriggerProps, children: Markup) -> Markup {
 }
 
 #[must_use]
+/// Renders dialog overlay markup. Emits client-side event bindings for its controls.
 pub fn DialogOverlay(props: &DialogOverlayProps) -> Markup {
     html! {
         div
@@ -759,7 +931,12 @@ pub fn DialogOverlay(props: &DialogOverlayProps) -> Markup {
 }
 
 #[must_use]
-pub fn DialogContent(props: &DialogContentProps, children: Markup) -> Markup {
+/// Renders dialog content markup.
+pub fn DialogContent(
+    props: &DialogContentProps,
+    children: impl std::borrow::Borrow<Markup>,
+) -> Markup {
+    let children = children.borrow();
     let attrs = props.build_content_attributes();
     html! {
         div
@@ -778,46 +955,104 @@ pub fn DialogContent(props: &DialogContentProps, children: Markup) -> Markup {
 }
 
 #[must_use]
-pub fn DialogHeader(props: &DialogHeaderProps, children: Markup) -> Markup {
+/// Renders dialog header markup.
+pub fn DialogHeader(
+    props: &DialogHeaderProps,
+    children: impl std::borrow::Borrow<Markup>,
+) -> Markup {
+    let children = children.borrow();
     html! { div class=(props.build_classes()) id=[shared::attr_value(&props.attributes, "id")] data-testid=[shared::attr_value(&props.attributes, "data-testid")] { (children) } }
 }
 
 #[must_use]
+/// Renders dialog title markup.
 pub fn DialogTitle(props: &DialogTitleProps, children: Markup) -> Markup {
+    DialogTitleWithId(props, shared::optional_attr(&props.id), children)
+}
+
+/// Render a caller-borrowed or formatted identifier directly into the final markup.
+#[must_use]
+pub fn DialogTitleWithId<I: Render>(
+    props: &DialogTitleProps,
+    id: Option<I>,
+    children: impl std::borrow::Borrow<Markup>,
+) -> Markup {
+    // Retain the supplied children and identifier through rendering, retiring
+    // them in the original parameter order on both return and unwind.
+    let owned = (children, id);
+    render_dialog_title(props, owned.1.as_ref(), owned.0.borrow())
+}
+
+/// Render dialog title for the component's rendered output.
+fn render_dialog_title<I: Render + ?Sized>(
+    props: &DialogTitleProps,
+    id: Option<&I>,
+    children: &Markup,
+) -> Markup {
     let class = props.build_classes();
     match props.level.as_str() {
         "h1" => {
-            html! { h1 id=[shared::optional_attr(&props.id)] class=(class) { (children) } }
+            html! { h1 id=[id] class=(class) { (children) } }
         }
         "h3" => {
-            html! { h3 id=[shared::optional_attr(&props.id)] class=(class) { (children) } }
+            html! { h3 id=[id] class=(class) { (children) } }
         }
         "h4" => {
-            html! { h4 id=[shared::optional_attr(&props.id)] class=(class) { (children) } }
+            html! { h4 id=[id] class=(class) { (children) } }
         }
         "h5" => {
-            html! { h5 id=[shared::optional_attr(&props.id)] class=(class) { (children) } }
+            html! { h5 id=[id] class=(class) { (children) } }
         }
         "h6" => {
-            html! { h6 id=[shared::optional_attr(&props.id)] class=(class) { (children) } }
+            html! { h6 id=[id] class=(class) { (children) } }
         }
         _ => {
-            html! { h2 id=[shared::optional_attr(&props.id)] class=(class) { (children) } }
+            html! { h2 id=[id] class=(class) { (children) } }
         }
     }
 }
 
 #[must_use]
+/// Renders dialog description markup.
 pub fn DialogDescription(props: &DialogDescriptionProps, children: Markup) -> Markup {
-    html! { p id=[shared::optional_attr(&props.id)] class=(props.build_classes()) data-testid=[shared::attr_value(&props.attributes, "data-testid")] { (children) } }
+    DialogDescriptionWithId(props, shared::optional_attr(&props.id), children)
 }
+/// Render a caller-borrowed or formatted identifier directly into the final markup.
 #[must_use]
-pub fn DialogFooter(props: &DialogFooterProps, children: Markup) -> Markup {
+pub fn DialogDescriptionWithId<I: Render>(
+    props: &DialogDescriptionProps,
+    id: Option<I>,
+    children: impl std::borrow::Borrow<Markup>,
+) -> Markup {
+    // Retain the supplied children and identifier through rendering, retiring
+    // them in the original parameter order on both return and unwind.
+    let owned = (children, id);
+    render_dialog_description(props, owned.1.as_ref(), owned.0.borrow())
+}
+
+/// Render dialog description for the component's rendered output.
+fn render_dialog_description<I: Render + ?Sized>(
+    props: &DialogDescriptionProps,
+    id: Option<&I>,
+    children: &Markup,
+) -> Markup {
+    html! { p id=[id] class=(props.build_classes()) data-testid=[shared::attr_value(&props.attributes, "data-testid")] { (children) } }
+}
+
+#[must_use]
+/// Renders dialog footer markup.
+pub fn DialogFooter(
+    props: &DialogFooterProps,
+    children: impl std::borrow::Borrow<Markup>,
+) -> Markup {
+    let children = children.borrow();
     html! { div class=(props.build_classes()) id=[shared::attr_value(&props.attributes, "id")] data-testid=[shared::attr_value(&props.attributes, "data-testid")] { (children) } }
 }
 
 #[must_use]
-pub fn DialogClose(props: &DialogCloseProps, children: Markup) -> Markup {
+/// Renders dialog close markup. Emits client-side event bindings for its controls.
+pub fn DialogClose(props: &DialogCloseProps, children: impl std::borrow::Borrow<Markup>) -> Markup {
+    let children = children.borrow();
     let attrs = props.build_close_attributes();
     let label = resolveDialogCloseAriaLabel(props);
     html! {
@@ -843,7 +1078,14 @@ pub fn DialogClose(props: &DialogCloseProps, children: Markup) -> Markup {
 }
 
 #[must_use]
-pub fn SimpleDialog(dialog_id: &str, title: &str, description: &str, children: Markup) -> Markup {
+/// Renders simple dialog markup.
+pub fn SimpleDialog(
+    dialog_id: &str,
+    title: &str,
+    description: &str,
+    children: impl std::borrow::Borrow<Markup>,
+) -> Markup {
+    let children = children.borrow();
     Dialog(
         &DialogProps::default()
             .with_id(dialog_id)
@@ -867,13 +1109,15 @@ pub fn SimpleDialog(dialog_id: &str, title: &str, description: &str, children: M
 }
 
 #[must_use]
+/// Renders datastar dialog markup.
 pub fn DatastarDialog(
     dialog_id: &str,
     signal: &str,
     title: &str,
     description: &str,
-    children: Markup,
+    children: impl std::borrow::Borrow<Markup>,
 ) -> Markup {
+    let children = children.borrow();
     Dialog(
         &DialogProps::default()
             .with_id(dialog_id)
@@ -898,14 +1142,16 @@ pub fn DatastarDialog(
 }
 
 #[must_use]
+/// Renders confirm dialog markup.
 pub fn ConfirmDialog(
     dialog_id: &str,
     title: &str,
     description: &str,
     confirm_text: &str,
     cancel_text: &str,
-    children: Markup,
+    children: impl std::borrow::Borrow<Markup>,
 ) -> Markup {
+    let children = children.borrow();
     Dialog(
         &DialogProps::default()
             .with_id(dialog_id)
@@ -941,10 +1187,12 @@ pub fn ConfirmDialog(
 }
 
 #[cfg(test)]
+/// Rendering and property contract checks for this module.
 mod tests {
     use super::*;
 
     #[test]
+    /// Verifies helpers cover dialog visibility signal and close action.
     fn helpers_cover_dialog_visibility_signal_and_close_action() {
         assert_eq!(appendDisplayNone(None), "display:none");
         assert_eq!(
@@ -1012,6 +1260,7 @@ mod tests {
     }
 
     #[test]
+    /// Verifies helpers cover classes and attributes for all parts.
     fn helpers_cover_classes_and_attributes_for_all_parts() {
         assert_eq!(
             DialogTriggerProps::default()
@@ -1121,6 +1370,7 @@ mod tests {
     }
 
     #[test]
+    /// Verifies parts render expected html and title levels.
     fn parts_render_expected_html_and_title_levels() {
         let dialog = Dialog(
             &DialogProps::default()
@@ -1195,6 +1445,7 @@ mod tests {
     }
 
     #[test]
+    /// Verifies close and convenience dialogs render expected html.
     fn close_and_convenience_dialogs_render_expected_html() {
         let close = DialogClose(
             &DialogCloseProps::default()
@@ -1236,6 +1487,7 @@ mod tests {
     }
 
     #[test]
+    /// Verifies builder methods and remaining dialog branches render expected html.
     fn builder_methods_and_remaining_dialog_branches_render_expected_html() {
         let open_signal = DialogProps::default()
             .with_id("open")

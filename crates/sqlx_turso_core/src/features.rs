@@ -1,4 +1,7 @@
+//! Native feature integration contracts exercised through the `SQLx` adapter.
+
 #[cfg(test)]
+/// Database builder feature flags and native operations exercised through `SQLx`.
 mod tests {
     use sqlx_core::{
         connection::ConnectOptions, executor::Executor, query::query, row::Row,
@@ -10,6 +13,7 @@ mod tests {
     use crate::{Turso, TursoConnectOptions, TursoEncryptionOptions, TursoExperimentalFeature};
 
     #[tokio::test]
+    /// Verify the enabled native generated-column builder flag is visible through SQLx queries.
     async fn supports_generated_columns_when_enabled() -> sqlx_core::Result<()> {
         let mut connection = TursoConnectOptions::new()
             .experimental_feature(TursoExperimentalFeature::GeneratedColumns, true)
@@ -37,6 +41,7 @@ mod tests {
     }
 
     #[tokio::test]
+    /// Verify experimental materialized views can be created and queried through the adapter.
     async fn supports_materialized_views_when_enabled() -> sqlx_core::Result<()> {
         let mut connection = TursoConnectOptions::new()
             .experimental_feature(TursoExperimentalFeature::MaterializedViews, true)
@@ -62,6 +67,7 @@ mod tests {
     }
 
     #[tokio::test]
+    /// Verify enabled ATTACH shares the active native connection namespace with SQLx.
     async fn supports_attach_when_enabled() -> sqlx_core::Result<()> {
         let path =
             std::env::temp_dir().join(format!("sqlx-turso-attached-{}.db", std::process::id()));
@@ -96,6 +102,7 @@ mod tests {
     }
 
     #[tokio::test]
+    /// Verify custom type declarations reach native preparation when their builder flag is enabled.
     async fn supports_custom_types_when_enabled() -> sqlx_core::Result<()> {
         let mut connection = TursoConnectOptions::new()
             .experimental_feature(TursoExperimentalFeature::CustomTypes, true)
@@ -115,6 +122,7 @@ mod tests {
     }
 
     #[tokio::test]
+    /// Verify native domain behavior is available under the custom-types option.
     async fn supports_domains_when_custom_types_enabled() -> sqlx_core::Result<()> {
         let mut connection = TursoConnectOptions::new()
             .experimental_feature(TursoExperimentalFeature::CustomTypes, true)
@@ -134,6 +142,7 @@ mod tests {
     }
 
     #[tokio::test]
+    /// Verify WITHOUT ROWID table creation and access with explicit native feature selection.
     async fn supports_without_rowid_when_enabled() -> sqlx_core::Result<()> {
         let mut connection = TursoConnectOptions::new()
             .experimental_feature(TursoExperimentalFeature::WithoutRowid, true)
@@ -156,6 +165,7 @@ mod tests {
     }
 
     #[tokio::test]
+    /// Verify enabled VACUUM execution reaches the native database engine.
     async fn supports_vacuum_when_enabled() -> sqlx_core::Result<()> {
         let path =
             std::env::temp_dir().join(format!("sqlx-turso-vacuum-{}.db", std::process::id()));
@@ -180,6 +190,7 @@ mod tests {
     }
 
     #[tokio::test]
+    /// Verify unsupported autovacuum configuration produces an explicit refusal.
     async fn rejects_autovacuum_without_native_builder_support() -> sqlx_core::Result<()> {
         let path =
             std::env::temp_dir().join(format!("sqlx-turso-autovacuum-{}.db", std::process::id()));
@@ -207,6 +218,7 @@ mod tests {
     }
 
     #[tokio::test]
+    /// Verify a configured named IO backend opens and serves the selected database.
     async fn supports_named_vfs_when_configured() -> sqlx_core::Result<()> {
         let path = std::env::temp_dir().join(format!("sqlx-turso-vfs-{}.db", std::process::id()));
         remove_database_sidecars(&path);
@@ -237,6 +249,7 @@ mod tests {
     }
 
     #[tokio::test]
+    /// Verify the retained caller IO implementation is used by native database initialization.
     async fn supports_custom_io_when_configured() -> sqlx_core::Result<()> {
         let path =
             std::env::temp_dir().join(format!("sqlx-turso-custom-io-{}.db", std::process::id()));
@@ -268,6 +281,7 @@ mod tests {
     }
 
     #[tokio::test]
+    /// Verify adapter encryption creates native-readable files and incorrect keys cannot reopen them.
     async fn encrypted_sqlx_database_reopens_natively_and_rejects_wrong_keys()
     -> sqlx_core::Result<()> {
         const KEY: &str = "b1bbfda4f589dc9daaf004fe21111e00dc00c98237102f5c7002a5669fc76327";
@@ -362,6 +376,7 @@ mod tests {
     }
 
     #[tokio::test]
+    /// Verify experimental multiprocess WAL settings survive native builder initialization.
     async fn supports_multiprocess_wal_when_enabled() -> sqlx_core::Result<()> {
         let path = std::env::temp_dir().join(format!(
             "sqlx-turso-multiprocess-wal-{}.db",
@@ -397,6 +412,7 @@ mod tests {
 
     #[cfg(feature = "sync")]
     #[tokio::test]
+    /// Verify sync connections refuse caller IO settings that lack a native sync builder hook.
     async fn rejects_sync_custom_io_without_native_hook() -> sqlx_core::Result<()> {
         let path = std::env::temp_dir().join(format!(
             "sqlx-turso-sync-custom-io-{}.db",
@@ -432,6 +448,7 @@ mod tests {
     }
 
     #[tokio::test]
+    /// Verify vector functions consume BLOB bindings and return usable native query results.
     async fn supports_vector_functions_through_blob_values() -> sqlx_core::Result<()> {
         let mut connection = TursoConnectOptions::new().connect().await?;
 
@@ -446,6 +463,7 @@ mod tests {
     }
 
     #[tokio::test]
+    /// Verify native triggers and strict table validation remain active through SQLx execution.
     async fn triggers_and_strict_tables_work_through_sqlx() -> sqlx_core::Result<()> {
         let mut connection = TursoConnectOptions::new().connect().await?;
 
@@ -474,6 +492,7 @@ mod tests {
     }
 
     #[tokio::test]
+    /// Verify native batch calls see SQLx state and retain structured failures after partial execution.
     async fn native_batches_share_sqlx_state_and_preserve_failure_details() -> sqlx_core::Result<()>
     {
         let mut connection = TursoConnectOptions::new().connect().await?;
@@ -571,6 +590,7 @@ mod tests {
     }
 
     #[tokio::test]
+    /// Verify prepared statements, native PRAGMAs, and SQLx statement caching use the same connection state.
     async fn native_statements_pragmas_and_cache_share_sqlx_state() -> sqlx_core::Result<()> {
         let mut connection = TursoConnectOptions::new().connect().await?;
         (&mut connection)
@@ -702,6 +722,7 @@ mod tests {
 
     #[cfg(feature = "fts")]
     #[tokio::test]
+    /// Verify native full-text index methods become available through explicit feature selection.
     async fn supports_fts_index_methods_when_feature_enabled() -> sqlx_core::Result<()> {
         let mut connection = TursoConnectOptions::new()
             .experimental_feature(TursoExperimentalFeature::IndexMethod, true)
@@ -726,6 +747,7 @@ mod tests {
         Ok(())
     }
 
+    /// Remove the fixture database and sidecars after native owners have retired.
     fn remove_database_sidecars(path: &std::path::Path) {
         let path = path.to_string_lossy();
         for suffix in ["", "-wal", "-shm", "-wal-tshm"] {

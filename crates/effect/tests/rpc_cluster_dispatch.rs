@@ -1,6 +1,11 @@
+extern crate effect as fx;
+
+#[path = "support/scope_memory.rs"]
+mod scope_memory;
+
 use effect::{
-    effect, effect_die, effect_future, effect_map, effect_scope, effect_sync, effect_try_sync,
-    entity, rpc_operation, rpc_stream_operation,
+    effect, effect_die, effect_future, effect_scope, effect_sync, effect_try_sync, entity,
+    rpc_operation, rpc_stream_operation,
 };
 use serde_json::json;
 #[path = "support/campaign_report.rs"]
@@ -34,6 +39,7 @@ impl KeyDomain for Domain {
 }
 
 #[test]
+/// Checks that framed dispatch validates the destination before invoking the typed handler.
 fn framed_rpc_dispatch_checks_address_before_invoking_typed_handler() -> Result<(), String> {
     let limit = NonZeroUsize::MIN.saturating_add(511);
     let policy = RpcEnvelopePolicy {
@@ -102,34 +108,73 @@ fn framed_rpc_dispatch_checks_address_before_invoking_typed_handler() -> Result<
         .map_err(|error| format!("request frame: {error:?}"))
     };
 
+    use effect::memory::{BufferView, Bytes, MemoryPlan, Partition, RegionId};
+    let region = RegionId::named("rpc-dispatch-wire");
+    let capacity = Bytes::new(65536);
+    let memory = MemoryPlan::new(
+        capacity,
+        &[Partition {
+            id: region,
+            capacity,
+        }],
+    )
+    .and_then(|plan| plan.metadata(region))
+    .and_then(MemoryPlan::prepare)
+    .map_err(|error| format!("request memory: {error:?}"))?;
+    let input = memory
+        .buffers(region, 2, Bytes::new(4096))
+        .map_err(|error| format!("request buffers: {error:?}"))?;
+    let _sealed = memory.seal();
+    let encode = |bytes: &[u8]| -> Result<BufferView<'static>, String> {
+        let mut lease = input
+            .try_checkout()
+            .map_err(|error| format!("request buffer: {error:?}"))?;
+        lease.clear();
+        lease
+            .extend_from_slice(bytes)
+            .map_err(|error| format!("request bytes: {error:?}"))?;
+        Ok(BufferView::new(lease.share()))
+    };
+    let funding = scope_memory::ScopeMemory::<EntityDispatchError>::prepare_parallel(8, 4)
+        .map_err(|error| format!("dispatch run authority: {error:?}"))?;
+    let frames = || {
+        funding
+            .frames
+            .try_clone()
+            .map_err(|error| format!("dispatch frames: {error:?}"))
+    };
     let mut wrong = address.clone();
     wrong.entity = ClusterEntityId::from_stable(key("wrong")?);
     assert!(matches!(
         block_on(
             dispatcher
-                .execute(wrong, Arc::from(request(41)?))
-                .run(Arc::new(()))
+                .execute(wrong, encode(&request(41)?)?)
+                .run_with_frames(Arc::new(()), frames()?)
         ),
         Exit::Fail(EntityDispatchError::AddressMismatch)
     ));
     assert_eq!(calls.load(Ordering::SeqCst), 0);
 
-    let Exit::Success(success) = block_on(
+    let dispatched = block_on(
         dispatcher
-            .execute(address.clone(), Arc::from(request(41)?))
-            .run(Arc::new(())),
-    ) else {
-        return Err(String::from("dispatch must succeed"));
+            .execute(address.clone(), encode(&request(41)?)?)
+            .run_with_frames(Arc::new(()), frames()?),
+    );
+    let Exit::Success(success) = dispatched else {
+        return Err(format!(
+            "dispatch must succeed: {dispatched:?}; run pools: {:?}",
+            funding.frames.usage()
+        ));
     };
     assert_eq!(success.kind, ReplyKind::Success);
     let mut decoder = FrameDecoder::new(policy.frame);
-    let frames = decoder
+    let decoded_frames = decoder
         .push(&success.payload)
         .map_err(|error| format!("reply frames: {error:?}"))?;
     decoder
         .finish()
         .map_err(|error| format!("reply framing: {error:?}"))?;
-    let first = frames.first().ok_or("missing reply frame")?;
+    let first = decoded_frames.first().ok_or("missing reply frame")?;
     let envelope =
         RpcEnvelope::decode(first, policy).map_err(|error| format!("reply envelope: {error:?}"))?;
     assert_eq!(envelope.kind, RpcEnvelopeKind::Success);
@@ -137,8 +182,8 @@ fn framed_rpc_dispatch_checks_address_before_invoking_typed_handler() -> Result<
 
     let Exit::Success(failure) = block_on(
         dispatcher
-            .execute(address.clone(), Arc::from(request(-7)?))
-            .run(Arc::new(())),
+            .execute(address.clone(), encode(&request(-7)?)?)
+            .run_with_frames(Arc::new(()), frames()?),
     ) else {
         return Err(String::from("expected a domain reply"));
     };
@@ -161,16 +206,16 @@ fn framed_rpc_dispatch_checks_address_before_invoking_typed_handler() -> Result<
     assert!(matches!(
         block_on(
             dispatcher
-                .execute(address.clone(), Arc::from(unknown))
-                .run(Arc::new(()))
+                .execute(address.clone(), encode(&unknown)?)
+                .run_with_frames(Arc::new(()), frames()?)
         ),
         Exit::Fail(EntityDispatchError::UnknownOperation { .. })
     ));
     assert!(matches!(
         block_on(
             dispatcher
-                .execute(address, Arc::from(&b"truncated"[..]))
-                .run(Arc::new(()))
+                .execute(address, encode(b"truncated")?)
+                .run_with_frames(Arc::new(()), frames()?)
         ),
         Exit::Fail(EntityDispatchError::Wire(_))
     ));
@@ -178,6 +223,7 @@ fn framed_rpc_dispatch_checks_address_before_invoking_typed_handler() -> Result<
     Ok(())
 }
 
+/// Looks up an unsigned RPC campaign setting by its configuration path.
 fn campaign_number(value: &JsonValue, path: &[&str]) -> Result<u64, String> {
     path.iter()
         .try_fold(value, |current, segment| current.get(*segment))
@@ -185,6 +231,7 @@ fn campaign_number(value: &JsonValue, path: &[&str]) -> Result<u64, String> {
         .ok_or_else(|| format!("configured RPC workload: {path:?}"))
 }
 
+/// Advances the seeded xorshift generator for RPC workload choices.
 fn campaign_next(state: &mut u64) -> u64 {
     *state ^= *state << 13;
     *state ^= *state >> 7;
@@ -193,6 +240,7 @@ fn campaign_next(state: &mut u64) -> u64 {
 }
 
 #[test]
+/// Checks generated unary RPC histories for reply correlation and for gating handler invocation on admission.
 fn configured_rpc_unary_histories_preserve_correlation_and_handler_gate()
 -> Result<(), Box<dyn std::error::Error>> {
     let configured = std::env::var_os("EFFECT_CAMPAIGN_CONFIG")
@@ -403,16 +451,61 @@ impl RpcStreamConnector for ScriptedStreamConnector {
     }
 }
 
-struct StreamEnvironment(Arc<ScriptedStreamConnector>);
+/// Provisions bounded backing for scripted RPC recipes and their run frames.
+fn scripted_recipe_storage() -> Result<
+    (
+        effect::memory::PreparedMemory<'static>,
+        effect::memory::FramePool<'static>,
+        effect::memory::RunFrames,
+    ),
+    String,
+> {
+    use effect::memory::{Bytes, MemoryError, MemoryPlan, Partition, RegionId, RunFrames};
+    let region = RegionId::named("scripted-rpc-recipes");
+    let capacity = Bytes::new(4 * 1024 * 1024);
+    let prepared = (|| -> Result<_, MemoryError> {
+        let memory = MemoryPlan::new(
+            capacity,
+            &[Partition {
+                id: region,
+                capacity,
+            }],
+        )?
+        .metadata(region)?
+        .alignment(64)?
+        .prepare()?;
+        let layout = std::alloc::Layout::from_size_align(4096, 64)
+            .map_err(|_| MemoryError::InvalidLayout)?;
+        let recipes = memory.frames(region, 64, layout)?;
+        // The server's scoped execution frame needs 4,880 bytes; its recipes
+        // fit the separately bounded 4 KiB construction frames.
+        let runtime_layout = std::alloc::Layout::from_size_align(8192, 64)
+            .map_err(|_| MemoryError::InvalidLayout)?;
+        let frames = RunFrames::new(
+            memory.frames(region, 128, runtime_layout)?,
+            memory.frames(region, 64, runtime_layout)?,
+        )?
+        .with_cancellation(&memory, region, 4, 16)?;
+        Ok((memory, recipes, frames))
+    })();
+    prepared.map_err(|error| format!("scripted RPC storage: {error:?}"))
+}
+
+struct StreamEnvironment {
+    connector: Arc<ScriptedStreamConnector>,
+    recipes: effect::memory::FramePool<'static>,
+    frames: effect::memory::RunFrames,
+}
 
 impl HasRpcStreamConnector for StreamEnvironment {
     type Connector = ScriptedStreamConnector;
 
     fn rpc_stream_connector(&self) -> Arc<Self::Connector> {
-        Arc::clone(&self.0)
+        Arc::clone(&self.connector)
     }
 }
 
+/// Encodes a scripted stream envelope carrying the fixture's numeric data payload.
 fn stream_frame(
     operation: OperationId,
     version: RpcVersion,
@@ -436,6 +529,7 @@ fn stream_frame(
     .map_err(|error| format!("scripted response frame: {error:?}"))
 }
 
+/// Encodes a scripted control envelope carrying a null payload.
 fn control_frame(
     operation: OperationId,
     version: RpcVersion,
@@ -460,6 +554,7 @@ fn control_frame(
 }
 
 #[test]
+/// Checks generated stream histories for acknowledgement ordering and scoped ownership.
 fn configured_rpc_stream_histories_preserve_acknowledgement_and_scope()
 -> Result<(), Box<dyn std::error::Error>> {
     let configured = std::env::var_os("EFFECT_CAMPAIGN_CONFIG")
@@ -504,7 +599,7 @@ fn configured_rpc_stream_histories_preserve_acknowledgement_and_scope()
                 RpcStreamProducer::new(move || {
                     let local = Arc::clone(&local);
                     let pulls = Arc::clone(&pulls);
-                    let program: Effect<RpcProduced<i64, i64>, i64> = effect_sync! { body: move || {
+                    let program: Effect<RpcProduced<i64, i64>, i64, StreamEnvironment> = effect_sync! { body: move || {
                         pulls.fetch_add(1, Ordering::SeqCst);
                         if local.fetch_add(1, Ordering::SeqCst) == 0 {
                             RpcProduced::Chunk(request + 1)
@@ -528,6 +623,23 @@ fn configured_rpc_stream_histories_preserve_acknowledgement_and_scope()
         "cancel",
     ];
     let mut coverage = vec![0_u64; scenarios.len()];
+    // Each completed invocation returns its scopes, recipe owners and runtime
+    // frames. Reuse the independently bounded client/server backing while each
+    // transition still constructs fresh transport sessions and call identities.
+    let (memory, recipes, frames) = scripted_recipe_storage()?;
+    let _sealed = memory.seal();
+    // The stored match arm and its nested acknowledgement branch each detach
+    // a checkpoint suffix before binding their effect steps.
+    let scopes = scope_memory::ScopeMemory::prepare_with_limits(
+        effect::PreparedScopeLimits {
+            finalizers: 8,
+            segments: 2,
+        },
+        4,
+    )
+    .map_err(|error| format!("stream scopes: {error:?}"))?;
+    let server_scopes = scope_memory::ScopeMemory::prepare(8, 4)
+        .map_err(|error| format!("server scopes: {error:?}"))?;
     for seed in 0..seeds {
         let mut state = campaign_number(&config, &["seed"])?
             .wrapping_add(seed)
@@ -580,112 +692,79 @@ fn configured_rpc_stream_histories_preserve_acknowledgement_and_scope()
                 sent: Arc::new(Mutex::new(Vec::new())),
                 closes: Arc::new(AtomicUsize::new(0)),
             });
-            let environment = Arc::new(StreamEnvironment(Arc::new(ScriptedStreamConnector(
-                Arc::clone(&session),
-            ))));
+            let environment = Arc::new(StreamEnvironment {
+                connector: Arc::new(ScriptedStreamConnector(Arc::clone(&session))),
+                recipes: recipes.try_clone()?,
+                frames: frames.try_clone()?,
+            });
+            let construction = effect! { construction; environment: &*environment, select: |env| &env.recipes, on_capacity: RpcStreamError::Memory, }
+                .map_err(|error| format!("RPC construction: {error:?}"))?;
+            let construction = effect! { retain_construction; storage: &construction, };
             let client = Arc::clone(&client);
             let observed_call = call.clone();
-            let result = block_on(
-                { let __dsl_program: Effect < _, RpcStreamError < i64 , () >, _ > = effect_scope! {
-body: move |scope| {
+            let outer = scopes
+                .construction(RpcStreamError::Memory)
+                .map_err(|error| format!("stream scope construction: {error:?}"))?;
+            let body_storage = Arc::new(outer.try_clone()?);
+            let body_scopes = Arc::new(scopes.scopes.try_clone()?);
+            let program: Effect<bool, RpcStreamError<i64, ()>, StreamEnvironment> = effect_scope! {
+                storage: &outer, execution: &scopes.execution,
+                body: move |scope| {
                     let client = Arc::clone(&client);
                     let call = call.clone();
+                    let construction = construction.clone();
                     effect! {
- bind;
- program: client
-                        .open(&scope, 0, call, BTreeMap::new()),
- body: move |reader| match choice {
+                        storage: body_storage.as_ref(); scopes: body_scopes.as_ref();
+                        let client = client.clone(); let call = call.clone(); let scope = scope.clone(); let construction = construction.clone();
+                        let storage = construction?;
+                        let reader = client.open(&storage, &scope, 0, call, BTreeMap::new())?;
+                        match choice {
                             0 | 2 => {
-                                let after_chunk = reader.clone();
-                                effect! {
- bind;
- program: reader.next::<StreamEnvironment>(),
- body: move |item| {
-                                    let valid_chunk = matches!(item, RpcStreamItem::Chunk {
-                                        sequence, value
-                                    } if sequence == first && value == 42);
-                                    let after_ack = after_chunk.clone();
-                                    let check_ack = if choice == 2 {
-                                        effect_map! { program: after_chunk.next::<StreamEnvironment>().either(), map: move |result| {
-                                                matches!(result, Err(
-                                                RpcStreamError::AcknowledgementRequired(sequence)
-                                            ) if sequence == first)
-                                            }, }
-                                    } else {
-                                        effect_sync! { body: || true, }
-                                    };
-                                    effect! {
- bind;
- program: check_ack,
- body: move |blocked| {
-                                        let after_ack = after_ack.clone();
-                                        effect! {
- bind;
- program: after_ack.acknowledge::<StreamEnvironment>(first),
- body: move |_| {
-                                                effect_map! { program: after_ack.next::<StreamEnvironment>(), map: move |item| {
-                                                        valid_chunk
-                                                            && blocked
-                                                            && matches!(
-                                                                item,
-                                                                RpcStreamItem::Terminal(42)
-                                                            )
-                                                    }, }
-                                            },
- }
-                                    },
- }
-                                },
- }
+                                let after_chunk = effect::effect_from_result! { once; result: reader.try_clone().map_err(RpcStreamError::Memory), }?;
+                                let item = reader.next::<StreamEnvironment>(&storage)?;
+                                let valid_chunk = matches!(item, RpcStreamItem::Chunk { sequence, value } if sequence == first && value == 42);
+                                let after_ack = effect::effect_from_result! { once; result: after_chunk.try_clone().map_err(RpcStreamError::Memory), }?;
+                                let blocked = if choice == 2 {
+                                    let result = after_chunk.next::<StreamEnvironment>(&storage).either()?;
+                                    matches!(result, Err(RpcStreamError::AcknowledgementRequired(sequence)) if sequence == first)
+                                } else { true };
+                                let after_ack = effect::effect_from_result! { once; result: after_ack.try_clone().map_err(RpcStreamError::Memory), }?;
+                                after_ack.acknowledge::<StreamEnvironment>(first, &storage)?;
+                                let item = after_ack.next::<StreamEnvironment>(&storage)?;
+                                valid_chunk && blocked && matches!(item, RpcStreamItem::Terminal(42))
                             }
-                            1 => effect_map! { program: reader
-                                .next::<StreamEnvironment>()
-                                .either(), map: move |result| {
-                                    matches!(result, Err(RpcStreamError::SequenceMismatch {
-                                    expected, actual
-                                }) if expected == first && actual == second)
-                                }, },
+                            1 => {
+                                let result = reader.next::<StreamEnvironment>(&storage).either()?;
+                                matches!(result, Err(RpcStreamError::SequenceMismatch { expected, actual }) if expected == first && actual == second)
+                            }
                             3 => {
-                                let after_chunk = reader.clone();
-                                effect! {
- bind;
- program: reader.next::<StreamEnvironment>(),
- body: move |_| {
-                                    let after_ack = after_chunk.clone();
-                                    effect! {
- bind;
- program: after_chunk
-                                        .acknowledge::<StreamEnvironment>(first),
- body: move |_| {
-                                            effect_map! { program: after_ack.next::<StreamEnvironment>().either(), map: move |result| {
-                                                    matches!(result, Err(
-                                                    RpcStreamError::SequenceMismatch {
-                                                        expected, actual
-                                                    }
-                                                ) if expected == second && actual == first)
-                                                }, }
-                                        },
- }
-                                },
- }
+                                let after_chunk = effect::effect_from_result! { once; result: reader.try_clone().map_err(RpcStreamError::Memory), }?;
+                                reader.next::<StreamEnvironment>(&storage)?;
+                                let after_ack = effect::effect_from_result! { once; result: after_chunk.try_clone().map_err(RpcStreamError::Memory), }?;
+                                after_chunk.acknowledge::<StreamEnvironment>(first, &storage)?;
+                                let result = after_ack.next::<StreamEnvironment>(&storage).either()?;
+                                matches!(result, Err(RpcStreamError::SequenceMismatch { expected, actual }) if expected == second && actual == first)
                             }
-                            4 => effect_map! { program: reader
-                                .next::<StreamEnvironment>()
-                                .either(), map: |result| matches!(result, Err(RpcStreamError::Disconnected)), },
-                            5 => effect_map! { program: reader.next::<StreamEnvironment>().either(), map: |result| {
+                            4 => {
+                                let result = reader.next::<StreamEnvironment>(&storage).either()?;
+                                matches!(result, Err(RpcStreamError::Disconnected))
+                            }
+                            5 => {
+                                let result = reader.next::<StreamEnvironment>(&storage).either()?;
                                 matches!(result, Err(RpcStreamError::CorrelationMismatch))
-                            }, },
-                            6 => effect_map! { program: reader.cancel::<StreamEnvironment>(), map: |_| true, },
-                            _ => effect_die! { defect: effect::Defect::new("invalid scenario index"), },
-                        },
- }
+                            }
+                            6 => { reader.cancel::<StreamEnvironment>(&storage)?; true }
+                            _ => effect_die! { defect: effect::Defect::new("invalid scenario index"), }?,
+                        }
+                    }
                 },
-}; __dsl_program }
-                .run(environment),
+            };
+            let result = block_on(
+                program.run_with_frames(Arc::clone(&environment), scopes.frames.try_clone()?),
             );
             assert!(
                 matches!(result, Exit::Success(true)),
-                "{scenarios:?}, seed {seed}, transition {transition}"
+                "{scenarios:?}, seed {seed}, transition {transition}: {result:?}"
             );
             assert_eq!(session.closes.load(Ordering::SeqCst), 1);
             let sent = session
@@ -797,31 +876,37 @@ body: move |scope| {
                 closes: Arc::new(AtomicUsize::new(0)),
             });
             let before_pulls = observed_pulls.load(Ordering::SeqCst);
-            let served = block_on(server.serve(Arc::clone(&server_session)).run(Arc::new(())));
-            match choice {
-                0 => assert!(matches!(served, Exit::Success(()))),
-                1 => assert!(matches!(served, Exit::Fail(
+            let server_storage = effect! { construction; environment: &*environment, select: |env| &env.recipes, on_capacity: RpcStreamServerError::Memory, }
+                .map_err(|error| format!("server construction: {error:?}"))?;
+            let served = block_on(
+                server
+                    .serve(
+                        &server_storage,
+                        &server_scopes.execution,
+                        Arc::clone(&server_session),
+                    )
+                    .run_with_frames(Arc::clone(&environment), environment.frames.try_clone()?),
+            );
+            let served_expected = match choice {
+                0 => matches!(served, Exit::Success(())),
+                1 => matches!(served, Exit::Fail(
                     RpcStreamServerError::SequenceMismatch { expected, actual }
-                ) if expected == first && actual == second)),
-                2 => assert!(matches!(
-                    served,
-                    Exit::Fail(RpcStreamServerError::Cancelled)
-                )),
-                3 => assert!(matches!(
-                    served,
-                    Exit::Fail(RpcStreamServerError::Disconnected)
-                )),
-                4 => assert!(matches!(
+                ) if expected == first && actual == second),
+                2 => matches!(served, Exit::Fail(RpcStreamServerError::Cancelled)),
+                3 => matches!(served, Exit::Fail(RpcStreamServerError::Disconnected)),
+                4 => matches!(
                     served,
                     Exit::Fail(RpcStreamServerError::CorrelationMismatch)
-                )),
-                5 => assert!(matches!(served, Exit::Fail(RpcStreamServerError::Wire(_)))),
-                6 => assert!(matches!(
-                    served,
-                    Exit::Fail(RpcStreamServerError::OperationMismatch)
-                )),
+                ),
+                5 => matches!(served, Exit::Fail(RpcStreamServerError::Wire(_))),
+                6 => matches!(served, Exit::Fail(RpcStreamServerError::OperationMismatch)),
                 _ => return Err("invalid scenario index".into()),
-            }
+            };
+            assert!(
+                served_expected,
+                "server scenario {choice}, seed {seed}, transition {transition}: {served:?}; run pools: {:?}",
+                environment.frames.usage()
+            );
             assert_eq!(server_session.closes.load(Ordering::SeqCst), 1);
             assert_eq!(
                 observed_pulls.load(Ordering::SeqCst) - before_pulls,
@@ -894,6 +979,7 @@ body: move |scope| {
 #[path = "support/drive.rs"]
 mod correction_drive;
 #[test]
+/// Checks that interruption while awaiting acknowledgement closes the stream once and retains any close failure.
 fn interrupted_rpc_acknowledgement_closes_once_and_preserves_close_failure() -> Result<(), String> {
     use effect::{Cancellation, CleanupFailure, HasCancellation, PrimaryOutcome};
     struct Session {
@@ -942,6 +1028,7 @@ fn interrupted_rpc_acknowledgement_closes_once_and_preserves_close_failure() -> 
     struct Env {
         connector: Arc<Connector>,
         cancel: Cancellation,
+        recipes: effect::memory::FramePool<'static>,
     }
     impl HasRpcStreamConnector for Env {
         type Connector = Connector;
@@ -991,34 +1078,43 @@ fn interrupted_rpc_acknowledgement_closes_once_and_preserves_close_failure() -> 
         sends: AtomicUsize::new(0),
         entered: Arc::clone(&entered),
     });
+    let (memory, recipes, frames) = scripted_recipe_storage()?;
+    let cancel = frames
+        .reserve_cancellation()
+        .map_err(|error| error.to_string())?;
     let env = Arc::new(Env {
         connector: Arc::new(Connector(session)),
-        cancel: Cancellation::new(),
+        cancel,
+        recipes,
     });
+    let _sealed = memory.seal();
+    let construction = effect! { construction; environment: &*env, select: |env| &env.recipes, on_capacity: RpcStreamError::Memory, }
+        .map_err(|error| format!("cancellable construction: {error:?}"))?;
+    let construction = effect! { retain_construction; storage: &construction, };
     let client = Arc::new(RpcStreamClient::<i64, i64, i64, i64, ()>::new(
         rpc_stream_operation! { id: operation, version: version, request: json_i64(), chunk: json_i64(), terminal: json_i64(), error: json_i64(), limits: policy.json,  },
         policy,
     ));
+    let scopes = scope_memory::ScopeMemory::prepare(8, 4)
+        .map_err(|error| format!("cancellable stream scopes: {error:?}"))?;
+    let outer = scopes
+        .construction(RpcStreamError::Memory)
+        .map_err(|error| format!("cancellable scope construction: {error:?}"))?;
     let program: Effect<(), RpcStreamError<i64, ()>, Env> = effect_scope! {
-    body: move |scope| {
-            let client = Arc::clone(&client);
+        storage: &outer, execution: &scopes.execution,
+        body: move |scope| {
+            let client = client.clone(); let call = call.clone(); let construction = construction.clone();
             effect! {
-     bind;
-     program: client
-                .open(&scope, 0, call.clone(), BTreeMap::new()),
-     body: move |reader| {
-                    let acknowledge = reader.clone();
-                    effect! {
-     bind;
-     program: reader
-                        .next::<Env>(),
-     body: move |_| acknowledge.acknowledge::<Env>(first),
-     }
-                },
-     }
+                let client = client.clone(); let call = call.clone(); let scope = scope.clone(); let construction = construction.clone();
+                let storage = construction?;
+                let reader = client.open(&storage, &scope, 0, call, BTreeMap::new())?;
+                let acknowledge = effect::effect_from_result! { once; result: reader.try_clone().map_err(RpcStreamError::Memory), }?;
+                reader.next::<Env>(&storage)?;
+                acknowledge.acknowledge::<Env>(first, &storage)?;
+            }
         },
     };
-    let mut future = Box::pin(program.run_cancellable(Arc::clone(&env)));
+    let mut future = Box::pin(program.run_cancellable_with_frames(Arc::clone(&env), scopes.frames));
     correction_drive::until(future.as_mut(), || entered.load(Ordering::SeqCst) == 1);
     assert!(env.cancel.request());
     let outcome = block_on(future);

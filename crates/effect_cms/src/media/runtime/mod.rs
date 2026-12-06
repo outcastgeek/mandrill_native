@@ -12,6 +12,7 @@
 //! point is a lazy reusable [`Effect`]; defects, interruption and cleanup failures
 //! keep their own channels.
 
+/// The private picker pipeline.
 mod picker;
 
 use crate::commands::InputBytes;
@@ -24,6 +25,11 @@ use effect::{AtomicRef, Effect, effect, effect_sync};
 use effect_server::{ByteFormData, Request, ServerError};
 use uuid::Uuid;
 
+type MediaScopeNormalizer = Arc<dyn Fn(&[u8]) -> InputBytes + Send + Sync + 'static>;
+type MediaEditURLResolver = Arc<dyn Fn(&Request, &MediaAssetRecord) -> String + Send + Sync>;
+type MediaContextLabelResolver =
+    Arc<dyn Fn(&Request, &MediaSurfaceRequest) -> String + Send + Sync>;
+
 use crate::attachments::{
     MEDIA_ATTACHMENT_ROLE_GALLERY, MEDIA_ATTACHMENT_ROLE_HERO, MEDIA_ATTACHMENT_ROLE_INLINE,
     MediaAttachmentFormItem, MediaAttachmentManagerProps, MediaAttachmentRoleOptions,
@@ -31,37 +37,36 @@ use crate::attachments::{
 };
 use crate::commands::{CommandInput, ResourceCommandBindings};
 use crate::content::PreparedCmsContent;
-use effect::memory::MemoryError;
 use crate::validation::Bindings;
+use effect::memory::MemoryError;
 
+use crate::attachments::MediaAttachmentInput;
 use crate::definitions::{
     RESOURCE_AUX_ROUTE_ATTACHMENT_MUTATE, RESOURCE_AUX_ROUTE_INLINE_CREATE,
     RESOURCE_AUX_ROUTE_INLINE_PREVIEW, RESOURCE_AUX_ROUTE_PICKER, RESOURCE_AUX_ROUTE_PICKER_ATTACH,
     RESOURCE_AUX_ROUTE_SHORTCODE, ResourceKind, ResourceRouteSet, find_resource_definition,
 };
+use crate::media::assets::media_attachment_form_item_from_records;
 use crate::media::assets::{
     ContentMediaAttachmentStore, DEFAULT_MEDIA_LIBRARY_PAGE_SIZE, MEDIA_KIND_IMAGE,
     MediaAssetFormInput, MediaAssetIdGenerator, MediaAssetListResult, MediaAssetNowUnix,
     MediaAssetRecord, MediaAssetStore, MediaAssetURLResolver, MediaStoreAttachmentOptions,
     apply_media_asset_form_record, list_media_attachment_form_items_from_store,
-    list_prepared_media_attachment_form_items_from_store,
-    media_shortcode_items_from_result, prepare_record_for_create, prepare_record_for_update,
-    record_from_form, replace_media_attachments_from_store_request,
+    list_prepared_media_attachment_form_items_from_store, media_shortcode_items_from_result,
+    prepare_record_for_create, prepare_record_for_update, record_from_form,
+    replace_media_attachments_from_store_request,
     replace_prepared_media_attachments_from_store_request,
 };
-use crate::attachments::MediaAttachmentInput;
 use crate::media::attachmentflow::{
     CurrentMediaAttachmentInputOptions, MediaAttachmentAssetLoader, MediaAttachmentItemBuilder,
-    MediaAttachmentItemLoader, MediaAttachmentPreviewOptions,
-    PreparedAttachmentRows,
+    MediaAttachmentItemLoader, MediaAttachmentPreviewOptions, PreparedAttachmentRows,
     current_media_attachment_inputs, preview_media_attachment_form_items_from_inputs,
     preview_media_attachment_form_items_from_request,
     preview_prepared_media_attachment_form_items_from_request,
 };
-use crate::media::assets::media_attachment_form_item_from_records;
 use crate::media::surface::{
-    DEFAULT_MEDIA_CREATE_ROOT_ID, DEFAULT_MEDIA_PICKER_ROOT_ID, MEDIA_SURFACE_INLINE,
-    MediaQuery, MediaSurfaceOptions, MediaSurfaceRequest, build_media_attachment_manager_from_request,
+    DEFAULT_MEDIA_CREATE_ROOT_ID, DEFAULT_MEDIA_PICKER_ROOT_ID, MEDIA_SURFACE_INLINE, MediaQuery,
+    MediaSurfaceOptions, MediaSurfaceRequest, build_media_attachment_manager_from_request,
     media_query_from_request, parse_media_surface_request,
 };
 use crate::queries::first_non_blank;
@@ -151,16 +156,15 @@ where
     /// Hero scope name.
     pub hero_scope: String,
     /// Optional scope normalizer.
-    pub normalize_scope: Option<Arc<dyn Fn(&[u8]) -> InputBytes + Send + Sync + 'static>>,
+    pub normalize_scope: Option<MediaScopeNormalizer>,
     /// Optional request asset URL resolver.
     pub resolve_url: Option<MediaRequestAssetURLResolver>,
     /// Optional edit URL resolver.
-    pub edit_url: Option<Arc<dyn Fn(&Request, &MediaAssetRecord) -> String + Send + Sync>>,
+    pub edit_url: Option<MediaEditURLResolver>,
     /// Optional current-user identity resolver.
-    pub current_user_id: Option<Arc<dyn Fn(&Request) -> String + Send + Sync>>,
+    pub current_user_id: Option<MediaRequestURLResolver>,
     /// Optional context label resolver.
-    pub context_label:
-        Option<Arc<dyn Fn(&Request, &MediaSurfaceRequest) -> String + Send + Sync>>,
+    pub context_label: Option<MediaContextLabelResolver>,
     /// Optional route path builder.
     pub route_path: Option<RoutePathBuilder>,
     /// Runtime route names.
@@ -244,7 +248,7 @@ where
     /// Asset URL resolver.
     pub resolve_url: Option<MediaAssetURLResolver>,
     /// Current-user identity resolver.
-    pub current_user_id: Option<Arc<dyn Fn(&Request) -> String + Send + Sync>>,
+    pub current_user_id: Option<MediaRequestURLResolver>,
     /// Dashboard text translator.
     pub translate: Option<TranslateDashboardTextFunc>,
     /// Default scope name.
@@ -364,16 +368,15 @@ where
     /// Hero scope.
     pub hero_scope: String,
     /// Scope normalizer.
-    pub normalize_scope: Option<Arc<dyn Fn(&[u8]) -> InputBytes + Send + Sync + 'static>>,
+    pub normalize_scope: Option<MediaScopeNormalizer>,
     /// Request asset URL resolver.
     pub resolve_url: Option<MediaRequestAssetURLResolver>,
     /// Edit URL resolver.
-    pub edit_url: Option<Arc<dyn Fn(&Request, &MediaAssetRecord) -> String + Send + Sync>>,
+    pub edit_url: Option<MediaEditURLResolver>,
     /// Current-user identity resolver.
-    pub current_user_id: Option<Arc<dyn Fn(&Request) -> String + Send + Sync>>,
+    pub current_user_id: Option<MediaRequestURLResolver>,
     /// Context label resolver.
-    pub context_label:
-        Option<Arc<dyn Fn(&Request, &MediaSurfaceRequest) -> String + Send + Sync>>,
+    pub context_label: Option<MediaContextLabelResolver>,
     /// New-form URL.
     pub media_new_url: Option<MediaRequestURLResolver>,
     /// Picker URL.
@@ -478,14 +481,16 @@ where
     let edit_url = options.edit_url.or_else(|| {
         let route_path = route_path.clone();
         let route_name = routes.edit.clone();
-        Some(Arc::new(move |request: &Request, asset: &MediaAssetRecord| {
-            match route_path.as_ref() {
-                Some(path) if !route_name.trim().is_empty() && !asset.id.trim().is_empty() => {
-                    path(request, &route_name, &[("id".to_owned(), asset.id.clone())])
-                }
-                _ => String::new(),
-            }
-        }) as Arc<dyn Fn(&Request, &MediaAssetRecord) -> String + Send + Sync>)
+        Some(
+            Arc::new(
+                move |request: &Request, asset: &MediaAssetRecord| match route_path.as_ref() {
+                    Some(path) if !route_name.trim().is_empty() && !asset.id.trim().is_empty() => {
+                        path(request, &route_name, &[("id".to_owned(), asset.id.clone())])
+                    }
+                    _ => String::new(),
+                },
+            ) as MediaEditURLResolver,
+        )
     });
     MediaAssetStoreRuntime {
         assets: options.assets,
@@ -518,7 +523,10 @@ where
         default_picker_root_id: DEFAULT_MEDIA_PICKER_ROOT_ID.to_owned(),
         default_create_root_id: DEFAULT_MEDIA_CREATE_ROOT_ID.to_owned(),
         inline_surface: MEDIA_SURFACE_INLINE.to_owned(),
-        default_page_size: first_positive(options.default_page_size, DEFAULT_MEDIA_LIBRARY_PAGE_SIZE),
+        default_page_size: first_positive(
+            options.default_page_size,
+            DEFAULT_MEDIA_LIBRARY_PAGE_SIZE,
+        ),
         total_pages: options.total_pages,
         new_id: options
             .new_id
@@ -527,8 +535,9 @@ where
             Arc::new(|| {
                 SystemTime::now()
                     .duration_since(UNIX_EPOCH)
-                    .map(|duration| duration.as_secs() as i64)
-                    .unwrap_or(0)
+                    .map_or(0, |duration| {
+                        i64::try_from(duration.as_secs()).unwrap_or(i64::MAX)
+                    })
             })
         }),
     }
@@ -545,10 +554,7 @@ where
 {
     let normalize_scope = new_media_scope_normalizer(&options.default_scope, &options.scopes);
     let routes = if options.routes == MediaAssetStoreRuntimeRoutes::default() {
-        media_runtime_routes_from_registry(
-            options.resources.as_deref(),
-            &options.resource_kind,
-        )
+        media_runtime_routes_from_registry(options.resources.as_deref(), &options.resource_kind)
     } else {
         options.routes.clone()
     };
@@ -588,9 +594,10 @@ where
         default_scope: options.default_scope.clone(),
         hero_scope: first_non_blank(&[options.hero_scope.clone(), options.default_scope.clone()]),
         normalize_scope: Some(normalize_scope),
-        resolve_url: Some(Arc::new(move |_request, raw| match resolve_url.as_ref() {
-            Some(resolve) => resolve(raw),
-            None => InputBytes::from(raw),
+        resolve_url: Some(Arc::new(move |_request, raw| {
+            resolve_url
+                .as_ref()
+                .map_or_else(|| InputBytes::from(raw), |resolve| resolve(raw))
         })),
         edit_url: None,
         current_user_id: options.current_user_id,
@@ -655,7 +662,8 @@ pub fn media_runtime_route_path(
     route_path.map(|build| {
         let build = build;
         let route_name = route_name.clone();
-        Arc::new(move |request: &Request| build(request, &route_name, &[])) as MediaRequestURLResolver
+        Arc::new(move |request: &Request| build(request, &route_name, &[]))
+            as MediaRequestURLResolver
     })
 }
 
@@ -664,16 +672,19 @@ pub fn media_runtime_route_path(
 pub fn media_runtime_asset_url(
     resolve: Option<MediaAssetURLResolver>,
 ) -> MediaRequestAssetURLResolver {
-    Arc::new(move |_request, raw| match resolve.as_ref() {
-        Some(resolve) => resolve(raw),
-        None => InputBytes::from(raw),
+    Arc::new(move |_request, raw| {
+        resolve
+            .as_ref()
+            .map_or_else(|| InputBytes::from(raw), |resolve| resolve(raw))
     })
 }
 
 /// Normalize a scope against the allowed/default scopes.
 #[must_use]
 pub fn normalize_media_scope(raw: &[u8], default_scope: &str, allowed: &[String]) -> InputBytes {
-    let value = simple_lowercase(&crate::byte_text::encoding_text(trim_unicode_whitespace(raw)));
+    let value = simple_lowercase(&crate::byte_text::encoding_text(trim_unicode_whitespace(
+        raw,
+    )));
     for scope in allowed {
         let scope = simple_lowercase(scope.trim());
         if !scope.is_empty() && value == scope {
@@ -695,10 +706,7 @@ pub fn normalize_media_scope(raw: &[u8], default_scope: &str, allowed: &[String]
 
 /// Build a scope normalizer.
 #[must_use]
-pub fn new_media_scope_normalizer(
-    default_scope: &str,
-    allowed: &[String],
-) -> Arc<dyn Fn(&[u8]) -> InputBytes + Send + Sync + 'static> {
+pub fn new_media_scope_normalizer(default_scope: &str, allowed: &[String]) -> MediaScopeNormalizer {
     let default_scope = default_scope.to_owned();
     let allowed = allowed.to_vec();
     Arc::new(move |raw| normalize_media_scope(raw, &default_scope, &allowed))
@@ -713,7 +721,9 @@ pub fn media_default_surface_mounts(scope: impl AsRef<[u8]>) -> MediaSurfaceMoun
     }
     MediaSurfaceMounts {
         section_id: InputBytes::from([scope, b"-media-section"].concat()),
-        owner_form_id: InputBytes::from([scope, DEFAULT_MEDIA_OWNER_FORM_SUFFIX.as_bytes()].concat()),
+        owner_form_id: InputBytes::from(
+            [scope, DEFAULT_MEDIA_OWNER_FORM_SUFFIX.as_bytes()].concat(),
+        ),
         picker_root_id: InputBytes::from([scope, b"-media-picker-root"].concat()),
         create_root_id: InputBytes::from([scope, b"-media-create-root"].concat()),
         shortcode_root_id: InputBytes::from([scope, b"-media-shortcode-root"].concat()),
@@ -738,17 +748,20 @@ pub fn media_default_surface_mount_map(scopes: &[String]) -> BTreeMap<String, Me
 /// Build a mounts resolver over a supplied scope map.
 #[must_use]
 pub fn new_media_surface_mounts_resolver(
-    normalize: Arc<dyn Fn(&[u8]) -> InputBytes + Send + Sync + 'static>,
+    normalize: MediaScopeNormalizer,
     default_scope: &str,
     mounts: &BTreeMap<String, MediaSurfaceMounts>,
 ) -> crate::media::surface::MountsResolver {
     let normalized_default = normalize(default_scope.trim().as_bytes());
     let mut normalized = BTreeMap::new();
     for (scope, value) in mounts {
-        normalized.insert(normalize(trim_unicode_whitespace(scope.as_ref())), value.clone());
+        normalized.insert(
+            normalize(trim_unicode_whitespace(scope.as_ref())),
+            value.clone(),
+        );
     }
     Arc::new(move |scope: &[u8]| {
-        let scope = normalize(trim_unicode_whitespace(scope.as_ref()));
+        let scope = normalize(trim_unicode_whitespace(scope));
         normalized
             .get(&scope)
             .or_else(|| normalized.get(&normalized_default))
@@ -760,7 +773,7 @@ pub fn new_media_surface_mounts_resolver(
 /// Build a default mounts resolver.
 #[must_use]
 pub fn new_default_media_surface_mounts_resolver(
-    normalize: Arc<dyn Fn(&[u8]) -> InputBytes + Send + Sync + 'static>,
+    normalize: MediaScopeNormalizer,
     default_scope: &str,
     scopes: &[String],
 ) -> crate::media::surface::MountsResolver {
@@ -777,7 +790,9 @@ pub fn default_media_attachment_role_options() -> MediaAttachmentRoleOptions {
     MediaAttachmentRoleOptions {
         hero_role: MEDIA_ATTACHMENT_ROLE_HERO.to_owned(),
         gallery_role: MEDIA_ATTACHMENT_ROLE_GALLERY.to_owned(),
-        normalize_role: Some(Arc::new(|raw: &[u8]| normalize_media_attachment_role(raw).into()) as RoleNormalizer),
+        normalize_role: Some(
+            Arc::new(|raw: &[u8]| normalize_media_attachment_role(raw).into()) as RoleNormalizer,
+        ),
     }
 }
 
@@ -785,7 +800,7 @@ pub fn default_media_attachment_role_options() -> MediaAttachmentRoleOptions {
 #[derive(Clone, Default)]
 pub struct MediaSurfaceContextLabelOptions {
     /// Optional scope normalizer; otherwise the configured default scope applies.
-    pub normalize_scope: Option<Arc<dyn Fn(&[u8]) -> InputBytes + Send + Sync>>,
+    pub normalize_scope: Option<MediaScopeNormalizer>,
     /// Default scope.
     pub default_scope: String,
     /// Hero scope, falling back to the default scope.
@@ -806,14 +821,15 @@ pub struct MediaSurfaceContextLabelOptions {
 #[must_use]
 pub fn new_media_surface_context_labeler(
     options: MediaSurfaceContextLabelOptions,
-) -> Arc<dyn Fn(&Request, &MediaSurfaceRequest) -> String + Send + Sync> {
-    let normalize_scope = options.normalize_scope.unwrap_or_else(||
-        new_media_scope_normalizer(&options.default_scope, &[]));
-    let hero_scope = normalize_scope(first_non_blank(&[
-        options.hero_scope, options.default_scope,
-    ]).as_bytes());
+) -> MediaContextLabelResolver {
+    let normalize_scope = options
+        .normalize_scope
+        .unwrap_or_else(|| new_media_scope_normalizer(&options.default_scope, &[]));
+    let hero_scope =
+        normalize_scope(first_non_blank(&[options.hero_scope, options.default_scope]).as_bytes());
     let hero_role = normalize_media_attachment_role(first_non_blank(&[
-        options.hero_role, MEDIA_ATTACHMENT_ROLE_HERO.to_owned(),
+        options.hero_role,
+        MEDIA_ATTACHMENT_ROLE_HERO.to_owned(),
     ]));
     let default_key = options.default_key.trim().to_owned();
     let hero_key = options.hero_key.trim().to_owned();
@@ -829,15 +845,17 @@ pub fn new_media_surface_context_labeler(
         let mut key = default_key.clone();
         let scope = normalize_scope(surface.scope.as_bytes());
         if let Some(scope_key) = normalized.get(&scope) {
-            key = scope_key.clone();
+            key.clone_from(scope_key);
         }
         if scope == hero_scope
             && normalize_media_attachment_role(&surface.role) == hero_role
             && !hero_key.is_empty()
         {
-            key = hero_key.clone();
+            key.clone_from(&hero_key);
         }
-        if key.is_empty() { return String::new(); }
+        if key.is_empty() {
+            return String::new();
+        }
         match translate.as_ref() {
             Some(translate) => translate(Some(request), &key, &[]),
             None => key,
@@ -845,7 +863,7 @@ pub fn new_media_surface_context_labeler(
     })
 }
 
-fn first_positive(value: i64, fallback: i64) -> i64 {
+const fn first_positive(value: i64, fallback: i64) -> i64 {
     if value > 0 { value } else { fallback }
 }
 
@@ -856,7 +874,8 @@ pub fn media_runtime_routes_from_registry(
     kind: &ResourceKind,
 ) -> MediaAssetStoreRuntimeRoutes {
     let kind = resolve_media_asset_service_kind(kind);
-    let Some(definition) = resources.and_then(|resources| find_resource_definition(Some(resources), &kind))
+    let Some(definition) =
+        resources.and_then(|resources| find_resource_definition(Some(resources), &kind))
     else {
         return MediaAssetStoreRuntimeRoutes::default();
     };
@@ -865,17 +884,49 @@ pub fn media_runtime_routes_from_registry(
 
 /// The runtime route names from a route set.
 #[must_use]
-pub fn media_runtime_routes_from_definition(routes: &ResourceRouteSet) -> MediaAssetStoreRuntimeRoutes {
+pub fn media_runtime_routes_from_definition(
+    routes: &ResourceRouteSet,
+) -> MediaAssetStoreRuntimeRoutes {
     MediaAssetStoreRuntimeRoutes {
         new: routes.new.clone(),
         edit: routes.edit.clone(),
-        picker: routes.aux.get(&crate::definitions::ResourceAuxRoute::new(RESOURCE_AUX_ROUTE_PICKER)).unwrap_or_default(),
-        attachment_mutate: routes.aux.get(&crate::definitions::ResourceAuxRoute::new(RESOURCE_AUX_ROUTE_ATTACHMENT_MUTATE)).unwrap_or_default(),
+        picker: routes
+            .aux
+            .get(&crate::definitions::ResourceAuxRoute::new(
+                RESOURCE_AUX_ROUTE_PICKER,
+            ))
+            .unwrap_or_default(),
+        attachment_mutate: routes
+            .aux
+            .get(&crate::definitions::ResourceAuxRoute::new(
+                RESOURCE_AUX_ROUTE_ATTACHMENT_MUTATE,
+            ))
+            .unwrap_or_default(),
         library: routes.list.clone(),
-        inline_create: routes.aux.get(&crate::definitions::ResourceAuxRoute::new(RESOURCE_AUX_ROUTE_INLINE_CREATE)).unwrap_or_default(),
-        inline_preview: routes.aux.get(&crate::definitions::ResourceAuxRoute::new(RESOURCE_AUX_ROUTE_INLINE_PREVIEW)).unwrap_or_default(),
-        shortcode: routes.aux.get(&crate::definitions::ResourceAuxRoute::new(RESOURCE_AUX_ROUTE_SHORTCODE)).unwrap_or_default(),
-        picker_attach: routes.aux.get(&crate::definitions::ResourceAuxRoute::new(RESOURCE_AUX_ROUTE_PICKER_ATTACH)).unwrap_or_default(),
+        inline_create: routes
+            .aux
+            .get(&crate::definitions::ResourceAuxRoute::new(
+                RESOURCE_AUX_ROUTE_INLINE_CREATE,
+            ))
+            .unwrap_or_default(),
+        inline_preview: routes
+            .aux
+            .get(&crate::definitions::ResourceAuxRoute::new(
+                RESOURCE_AUX_ROUTE_INLINE_PREVIEW,
+            ))
+            .unwrap_or_default(),
+        shortcode: routes
+            .aux
+            .get(&crate::definitions::ResourceAuxRoute::new(
+                RESOURCE_AUX_ROUTE_SHORTCODE,
+            ))
+            .unwrap_or_default(),
+        picker_attach: routes
+            .aux
+            .get(&crate::definitions::ResourceAuxRoute::new(
+                RESOURCE_AUX_ROUTE_PICKER_ATTACH,
+            ))
+            .unwrap_or_default(),
     }
 }
 
@@ -889,20 +940,26 @@ where
     pub fn normalize_scope_value(&self, raw: impl AsRef<[u8]>) -> InputBytes {
         let raw = raw.as_ref();
         if let Some(normalize) = self.normalize_scope.as_ref() {
-            let value = normalize(raw).trim().to_owned();
+            let value = normalize(raw).trim();
             if !value.is_empty() {
                 return value;
             }
         }
-        normalize_media_scope(raw, &self.default_scope, &[self.default_scope.clone()])
+        normalize_media_scope(
+            raw,
+            &self.default_scope,
+            std::slice::from_ref(&self.default_scope),
+        )
     }
 
     /// The default attachment role for one surface.
     #[must_use]
     pub fn default_role(&self, surface: &MediaSurfaceRequest) -> String {
-        if self.normalize_scope_value(&surface.scope) == self.normalize_scope_value(
-            first_non_blank(&[self.hero_scope.clone(), self.default_scope.clone()]).as_bytes(),
-        ) {
+        if self.normalize_scope_value(&surface.scope)
+            == self.normalize_scope_value(
+                first_non_blank(&[self.hero_scope.clone(), self.default_scope.clone()]).as_bytes(),
+            )
+        {
             self.hero_role_name()
         } else {
             self.gallery_role_name()
@@ -915,47 +972,59 @@ where
         MediaAttachmentRoleOptions {
             hero_role: self.hero_role_name(),
             gallery_role: self.gallery_role_name(),
-            normalize_role: Some(Arc::new(|raw: &[u8]| normalize_media_attachment_role(raw).into()) as RoleNormalizer),
+            normalize_role: Some(
+                Arc::new(|raw: &[u8]| normalize_media_attachment_role(raw).into())
+                    as RoleNormalizer,
+            ),
         }
     }
 
     /// The store attachment options for one owner.
-    #[must_use]
+    ///
+    /// # Errors
+    /// Returns a memory error if the request or request-bound resolver cannot be retained.
     pub fn store_attachment_options(
         &self,
         request: &Request,
         owner_type: &InputBytes,
         owner_content_id: &InputBytes,
-    ) -> MediaStoreAttachmentOptions<E, R> {
-        MediaStoreAttachmentOptions {
-            request: Some(request.clone()),
+    ) -> Result<MediaStoreAttachmentOptions<E, R>, MemoryError> {
+        Ok(MediaStoreAttachmentOptions {
+            request: Some(request.try_clone()?),
             form: None,
             assets: self.assets.clone(),
             attachments: self.attachments.clone(),
             owner_type: owner_type.to_owned(),
             owner_content_id: owner_content_id.to_owned(),
-            normalize_role: Some(Arc::new(|raw: &[u8]| normalize_media_attachment_role(raw).into()) as RoleNormalizer),
+            normalize_role: Some(
+                Arc::new(|raw: &[u8]| normalize_media_attachment_role(raw).into())
+                    as RoleNormalizer,
+            ),
             edit_url: self.edit_url.clone().map(|resolve| {
-                Arc::new(move |request: Option<&Request>, record: &MediaAssetRecord| {
-                    request
-                        .map(|request| resolve(request, record))
-                        .unwrap_or_default()
-                }) as crate::media::assets::MediaAssetEditUrl
+                Arc::new(
+                    move |request: Option<&Request>, record: &MediaAssetRecord| {
+                        request.map_or_default(|request| resolve(request, record))
+                    },
+                ) as crate::media::assets::MediaAssetEditUrl
             }),
             image_kind: self.image_kind_name(),
-            resolve_url: Some(self.request_asset_resolver(request)),
-        }
+            resolve_url: Some(self.request_asset_resolver(request)?),
+        })
     }
 
     /// List one owner's attachment items.
-    #[must_use]
     pub fn list_attachment_items(
         &self,
         request: &Request,
-        owner_type: InputBytes,
-        owner_content_id: InputBytes,
+        owner_type: impl std::borrow::Borrow<InputBytes>,
+        owner_content_id: impl std::borrow::Borrow<InputBytes>,
     ) -> Effect<Vec<MediaAttachmentFormItem>, E, R> {
-        let options = self.store_attachment_options(request, &owner_type, &owner_content_id);
+        let owner_content_id: &InputBytes = std::borrow::Borrow::borrow(&owner_content_id);
+        let owner_type: &InputBytes = std::borrow::Borrow::borrow(&owner_type);
+        let options = match self.store_attachment_options(request, owner_type, owner_content_id) {
+            Ok(options) => options,
+            Err(error) => return effect::effect_die! {defect:effect::Defect::from(error),},
+        };
         list_media_attachment_form_items_from_store(&options)
     }
 
@@ -963,17 +1032,21 @@ where
     pub fn list_attachment_items_prepared(
         &self,
         request: &Request,
-        owner_type: InputBytes,
-        owner_content_id: InputBytes,
+        owner_type: impl std::borrow::Borrow<InputBytes>,
+        owner_content_id: impl std::borrow::Borrow<InputBytes>,
         memory: &PreparedCmsContent,
         on_memory: impl Fn(MemoryError) -> E + Send + Sync + 'static,
     ) -> Effect<PreparedAttachmentRows<MediaAttachmentFormItem>, E, R> {
-        let options = self.store_attachment_options(request, &owner_type, &owner_content_id);
+        let owner_content_id: &InputBytes = std::borrow::Borrow::borrow(&owner_content_id);
+        let owner_type: &InputBytes = std::borrow::Borrow::borrow(&owner_type);
+        let options = match self.store_attachment_options(request, owner_type, owner_content_id) {
+            Ok(options) => options,
+            Err(error) => return effect::effect_die! {defect:effect::Defect::from(error),},
+        };
         list_prepared_media_attachment_form_items_from_store(&options, memory, on_memory)
     }
 
     /// List the current attachment items for one owner.
-    #[must_use]
     pub fn current_attachment_items(
         &self,
         request: &Request,
@@ -984,7 +1057,6 @@ where
     }
 
     /// Resolve the current attachment inputs for a surface.
-    #[must_use]
     pub fn current_attachment_inputs(
         &self,
         request: &Request,
@@ -992,8 +1064,14 @@ where
         form: Option<Arc<ByteFormData>>,
     ) -> Effect<Vec<MediaAttachmentInput>, E, R> {
         let runtime = self.clone();
-        let request = request.clone();
-        let request_for_items = request.clone();
+        let request = match request.try_clone() {
+            Ok(request) => request,
+            Err(error) => return effect::effect_die! {defect:effect::Defect::from(error),},
+        };
+        let request_for_items = match request.try_clone() {
+            Ok(request) => request,
+            Err(error) => return effect::effect_die! {defect:effect::Defect::from(error),},
+        };
         let owner_type = surface.scope.clone();
         let owner_content_id = surface.owner_content_id.clone();
         let load_current_items: MediaAttachmentItemLoader<E, R> = Arc::new(move || {
@@ -1003,14 +1081,15 @@ where
                 owner_content_id.clone(),
             )
         });
-        current_media_attachment_inputs(
-            CurrentMediaAttachmentInputOptions {
-                request: Some(request),
-                form,
-                normalize_role: Some(Arc::new(|raw: &[u8]| normalize_media_attachment_role(raw).into()) as RoleNormalizer),
-                load_current_items: Some(load_current_items),
-            },
-        )
+        current_media_attachment_inputs(CurrentMediaAttachmentInputOptions {
+            request: Some(request),
+            form,
+            normalize_role: Some(
+                Arc::new(|raw: &[u8]| normalize_media_attachment_role(raw).into())
+                    as RoleNormalizer,
+            ),
+            load_current_items: Some(load_current_items),
+        })
     }
 
     /// The asset loader used by attachment previews.
@@ -1028,63 +1107,78 @@ where
     fn attachment_item_builder(
         &self,
         request: &Request,
-    ) -> MediaAttachmentItemBuilder<MediaAssetRecord> {
+    ) -> Result<MediaAttachmentItemBuilder<MediaAssetRecord>, MemoryError> {
         let edit_url = self.edit_url.clone();
         let image_kind = self.image_kind_name();
-        let resolve = self.request_asset_resolver(request);
-        let request = request.clone();
-        Arc::new(move |index, asset: MediaAssetRecord, attachment| {
-            let edit = edit_url
-                .as_ref()
-                .map(|resolve| resolve(&request, &asset))
-                .unwrap_or_default();
-            media_attachment_form_item_from_records(
-                index,
-                &asset,
-                &attachment,
-                &edit,
-                &image_kind,
-                Some(&resolve),
-            )
-        })
+        let resolve = self.request_asset_resolver(request)?;
+        let request = request.try_clone()?;
+        Ok(Arc::new(
+            move |index, asset: MediaAssetRecord, attachment| {
+                let edit = edit_url
+                    .as_ref()
+                    .map_or_default(|resolve| resolve(&request, &asset));
+                media_attachment_form_item_from_records(
+                    index,
+                    &asset,
+                    &attachment,
+                    &edit,
+                    &image_kind,
+                    Some(&resolve),
+                )
+            },
+        ))
     }
 
     /// Preview already-collected attachment inputs.
-    #[must_use]
     pub fn preview_attachment_items_from_inputs(
         &self,
         request: &Request,
         inputs: Vec<MediaAttachmentInput>,
     ) -> Effect<Vec<MediaAttachmentFormItem>, E, R> {
         preview_media_attachment_form_items_from_inputs(MediaAttachmentPreviewOptions {
-            request: Some(request.clone()),
+            request: Some(match request.try_clone() {
+                Ok(request) => request,
+                Err(error) => return effect::effect_die! {defect:effect::Defect::from(error),},
+            }),
             form: None,
             inputs,
-            normalize_role: Some(Arc::new(|raw: &[u8]| normalize_media_attachment_role(raw).into()) as RoleNormalizer),
+            normalize_role: Some(
+                Arc::new(|raw: &[u8]| normalize_media_attachment_role(raw).into())
+                    as RoleNormalizer,
+            ),
             load_assets_by_id: self.attachment_asset_loader(),
-            build_item: Some(self.attachment_item_builder(request)),
+            build_item: Some(match self.attachment_item_builder(request) {
+                Ok(build) => build,
+                Err(error) => return effect::effect_die! {defect:effect::Defect::from(error),},
+            }),
         })
     }
 
     /// Preview the request's attachment selection.
-    #[must_use]
     pub fn preview_attachment_items_from_request(
         &self,
         request: &Request,
         form: Option<Arc<ByteFormData>>,
     ) -> Effect<Vec<MediaAttachmentFormItem>, E, R> {
         let load_assets_by_id = self.attachment_asset_loader();
-        let build_item = self.attachment_item_builder(request);
-        preview_media_attachment_form_items_from_request(
-            MediaAttachmentPreviewOptions {
-                request: Some(request.clone()),
-                form,
-                inputs: Vec::new(),
-                normalize_role: Some(Arc::new(|raw: &[u8]| normalize_media_attachment_role(raw).into()) as RoleNormalizer),
-                load_assets_by_id,
-                build_item: Some(build_item),
-            },
-        )
+        let build_item = match self.attachment_item_builder(request) {
+            Ok(build) => build,
+            Err(error) => return effect::effect_die! {defect:effect::Defect::from(error),},
+        };
+        preview_media_attachment_form_items_from_request(MediaAttachmentPreviewOptions {
+            request: Some(match request.try_clone() {
+                Ok(request) => request,
+                Err(error) => return effect::effect_die! {defect:effect::Defect::from(error),},
+            }),
+            form,
+            inputs: Vec::new(),
+            normalize_role: Some(
+                Arc::new(|raw: &[u8]| normalize_media_attachment_role(raw).into())
+                    as RoleNormalizer,
+            ),
+            load_assets_by_id,
+            build_item: Some(build_item),
+        })
     }
 
     /// Use the existing asset loader and URL/projector callbacks with prepared previews.
@@ -1097,12 +1191,20 @@ where
     ) -> Effect<PreparedAttachmentRows<MediaAttachmentFormItem>, E, R> {
         preview_prepared_media_attachment_form_items_from_request(
             MediaAttachmentPreviewOptions {
-                request: Some(request.clone()),
+                request: Some(match request.try_clone() {
+                    Ok(request) => request,
+                    Err(error) => return effect::effect_die! {defect:effect::Defect::from(error),},
+                }),
                 form,
                 inputs: Vec::new(),
-                normalize_role: Some(Arc::new(|raw: &[u8]| normalize_media_attachment_role(raw).into()) as RoleNormalizer),
+                normalize_role: Some(Arc::new(|raw: &[u8]| {
+                    normalize_media_attachment_role(raw).into()
+                }) as RoleNormalizer),
                 load_assets_by_id: self.attachment_asset_loader(),
-                build_item: Some(self.attachment_item_builder(request)),
+                build_item: Some(match self.attachment_item_builder(request) {
+                    Ok(build) => build,
+                    Err(error) => return effect::effect_die! {defect:effect::Defect::from(error),},
+                }),
             },
             memory.attachments.clone(),
             memory.attachment_items.clone(),
@@ -1112,15 +1214,20 @@ where
     }
 
     /// Replace one owner's attachments from the request.
-    #[must_use]
     pub fn replace_attachments_from_request(
         &self,
         request: &Request,
-        owner_type: InputBytes,
-        owner_content_id: InputBytes,
+        owner_type: impl std::borrow::Borrow<InputBytes>,
+        owner_content_id: impl std::borrow::Borrow<InputBytes>,
         form: Option<Arc<ByteFormData>>,
     ) -> Effect<Vec<MediaAttachmentFormItem>, E, R> {
-        let mut options = self.store_attachment_options(request, &owner_type, &owner_content_id);
+        let owner_content_id: &InputBytes = std::borrow::Borrow::borrow(&owner_content_id);
+        let owner_type: &InputBytes = std::borrow::Borrow::borrow(&owner_type);
+        let mut options = match self.store_attachment_options(request, owner_type, owner_content_id)
+        {
+            Ok(options) => options,
+            Err(error) => return effect::effect_die! {defect:effect::Defect::from(error),},
+        };
         options.form = form;
         replace_media_attachments_from_store_request(&options)
     }
@@ -1129,13 +1236,19 @@ where
     pub fn replace_attachments_from_request_prepared(
         &self,
         request: &Request,
-        owner_type: InputBytes,
-        owner_content_id: InputBytes,
+        owner_type: impl std::borrow::Borrow<InputBytes>,
+        owner_content_id: impl std::borrow::Borrow<InputBytes>,
         form: Option<Arc<ByteFormData>>,
         memory: &PreparedCmsContent,
         on_memory: impl Fn(MemoryError) -> E + Send + Sync + 'static,
     ) -> Effect<PreparedAttachmentRows<MediaAttachmentFormItem>, E, R> {
-        let mut options = self.store_attachment_options(request, &owner_type, &owner_content_id);
+        let owner_content_id: &InputBytes = std::borrow::Borrow::borrow(&owner_content_id);
+        let owner_type: &InputBytes = std::borrow::Borrow::borrow(&owner_type);
+        let mut options = match self.store_attachment_options(request, owner_type, owner_content_id)
+        {
+            Ok(options) => options,
+            Err(error) => return effect::effect_die! {defect:effect::Defect::from(error),},
+        };
         options.form = form;
         replace_prepared_media_attachments_from_store_request(&options, memory, on_memory)
     }
@@ -1146,12 +1259,14 @@ where
         &self,
         request: &Request,
         form: Option<&ByteFormData>,
-        scope: InputBytes,
-        owner_content_id: InputBytes,
+        scope: impl std::borrow::Borrow<InputBytes>,
+        owner_content_id: impl std::borrow::Borrow<InputBytes>,
         attachments: Vec<MediaAttachmentFormItem>,
     ) -> Option<MediaAttachmentManagerProps> {
+        let owner_content_id: &InputBytes = std::borrow::Borrow::borrow(&owner_content_id);
+        let scope: &InputBytes = std::borrow::Borrow::borrow(&scope);
         let mounts_for_scope = self.mounts_for_scope.as_ref()?;
-        let scope = scope.trim().to_owned();
+        let scope = scope.trim();
         if scope.is_empty() {
             return None;
         }
@@ -1159,19 +1274,23 @@ where
             request,
             form,
             &scope,
-            &owner_content_id,
+            owner_content_id,
             attachments,
-            Some(mounts_for_scope),
-            &self.request_url(
-                request,
-                self.picker_url.as_ref().or(self.filter_action_url.as_ref()),
-            ),
-            &self.request_url(
-                request,
-                self.media_new_url.as_ref().or(self.create_base_path.as_ref()),
-            ),
-            &self.request_url(request, self.attachment_mutation_url.as_ref()),
-            &self.resolved_inline_surface(),
+            &crate::media::surface::MediaAttachmentManagerOptions {
+                mounts_for_scope: Some(mounts_for_scope),
+                picker_base_path: &self.request_url(
+                    request,
+                    self.picker_url.as_ref().or(self.filter_action_url.as_ref()),
+                ),
+                create_base_path: &self.request_url(
+                    request,
+                    self.media_new_url
+                        .as_ref()
+                        .or(self.create_base_path.as_ref()),
+                ),
+                mutation_url: &self.request_url(request, self.attachment_mutation_url.as_ref()),
+                inline_surface: &self.resolved_inline_surface(),
+            },
         ))
     }
 
@@ -1185,7 +1304,9 @@ where
         let runtime = self.clone();
         let options = MediaSurfaceOptions {
             normalize_scope: Some(Arc::new(move |raw| runtime.normalize_scope_value(raw))),
-            normalize_role: Some(Arc::new(|raw: &[u8]| normalize_media_attachment_role(raw).into())),
+            normalize_role: Some(Arc::new(|raw: &[u8]| {
+                normalize_media_attachment_role(raw).into()
+            })),
         };
         parse_media_surface_request(request, form, &options)
     }
@@ -1197,7 +1318,6 @@ where
     }
 
     /// Whether one asset exists.
-    #[must_use]
     pub fn asset_exists(&self, id: InputBytes) -> Effect<bool, E, R> {
         let Some(assets) = self.assets.clone() else {
             return effect_sync! { body { false } };
@@ -1206,12 +1326,11 @@ where
             let assets = assets.clone();
             let id = id.clone();
             let record = assets.get_by_id(id)?;
-            matches!(record, Some(_))
+            record.is_some()
         }
     }
 
     /// Create an asset from form input and return its resulting identity.
-    #[must_use]
     pub fn create_asset_from_form(
         &self,
         request: &Request,
@@ -1221,20 +1340,23 @@ where
             return effect_sync! { body { String::new() } };
         };
         let current_user_id = self.current_user_id.clone();
-        let request_owner = request.clone();
+        let request_owner = match request.try_clone() {
+            Ok(request) => request,
+            Err(error) => return effect::effect_die! {defect:effect::Defect::from(error),},
+        };
         let new_id = self.new_id.clone();
         let now = self.now_unix.clone();
         effect! {
             let assets = assets.clone();
             let current_user_id = current_user_id.clone();
-            let request_owner = request_owner.clone();
+            let request_owner_capture = request_owner.try_clone();
             let input = input.clone();
             let new_id = new_id.clone();
             let now = now.clone();
+            let request_owner = crate::media::assets::checked_media_capture(request_owner_capture)?;
             let created_by = current_user_id
                 .as_ref()
-                .map(|resolve| resolve(&request_owner))
-                .unwrap_or_default();
+                .map_or_default(|resolve| resolve(&request_owner));
             let record = record_from_form(&input, &created_by);
             let prepared = prepare_record_for_create(record, Some(&new_id), Some(&now))?;
             let handle = AtomicRef::new(prepared);
@@ -1244,7 +1366,6 @@ where
     }
 
     /// Update an asset from form input.
-    #[must_use]
     pub fn update_asset_from_form(
         &self,
         id: InputBytes,
@@ -1259,7 +1380,7 @@ where
             let id = id.clone();
             let input = input.clone();
             let now = now.clone();
-            let record = assets.get_by_id(id.trim().to_owned())?;
+            let record = assets.get_by_id(id.trim())?;
             if let Some(record) = record {
                 let applied = apply_media_asset_form_record(record, &input);
                 let prepared = prepare_record_for_update(applied, Some(&now))?;
@@ -1271,7 +1392,6 @@ where
     }
 
     /// Delete one asset directly through the consumer store.
-    #[must_use]
     pub fn delete_asset(&self, id: InputBytes) -> Effect<(), E, R> {
         let Some(assets) = self.assets.clone() else {
             return effect_sync! { body { () } };
@@ -1280,7 +1400,6 @@ where
     }
 
     /// List assets for the shortcode surface.
-    #[must_use]
     pub fn list_assets(&self, query: MediaQuery) -> Effect<Option<MediaAssetListResult>, E, R> {
         let Some(assets) = self.assets.clone() else {
             return effect_sync! { body { None } };
@@ -1289,7 +1408,6 @@ where
     }
 
     /// Load the shortcode items for one query.
-    #[must_use]
     pub fn load_shortcode_items(
         &self,
         request: &Request,
@@ -1299,27 +1417,29 @@ where
             return effect_sync! { body { (Vec::new(), 0) } };
         }
         let runtime = self.clone();
-        let request = request.clone();
+        let request = match request.try_clone() {
+            Ok(request) => request,
+            Err(error) => return effect::effect_die! {defect:effect::Defect::from(error),},
+        };
         effect! {
             let runtime = runtime.clone();
-            let request = request.clone();
             let query = query.clone();
+            let edit_request_and_resolver = (|| Ok::<_, MemoryError>((runtime.request_asset_resolver(&request)?, request.try_clone()?)))();
+            let (resolver, edit_request) = crate::media::assets::checked_media_capture(edit_request_and_resolver)?;
             let result = runtime.list_assets(query)?;
-            let total = result.as_ref().map(|result| result.total).unwrap_or(0);
+            let total = result.as_ref().map_or(0, |result| result.total);
             let edit_url = {
                 let edit = runtime.edit_url.clone();
-                let request = request.clone();
                 move |asset: &MediaAssetRecord| {
                     edit.as_ref()
-                        .map(|resolve| resolve(&request, asset))
-                        .unwrap_or_default()
+                        .map_or_default(|resolve| resolve(&edit_request, asset))
                 }
             };
             let items = media_shortcode_items_from_result(
                 result.as_ref(),
                 &runtime.inline_role_name(),
                 &runtime.image_kind_name(),
-                Some(&runtime.request_asset_resolver(&request)),
+                Some(&resolver),
                 &edit_url,
             );
             (items, total)
@@ -1327,7 +1447,6 @@ where
     }
 
     /// Resolve a surface and retain its initialized form for subsequent consumers.
-    #[must_use]
     pub fn surface_request_from_request(
         &self,
         request: &Request,
@@ -1338,15 +1457,21 @@ where
         let runtime = self.clone();
         let options = MediaSurfaceOptions {
             normalize_scope: Some(Arc::new(move |raw| runtime.normalize_scope_value(raw))),
-            normalize_role: Some(Arc::new(|raw: &[u8]| normalize_media_attachment_role(raw).into())),
+            normalize_role: Some(Arc::new(|raw: &[u8]| {
+                normalize_media_attachment_role(raw).into()
+            })),
         };
-        let request = request.clone();
+        let request = match request.try_clone() {
+            Ok(request) => request,
+            Err(error) => return effect::effect_die! {defect:effect::Defect::from(error),},
+        };
         let on_error: Arc<dyn Fn(ServerError) -> E + Send + Sync> = Arc::new(on_error);
         effect! {
-            let request = request.clone();
+            let request_capture = request.try_clone();
             let on_error = on_error.clone();
             let options = options.clone();
             let form = form.clone();
+            let request = crate::media::assets::checked_media_capture(request_capture)?;
             let form = crate::media::assets::media_request_form::<E, R>(
                 &request,
                 form,
@@ -1359,12 +1484,10 @@ where
     }
 
     /// Build the picker page through the supplied presentation publisher.
-    #[must_use]
     pub fn build_picker_page<P>(
         &self,
         request: &Request,
-        query: MediaQuery,
-        error_msg: String,
+        input: PickerPageInput,
         form: Option<Arc<ByteFormData>>,
         policy: crate::attachments::MediaFormPolicy,
         on_error: Arc<dyn Fn(ServerError) -> E + Send + Sync>,
@@ -1373,7 +1496,18 @@ where
     where
         P: Default + Send + 'static,
     {
-        run_picker_pipeline(self.clone(), request, query, error_msg, form, policy, on_error, publish)
+        run_picker_pipeline(
+            self.clone(),
+            request,
+            picker::PickerInput {
+                error_msg: input.error_msg,
+                query: input.query,
+            },
+            form,
+            policy,
+            on_error,
+            publish,
+        )
     }
 
     /// The configured image kind.
@@ -1429,26 +1563,28 @@ where
 
     /// The context label for one surface.
     #[must_use]
-    pub fn context_label_for(
-        &self,
-        request: &Request,
-        surface: &MediaSurfaceRequest,
-    ) -> String {
+    pub fn context_label_for(&self, request: &Request, surface: &MediaSurfaceRequest) -> String {
         self.context_label
             .as_ref()
-            .map(|resolve| resolve(request, surface).trim().to_owned())
-            .unwrap_or_default()
+            .map_or_default(|resolve| resolve(request, surface).trim().to_owned())
     }
 
     /// The request asset URL resolver.
-    #[must_use]
-    pub fn request_asset_resolver(&self, request: &Request) -> MediaAssetURLResolver {
+    ///
+    /// # Errors
+    /// Returns a memory error if the request cannot be retained before publishing the resolver.
+    pub fn request_asset_resolver(
+        &self,
+        request: &Request,
+    ) -> Result<MediaAssetURLResolver, MemoryError> {
         let resolve = self.resolve_url.clone();
-        let request = request.clone();
-        Arc::new(move |raw| match resolve.as_ref() {
-            Some(resolve) => resolve(&request, raw).trim().to_owned(),
-            None => InputBytes::from(trim_unicode_whitespace(raw)),
-        })
+        let request = request.try_clone()?;
+        Ok(Arc::new(move |raw| {
+            resolve.as_ref().map_or_else(
+                || InputBytes::from(trim_unicode_whitespace(raw)),
+                |resolve| resolve(&request, raw).trim(),
+            )
+        }))
     }
 
     /// Resolve one request URL.
@@ -1458,13 +1594,20 @@ where
         request: &Request,
         resolve: Option<&MediaRequestURLResolver>,
     ) -> String {
-        resolve.map(|resolve| resolve(request).trim().to_owned()).unwrap_or_default()
+        resolve.map_or_default(|resolve| resolve(request).trim().to_owned())
     }
+}
+
+/// The query and existing presentation error for one picker page.
+pub struct PickerPageInput {
+    /// Filters, page and sort state for the picker.
+    pub query: MediaQuery,
+    /// Error text displayed alongside the results.
+    pub error_msg: String,
 }
 
 /// The page state handed to the presentation publisher after the picker's list and
 /// surface-decode stages have run.
-#[derive(Clone)]
 pub struct PickerPageState {
     /// Request.
     pub request: Request,
@@ -1507,5 +1650,38 @@ pub struct PickerPageState {
     /// Optional source page-count callback used by presentation.
     pub total_pages: Option<Arc<dyn Fn(i64, i64) -> i64 + Send + Sync>>,
 }
+impl PickerPageState {
+    ///
+    /// # Errors
+    /// Returns a memory error if the retained picker request cannot be duplicated.
+    pub fn try_clone(&self) -> Result<Self, MemoryError> {
+        Ok(Self {
+            request: self.request.try_clone()?,
+            surface: self.surface.clone(),
+            query: self.query.clone(),
+            error_msg: self.error_msg.clone(),
+            result: self.result.clone(),
+            current_attachments: self.current_attachments.clone(),
+            total: self.total,
+            default_picker_root_id: self.default_picker_root_id.clone(),
+            default_create_root_id: self.default_create_root_id.clone(),
+            default_role: self.default_role.clone(),
+            default_page_size: self.default_page_size,
+            attach_url: self.attach_url.clone(),
+            create_base_path: self.create_base_path.clone(),
+            inline_surface: self.inline_surface.clone(),
+            context_label: self.context_label.clone(),
+            filter_action: self.filter_action.clone(),
+            image_kind: self.image_kind.clone(),
+            hero_role: self.hero_role.clone(),
+            resolve_url: self.resolve_url.clone(),
+            total_pages: self.total_pages.clone(),
+        })
+    }
+}
 
-fn simple_lowercase(raw: &str) -> String { raw.chars().map(|c| c.to_lowercase().next().unwrap_or(c)).collect() }
+fn simple_lowercase(raw: &str) -> String {
+    raw.chars()
+        .map(|c| c.to_lowercase().next().unwrap_or(c))
+        .collect()
+}

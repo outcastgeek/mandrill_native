@@ -10,15 +10,17 @@
 //!
 //! See `README.md` for the local browser sign-in and pickup walkthrough.
 
+#[path = "../../effect/examples/support/program_memory.rs"]
+mod program_memory;
+
 use effect::{
     AdmissionError, CacheKey, DependencyCacheError, Effect, PreparedCacheRefusals,
-    PreparedCacheStorage, PreparedDependencyWriter,
-    SharedValue, effect, effect_map_error, effect_provide_some, effect_sync,
-    effect_try_sync, service,
+    PreparedCacheStorage, PreparedDependencyWriter, SharedValue, effect, effect_map_error,
+    effect_provide_some, effect_sync, effect_try_sync, service,
 };
 use effect_server::{
-    HasRequest, HttpProtocols, PreparedHostResult, Reply, Request, Router, ServerError, ServerPolicy,
-    endpoint, reply, router,
+    HasRequest, HttpProtocols, PreparedHostResult, Reply, Request, Router, ServerError,
+    ServerPolicy, endpoint, reply, router,
 };
 use effect_server_identity::IdentityError;
 use effect_server_web::admission::{AdmissionClass, Maintenance, MaintenanceMode, RetryAfter};
@@ -29,8 +31,9 @@ use effect_server_web::cache::{
 };
 use effect_server_web::localization::{
     BoundMessage, CatalogDefinition, CatalogLimits, CatalogResource, CatalogRuntime,
-    CatalogSelection, Contract, CultureId, CultureSet, LocalizationError, Message,
-    MessageContract, MissingMessage, NamedArgument, PinnedCatalog, PreparedCatalogGenerations,
+    CatalogSelection, Contract, CultureId, CultureSet, LocalizationError,
+    LocalizationRuntimeMemory, Message, MessageContract, MissingMessage, NamedArgument,
+    PinnedCatalog, PreparedCatalogGenerations,
 };
 use effect_server_web::observability::Observability;
 use effect_server_web::output_cache::{
@@ -39,7 +42,8 @@ use effect_server_web::output_cache::{
 };
 use effect_server_web::security::Security;
 use effect_server_web::{
-    WebError, availability, dependent_read_through, localization, message_arguments, read_through, web,
+    WebError, availability, dependent_read_through, localization, message_arguments, read_through,
+    web,
 };
 use std::net::SocketAddr;
 use std::num::{NonZeroU64, NonZeroUsize};
@@ -60,19 +64,27 @@ mod pickup;
 
 /// Startup owners provisioned from the once-prepared café host budget.
 pub struct CafeMemory {
+    /// Prepared cache backing for retained menu text.
     menu: PreparedCacheStorage<MenuKey, Arc<str>, DependencyCacheError<CafeProblem>>,
-    seasonal:
-        PreparedDependentReadThroughStorage<MenuKey, MenuDependency, bool, CafeProblem>,
+    /// Prepared dependency cache backing for seasonal menu state.
+    seasonal: PreparedDependentReadThroughStorage<MenuKey, MenuDependency, bool, CafeProblem>,
+    /// Prepared shared menu-cache admission error values.
     refusals: PreparedCacheRefusals<DependencyCacheError<CafeProblem>>,
+    /// Prepared operational probe/report capacity.
     availability: Arc<PreparedAvailability<CafeError>>,
+    /// Selected finite menu output cache or its startup physical backing.
     output: PreparedOutputCacheStorage<DependencyCacheError<CafeProblem>>,
+    /// Prepared immutable catalog-generation storage shared by the localization host.
     pub generations: PreparedCatalogGenerations<CafeMessages>,
 }
 
 /// Serve the menu and localized pickup announcement with native account security. Request projection
 /// receives verified Identity and culture metadata before producing the selected environment.
 /// The key selector uses that environment's tenant, audience, culture, and representation.
-#[expect(clippy::result_large_err, reason = "startup preserves the owned café and SQL error without indirection")]
+#[expect(
+    clippy::result_large_err,
+    reason = "startup preserves the owned café and SQL error without indirection"
+)]
 fn cafe_application(
     (policy, board, sql): (CafePolicy, Arc<MenuBoard>, effect_sql::SqlClient),
     (selected_security, observation, request_loop, customer_routes): CafeRequestServices,
@@ -83,6 +95,11 @@ fn cafe_application(
     ),
     (base_menu_key, prepared_partition): (MenuKey, MenuPartition),
     (prepared, host): (CafeMemory, CafeHostStorage),
+    (availability_scopes, localization_memory, control): (
+        effect_server_web::availability::AvailabilityScopes<CafeError, Environment>,
+        LocalizationRuntimeMemory<CafeMessages>,
+        Arc<program_memory::ScopedExecution<Environment, CafeError>>,
+    ),
 ) -> Result<PreparedWeb<CafeCapabilities, CafeError, Environment>, CafeProblem> {
     let catalogue = CatalogDefinition::<CafeMessages, Environment>::new(
         "cafe",
@@ -116,7 +133,9 @@ fn cafe_application(
         process_liveness("request-loop", request_loop);
         traffic_ready: web! { traffic_ready; source: maintenance, }, deadline: policy.probes, parallelism: policy.probe_parallelism,
         workspace: prepared_availability,
+        scopes: availability_scopes,
     };
+    let availability = availability.map_err(CafeProblem::Availability)?;
     let retained = policy.retain;
     let loaders = policy.loaders;
     let dependencies = policy.dependencies;
@@ -132,88 +151,105 @@ fn cafe_application(
         pools,
         overload,
     } = host;
+    let startup_control = control.clone();
     let app = web! {
         policy: policy.server, web_errors: |error| cafe_error(CafeProblem::Web(error)),
-        startup |scope: effect::Scope<CafeError>| {
+        startup: move |scope: effect::Scope<CafeError>| {
+            let control = startup_control.clone();
             let board = startup_board.clone(); let maintenance = startup_maintenance.clone(); let base_menu_key = base_menu_key.clone(); let customer_routes = customer_routes.clone();
             let prepared_menu = prepared_menu.clone(); let prepared_seasonal = prepared_seasonal.clone(); let prepared_output = prepared_output.clone();
             let refusals = refusals.clone(); let output_policy = output_policy.clone();
             let prepared_partition = prepared_partition.clone();
-            let menu_memory = prepared_menu?;
-            let seasonal_memory = prepared_seasonal?;
-            let output_memory = prepared_output?;
-            let menu = read_through! {
-                scope: scope.clone(), retain: retained,
-                memory: menu_memory, refusals: refusals.clone(),
-                admission: LoadAdmission::new(loaders, |error| DependencyCacheError::Load(CafeProblem::Busy(error))),
-                keys: PartialEq::eq,
-                cache_failures: |_: &DependencyCacheError<CafeProblem>| false,
-                loader |key: CacheKey<MenuKey>| { key.cafe.clone() }
-            }?;
-            let seasonal_board = board.clone();
-            let seasonal = dependent_read_through! {
-                scope: scope.clone(), retain: retained,
-                memory: seasonal_memory, refusals: refusals.clone(),
-                admission: LoadAdmission::new(loaders, CafeProblem::Busy),
-                maximum_dependencies: dependencies,
-                keys: PartialEq::eq,
-                dependencies: PartialEq::eq,
-                cache_failures: |_: &CafeProblem| false,
-                loader: move |_, writer| seasonal_menu_prepared(seasonal_board.clone(), writer),
-            }?;
-            let menu_source = effect_try_sync! {
-                once;
-                body: {
-                    let menu = menu.clone(); let seasonal = seasonal.clone();
-                    let prepared_partition = prepared_partition.clone();
-                    move || FiniteSource::prepared_encoded(
-                        http::HeaderValue::from_static("text/plain; charset=utf-8"),
-                        http::HeaderMap::new(),
-                        move |input| menu_model(menu.clone(), seasonal.clone(), prepared_partition.clone(), input),
-                        write_menu,
-                    )
-                }, on_error |error| { cafe_error(CafeProblem::Web(error)) },
-            }?;
-            let key = base_menu_key.clone();
-            let output = web! {
-                prepared_output_cache;
-                scope: scope, policy: output_policy, source: menu_source,
-                storage: output_memory, refusals: refusals,
-                gate: |_| effect_sync! { body { () }, },
-                authenticated: authenticated,
-                partition: move |env, _| {
-                    let key = menu_key(&key, env);
-                    Ok(if key == prepared_partition.key { prepared_partition.output.clone() } else { menu_partition(&key) })
-                },
-                on_error: menu_output_error,
-            }?;
-            let menu_response = output.clone();
-            let control = maintenance.clone();
-            let menu_endpoint = endpoint! {
-                effect: web! {
-                    admit; source: control, class: AdmissionClass::Read,
-                    body: move || web! { output_reply; source: menu_response, },
-                    on_refusal: |_| effect! {
-                        reply! {
-                            bytes(bytes::Bytes::from_static("The café is closing; please return after reopening.".as_bytes()), http::HeaderValue::from_static("text/plain; charset=utf-8"));
-                        }
+            effect! {
+                storage: &control.storage;
+                scopes: &control.scopes;
+                let scope = scope.clone();
+                let board = board.clone();
+                let maintenance = maintenance.clone();
+                let base_menu_key = base_menu_key.clone();
+                let customer_routes = customer_routes.clone();
+                let prepared_menu = prepared_menu.clone();
+                let prepared_seasonal = prepared_seasonal.clone();
+                let prepared_output = prepared_output.clone();
+                let refusals = refusals.clone();
+                let output_policy = output_policy.clone();
+                let prepared_partition = prepared_partition.clone();
+                let menu_memory = prepared_menu?;
+                let seasonal_memory = prepared_seasonal?;
+                let output_memory = prepared_output?;
+                let menu = read_through! {
+                    scope: scope.clone(), retain: retained,
+                    memory: menu_memory, refusals: refusals.clone(),
+                    admission: LoadAdmission::new(loaders, |error| DependencyCacheError::Load(CafeProblem::Busy(error))),
+                    keys: PartialEq::eq,
+                    cache_failures: |_: &DependencyCacheError<CafeProblem>| false,
+                    loader: |key: CacheKey<MenuKey>| { let cafe = key.cafe.clone(); effect_sync! { once; body: move || cafe, } }
+                }?;
+                let seasonal_board = board.clone();
+                let seasonal = dependent_read_through! {
+                    scope: scope.clone(), retain: retained,
+                    memory: seasonal_memory, refusals: refusals.clone(),
+                    admission: LoadAdmission::new(loaders, CafeProblem::Busy),
+                    maximum_dependencies: dependencies,
+                    keys: PartialEq::eq,
+                    dependencies: PartialEq::eq,
+                    cache_failures: |_: &CafeProblem| false,
+                    loader: move |_, writer| seasonal_menu_prepared(seasonal_board.clone(), writer),
+                }?;
+                let menu_source = effect_try_sync! {
+                    once;
+                    body: {
+                        let menu = menu.clone(); let seasonal = seasonal.clone();
+                        let prepared_partition = prepared_partition.clone();
+                        move || FiniteSource::prepared_encoded(
+                            http::HeaderValue::from_static("text/plain; charset=utf-8"),
+                            http::HeaderMap::new(),
+                            move |input| menu_model(menu.clone(), seasonal.clone(), prepared_partition.clone(), input),
+                            write_menu,
+                        )
+                    }, on_error |error| { cafe_error(CafeProblem::Web(error)) },
+                }?;
+                let key = base_menu_key.clone();
+                let output = web! {
+                    prepared_output_cache;
+                    scope: scope, policy: output_policy, source: menu_source,
+                    storage: output_memory, refusals: refusals,
+                    gate: |_| effect_sync! { body { () }, },
+                    authenticated: authenticated,
+                    partition: move |env, _| {
+                        let key = menu_key(&key, env);
+                        Ok(if key == prepared_partition.key { prepared_partition.output.clone() } else { menu_partition(&key) })
                     },
-                },
-            };
-            let routes = effect_try_sync! {
-                once;
-                body {
-                    router! {
-                get("/menu", menu_endpoint);
-                include(customer_routes);
-            } }, on_error |error| { cafe_error(CafeProblem::Http(error)) }, }?;
-            let capabilities = CafeCapabilities { seasonal, output, board, routes };
-            let seasonal = capabilities.seasonal.clone();
-            let initial_key = service! { env |env: &Environment| { menu_key(&base_menu_key, env) }, }?;
-            dependent_read_through! { get; cache: seasonal, key: initial_key, }?;
-            update_seasonal_menu(&capabilities, true)?;
-            capabilities
-        }
+                    on_error: menu_output_error,
+                }?;
+                let menu_response = output.clone();
+                let control = maintenance.clone();
+                let menu_endpoint = endpoint! {
+                    effect: web! {
+                        admit; source: control, class: AdmissionClass::Read,
+                        body: move || web! { output_reply; source: menu_response, },
+                        on_refusal: |_| effect! {
+                            reply! {
+                                bytes(bytes::Bytes::from_static("The café is closing; please return after reopening.".as_bytes()), http::HeaderValue::from_static("text/plain; charset=utf-8"));
+                            }
+                        },
+                    },
+                };
+                let routes = effect_try_sync! {
+                    once;
+                    body {
+                        router! {
+                    get("/menu", menu_endpoint);
+                    include(customer_routes);
+                } }, on_error |error| { cafe_error(CafeProblem::Http(error)) }, }?;
+                let capabilities = CafeCapabilities { seasonal, output, board, routes };
+                let seasonal = capabilities.seasonal.clone();
+                let initial_key = service! { env |env: &Environment| { menu_key(&base_menu_key, env) }, }?;
+                dependent_read_through! { get; cache: seasonal, key: initial_key, }?;
+                update_seasonal_menu(&capabilities, true)?;
+                capabilities
+            }
+        },
         environment: |_, request: Request| {
             service! {
                 env |env: &Environment| {
@@ -231,7 +267,9 @@ fn cafe_application(
                 },
             }
         },
-        security: selected_security, localization: translations, otel: observation, availability: availability,
+        security: selected_security, localization: translations,
+        localization_memory: &localization_memory, localization_storage: &control.storage,
+        otel: observation, availability: availability,
         output_cache: OutputCacheDefinition::new(vec![policy.output]),
         memory: move |server| preparation.prepare(server), byte_pools: pools, overload: overload,
         listen: policy.listen, protocols: policy.protocols,
@@ -256,37 +294,70 @@ pub enum CafeProblem {
     MissingOrder,
     /// Checked Web policy or middleware failure.
     #[effect_error_label("café web policy")]
-    Web(WebError),
+    Web(
+        /// Underlying web configuration or execution error.
+        WebError,
+    ),
     /// Safe catalogue acquisition/selection error.
     #[effect_error_label("café catalogue")]
-    Language(LocalizationError),
+    Language(
+        /// Underlying language negotiation or catalog error.
+        LocalizationError,
+    ),
     /// Original selected Identity/native SQL error.
     #[effect_error_label("café identity")]
-    Identity(Box<IdentityError>),
+    Identity(
+        /// Owned identity failure retained behind its existing allocation.
+        Box<IdentityError>,
+    ),
     /// Native HTTP registration/input failure.
     #[effect_error_label("café HTTP")]
-    Http(ServerError),
+    Http(
+        /// Underlying HTTP input, transport, or response error.
+        ServerError,
+    ),
     /// Availability policy failure.
     #[effect_error_label("café readiness")]
-    Availability(AvailabilityError),
+    Availability(
+        /// Underlying error from the availability probe.
+        AvailabilityError,
+    ),
     /// Immediate producer capacity denial.
     #[effect_error_label("café producer capacity")]
-    Busy(AdmissionError),
+    Busy(
+        /// Admission refusal from the bounded work provider.
+        AdmissionError,
+    ),
     /// Original failure from a menu origin cache.
     #[effect_error_label("café menu origin")]
-    MenuOrigin(CafeError),
+    MenuOrigin(
+        /// Domain error that prevented loading the menu.
+        CafeError,
+    ),
     /// Original defect reading a shared menu value.
     #[effect_error_label("café menu value")]
-    MenuValue(effect::Defect),
+    MenuValue(
+        /// Defect from the menu value path.
+        effect::Defect,
+    ),
     /// Original SQL readiness failure.
     #[effect_error_label("café SQL")]
-    Sql(effect_sql::SqlError),
+    Sql(
+        /// Underlying SQL error from the menu or application data.
+        effect_sql::SqlError,
+    ),
     /// Native OTel context/signal failure.
     #[effect_error_label("café telemetry")]
-    Otel(effect_otel::NativeError),
+    Otel(
+        /// Native telemetry operation error.
+        effect_otel::NativeError,
+    ),
     /// Ordered native provider acquisition/shutdown failure.
     #[effect_error_label("café provider lifecycle")]
-    Lifecycle(effect_otel::LifecycleError),
+    Lifecycle(
+        /// Telemetry lifecycle error.
+        effect_otel::LifecycleError,
+    ),
 }
 impl std::error::Error for CafeProblem {}
 /// Inject one owned failure; no payload cloning or provider error stringification.
@@ -343,7 +414,9 @@ fn authenticated(env: &Environment) -> bool {
 /// An already validated origin key and output identity for a configured menu variant.
 #[derive(Clone)]
 pub struct MenuPartition {
+    /// Menu cache identity including selected presentation and authorization dimensions.
     key: MenuKey,
+    /// Selected finite menu output cache or its startup physical backing.
     output: OutputPartition,
 }
 
@@ -381,6 +454,7 @@ pub struct MenuBoard {
 struct CafeCapabilities {
     /// Membership-aware seasonal menu over the existing dependency engine.
     seasonal: DependentReadThrough<MenuKey, MenuDependency, bool, CafeProblem, Environment>,
+    /// Selected finite menu output cache or its startup physical backing.
     output: OutputCache<DependencyCacheError<CafeProblem>, Environment>,
     /// Application state selected once at startup.
     board: Arc<MenuBoard>,
@@ -437,7 +511,10 @@ fn menu_model(
     }
 }
 
-#[expect(clippy::result_large_err, reason = "the finite cache writer returns the original unboxed error domain")]
+#[expect(
+    clippy::result_large_err,
+    reason = "the finite cache writer returns the original unboxed error domain"
+)]
 fn write_menu(
     (ordinary, seasonal): MenuModel,
     writer: &mut PreparedOutputWriter<'_>,
@@ -576,14 +653,21 @@ pub fn pickup_message<R: HasRequest + Send + Sync + 'static>(
 fn run_cafe_application(
     application: PreparedWeb<CafeCapabilities, CafeError, Environment>,
     environment: Arc<Environment>,
+    control: &program_memory::ScopedExecution<Environment, CafeError>,
 ) -> Effect<PreparedHostResult<(), CafeError, Environment>, CafeError, Environment> {
     effect_provide_some! {
         shared;
-        program: web! { run; source: application, },
+        program: web! { run; source: application, storage: &control.storage, execution: &control.execution, },
         project: move |_: &Environment| Arc::clone(&environment),
     }
 }
 /// Execute the real configured host; native serving and all cleanup finish before return.
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    cafe_host::run()
+    let total = match std::env::var("CAFE_MEMORY_BYTES") {
+        Ok(value) => value.parse()?,
+        Err(std::env::VarError::NotPresent) => 512 * 1024 * 1024,
+        Err(error) => return Err(error.into()),
+    };
+    let backing = program_memory::initialize(total)?;
+    cafe_host::run(backing)
 }

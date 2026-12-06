@@ -264,9 +264,11 @@ pub enum ProjectionAdvanceError<JournalError, StoreError, FoldError> {
     },
 }
 
-/// Pure fold over encoded journal entries. The application declares every
-/// accepted group/tag/version, so replay never decodes a different version as
-/// the current shape. Effects that perform external I/O remain outside fold.
+/// Pure fold over encoded journal entries.
+///
+/// The application declares every accepted group/tag/version, so replay never
+/// decodes a different version as the current shape. Effects that perform
+/// external I/O remain outside fold.
 ///
 /// # Type parameters
 /// - `S`: Service or storage type.
@@ -329,6 +331,15 @@ impl<S: Send + Sync + 'static, FoldError: Send + 'static> Projection<S, FoldErro
         }
     }
 
+    fn initial_snapshot(&self, checkpoint: JournalCursor) -> ProjectionSnapshot<S> {
+        ProjectionSnapshot {
+            key: self.key.clone(),
+            version: self.version,
+            checkpoint,
+            state: Arc::new((self.initial)()),
+        }
+    }
+
     /// Move the recorded position forward after validating the intervening state.
     ///
     /// # Type parameters
@@ -349,21 +360,21 @@ impl<S: Send + Sync + 'static, FoldError: Send + 'static> Projection<S, FoldErro
         {
             let __dsl_program = service! { env: |env: &R| env.atomic_projection_store(), };
             effect! {
-                       let __dsl_program = __dsl_program.clone(); let projection = projection.clone(); let store = __dsl_program.clone()?; {
+                       let __dsl_program = __dsl_program.clone(); let projection = projection.clone(); let store = __dsl_program?; {
                        let projection = projection.clone();
                        {
                            let __dsl_program = effect_provide_some! {
                            program: effect_map_error! {
                            program: store
                            .load(projection.key.clone()), map: ProjectionAdvanceError::Store, }, project: |_: &R| (), }; effect! {
-                               let __dsl_program = __dsl_program.clone(); let projection = projection.clone(); let store = store.clone(); let current = __dsl_program.clone()?; (move || {
+                               let __dsl_program = __dsl_program.clone(); let projection = projection.clone(); let store = store.clone(); let current = __dsl_program?; (move || {
                                let projection = projection.clone();
                                let store = Arc::clone(&store);
                                if let Some(snapshot) = &current {
                                    if snapshot.key != projection.key {
                                        return crate::effect_from_result! { once; result: Err(
                                            ProjectionAdvanceError::ProjectionKeyMismatch {
-                                               expected: projection.key.clone(),
+                                               expected: projection.key,
                                                actual: snapshot.key.clone(),
                                            },
                                        ), };
@@ -390,22 +401,11 @@ impl<S: Send + Sync + 'static, FoldError: Send + 'static> Projection<S, FoldErro
                                            program: journal
                                            .read(stream.clone(), after, limit), map: ProjectionAdvanceError::Journal, }, project: |_: &R| (), }
                                    }? } }; effect! {
-                                       let __dsl_program = __dsl_program.clone(); let current = current.clone(); let projection = projection.clone(); let store = store.clone(); let read = __dsl_program.clone()?; (move || {
+                                       let __dsl_program = __dsl_program.clone(); let current = current.clone(); let projection = projection.clone(); let store = store.clone(); let read = __dsl_program?; (move || {
                                        let current = current.clone();
-                                       let read = match read {
-                                           JournalReadOutcome::Complete(read) => read,
-                                           JournalReadOutcome::HistoryTruncated { first_available } => {
-                                               return crate::effect_from_result! { once; result: Err(
-                                                   ProjectionAdvanceError::HistoryTruncated {
-                                                       first_available,
-                                                   },
-                                               ), };
-                                           }
-                                           JournalReadOutcome::CursorAhead { head } => {
-                                               return crate::effect_from_result! { once; result: Err(
-                                                   ProjectionAdvanceError::CursorAhead { head },
-                                               ), };
-                                           }
+                                       let read = match Self::admitted_read::<R>(read) {
+                                           Ok(read) => read,
+                                           Err(error) => return crate::effect_from_result! { once; result: Err(error), },
                                        };
                                        if let Err(issue) =
                                            validate_journal_read(&read, &projection.key.stream, after, limit)
@@ -415,12 +415,7 @@ impl<S: Send + Sync + 'static, FoldError: Send + 'static> Projection<S, FoldErro
                                            ), };
                                        }
                                        if read.entries.is_empty() {
-                                           let snapshot = current.unwrap_or_else(|| ProjectionSnapshot {
-                                               key: projection.key.clone(),
-                                               version: projection.version,
-                                               checkpoint: after,
-                                               state: Arc::new((projection.initial)()),
-                                           });
+                                           let snapshot = current.unwrap_or_else(|| projection.initial_snapshot(after));
                                            return effect_sync! {
                                                once; body: move || {
                                                ProjectionAdvance::Current(snapshot)
@@ -430,34 +425,8 @@ impl<S: Send + Sync + 'static, FoldError: Send + 'static> Projection<S, FoldErro
                                            || Arc::new((projection.initial)()),
                                            |snapshot| Arc::clone(&snapshot.state),
                                        );
-                                       for entry in &read.entries {
-                                           let key = (entry.event.group.clone(), entry.event.tag.clone());
-                                           let Some(expected) = projection.accepted.get(&key) else {
-                                               return crate::effect_from_result! { once; result: Err(
-                                                   ProjectionAdvanceError::UnexpectedEvent {
-                                                       group: key.0,
-                                                       tag: key.1,
-                                                   },
-                                               ), };
-                                           };
-                                           if *expected != entry.event.version {
-                                               return crate::effect_from_result! { once; result: Err(
-                                                   ProjectionAdvanceError::EventVersionMismatch {
-                                                       group: key.0,
-                                                       tag: key.1,
-                                                       expected: *expected,
-                                                       actual: entry.event.version,
-                                                   },
-                                               ), };
-                                           }
-                                           state = match (projection.fold)(&state, entry) {
-                                               Ok(next) => Arc::new(next),
-                                               Err(error) => {
-                                                   return crate::effect_from_result! { once; result: Err(
-                                                       ProjectionAdvanceError::Fold(error),
-                                                   ), };
-                                               }
-                                           };
+                                       if let Err(error) = projection.fold_entries::<R>(&mut state, &read.entries) {
+                                           return crate::effect_from_result! { once; result: Err(error), };
                                        }
                                        let next = ProjectionSnapshot {
                                            key: projection.key.clone(),
@@ -478,34 +447,95 @@ impl<S: Send + Sync + 'static, FoldError: Send + 'static> Projection<S, FoldErro
             body: {
                                                let version = projection.version;
                                                let has_more = read.has_more;
-                                               move |outcome| match outcome {
-                                                   ProjectionWrite::Committed(snapshot) => {
-                                                       effect_sync! {
-                                                           once; body: move || ProjectionAdvance::Advanced {
-                                                           snapshot,
-                                                           has_more,
-                                                       }, }
-                                                   }
-                                                   ProjectionWrite::Conflict(current) => {
-                                                       effect_sync! {
-                                                           once; body: move || {
-                                                           ProjectionAdvance::Conflict(current)
-                                                       }, }
-                                                   }
-                                                   ProjectionWrite::VersionConflict(actual) => {
-                                                       crate::effect_from_result! { once; result: Err(
-                                                           ProjectionAdvanceError::ProjectionVersionMismatch {
-                                                               expected: version,
-                                                               actual,
-                                                           },
-                                                       ), }
-                                                   }
-                                               }
+                                               move |outcome| Self::write_outcome::<R>(outcome, version, has_more)
                                            },
             }
                                    })()? } }
                            })()? } }
                    }? }
+        }
+    }
+    fn admitted_read<R>(
+        read: JournalReadOutcome,
+    ) -> Result<super::event_journal::JournalRead, ProjectionError<R, S, FoldError>>
+    where
+        R: HasEventJournal + HasAtomicProjectionStore<S> + Send + Sync + 'static,
+    {
+        match read {
+            JournalReadOutcome::Complete(read) => Ok(read),
+            JournalReadOutcome::HistoryTruncated { first_available } => {
+                Err(ProjectionAdvanceError::HistoryTruncated { first_available })
+            }
+            JournalReadOutcome::CursorAhead { head } => {
+                Err(ProjectionAdvanceError::CursorAhead { head })
+            }
+        }
+    }
+
+    fn fold_entries<R>(
+        &self,
+        state: &mut Arc<S>,
+        entries: &[JournalEntry],
+    ) -> Result<(), ProjectionError<R, S, FoldError>>
+    where
+        R: HasEventJournal + HasAtomicProjectionStore<S> + Send + Sync + 'static,
+    {
+        for entry in entries {
+            let key = (entry.event.group.clone(), entry.event.tag.clone());
+            let Some(expected) = self.accepted.get(&key) else {
+                return Err(ProjectionAdvanceError::UnexpectedEvent {
+                    group: key.0,
+                    tag: key.1,
+                });
+            };
+            if *expected != entry.event.version {
+                return Err(ProjectionAdvanceError::EventVersionMismatch {
+                    group: key.0,
+                    tag: key.1,
+                    expected: *expected,
+                    actual: entry.event.version,
+                });
+            }
+            *state = match (self.fold)(state, entry) {
+                Ok(next) => Arc::new(next),
+                Err(error) => {
+                    return Err(ProjectionAdvanceError::Fold(error));
+                }
+            };
+        }
+        Ok(())
+    }
+
+    fn write_outcome<R>(
+        outcome: ProjectionWrite<S>,
+        version: ProjectionVersion,
+        has_more: bool,
+    ) -> ProjectionEffect<R, S, FoldError>
+    where
+        R: HasEventJournal + HasAtomicProjectionStore<S> + Send + Sync + 'static,
+    {
+        match outcome {
+            ProjectionWrite::Committed(snapshot) => {
+                effect_sync! {
+                    once; body: move || ProjectionAdvance::Advanced {
+                    snapshot,
+                    has_more,
+                }, }
+            }
+            ProjectionWrite::Conflict(current) => {
+                effect_sync! {
+                    once; body: move || {
+                    ProjectionAdvance::Conflict(current)
+                }, }
+            }
+            ProjectionWrite::VersionConflict(actual) => {
+                crate::effect_from_result! { once; result: Err(
+                    ProjectionAdvanceError::ProjectionVersionMismatch {
+                        expected: version,
+                        actual,
+                    },
+                ), }
+            }
         }
     }
 }

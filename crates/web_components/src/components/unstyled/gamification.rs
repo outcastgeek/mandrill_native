@@ -1,9 +1,12 @@
+//! Gamification markup, configuration, and rendering helpers.
+
 #![allow(non_snake_case)]
 
 use crate::components::{ComponentInfo, shared};
 use maud::{Markup, html};
 use std::collections::BTreeMap;
 
+/// Registry entries identifying the renderers exported by this module.
 pub const COMPONENTS: &[ComponentInfo] = &[
     ComponentInfo {
         family: "unstyled",
@@ -143,15 +146,22 @@ pub const COMPONENTS: &[ComponentInfo] = &[
 ];
 
 #[derive(Clone, Debug, Eq, PartialEq)]
+/// Configuration for rendering status badge markup.
 pub struct StatusBadgeProps {
+    /// Status used when rendering this component.
     pub status: String,
+    /// Visible label displayed alongside the component's value or control.
     pub label: String,
+    /// Whether to display dot.
     pub show_dot: bool,
+    /// Additional CSS classes merged into the rendered element's class list.
     pub class: String,
+    /// Additional named HTML attributes available to the renderer.
     pub attributes: BTreeMap<String, String>,
 }
 
 impl Default for StatusBadgeProps {
+    /// Creates the initial property values with `show_dot = true`.
     fn default() -> Self {
         Self {
             status: "offline".to_string(),
@@ -165,31 +175,37 @@ impl Default for StatusBadgeProps {
 
 impl StatusBadgeProps {
     #[must_use]
+    /// Sets `status` and returns the updated properties.
     pub fn with_status(mut self, value: impl Into<String>) -> Self {
         self.status = value.into();
         self
     }
     #[must_use]
+    /// Sets `label` and returns the updated properties. Visible label displayed alongside the component's value or control.
     pub fn with_label(mut self, value: impl Into<String>) -> Self {
         self.label = value.into();
         self
     }
     #[must_use]
+    /// Sets `show_dot` and returns the updated properties.
     pub const fn with_show_dot(mut self, value: bool) -> Self {
         self.show_dot = value;
         self
     }
     #[must_use]
+    /// Sets `class` and returns the updated properties. Additional CSS classes merged into the rendered element's class list.
     pub fn with_class(mut self, value: impl Into<String>) -> Self {
         self.class = value.into();
         self
     }
     #[must_use]
+    /// Adds or replaces one named attribute and returns the updated properties.
     pub fn with_attribute(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
         self.attributes.insert(name.into(), value.into());
         self
     }
     #[must_use]
+    /// Computes classes from `class`.
     pub fn build_classes(&self) -> String {
         shared::build_classes(&[
             "inline-flex items-center gap-2 px-2 py-0.5 rounded-full text-xs font-medium",
@@ -197,10 +213,12 @@ impl StatusBadgeProps {
         ])
     }
     #[must_use]
+    /// Builds attributes from component configuration and supplied attribute values.
     pub fn build_attributes(&self) -> BTreeMap<String, String> {
         self.attributes.clone()
     }
     #[must_use]
+    /// Returns dot color for the current component configuration.
     pub fn get_dot_color(&self) -> &'static str {
         match self.status.as_str() {
             "online" => "bg-success",
@@ -212,16 +230,24 @@ impl StatusBadgeProps {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
+/// Configuration for rendering score badge markup.
 pub struct ScoreBadgeProps {
+    /// Score used when rendering this component.
     pub score: i32,
+    /// Upper limit for score.
     pub max_score: i32,
+    /// Whether to display max.
     pub show_max: bool,
+    /// Visual variant token used to choose colors and emphasis.
     pub variant: &'static str,
+    /// Additional CSS classes merged into the rendered element's class list.
     pub class: String,
+    /// Additional named HTML attributes available to the renderer.
     pub attributes: BTreeMap<String, String>,
 }
 
 impl Default for ScoreBadgeProps {
+    /// Creates the initial property values with `score = 0`, `show_max = true`, `variant = shared::VARIANT_PRIMARY`.
     fn default() -> Self {
         Self {
             score: 0,
@@ -236,32 +262,38 @@ impl Default for ScoreBadgeProps {
 
 impl ScoreBadgeProps {
     #[must_use]
+    /// Sets `score`, `max_score` and returns the updated properties.
     pub const fn with_score(mut self, score: i32, max_score: i32) -> Self {
         self.score = score;
         self.max_score = max_score;
         self
     }
     #[must_use]
+    /// Sets `show_max` and returns the updated properties.
     pub const fn with_show_max(mut self, value: bool) -> Self {
         self.show_max = value;
         self
     }
     #[must_use]
+    /// Sets `variant` and returns the updated properties. Visual variant token used to choose colors and emphasis.
     pub const fn with_variant(mut self, value: &'static str) -> Self {
         self.variant = value;
         self
     }
     #[must_use]
+    /// Sets `class` and returns the updated properties. Additional CSS classes merged into the rendered element's class list.
     pub fn with_class(mut self, value: impl Into<String>) -> Self {
         self.class = value.into();
         self
     }
     #[must_use]
+    /// Adds or replaces one named attribute and returns the updated properties.
     pub fn with_attribute(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
         self.attributes.insert(name.into(), value.into());
         self
     }
     #[must_use]
+    /// Computes classes from `variant`, `class`.
     pub fn build_classes(&self) -> String {
         shared::build_classes(&[
             "inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-sm font-semibold",
@@ -270,10 +302,12 @@ impl ScoreBadgeProps {
         ])
     }
     #[must_use]
+    /// Builds attributes from component configuration and supplied attribute values.
     pub fn build_attributes(&self) -> BTreeMap<String, String> {
         self.attributes.clone()
     }
     #[must_use]
+    /// Returns score percent for the current component configuration.
     pub const fn get_score_percent(&self) -> i32 {
         if self.max_score == 0 {
             0
@@ -284,14 +318,20 @@ impl ScoreBadgeProps {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
+/// Configuration for rendering difficulty badge markup.
 pub struct DifficultyBadgeProps {
+    /// Level used when rendering this component.
     pub level: String,
+    /// Whether to display icon.
     pub show_icon: bool,
+    /// Additional CSS classes merged into the rendered element's class list.
     pub class: String,
+    /// Additional named HTML attributes available to the renderer.
     pub attributes: BTreeMap<String, String>,
 }
 
 impl Default for DifficultyBadgeProps {
+    /// Creates the initial property values with `show_icon = true`.
     fn default() -> Self {
         Self {
             level: "medium".to_string(),
@@ -304,26 +344,31 @@ impl Default for DifficultyBadgeProps {
 
 impl DifficultyBadgeProps {
     #[must_use]
+    /// Sets `level` and returns the updated properties.
     pub fn with_level(mut self, value: impl Into<String>) -> Self {
         self.level = value.into();
         self
     }
     #[must_use]
+    /// Sets `show_icon` and returns the updated properties.
     pub const fn with_show_icon(mut self, value: bool) -> Self {
         self.show_icon = value;
         self
     }
     #[must_use]
+    /// Sets `class` and returns the updated properties. Additional CSS classes merged into the rendered element's class list.
     pub fn with_class(mut self, value: impl Into<String>) -> Self {
         self.class = value.into();
         self
     }
     #[must_use]
+    /// Adds or replaces one named attribute and returns the updated properties.
     pub fn with_attribute(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
         self.attributes.insert(name.into(), value.into());
         self
     }
     #[must_use]
+    /// Computes classes from `level`, `class`.
     pub fn build_classes(&self) -> String {
         let color = match self.level.as_str() {
             "easy" => "bg-success/10 text-success",
@@ -339,10 +384,12 @@ impl DifficultyBadgeProps {
         ])
     }
     #[must_use]
+    /// Builds attributes from component configuration and supplied attribute values.
     pub fn build_attributes(&self) -> BTreeMap<String, String> {
         self.attributes.clone()
     }
     #[must_use]
+    /// Returns icon for the current component configuration.
     pub fn get_icon(&self) -> &'static str {
         match self.level.as_str() {
             "easy" => "activity",
@@ -355,19 +402,30 @@ impl DifficultyBadgeProps {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
+/// Configuration for rendering gradient stat card markup.
 pub struct GradientStatCardProps {
+    /// Visible label displayed alongside the component's value or control.
     pub label: String,
+    /// Current value used to render the component.
     pub value: String,
+    /// Icon used when rendering this component.
     pub icon: String,
+    /// Gradient from used when rendering this component.
     pub gradient_from: String,
+    /// Gradient to used when rendering this component.
     pub gradient_to: String,
+    /// Additional CSS classes for the gradient element.
     pub gradient_class: String,
+    /// Additional CSS classes for the text element.
     pub text_class: String,
+    /// Additional CSS classes merged into the rendered element's class list.
     pub class: String,
+    /// Additional named HTML attributes available to the renderer.
     pub attributes: BTreeMap<String, String>,
 }
 
 impl Default for GradientStatCardProps {
+    /// Creates the initial property values used by this component.
     fn default() -> Self {
         Self {
             label: String::new(),
@@ -385,47 +443,56 @@ impl Default for GradientStatCardProps {
 
 impl GradientStatCardProps {
     #[must_use]
+    /// Sets `label` and returns the updated properties. Visible label displayed alongside the component's value or control.
     pub fn with_label(mut self, value: impl Into<String>) -> Self {
         self.label = value.into();
         self
     }
     #[must_use]
+    /// Sets `value` and returns the updated properties. Current value used to render the component.
     pub fn with_value(mut self, value: impl Into<String>) -> Self {
         self.value = value.into();
         self
     }
     #[must_use]
+    /// Sets `icon` and returns the updated properties.
     pub fn with_icon(mut self, value: impl Into<String>) -> Self {
         self.icon = value.into();
         self
     }
     #[must_use]
+    /// Sets `gradient_from`, `gradient_to` and returns the updated properties.
     pub fn with_gradient(mut self, from: impl Into<String>, to: impl Into<String>) -> Self {
         self.gradient_from = from.into();
         self.gradient_to = to.into();
         self
     }
     #[must_use]
+    /// Sets `gradient_class` and returns the updated properties.
     pub fn with_gradient_class(mut self, value: impl Into<String>) -> Self {
         self.gradient_class = value.into();
         self
     }
     #[must_use]
+    /// Sets `text_class` and returns the updated properties.
     pub fn with_text_class(mut self, value: impl Into<String>) -> Self {
         self.text_class = value.into();
         self
     }
     #[must_use]
+    /// Sets `class` and returns the updated properties. Additional CSS classes merged into the rendered element's class list.
     pub fn with_class(mut self, value: impl Into<String>) -> Self {
         self.class = value.into();
         self
     }
     #[must_use]
+    /// Adds or replaces one named attribute and returns the updated properties.
     pub fn with_attribute(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
         self.attributes.insert(name.into(), value.into());
         self
     }
     #[must_use]
+    /// Computes gradient class from `gradient_class`, `gradient_from`, `gradient_to`.
     pub fn build_gradient_class(&self) -> String {
         if !self.gradient_class.is_empty() {
             self.gradient_class.clone()
@@ -439,6 +506,7 @@ impl GradientStatCardProps {
         }
     }
     #[must_use]
+    /// Computes classes from `build_gradient_class`, `class`.
     pub fn build_classes(&self) -> String {
         shared::build_classes(&[
             "rounded-xl border-0 interactive-card",
@@ -447,18 +515,22 @@ impl GradientStatCardProps {
         ])
     }
     #[must_use]
+    /// Computes container classes from `build_classes`.
     pub fn build_container_classes(&self) -> String {
         self.build_classes()
     }
     #[must_use]
+    /// Computes value classes from `text_class`.
     pub fn build_value_classes(&self) -> String {
         shared::build_classes(&["text-4xl font-bold tabular-nums", self.text_class.as_str()])
     }
     #[must_use]
+    /// Computes label classes from `text_class`.
     pub fn build_label_classes(&self) -> String {
         shared::build_classes(&["text-sm opacity-90", self.text_class.as_str()])
     }
     #[must_use]
+    /// Computes icon classes from `text_class`.
     pub fn build_icon_classes(&self) -> String {
         shared::build_classes(&[
             "inline-flex h-8 w-8 items-center justify-center opacity-80",
@@ -466,31 +538,49 @@ impl GradientStatCardProps {
         ])
     }
     #[must_use]
+    /// Builds attributes from component configuration and supplied attribute values.
     pub fn build_attributes(&self) -> BTreeMap<String, String> {
         self.attributes.clone()
     }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
+/// Configuration for rendering item card markup.
 pub struct ItemCardProps {
+    /// DOM identifier used to associate this element with labels and controls.
     pub id: String,
+    /// Title used when rendering this component.
     pub title: String,
+    /// Description used when rendering this component.
     pub description: String,
+    /// Icon used when rendering this component.
     pub icon: String,
+    /// Current value used to render the component.
     pub value: i32,
+    /// Displayed value label.
     pub value_label: String,
+    /// Progress value used to compute the completed portion.
     pub progress: i32,
+    /// Status used when rendering this component.
     pub status: String,
+    /// Displayed status label.
     pub status_label: String,
+    /// Timestamp used when rendering this component.
     pub timestamp: String,
+    /// Visual variant token used to choose colors and emphasis.
     pub variant: &'static str,
+    /// Whether to display icon.
     pub show_icon: bool,
+    /// Whether to enable grayscale for this component.
     pub grayscale: bool,
+    /// Additional CSS classes merged into the rendered element's class list.
     pub class: String,
+    /// Additional named HTML attributes available to the renderer.
     pub attributes: BTreeMap<String, String>,
 }
 
 impl Default for ItemCardProps {
+    /// Creates the initial property values with `value = 0`, `progress = 0`, `variant = shared::VARIANT_PRIMARY`, `show_icon = true`, `grayscale = false`.
     fn default() -> Self {
         Self {
             id: String::new(),
@@ -514,83 +604,100 @@ impl Default for ItemCardProps {
 
 impl ItemCardProps {
     #[must_use]
+    /// Sets `title` and returns the updated properties.
     pub fn with_title(mut self, value: impl Into<String>) -> Self {
         self.title = value.into();
         self
     }
     #[must_use]
+    /// Sets `description` and returns the updated properties.
     pub fn with_description(mut self, value: impl Into<String>) -> Self {
         self.description = value.into();
         self
     }
     #[must_use]
+    /// Sets `icon` and returns the updated properties.
     pub fn with_icon(mut self, value: impl Into<String>) -> Self {
         self.icon = value.into();
         self
     }
     #[must_use]
+    /// Sets `value` and returns the updated properties. Current value used to render the component.
     pub const fn with_value(mut self, value: i32) -> Self {
         self.value = value;
         self
     }
     #[must_use]
+    /// Sets `value_label` and returns the updated properties.
     pub fn with_value_label(mut self, value: impl Into<String>) -> Self {
         self.value_label = value.into();
         self
     }
     #[must_use]
+    /// Sets `progress` and returns the updated properties. Progress value used to compute the completed portion.
     pub const fn with_progress(mut self, value: i32) -> Self {
         self.progress = value;
         self
     }
     #[must_use]
+    /// Sets `status` and returns the updated properties.
     pub fn with_status(mut self, value: impl Into<String>) -> Self {
         self.status = value.into();
         self
     }
     #[must_use]
+    /// Sets `status_label` and returns the updated properties.
     pub fn with_status_label(mut self, value: impl Into<String>) -> Self {
         self.status_label = value.into();
         self
     }
     #[must_use]
+    /// Sets `timestamp` and returns the updated properties.
     pub fn with_timestamp(mut self, value: impl Into<String>) -> Self {
         self.timestamp = value.into();
         self
     }
     #[must_use]
+    /// Sets `show_icon` and returns the updated properties.
     pub const fn with_show_icon(mut self, value: bool) -> Self {
         self.show_icon = value;
         self
     }
     #[must_use]
+    /// Sets `grayscale` and returns the updated properties.
     pub const fn with_grayscale(mut self, value: bool) -> Self {
         self.grayscale = value;
         self
     }
     #[must_use]
+    /// Sets `class` and returns the updated properties. Additional CSS classes merged into the rendered element's class list.
     pub fn with_class(mut self, value: impl Into<String>) -> Self {
         self.class = value.into();
         self
     }
     #[must_use]
+    /// Adds or replaces one named attribute and returns the updated properties.
     pub fn with_attribute(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
         self.attributes.insert(name.into(), value.into());
         self
     }
     #[must_use]
+    /// Reports whether earned for the current configuration.
     pub fn is_earned(&self) -> bool {
         matches!(self.status.as_str(), "earned" | "completed" | "unlocked")
     }
     #[must_use]
+    /// Reports whether locked for the current configuration.
     pub fn is_locked(&self) -> bool {
         self.status == "locked"
     }
     #[must_use]
+    /// Reports whether pending for the current configuration.
     pub fn is_pending(&self) -> bool {
         matches!(self.status.as_str(), "pending" | "requested")
     }
     #[must_use]
+    /// Computes icon class from `grayscale`, `is_locked`.
     pub fn build_icon_class(&self) -> String {
         shared::build_classes(&[
             "inline-flex h-10 w-10 shrink-0 items-center justify-center text-foreground",
@@ -602,6 +709,7 @@ impl ItemCardProps {
         ])
     }
     #[must_use]
+    /// Computes card class from `is_locked`, `class`.
     pub fn build_card_class(&self) -> String {
         shared::build_classes(&[
             "rounded-xl border border-border bg-card interactive-card",
@@ -614,22 +722,31 @@ impl ItemCardProps {
         ])
     }
     #[must_use]
+    /// Builds attributes from component configuration and supplied attribute values.
     pub fn build_attributes(&self) -> BTreeMap<String, String> {
         self.attributes.clone()
     }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
+/// Configuration for rendering locked item card markup.
 pub struct LockedItemCardProps {
+    /// Title used when rendering this component.
     pub title: String,
+    /// Description used when rendering this component.
     pub description: String,
+    /// Icon used when rendering this component.
     pub icon: String,
+    /// Requirement used when rendering this component.
     pub requirement: String,
+    /// Additional CSS classes merged into the rendered element's class list.
     pub class: String,
+    /// Additional named HTML attributes available to the renderer.
     pub attributes: BTreeMap<String, String>,
 }
 
 impl Default for LockedItemCardProps {
+    /// Creates the initial property values used by this component.
     fn default() -> Self {
         Self {
             title: String::new(),
@@ -644,66 +761,82 @@ impl Default for LockedItemCardProps {
 
 impl LockedItemCardProps {
     #[must_use]
+    /// Sets `title` and returns the updated properties.
     pub fn with_title(mut self, value: impl Into<String>) -> Self {
         self.title = value.into();
         self
     }
     #[must_use]
+    /// Sets `description` and returns the updated properties.
     pub fn with_description(mut self, value: impl Into<String>) -> Self {
         self.description = value.into();
         self
     }
     #[must_use]
+    /// Sets `icon` and returns the updated properties.
     pub fn with_icon(mut self, value: impl Into<String>) -> Self {
         self.icon = value.into();
         self
     }
     #[must_use]
+    /// Sets `requirement` and returns the updated properties.
     pub fn with_requirement(mut self, value: impl Into<String>) -> Self {
         self.requirement = value.into();
         self
     }
     #[must_use]
+    /// Sets `class` and returns the updated properties. Additional CSS classes merged into the rendered element's class list.
     pub fn with_class(mut self, value: impl Into<String>) -> Self {
         self.class = value.into();
         self
     }
     #[must_use]
+    /// Adds or replaces one named attribute and returns the updated properties.
     pub fn with_attribute(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
         self.attributes.insert(name.into(), value.into());
         self
     }
     #[must_use]
+    /// Builds attributes from component configuration and supplied attribute values.
     pub fn build_attributes(&self) -> BTreeMap<String, String> {
         self.attributes.clone()
     }
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
+/// Configuration for rendering action item card markup.
 pub struct ActionItemCardProps {
+    /// Item used when rendering this component.
     pub item: ItemCardProps,
+    /// Displayed action label.
     pub action_label: String,
+    /// Navigation destination for the action link.
     pub action_href: String,
+    /// Whether the control is rendered in its disabled state.
     pub disabled: bool,
 }
 
 impl ActionItemCardProps {
     #[must_use]
+    /// Sets `item` and returns the updated properties.
     pub fn with_item(mut self, value: ItemCardProps) -> Self {
         self.item = value;
         self
     }
     #[must_use]
+    /// Sets `action_label` and returns the updated properties.
     pub fn with_action_label(mut self, value: impl Into<String>) -> Self {
         self.action_label = value.into();
         self
     }
     #[must_use]
+    /// Sets `action_href` and returns the updated properties.
     pub fn with_action_href(mut self, value: impl Into<String>) -> Self {
         self.action_href = value.into();
         self
     }
     #[must_use]
+    /// Sets `disabled` and returns the updated properties. Whether the control is rendered in its disabled state.
     pub const fn with_disabled(mut self, value: bool) -> Self {
         self.disabled = value;
         self
@@ -711,17 +844,26 @@ impl ActionItemCardProps {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
+/// Configuration for rendering star rating markup.
 pub struct StarRatingProps {
+    /// Stars used when rendering this component.
     pub stars: i32,
+    /// Upper limit for stars.
     pub max_stars: i32,
+    /// Size token used to choose dimensions, spacing, or typography.
     pub size: &'static str,
+    /// Filled char used when rendering this component.
     pub filled_char: String,
+    /// Empty char used when rendering this component.
     pub empty_char: String,
+    /// Additional CSS classes merged into the rendered element's class list.
     pub class: String,
+    /// Additional named HTML attributes available to the renderer.
     pub attributes: BTreeMap<String, String>,
 }
 
 impl Default for StarRatingProps {
+    /// Creates the initial property values with `stars = 0`, `size = shared::SIZE_MD`.
     fn default() -> Self {
         Self {
             stars: 0,
@@ -737,102 +879,130 @@ impl Default for StarRatingProps {
 
 impl StarRatingProps {
     #[must_use]
+    /// Sets `stars` and returns the updated properties.
     pub const fn with_stars(mut self, value: i32) -> Self {
         self.stars = value;
         self
     }
     #[must_use]
+    /// Sets `max_stars` and returns the updated properties.
     pub const fn with_max_stars(mut self, value: i32) -> Self {
         self.max_stars = value;
         self
     }
     #[must_use]
+    /// Sets `filled_char`, `empty_char` and returns the updated properties.
     pub fn with_chars(mut self, filled: impl Into<String>, empty: impl Into<String>) -> Self {
         self.filled_char = filled.into();
         self.empty_char = empty.into();
         self
     }
     #[must_use]
+    /// Sets `class` and returns the updated properties. Additional CSS classes merged into the rendered element's class list.
     pub fn with_class(mut self, value: impl Into<String>) -> Self {
         self.class = value.into();
         self
     }
     #[must_use]
+    /// Adds or replaces one named attribute and returns the updated properties.
     pub fn with_attribute(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
         self.attributes.insert(name.into(), value.into());
         self
     }
     #[must_use]
+    /// Computes classes from `class`.
     pub fn build_classes(&self) -> String {
         shared::build_classes(&["text-warning", self.class.as_str()])
     }
     #[must_use]
+    /// Builds attributes from component configuration and supplied attribute values.
     pub fn build_attributes(&self) -> BTreeMap<String, String> {
         self.attributes.clone()
     }
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
+/// Configuration for rendering file item card markup.
 pub struct FileItemCardProps {
+    /// DOM identifier used to associate this element with labels and controls.
     pub id: String,
+    /// Title used when rendering this component.
     pub title: String,
+    /// Icon used when rendering this component.
     pub icon: String,
+    /// File type used when rendering this component.
     pub file_type: String,
+    /// File size used when rendering this component.
     pub file_size: String,
+    /// Timestamp used when rendering this component.
     pub timestamp: String,
+    /// Progress value used to compute the completed portion.
     pub progress: i32,
+    /// Displayed progress label.
     pub progress_label: String,
+    /// Additional CSS classes merged into the rendered element's class list.
     pub class: String,
+    /// Additional named HTML attributes available to the renderer.
     pub attributes: BTreeMap<String, String>,
 }
 
 impl FileItemCardProps {
     #[must_use]
+    /// Sets `title` and returns the updated properties.
     pub fn with_title(mut self, value: impl Into<String>) -> Self {
         self.title = value.into();
         self
     }
     #[must_use]
+    /// Sets `icon` and returns the updated properties.
     pub fn with_icon(mut self, value: impl Into<String>) -> Self {
         self.icon = value.into();
         self
     }
     #[must_use]
+    /// Sets `file_type` and returns the updated properties.
     pub fn with_file_type(mut self, value: impl Into<String>) -> Self {
         self.file_type = value.into();
         self
     }
     #[must_use]
+    /// Sets `file_size` and returns the updated properties.
     pub fn with_file_size(mut self, value: impl Into<String>) -> Self {
         self.file_size = value.into();
         self
     }
     #[must_use]
+    /// Sets `timestamp` and returns the updated properties.
     pub fn with_timestamp(mut self, value: impl Into<String>) -> Self {
         self.timestamp = value.into();
         self
     }
     #[must_use]
+    /// Sets `progress` and returns the updated properties. Progress value used to compute the completed portion.
     pub const fn with_progress(mut self, value: i32) -> Self {
         self.progress = value;
         self
     }
     #[must_use]
+    /// Sets `progress_label` and returns the updated properties.
     pub fn with_progress_label(mut self, value: impl Into<String>) -> Self {
         self.progress_label = value.into();
         self
     }
     #[must_use]
+    /// Sets `class` and returns the updated properties. Additional CSS classes merged into the rendered element's class list.
     pub fn with_class(mut self, value: impl Into<String>) -> Self {
         self.class = value.into();
         self
     }
     #[must_use]
+    /// Adds or replaces one named attribute and returns the updated properties.
     pub fn with_attribute(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
         self.attributes.insert(name.into(), value.into());
         self
     }
     #[must_use]
+    /// Returns icon for the current component configuration.
     pub fn get_icon(&self) -> String {
         if !self.icon.is_empty() {
             return self.icon.clone();
@@ -851,6 +1021,7 @@ impl FileItemCardProps {
         .to_string()
     }
     #[must_use]
+    /// Returns progress variant for the current component configuration.
     pub const fn get_progress_variant(&self) -> &'static str {
         if self.progress >= 80 {
             shared::VARIANT_SUCCESS
@@ -863,24 +1034,34 @@ impl FileItemCardProps {
         }
     }
     #[must_use]
+    /// Builds attributes from component configuration and supplied attribute values.
     pub fn build_attributes(&self) -> BTreeMap<String, String> {
         self.attributes.clone()
     }
 }
 
 #[derive(Clone, Debug, Default)]
+/// Configuration for rendering notification pill markup.
 pub struct NotificationPillProps {
+    /// DOM identifier used to associate this element with labels and controls.
     pub id: String,
+    /// Content displayed inside the component.
     pub content: String,
+    /// Icon emoji used when rendering this component.
     pub icon_emoji: String,
+    /// SVG markup used for the component's icon.
     pub icon_svg: Option<Markup>,
+    /// Additional CSS classes for the color element.
     pub color_class: String,
+    /// Additional CSS classes merged into the rendered element's class list.
     pub class: String,
+    /// Additional named HTML attributes available to the renderer.
     pub attributes: BTreeMap<String, String>,
 }
 
 impl NotificationPillProps {
     #[must_use]
+    /// Constructs this value from the supplied configuration.
     pub fn new() -> Self {
         Self {
             color_class: "bg-stat-xp text-stat-xp-foreground".to_string(),
@@ -888,41 +1069,49 @@ impl NotificationPillProps {
         }
     }
     #[must_use]
+    /// Sets `id` and returns the updated properties. DOM identifier used to associate this element with labels and controls.
     pub fn with_id(mut self, value: impl Into<String>) -> Self {
         self.id = value.into();
         self
     }
     #[must_use]
+    /// Sets `content` and returns the updated properties. Content displayed inside the component.
     pub fn with_content(mut self, value: impl Into<String>) -> Self {
         self.content = value.into();
         self
     }
     #[must_use]
+    /// Sets `icon_emoji` and returns the updated properties.
     pub fn with_icon_emoji(mut self, value: impl Into<String>) -> Self {
         self.icon_emoji = value.into();
         self
     }
     #[must_use]
+    /// Sets `icon_svg` and returns the updated properties. SVG markup used for the component's icon.
     pub fn with_icon_svg(mut self, value: Markup) -> Self {
         self.icon_svg = Some(value);
         self
     }
     #[must_use]
+    /// Sets `color_class` and returns the updated properties.
     pub fn with_color_class(mut self, value: impl Into<String>) -> Self {
         self.color_class = value.into();
         self
     }
     #[must_use]
+    /// Sets `class` and returns the updated properties. Additional CSS classes merged into the rendered element's class list.
     pub fn with_class(mut self, value: impl Into<String>) -> Self {
         self.class = value.into();
         self
     }
     #[must_use]
+    /// Adds or replaces one named attribute and returns the updated properties.
     pub fn with_attribute(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
         self.attributes.insert(name.into(), value.into());
         self
     }
     #[must_use]
+    /// Computes classes from `color_class`, `class`.
     pub fn build_classes(&self) -> String {
         shared::build_classes(&[
             "notification-pill flex items-center font-bold text-sm px-4 py-2 rounded-full shadow-lg",
@@ -931,6 +1120,7 @@ impl NotificationPillProps {
         ])
     }
     #[must_use]
+    /// Builds attributes from component configuration and supplied attribute values.
     pub fn build_attributes(&self) -> BTreeMap<String, String> {
         let mut attrs = self.attributes.clone();
         attrs.insert("role".to_string(), "status".to_string());
@@ -940,48 +1130,63 @@ impl NotificationPillProps {
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
+/// Configuration for rendering level up overlay markup.
 pub struct LevelUpOverlayProps {
+    /// DOM identifier used to associate this element with labels and controls.
     pub id: String,
+    /// Title used when rendering this component.
     pub title: String,
+    /// Level used when rendering this component.
     pub level: String,
+    /// Subtitle used when rendering this component.
     pub subtitle: String,
+    /// Displayed dismiss label.
     pub dismiss_label: String,
+    /// Additional CSS classes merged into the rendered element's class list.
     pub class: String,
+    /// Additional named HTML attributes available to the renderer.
     pub attributes: BTreeMap<String, String>,
 }
 
 impl LevelUpOverlayProps {
     #[must_use]
+    /// Sets `id` and returns the updated properties. DOM identifier used to associate this element with labels and controls.
     pub fn with_id(mut self, value: impl Into<String>) -> Self {
         self.id = value.into();
         self
     }
     #[must_use]
+    /// Sets `title` and returns the updated properties.
     pub fn with_title(mut self, value: impl Into<String>) -> Self {
         self.title = value.into();
         self
     }
     #[must_use]
+    /// Sets `level` and returns the updated properties.
     pub fn with_level(mut self, value: impl Into<String>) -> Self {
         self.level = value.into();
         self
     }
     #[must_use]
+    /// Sets `subtitle` and returns the updated properties.
     pub fn with_subtitle(mut self, value: impl Into<String>) -> Self {
         self.subtitle = value.into();
         self
     }
     #[must_use]
+    /// Sets `class` and returns the updated properties. Additional CSS classes merged into the rendered element's class list.
     pub fn with_class(mut self, value: impl Into<String>) -> Self {
         self.class = value.into();
         self
     }
     #[must_use]
+    /// Adds or replaces one named attribute and returns the updated properties.
     pub fn with_attribute(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
         self.attributes.insert(name.into(), value.into());
         self
     }
     #[must_use]
+    /// Computes classes from `class`.
     pub fn build_classes(&self) -> String {
         shared::build_classes(&[
             "fixed inset-0 z-50 flex items-center justify-center",
@@ -989,6 +1194,7 @@ impl LevelUpOverlayProps {
         ])
     }
     #[must_use]
+    /// Builds attributes from component configuration and supplied attribute values.
     pub fn build_attributes(&self) -> BTreeMap<String, String> {
         let mut attrs = self.attributes.clone();
         attrs.insert("role".to_string(), "dialog".to_string());
@@ -999,11 +1205,13 @@ impl LevelUpOverlayProps {
     }
 }
 
+/// Computes attr for the component's markup or client-side bindings.
 fn attr<'a>(attrs: &'a BTreeMap<String, String>, name: &str) -> Option<&'a str> {
     shared::attr_value(attrs, name)
 }
 
 #[must_use]
+/// Computes gamification icon for the component's markup or client-side bindings.
 pub fn gamificationIcon(value: &str, class: &str, _size: &str) -> Markup {
     if value.is_empty() {
         html! {}
@@ -1013,6 +1221,7 @@ pub fn gamificationIcon(value: &str, class: &str, _size: &str) -> Markup {
 }
 
 #[must_use]
+/// Renders score badge markup.
 pub fn ScoreBadge(props: &ScoreBadgeProps) -> Markup {
     let attrs = props.build_attributes();
     html! {
@@ -1026,6 +1235,7 @@ pub fn ScoreBadge(props: &ScoreBadgeProps) -> Markup {
 }
 
 #[must_use]
+/// Renders status badge markup.
 pub fn StatusBadge(props: &StatusBadgeProps) -> Markup {
     let attrs = props.build_attributes();
     html! {
@@ -1039,6 +1249,7 @@ pub fn StatusBadge(props: &StatusBadgeProps) -> Markup {
 }
 
 #[must_use]
+/// Renders difficulty badge markup.
 pub fn DifficultyBadge(props: &DifficultyBadgeProps) -> Markup {
     let attrs = props.build_attributes();
     html! {
@@ -1052,6 +1263,7 @@ pub fn DifficultyBadge(props: &DifficultyBadgeProps) -> Markup {
 }
 
 #[must_use]
+/// Renders simple score badge markup.
 pub fn SimpleScoreBadge(score: i32, max_score: i32, class: &str) -> Markup {
     ScoreBadge(
         &ScoreBadgeProps::default()
@@ -1060,6 +1272,7 @@ pub fn SimpleScoreBadge(score: i32, max_score: i32, class: &str) -> Markup {
     )
 }
 #[must_use]
+/// Renders simple status badge markup.
 pub fn SimpleStatusBadge(status: &str, class: &str) -> Markup {
     StatusBadge(
         &StatusBadgeProps::default()
@@ -1068,6 +1281,7 @@ pub fn SimpleStatusBadge(status: &str, class: &str) -> Markup {
     )
 }
 #[must_use]
+/// Renders simple difficulty badge markup.
 pub fn SimpleDifficultyBadge(level: &str, class: &str) -> Markup {
     DifficultyBadge(
         &DifficultyBadgeProps::default()
@@ -1077,6 +1291,7 @@ pub fn SimpleDifficultyBadge(level: &str, class: &str) -> Markup {
 }
 
 #[must_use]
+/// Renders gradient stat card markup.
 pub fn GradientStatCard(props: &GradientStatCardProps) -> Markup {
     let attrs = props.build_attributes();
     html! {
@@ -1097,6 +1312,7 @@ pub fn GradientStatCard(props: &GradientStatCardProps) -> Markup {
 }
 
 #[must_use]
+/// Renders simple gradient stat card markup.
 pub fn SimpleGradientStatCard(label: &str, value: &str, icon: &str, gradient: &str) -> Markup {
     GradientStatCard(
         &GradientStatCardProps::default()
@@ -1108,6 +1324,7 @@ pub fn SimpleGradientStatCard(label: &str, value: &str, icon: &str, gradient: &s
     )
 }
 #[must_use]
+/// Renders success gradient stat card markup.
 pub fn SuccessGradientStatCard(label: &str, value: &str, icon: &str) -> Markup {
     GradientStatCard(
         &GradientStatCardProps::default()
@@ -1119,6 +1336,7 @@ pub fn SuccessGradientStatCard(label: &str, value: &str, icon: &str) -> Markup {
     )
 }
 #[must_use]
+/// Renders primary gradient stat card markup.
 pub fn PrimaryGradientStatCard(label: &str, value: &str, icon: &str) -> Markup {
     GradientStatCard(
         &GradientStatCardProps::default()
@@ -1130,6 +1348,7 @@ pub fn PrimaryGradientStatCard(label: &str, value: &str, icon: &str) -> Markup {
     )
 }
 #[must_use]
+/// Renders warning gradient stat card markup.
 pub fn WarningGradientStatCard(label: &str, value: &str, icon: &str) -> Markup {
     GradientStatCard(
         &GradientStatCardProps::default()
@@ -1142,6 +1361,7 @@ pub fn WarningGradientStatCard(label: &str, value: &str, icon: &str) -> Markup {
 }
 
 #[must_use]
+/// Computes item progress bar class for the component's markup or client-side bindings.
 pub fn itemProgressBarClass(progress: i32) -> String {
     let color = if progress >= 80 {
         "bg-success"
@@ -1156,6 +1376,7 @@ pub fn itemProgressBarClass(progress: i32) -> String {
 }
 
 #[must_use]
+/// Renders item card markup.
 pub fn ItemCard(props: &ItemCardProps) -> Markup {
     let attrs = props.build_attributes();
     html! {
@@ -1197,6 +1418,7 @@ pub fn ItemCard(props: &ItemCardProps) -> Markup {
 }
 
 #[must_use]
+/// Renders simple item card markup.
 pub fn SimpleItemCard(
     title: &str,
     description: &str,
@@ -1215,6 +1437,7 @@ pub fn SimpleItemCard(
     )
 }
 #[must_use]
+/// Renders earned item card markup.
 pub fn EarnedItemCard(
     title: &str,
     description: &str,
@@ -1235,6 +1458,7 @@ pub fn EarnedItemCard(
 }
 
 #[must_use]
+/// Renders locked item card markup.
 pub fn LockedItemCard(props: &LockedItemCardProps) -> Markup {
     let attrs = props.build_attributes();
     html! {
@@ -1260,6 +1484,7 @@ pub fn LockedItemCard(props: &LockedItemCardProps) -> Markup {
 }
 
 #[must_use]
+/// Renders simple locked item card markup.
 pub fn SimpleLockedItemCard(
     title: &str,
     description: &str,
@@ -1276,7 +1501,12 @@ pub fn SimpleLockedItemCard(
 }
 
 #[must_use]
-pub fn ActionItemCard(props: &ActionItemCardProps, children: Markup) -> Markup {
+/// Renders action item card markup.
+pub fn ActionItemCard(
+    props: &ActionItemCardProps,
+    children: impl std::borrow::Borrow<Markup>,
+) -> Markup {
+    let children = children.borrow();
     let attrs = props.item.build_attributes();
     html! {
         div class=(props.item.build_card_class()) data-testid=[attr(&attrs, "data-testid")] {
@@ -1300,6 +1530,7 @@ pub fn ActionItemCard(props: &ActionItemCardProps, children: Markup) -> Markup {
 }
 
 #[must_use]
+/// Renders star rating markup.
 pub fn StarRating(props: &StarRatingProps) -> Markup {
     let attrs = props.build_attributes();
     html! {
@@ -1312,6 +1543,7 @@ pub fn StarRating(props: &StarRatingProps) -> Markup {
 }
 
 #[must_use]
+/// Renders simple star rating markup.
 pub fn SimpleStarRating(stars: i32, class: &str) -> Markup {
     StarRating(
         &StarRatingProps::default()
@@ -1320,21 +1552,24 @@ pub fn SimpleStarRating(stars: i32, class: &str) -> Markup {
     )
 }
 #[must_use]
+/// Renders star rating with label markup.
 pub fn StarRatingWithLabel(stars: i32, label: &str, class: &str) -> Markup {
     html! { div class=(shared::build_classes(&["inline-flex items-center gap-2", class])) { (SimpleStarRating(stars, "")) @if !label.is_empty() { span class="text-sm text-muted-foreground" { (label) } } } }
 }
 
 #[must_use]
+/// Renders file item card markup.
 pub fn FileItemCard(props: &FileItemCardProps) -> Markup {
     render_file_item_card(props, None)
 }
 
+/// Render file item card for the component's rendered output.
 fn render_file_item_card(props: &FileItemCardProps, action: Option<Markup>) -> Markup {
     let attrs = props.build_attributes();
     html! {
         div class=(shared::build_classes(&["rounded-xl border border-border bg-card", props.class.as_str()])) data-testid=[attr(&attrs, "data-testid")] {
             div class="p-6" {
-                div class=(if action.is_some() { "flex items-start justify-between gap-4" } else { "flex items-start justify-between gap-4" }) {
+                div class="flex items-start justify-between gap-4" {
                     div class=(if action.is_some() { "flex items-start gap-4 flex-1" } else { "flex items-start gap-4" }) {
                         (gamificationIcon(&props.get_icon(), "inline-flex h-8 w-8 items-center justify-center text-muted-foreground", shared::SIZE_XL))
                         div class=(if action.is_some() { "flex flex-col gap-1 flex-1" } else { "flex flex-col gap-1" }) {
@@ -1374,6 +1609,7 @@ fn render_file_item_card(props: &FileItemCardProps, action: Option<Markup>) -> M
 }
 
 #[must_use]
+/// Renders simple file item card markup.
 pub fn SimpleFileItemCard(
     title: &str,
     file_type: &str,
@@ -1393,6 +1629,7 @@ pub fn SimpleFileItemCard(
 }
 
 #[must_use]
+/// Renders notification pill markup.
 pub fn NotificationPill(props: &NotificationPillProps) -> Markup {
     let attrs = props.build_attributes();
     html! {
@@ -1414,11 +1651,17 @@ pub fn NotificationPill(props: &NotificationPillProps) -> Markup {
 }
 
 #[must_use]
-pub fn NotificationPillContainer(class: &str, children: Markup) -> Markup {
+/// Renders notification pill container markup.
+pub fn NotificationPillContainer(
+    class: &str,
+    children: impl std::borrow::Borrow<Markup>,
+) -> Markup {
+    let children = children.borrow();
     html! { div class=(shared::build_classes(&["fixed top-4 left-1/2 -translate-x-1/2 z-50 flex flex-col items-center gap-2 pointer-events-none", class])) { (children) } }
 }
 
 #[must_use]
+/// Computes level up overlay title for the component's markup or client-side bindings.
 pub fn levelUpOverlayTitle(props: &LevelUpOverlayProps) -> String {
     if props.title.is_empty() {
         "Level Up!".to_string()
@@ -1428,7 +1671,12 @@ pub fn levelUpOverlayTitle(props: &LevelUpOverlayProps) -> String {
 }
 
 #[must_use]
-pub fn LevelUpOverlay(props: &LevelUpOverlayProps, children: Markup) -> Markup {
+/// Renders level up overlay markup.
+pub fn LevelUpOverlay(
+    props: &LevelUpOverlayProps,
+    children: impl std::borrow::Borrow<Markup>,
+) -> Markup {
+    let children = children.borrow();
     let attrs = props.build_attributes();
     html! {
         div
@@ -1453,15 +1701,18 @@ pub fn LevelUpOverlay(props: &LevelUpOverlayProps, children: Markup) -> Markup {
 }
 
 #[must_use]
+/// Renders file item card with action markup.
 pub fn FileItemCardWithAction(props: &FileItemCardProps, children: Markup) -> Markup {
     render_file_item_card(props, Some(children))
 }
 
 #[cfg(test)]
+/// Rendering and property contract checks for this module.
 mod tests {
     use super::*;
 
     #[test]
+    /// Verifies badges and icons cover helpers variants and rendering.
     fn badges_and_icons_cover_helpers_variants_and_rendering() {
         assert_eq!(
             StatusBadgeProps::default().get_dot_color(),
@@ -1584,6 +1835,7 @@ mod tests {
     }
 
     #[test]
+    /// Verifies gradient and item helpers cover classes progress and states.
     fn gradient_and_item_helpers_cover_classes_progress_and_states() {
         let gradient = GradientStatCardProps::default().with_gradient("success", "success/80");
         assert_eq!(
@@ -1638,6 +1890,7 @@ mod tests {
     }
 
     #[test]
+    /// Verifies cards star file notification and overlay helpers cover branches.
     fn cards_star_file_notification_and_overlay_helpers_cover_branches() {
         let file = FileItemCardProps::default().with_file_type("pdf");
         assert_eq!(file.get_icon(), "📕");
@@ -1746,6 +1999,7 @@ mod tests {
     }
 
     #[test]
+    /// Verifies complex components render expected html and slots.
     fn complex_components_render_expected_html_and_slots() {
         let stat = GradientStatCard(
             &GradientStatCardProps::default()
@@ -1885,6 +2139,7 @@ mod tests {
     }
 
     #[test]
+    /// Verifies notification and overlay components render accessible html.
     fn notification_and_overlay_components_render_accessible_html() {
         let pill = NotificationPill(
             &NotificationPillProps::new()
@@ -1934,6 +2189,7 @@ mod tests {
     }
 
     #[test]
+    /// Verifies remaining builder methods and branch variations validate outputs.
     fn remaining_builder_methods_and_branch_variations_validate_outputs() {
         let status_props = StatusBadgeProps::default()
             .with_status("offline")

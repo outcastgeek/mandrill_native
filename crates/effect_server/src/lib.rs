@@ -7,9 +7,19 @@
 //! Transport peers come from the accepted socket; no forwarded header supplies that root.
 //! Native I/O requires the caller's Tokio capability, while other Effect providers
 //! may coexist in the same environment. No runtime is constructed by this crate.
+//!
+//! Supply an environment with [`HasTokio`] and select how each request receives
+//! its environment with [`RequestBinding`]. Describe handlers with [`endpoint!`],
+//! group them with [`router!`], and pass the routes, listen address, protocols,
+//! and policy to [`server!`]. Start the host with its `run` or `with_host` form.
+//! If the host uses prepared storage, supply the selected region and capacity
+//! when building it. The `serve_cafe_orders` example starts a scoped host and
+//! requests the same route as HTML and JSON.
 extern crate self as effect_server;
 
-fn try_admission_lock<T>(mutex: &std::sync::Mutex<T>) -> Result<std::sync::MutexGuard<'_, T>, effect::memory::MemoryError> {
+fn try_admission_lock<T>(
+    mutex: &std::sync::Mutex<T>,
+) -> Result<std::sync::MutexGuard<'_, T>, effect::memory::MemoryError> {
     match mutex.try_lock() {
         Ok(guard) => Ok(guard),
         Err(std::sync::TryLockError::Poisoned(error)) => Ok(error.into_inner()),
@@ -19,16 +29,15 @@ fn try_admission_lock<T>(mutex: &std::sync::Mutex<T>) -> Result<std::sync::Mutex
 
 /// Typed callback blocks using this facade's existing Effect dependency.
 pub use effect::{
-    EffectEnvironment,
-    codec, effect_all, effect_all_concurrent, effect_blocking, effect_cpu, effect_die, effect_fail,
-    effect_finalizer, effect_for_each, effect_for_each_concurrent, effect_from_option, effect_from_result,
-    effect_future, effect_map, effect_map_error, effect_on_interrupt, effect_permit,
-    effect_provide_some, effect_provided, effect_race, effect_recover, effect_ref, effect_repeat,
-    effect_resource, effect_retry, effect_sandbox, effect_schema_parse, effect_scope,
-    effect_scope_acquire, effect_socket, effect_stream_for_each, effect_sync, effect_timeout,
-    effect_try_blocking, effect_try_cpu, effect_try_future, effect_try_sync,
-    effect_uninterruptible, effect_using, effect_with_layer, layer, pool, request_resolver,
-    schedule, sink, weak_cache,
+    EffectEnvironment, codec, effect_all, effect_all_concurrent, effect_blocking, effect_cpu,
+    effect_die, effect_fail, effect_finalizer, effect_for_each, effect_for_each_concurrent,
+    effect_from_option, effect_from_result, effect_future, effect_map, effect_map_error,
+    effect_on_interrupt, effect_permit, effect_provide_some, effect_provided, effect_race,
+    effect_recover, effect_ref, effect_repeat, effect_resource, effect_retry, effect_sandbox,
+    effect_schema_parse, effect_scope, effect_scope_acquire, effect_socket, effect_stream_for_each,
+    effect_sync, effect_timeout, effect_try_blocking, effect_try_cpu, effect_try_future,
+    effect_try_sync, effect_uninterruptible, effect_using, effect_with_layer, layer, pool,
+    request_resolver, schedule, sink, weak_cache,
 };
 
 mod body;
@@ -39,30 +48,37 @@ mod prepared_body_completion;
 #[allow(dead_code)] // Connection settlement wiring is not yet connected to the host.
 mod prepared_connection_retention;
 mod prepared_endpoint;
-mod prepared_native_slot;
 mod prepared_native_bytes;
-pub use prepared_native_bytes::{PreparedNativeBytesCapacity, PreparedNativeBytesDemand, PreparedNativeBytesPool, PreparedNativeFrame};
+mod prepared_native_slot;
+pub use prepared_native_bytes::{
+    PreparedNativeBytesCapacity, PreparedNativeBytesDemand, PreparedNativeBytesPool,
+    PreparedNativeFrame,
+};
 #[allow(dead_code)] // prepared provider wiring is in progress
 mod prepared_native_task;
 mod prepared_observers;
 mod prepared_request_control;
+mod prepared_request_storage;
 mod prepared_streaming_channel;
 #[allow(dead_code)] // Prepared host terminal wiring is in progress.
 mod prepared_terminal;
 #[allow(dead_code)] // Prepared transport wiring is not yet connected to the host.
 mod prepared_transport_body;
 mod reply;
-mod prepared_request_storage;
-pub use prepared_request_storage::{PreparedRequestStorageCapacity, PreparedRequestStorageDemand, PreparedRequestStoragePool};
+pub use prepared_request_storage::{
+    PreparedRequestStorageCapacity, PreparedRequestStorageDemand, PreparedRequestStorageOwner,
+    PreparedRequestStoragePool,
+};
 mod prepared_response_headers;
 pub use prepared_response_headers::{PreparedResponseHeadersDemand, PreparedResponseHeadersPool};
 mod route;
 mod validators;
-pub use prepared_native_task::{PreparedNativeTaskFuture, PreparedNativeTaskPool};
 pub use prepared_endpoint::{PreparedInputEndpoint, PreparedInputEndpointPlan};
+pub use prepared_native_task::{PreparedNativeTaskFuture, PreparedNativeTaskPool};
 pub use prepared_streaming_channel::{PreparedBodyChannelCapacity, PreparedBodyChannelDemand};
 pub use prepared_terminal::{
-    PreparedConnectionTaskDemand, PreparedHostCapacity, PreparedHostResult, PreparedRequestControlCapacity, PreparedServer,
+    PreparedConnectionTaskDemand, PreparedHostCapacity, PreparedHostResult,
+    PreparedRequestControlCapacity, PreparedServer,
 };
 #[cfg(feature = "websocket")]
 mod websocket;
@@ -162,7 +178,7 @@ pub use effect_macros::registered;
 /// Terminals cover text, HTML, render, JSON/writer codecs, problem/validation, bytes,
 /// stream/SSE, negotiate, native, redirect, file path, no-content, and empty.
 /// `source(reply)` applies metadata to an existing Reply; `finite(reply)` transfers
-/// an owned FiniteReply through the native constructor without collecting a body.
+/// an owned `FiniteReply` through the native constructor without collecting a body.
 /// `lease(view, media)` retains a region buffer view without copying its bytes,
 /// using one native Bytes owner control. `frame(frame, media)` moves a prepared
 /// native frame without adding an owner control or copying the frame again.
@@ -303,9 +319,11 @@ pub mod native {
 #[doc(hidden)]
 pub mod __private {
     pub use effect;
-    pub use tokio::runtime::Handle as TokioHandle;
     pub use effect::__private::{MacroContext, ScopedBody};
+    pub use tokio::runtime::Handle as TokioHandle;
 }
 
 #[cfg(test)]
 mod contract_tests;
+#[cfg(test)]
+mod scope_test_memory;

@@ -8,6 +8,7 @@ rust-version.workspace = true
 default = []
 
 [dependencies]
+bytes = { workspace = true }
 chrono = { workspace = true, default-features = false, features = ["std"] }
 effect-macros = { path = "../effect_macros" }
 event-listener = "5.4.2"
@@ -15,7 +16,7 @@ futures-util = { workspace = true, default-features = false, features = ["std", 
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true, features = ["arbitrary_precision"] }
 num-bigint = { version = "0.4.8", default-features = false, features = ["std"] }
-regex-automata = { version = "=0.4.18", default-features = false, features = ["std", "syntax", "nfa-thompson", "nfa-pikevm", "unicode"] }
+regex-automata = { version = "=0.4.19", default-features = false, features = ["std", "syntax", "nfa-thompson", "nfa-pikevm", "unicode"] }
 serde_stacker = { workspace = true }
 
 [dev-dependencies]

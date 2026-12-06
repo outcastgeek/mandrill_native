@@ -8,7 +8,9 @@ use effect::{
     Effect, effect, effect_from_option, effect_map_error, effect_try_future, effect_try_sync,
     service,
 };
-use effect_server::{BodyLimit, HasRequest, HtmlContent, Reply, Request, ServerError, reply, server};
+use effect_server::{
+    BodyLimit, HasRequest, HtmlContent, Reply, Request, ServerError, reply, server,
+};
 use effect_server_identity::authority::SelfGrant;
 use effect_server_web::{
     csp::ResponseNonce,
@@ -89,7 +91,8 @@ pub fn show<R: HasRequest + Send + Sync + 'static>(
         let announcement = if order.collected {
             None
         } else {
-            Some(pickup_message::<R>(order.customer)?)
+            let message = pickup_message::<R>(order.customer.clone())?;
+            Some(message)
         };
         let page = effect_try_sync! {
             once;
@@ -172,12 +175,17 @@ fn response_nonce<R: HasRequest + Send + Sync + 'static>() -> Effect<ResponseNon
     }
 }
 /// Typed row decoding and owner-bound SQL share the host's selected database service.
-#[expect(clippy::result_large_err, reason = "the borrowed pickup projection retains the owned row error")]
+#[expect(
+    clippy::result_large_err,
+    reason = "the borrowed pickup projection retains the owned row error"
+)]
 fn load<R: Send + Sync + 'static>(
     sql: SqlClient,
     actor: SelfGrant,
 ) -> Effect<PickupOrder, CafeError, R> {
-    let decoder: RowDecoder<PickupOrder, R> = row! {
+    effect! {
+        let sql = sql.clone();
+        let decoder: RowDecoder<PickupOrder, R> = row! {
         project: |row| {
             let ticket = native_column_ref(row, "ticket")?;
             let customer = native_column_ref(row, "customer")?;
@@ -194,8 +202,6 @@ fn load<R: Send + Sync + 'static>(
             Ok(PickupOrder { ticket, customer, drink, cups, collected })
         },
     };
-    effect! {
-        let sql = sql.clone(); let decoder = decoder.clone();
         let owner = actor.user_id().to_string();
         let order = effect_map_error! {
             program: sql! {

@@ -1,3 +1,5 @@
+//! Check the Turso facade against ordinary `SQLx` query, row, and connection APIs.
+
 use sqlx::{
     Acquire, Arguments, Connection, Executor, FromRow, QueryBuilder, Row, query, query_as,
     query_as_with, query_scalar, query_scalar_with, query_with,
@@ -5,12 +7,16 @@ use sqlx::{
 use sqlx_turso::{Turso, TursoArguments, TursoConnection};
 
 #[derive(Debug, Eq, FromRow, PartialEq)]
+/// Derived result record used to verify the facade's ordinary FromRow query path.
 struct Item {
+    /// Identifier column decoded into the fixture record.
     id: i64,
+    /// Text column decoded into the fixture record.
     name: String,
 }
 
 #[tokio::test]
+/// Verify supported runtime query forms against native Turso storage.
 async fn ordinary_query_variants_execute_on_turso() -> sqlx::Result<()> {
     let mut connection = TursoConnection::connect("turso::memory:").await?;
     connection
@@ -72,6 +78,7 @@ async fn ordinary_query_variants_execute_on_turso() -> sqlx::Result<()> {
 }
 
 #[tokio::test]
+/// Verify builder parameters, row mapping and result-fetch cardinalities.
 async fn query_builder_mapping_and_fetch_shapes_work_on_turso() -> sqlx::Result<()> {
     let mut connection = TursoConnection::connect("turso::memory:").await?;
     connection
@@ -123,6 +130,7 @@ async fn query_builder_mapping_and_fetch_shapes_work_on_turso() -> sqlx::Result<
 }
 
 #[tokio::test]
+/// Verify that runtime bindings accept borrowed text and byte slices.
 async fn borrowed_text_and_blob_bind_without_copying_the_api_surface() -> sqlx::Result<()> {
     let mut connection = TursoConnection::connect("turso::memory:").await?;
     let text = String::from("borrowed");
@@ -140,6 +148,7 @@ async fn borrowed_text_and_blob_bind_without_copying_the_api_surface() -> sqlx::
 }
 
 #[tokio::test]
+/// Verify that a mutable native connection meets generic acquisition bounds.
 async fn mutable_connection_satisfies_generic_acquire() -> sqlx::Result<()> {
     async fn read_one<'connection, A>(acquire: A) -> sqlx::Result<i64>
     where

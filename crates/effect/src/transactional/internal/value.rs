@@ -8,13 +8,17 @@ use std::marker::PhantomData;
 use std::ops::Deref;
 use std::sync::Arc;
 
-pub(crate) struct ErasedPreparedValue {
+/// Type-erased retained prepared value with its concrete type witness.
+pub struct ErasedPreparedValue {
     frame: SharedRuntimeFrame,
     ty: TypeId,
 }
 
-pub(crate) enum ErasedValue {
+/// Transaction value ownership selected from ordinary or prepared backing.
+pub enum ErasedValue {
+    /// Value retained through ordinary shared type-erased ownership.
     Ordinary(Arc<dyn Any + Send + Sync>),
+    /// Value retained through physically prepared regional ownership.
     Prepared(ErasedPreparedValue),
 }
 
@@ -98,6 +102,11 @@ impl<T: TxValue> PreparedTxValue<T> {
     }
 
     /// Retain the same immutable payload without copying `T`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a memory refusal if retained regional ownership cannot be copied.
+    /// The original owner and its stored value remain unchanged.
     pub fn try_clone(&self) -> Result<Self, MemoryError> {
         Ok(Self {
             frame: self.frame.try_clone()?,

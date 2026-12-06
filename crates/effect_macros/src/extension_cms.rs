@@ -4,7 +4,8 @@ use crate::callback_expand::Input;
 use proc_macro2::{Span, TokenStream};
 use quote::quote;
 
-pub(crate) fn expand(input: Input) -> syn::Result<TokenStream> {
+/// Dispatch CMS route registration and response preparation using explicit owner fields.
+pub fn expand(input: Input) -> syn::Result<TokenStream> {
     let mode = input.mode(
         &[
             "register_routes",
@@ -26,9 +27,10 @@ pub(crate) fn expand(input: Input) -> syn::Result<TokenStream> {
         "register_routes" => {
             let service = fields.transform("service", |value, _| Ok(quote!(&(#value))))?;
             let scope = fields.take("scope")?;
+            let execution = fields.take("execution")?;
             let router = fields.take("router")?;
             let mounter = fields.take("mounter")?;
-            quote!(#service.register_and_start_routes(#scope, #router, #mounter))
+            quote!(#service.register_and_start_routes(#execution, #scope, #router, #mounter))
         }
         "definition_list_reply" => {
             let renderer = fields.transform("renderer", |value, _| Ok(quote!(&(#value))))?;

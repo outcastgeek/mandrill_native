@@ -26,6 +26,9 @@ pub trait Console: Send + Sync + 'static {
     ///
     /// # Returns
     /// Type: `Result<(), Defect>`.
+    ///
+    /// # Errors
+    /// Returns the selected console implementation's output defect if delivery fails.
     fn write(&self, channel: ConsoleChannel, message: &str) -> Result<(), Defect>;
 }
 /// Selects the console capability in an application environment.
@@ -47,6 +50,20 @@ impl Console for StandardConsole {
     /// # Returns
     /// Type: `Result<(), Defect>`.
     fn write(&self, channel: ConsoleChannel, message: &str) -> Result<(), Defect> {
+        self.write_fmt(channel, format_args!("{message}"))
+    }
+}
+
+impl StandardConsole {
+    /// Write formatted arguments and a newline to the selected standard stream.
+    ///
+    /// # Errors
+    /// Returns the output I/O failure as a defect if writing the formatted line to the selected standard stream fails.
+    pub fn write_fmt(
+        &self,
+        channel: ConsoleChannel,
+        message: fmt::Arguments<'_>,
+    ) -> Result<(), Defect> {
         // writeln's terminator is the platform writer's line contract, not policy.
         let result = match channel {
             ConsoleChannel::Output => writeln!(io::stdout().lock(), "{message}"),
@@ -60,20 +77,24 @@ impl Console for StandardConsole {
 #[derive(Debug)]
 pub enum PreparedConsoleError {
     /// Physical checkout or bounded formatting failed before delivery.
-    Memory(MemoryError),
+    Memory(/** Typed checkout or bounded formatting refusal. */ MemoryError),
     /// The supplied formatter refused before delivery.
-    Formatter(fmt::Error),
+    Formatter(/** Error returned independently by the supplied formatter. */ fmt::Error),
     /// The environment's console reported an output defect.
-    Output(Defect),
+    Output(/** Defect returned by the selected console output provider. */ Defect),
 }
 
 /// Reusable regional UTF-8 buffers for console messages.
 pub struct PreparedConsole {
+    /// Physical message cells retained until each prepared write completes.
     messages: SlotPool<'static, Text<'static>>,
 }
 
 impl PreparedConsole {
     /// Region bytes for the message slots and text buffers before allocator overhead.
+    ///
+    /// # Errors
+    /// Returns a memory error if the text-buffer layout or combined message storage demand overflows.
     pub fn storage_bytes(slots: NonZeroUsize, bytes: Bytes) -> Result<Bytes, MemoryError> {
         let layout = Layout::array::<u8>(bytes.get()).map_err(|_| MemoryError::InvalidLayout)?;
         SlotPool::<Text<'static>>::storage_bytes(slots.get())?
@@ -81,6 +102,9 @@ impl PreparedConsole {
     }
 
     /// Prepare the actual formatting bytes before the region is sealed.
+    ///
+    /// # Errors
+    /// Returns a memory error if the layout or selected region cannot provide the message slots and text buffers.
     pub fn prepare(
         memory: &PreparedMemory<'static>,
         region: RegionId,
@@ -94,6 +118,9 @@ impl PreparedConsole {
     }
 
     /// Retain the same formatting slots without increasing capacity.
+    ///
+    /// # Errors
+    /// Returns a memory error if retaining the message pool fails.
     pub fn try_clone(&self) -> Result<Self, MemoryError> {
         Ok(Self {
             messages: self.messages.try_clone()?,
@@ -101,6 +128,9 @@ impl PreparedConsole {
     }
 
     /// Deliver a complete prepared message to the selected console channel.
+    ///
+    /// # Errors
+    /// Returns a memory error for staging-capacity refusal or the console's output defect if delivery fails.
     pub fn write(
         &self,
         console: &(impl Console + ?Sized),
@@ -113,6 +143,9 @@ impl PreparedConsole {
     /// Reserve text before entering the formatter and deliver only on success.
     /// The console borrows the real bytes through the write. Formatter and
     /// console implementations own any work or allocations they perform.
+    ///
+    /// # Errors
+    /// Returns a memory error for slot or text-capacity refusal, the supplied formatter's error, or the console's output defect. Staging failure prevents delivery.
     pub fn write_fmt(
         &self,
         console: &(impl Console + ?Sized),

@@ -5,16 +5,17 @@
 
 use crate::definitions::{
     DASHBOARD_ACTION_LOCATION_HEADER, DashboardActionLocation, RESOURCE_ACTION_ATTACH,
-    RESOURCE_ACTION_CREATE, RESOURCE_ACTION_DELETE, RESOURCE_ACTION_UPDATE, RESOURCE_FIELD_KEY_KIND,
-    RESOURCE_FIELD_KEY_STATUS, RESOURCE_FIELD_KEY_TITLE, RESOURCE_FIELD_KEY_URL,
-    RESOURCE_FIELD_KIND_SELECT, RESOURCE_FIELD_KIND_TEXT, RESOURCE_FIELD_KIND_TEXT_AREA,
-    RESOURCE_FIELD_KIND_URL, RESOURCE_FILTER_KIND, RESOURCE_FILTER_SEARCH, RESOURCE_FILTER_SORT,
-    RESOURCE_FILTER_STATUS, RESOURCE_LIST_LAYOUT_RESULTS, RESOURCE_ROUTE_SLOT_NEW,
-    RESOURCE_SECTION_KEY_IDENTITY, RESOURCE_SECTION_KEY_METADATA, RESOURCE_SECTION_KEY_RESULTS,
-    ResourceAction, ResourceDashboardActionDefinition, ResourceDefinition,
-    ResourceDisplayDefinition, ResourceFieldKey, ResourceFieldKind, ResourceFilterDefinition,
-    ResourceFilterKey, ResourceFilterOptionDefinition, ResourceFilterValue,
-    ResourceFormDefinition, ResourceFormFieldDefinition, ResourceFormSectionDefinition, ResourceKind,
+    RESOURCE_ACTION_CREATE, RESOURCE_ACTION_DELETE, RESOURCE_ACTION_UPDATE,
+    RESOURCE_FIELD_KEY_KIND, RESOURCE_FIELD_KEY_STATUS, RESOURCE_FIELD_KEY_TITLE,
+    RESOURCE_FIELD_KEY_URL, RESOURCE_FIELD_KIND_SELECT, RESOURCE_FIELD_KIND_TEXT,
+    RESOURCE_FIELD_KIND_TEXT_AREA, RESOURCE_FIELD_KIND_URL, RESOURCE_FILTER_KIND,
+    RESOURCE_FILTER_SEARCH, RESOURCE_FILTER_SORT, RESOURCE_FILTER_STATUS,
+    RESOURCE_LIST_LAYOUT_RESULTS, RESOURCE_ROUTE_SLOT_NEW, RESOURCE_SECTION_KEY_IDENTITY,
+    RESOURCE_SECTION_KEY_METADATA, RESOURCE_SECTION_KEY_RESULTS, ResourceAction,
+    ResourceDashboardActionDefinition, ResourceDefinition, ResourceDisplayDefinition,
+    ResourceFieldKey, ResourceFieldKind, ResourceFilterDefinition, ResourceFilterKey,
+    ResourceFilterOptionDefinition, ResourceFilterValue, ResourceFormDefinition,
+    ResourceFormFieldDefinition, ResourceFormSectionDefinition, ResourceKind,
     ResourceListDefinition, ResourceListItemDefinition, ResourceListItemMetaDefinition,
     ResourceListLayout, ResourceListSectionDefinition, ResourceRouteSet, ResourceRouteSlot,
     ResourceSEODefinition, ResourceSectionKey, ResourceSitemapDefinition, SEO_PAGE_TYPE_WEBSITE,
@@ -317,21 +318,21 @@ struct FormFieldBuilder(ResourceFormFieldDefinition);
 
 impl FormFieldBuilder {
     fn placeholder(mut self, key: &str) -> Self {
-        self.0.placeholder_key = key.to_owned();
+        key.clone_into(&mut self.0.placeholder_key);
         self
     }
 
     fn help(mut self, key: &str) -> Self {
-        self.0.help_text_key = key.to_owned();
+        key.clone_into(&mut self.0.help_text_key);
         self
     }
 
-    fn rows(mut self, rows: i64) -> Self {
+    const fn rows(mut self, rows: i64) -> Self {
         self.0.rows = rows;
         self
     }
 
-    fn required(mut self) -> Self {
+    const fn required(mut self) -> Self {
         self.0.required = true;
         self
     }
@@ -353,25 +354,25 @@ fn form_field(key: &str, kind: &str, name: &str, label_key: &str) -> FormFieldBu
 
 fn media_resource_display(mut display: ResourceDisplayDefinition) -> ResourceDisplayDefinition {
     if display.dashboard_title_key.is_empty() {
-        display.dashboard_title_key = "contentmgmt.media_dashboard.title".to_owned();
+        "contentmgmt.media_dashboard.title".clone_into(&mut display.dashboard_title_key);
     }
     if display.dashboard_subtitle_key.is_empty() {
-        display.dashboard_subtitle_key = "contentmgmt.media_dashboard.subtitle".to_owned();
+        "contentmgmt.media_dashboard.subtitle".clone_into(&mut display.dashboard_subtitle_key);
     }
     if display.list_title_key.is_empty() {
-        display.list_title_key = "media.list.title".to_owned();
+        "media.list.title".clone_into(&mut display.list_title_key);
     }
     if display.list_subtitle_key.is_empty() {
-        display.list_subtitle_key = "media.list.subtitle".to_owned();
+        "media.list.subtitle".clone_into(&mut display.list_subtitle_key);
     }
     if display.new_title_key.is_empty() {
-        display.new_title_key = "media.form.new_title".to_owned();
+        "media.form.new_title".clone_into(&mut display.new_title_key);
     }
     if display.edit_title_key.is_empty() {
-        display.edit_title_key = "media.form.edit_title".to_owned();
+        "media.form.edit_title".clone_into(&mut display.edit_title_key);
     }
     if display.detail_title_key.is_empty() {
-        display.detail_title_key = "media.list.title".to_owned();
+        "media.list.title".clone_into(&mut display.detail_title_key);
     }
     display
 }
@@ -381,10 +382,10 @@ fn media_resource_seo(mut seo: ResourceSEODefinition) -> ResourceSEODefinition {
         seo.page_type = SEOPageType::new(SEO_PAGE_TYPE_WEBSITE);
     }
     if seo.list_title_key.is_empty() {
-        seo.list_title_key = "media.list.page_title".to_owned();
+        "media.list.page_title".clone_into(&mut seo.list_title_key);
     }
     if seo.list_description_key.is_empty() {
-        seo.list_description_key = "media.list.subtitle".to_owned();
+        "media.list.subtitle".clone_into(&mut seo.list_description_key);
     }
     seo
 }

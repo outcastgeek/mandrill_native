@@ -7,10 +7,7 @@ use super::{
     JournalStream, ReplicaCursorAdvance, ReplicaCursorKey, ReplicaCursorStore,
 };
 use crate::{Effect, KeyDomain, StableKey};
-use crate::{
-    effect, effect_map, effect_map_error, effect_provide_some, effect_sync,
-    service,
-};
+use crate::{effect, effect_map, effect_map_error, effect_provide_some, effect_sync, service};
 use std::num::NonZeroUsize;
 use std::sync::Arc;
 
@@ -30,6 +27,9 @@ impl ReplicaImportPermit {
     /// A rejection is returned unchanged as E before any journal or cursor access.
     /// The application defines the authority; this method adds no authentication
     /// mechanism and the resulting permit is valid only for matching batch identities.
+    ///
+    /// # Errors
+    /// Returns the authorization callback's original error before journal or cursor access.
     pub fn authorize<E>(
         source: ReplicaId,
         stream: JournalStream,
@@ -130,6 +130,9 @@ impl ReplicaBatch {
     ///
     /// # Returns
     /// Type: `Result<Self, ReplicaBatchError>`.
+    ///
+    /// # Errors
+    /// Returns batch limit, stream mismatch, sequence exhaustion, or non-contiguous sequence failure.
     pub fn new(
         source: ReplicaId,
         stream: JournalStream,
@@ -167,7 +170,7 @@ impl ReplicaBatch {
     ///
     /// # Returns
     /// Type: `&ReplicaId`.
-    pub fn source(&self) -> &ReplicaId {
+    pub const fn source(&self) -> &ReplicaId {
         &self.source
     }
     #[must_use]
@@ -175,7 +178,7 @@ impl ReplicaBatch {
     ///
     /// # Returns
     /// Type: `&JournalStream`.
-    pub fn stream(&self) -> &JournalStream {
+    pub const fn stream(&self) -> &JournalStream {
         &self.stream
     }
     #[must_use]
@@ -307,11 +310,13 @@ impl ReplicaImport {
     }
 }
 
-/// Application-owned response to a replica conflict. The offered batch keeps
-/// its source, stream, cursor and encoded entries available for inspection.
-/// The handler may inspect external authority or initiate reconciliation, but a
-/// successful return is only an acknowledgement that it handled the signal.
-/// The journal and replica cursor remain unchanged by this capability.
+/// Application-owned response to a replica conflict.
+///
+/// The offered batch keeps its source, stream, cursor and encoded entries
+/// available for inspection. The handler may inspect external authority or
+/// initiate reconciliation, but a successful return is only an acknowledgement
+/// that it handled the signal. The journal and replica cursor remain unchanged
+/// by this capability.
 pub trait ReplicaConflictHandler: Send + Sync + 'static {
     /// Provider-specific failure type returned by this capability.
     type Error: Send + 'static;
@@ -591,8 +596,7 @@ impl EventReplicator {
         let last = batch
             .entries
             .last()
-            .map(|entry| JournalCursor::new(entry.sequence.get()))
-            .unwrap_or(expected);
+            .map_or(expected, |entry| JournalCursor::new(entry.sequence.get()));
         effect! {
         bind;
         program: service! { env: |env: &R| env.replica_cursor_store(), },
@@ -638,11 +642,12 @@ impl EventReplicator {
     /// does not advance the replica cursor; acknowledge only after inspecting its result.
     pub fn import<R>(
         batch: ReplicaBatch,
-        permit: ReplicaImportPermit,
+        permit: impl std::borrow::Borrow<ReplicaImportPermit>,
     ) -> Effect<ReplicaImport, ReplicaImportError<<R::Journal as EventJournal>::Error>, R>
     where
         R: HasEventJournal + Send + Sync + 'static,
     {
+        let permit: &ReplicaImportPermit = std::borrow::Borrow::borrow(&permit);
         if !permit.accepts(&batch) {
             return crate::effect_from_result! { once; result: Err(ReplicaImportError::Unauthorized), };
         }
@@ -757,92 +762,92 @@ where
     let predecessor = JournalCursor::new(entry.sequence.get() - 1);
     let event_id = entry.event.id.clone();
     effect! {
-    bind;
-    program: effect_provide_some! {
-        program: effect_map_error! {
-        program: journal
-           .append(entry.event.clone(), predecessor), map: move |source| ReplicaImportError::UncertainAppend {
-               event: event_id.clone(),
-               source,
-           }, }, project: |_: &R| (), },
-    body: move |receipt| match receipt {
-               AppendReceipt::Accepted { event } => {
-                   if event != entry.event.id {
+        bind;
+        program: effect_provide_some! {
+            program: effect_map_error! {
+            program: journal
+               .append(entry.event.clone(), predecessor), map: move |source| ReplicaImportError::UncertainAppend {
+                   event: event_id.clone(),
+                   source,
+               }, }, project: |_: &R| (), },
+        body: move |receipt| match receipt {
+                   AppendReceipt::Accepted { event } => {
+                       if event == entry.event.id {
+                                          let inspect_event = event.clone();
+                                          let journal_for_inspection = Arc::clone(&journal);
+                                          let entries_for_inspection = Arc::clone(&entries);
+                                          let entry_for_inspection = entry.clone();
+                                          effect! {
+                       bind;
+                       program: effect_provide_some! {
+                           program: effect_map_error! {
+                           program: journal
+                                              .inspect(entry.event.stream(), event.clone()), map: move |source| ReplicaImportError::UncertainInspection {
+                                                  event: inspect_event.clone(),
+                                                  source,
+                                              }, }, project: |_: &R| (), },
+                       body: move |inspection| match inspection {
+                                                  EventInspection::Present(actual) => continue_import::<R>(
+                                                      Arc::clone(&journal_for_inspection),
+                                                      Arc::clone(&entries_for_inspection),
+                                                      index,
+                                                      count,
+                                                      entry_for_inspection.clone(),
+                                                      &actual,
+                                                  ),
+                                                  EventInspection::Compacted => {
+                                                      let event = event.clone();
+                                                      effect_sync! { once; body: move || ReplicaImport::CompactedEvent { event }, }
+                                                  }
+                                                  EventInspection::Missing => {
+                                                      let event = event.clone();
+                                                      effect_sync! {
+                                                          once; body: move || ReplicaImport::AcceptedPending {
+                                                          event,
+                                                          cursor,
+                                                      }, }
+                                                  }
+                                              },
+                       }
+                                      } else {
+                                          let event = entry.event.id.clone();
+                                          effect_sync! { once; body: move || ReplicaImport::ConflictingEvent { event }, }
+                                      }
+                   }
+                   AppendReceipt::Decided(AppendDecision::Committed(actual) |
+    AppendDecision::Duplicate(actual)) => continue_import::<R>(
+                       Arc::clone(&journal),
+                       Arc::clone(&entries),
+                       index,
+                       count,
+                       entry.clone(),
+                       &actual,
+                   ),
+                   AppendReceipt::Decided(AppendDecision::ConflictingEventId) => {
                        let event = entry.event.id.clone();
                        effect_sync! { once; body: move || ReplicaImport::ConflictingEvent { event }, }
-                   } else {
-                       let inspect_event = event.clone();
-                       let journal_for_inspection = Arc::clone(&journal);
-                       let entries_for_inspection = Arc::clone(&entries);
-                       let entry_for_inspection = entry.clone();
-                       effect! {
-    bind;
-    program: effect_provide_some! {
-        program: effect_map_error! {
-        program: journal
-                           .inspect(entry.event.stream(), event.clone()), map: move |source| ReplicaImportError::UncertainInspection {
-                               event: inspect_event.clone(),
-                               source,
-                           }, }, project: |_: &R| (), },
-    body: move |inspection| match inspection {
-                               EventInspection::Present(actual) => continue_import::<R>(
-                                   Arc::clone(&journal_for_inspection),
-                                   Arc::clone(&entries_for_inspection),
-                                   index,
-                                   count,
-                                   entry_for_inspection.clone(),
-                                   actual,
-                               ),
-                               EventInspection::Compacted => {
-                                   let event = event.clone();
-                                   effect_sync! { once; body: move || ReplicaImport::CompactedEvent { event }, }
-                               }
-                               EventInspection::Missing => {
-                                   let event = event.clone();
-                                   effect_sync! {
-                                       once; body: move || ReplicaImport::AcceptedPending {
-                                       event,
-                                       cursor,
-                                   }, }
-                               }
-                           },
-    }
                    }
-               }
-               AppendReceipt::Decided(AppendDecision::Committed(actual))
-               | AppendReceipt::Decided(AppendDecision::Duplicate(actual)) => continue_import::<R>(
-                   Arc::clone(&journal),
-                   Arc::clone(&entries),
-                   index,
-                   count,
-                   entry.clone(),
-                   actual,
-               ),
-               AppendReceipt::Decided(AppendDecision::ConflictingEventId) => {
-                   let event = entry.event.id.clone();
-                   effect_sync! { once; body: move || ReplicaImport::ConflictingEvent { event }, }
-               }
-               AppendReceipt::Decided(AppendDecision::CompactedEventId) => {
-                   let event = entry.event.id.clone();
-                   effect_sync! { once; body: move || ReplicaImport::CompactedEvent { event }, }
-               }
-               AppendReceipt::Decided(AppendDecision::StaleCursor { actual }) => {
-                   if actual.value() < predecessor.value() {
-                       effect_sync! {
-                           body: move || ReplicaImport::Gap {
-                           expected: predecessor,
-                           actual,
-                       }, }
-                   } else {
-                       effect_sync! {
-                           body: move || ReplicaImport::Diverged {
-                           expected: predecessor,
-                           actual,
-                       }, }
+                   AppendReceipt::Decided(AppendDecision::CompactedEventId) => {
+                       let event = entry.event.id.clone();
+                       effect_sync! { once; body: move || ReplicaImport::CompactedEvent { event }, }
                    }
-               }
-           },
-    }
+                   AppendReceipt::Decided(AppendDecision::StaleCursor { actual }) => {
+                       if actual.value() < predecessor.value() {
+                           effect_sync! {
+                               body: move || ReplicaImport::Gap {
+                               expected: predecessor,
+                               actual,
+                           }, }
+                       } else {
+                           effect_sync! {
+                               body: move || ReplicaImport::Diverged {
+                               expected: predecessor,
+                               actual,
+                           }, }
+                       }
+                   }
+               },
+        }
 }
 
 ///
@@ -855,7 +860,7 @@ where
 /// - `index` (`usize`): Position of the selected item in its ordered collection.
 /// - `count` (`usize`): Caller-selected number of iterations, values, or permits.
 /// - `expected` (`JournalEntry`): Value or revision required for the proposed state transition.
-/// - `actual` (`JournalEntry`): The actual supplied to this operation.
+/// - `actual` (`&JournalEntry`): The actual supplied to this operation.
 ///
 /// # Returns
 /// Type: `Effect<ReplicaImport, ReplicaImportError<<R::Journal as EventJournal>::Error>, R>`.
@@ -866,21 +871,22 @@ fn continue_import<R>(
     index: usize,
     count: usize,
     expected: JournalEntry,
-    actual: JournalEntry,
+    actual: &JournalEntry,
 ) -> Effect<ReplicaImport, ReplicaImportError<<R::Journal as EventJournal>::Error>, R>
 where
     R: HasEventJournal + Send + Sync + 'static,
 {
     if actual.event != expected.event {
-        let event = expected.event.id.clone();
+        let event = expected.event.id;
         return effect_sync! { once; body: move || ReplicaImport::ConflictingEvent { event }, };
     }
     if actual.sequence != expected.sequence {
         let predecessor = JournalCursor::new(expected.sequence.get() - 1);
+        let actual_sequence = actual.sequence;
         return effect_sync! {
             body: move || ReplicaImport::Diverged {
             expected: predecessor,
-            actual: JournalCursor::new(actual.sequence.get()),
+            actual: JournalCursor::new(actual_sequence.get()),
         }, };
     }
     let (Some(next_index), Some(next_count)) = (index.checked_add(1), count.checked_add(1)) else {

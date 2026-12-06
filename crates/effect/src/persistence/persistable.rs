@@ -32,6 +32,9 @@ impl RecordVersion {
     ///
     /// # Returns
     /// Type: `Result<Self, RecordVersionError>`.
+    ///
+    /// # Errors
+    /// Returns `RecordVersionError::Empty` for an empty record version.
     pub fn new(value: impl Into<Arc<str>>) -> Result<Self, RecordVersionError> {
         let value = value.into();
         if value.trim().is_empty() {
@@ -75,7 +78,7 @@ impl RecordPolicy {
     ///
     /// # Returns
     /// Type: `Self`.
-    pub fn new(version: RecordVersion, limits: ParseLimits) -> Self {
+    pub const fn new(version: RecordVersion, limits: ParseLimits) -> Self {
         Self { version, limits }
     }
 
@@ -84,7 +87,7 @@ impl RecordPolicy {
     ///
     /// # Returns
     /// Type: `&RecordVersion`.
-    pub fn version(&self) -> &RecordVersion {
+    pub const fn version(&self) -> &RecordVersion {
         &self.version
     }
 
@@ -229,6 +232,9 @@ impl<I, A: Send + 'static, E: Send + 'static, D: KeyDomain> Persistable<I, A, E,
     ///
     /// # Returns
     /// Type: `Result<StableKey<D>, KeyError>`.
+    ///
+    /// # Errors
+    /// Returns the selected stable-key encoder's original key error.
     pub fn key(&self, input: &I) -> Result<StableKey<D>, KeyError> {
         StableKey::new(&self.namespace, (self.key_segments)(input)?)
     }
@@ -246,6 +252,9 @@ impl<I, A: Send + 'static, E: Send + 'static, D: KeyDomain> Persistable<I, A, E,
     ///
     /// # Returns
     /// Type: `Result<Arc<[u8]>, SchemaIssue>`.
+    ///
+    /// # Errors
+    /// Returns outcome codec or bounded JSON encoding failure.
     pub fn encode(&self, value: &StoredOutcome<A, E>) -> Result<Arc<[u8]>, SchemaIssue> {
         let outcome = self.outcome.encode_ref(value)?;
         let encoded = JsonValue::Object(serde_json::Map::from_iter([
@@ -272,6 +281,9 @@ impl<I, A: Send + 'static, E: Send + 'static, D: KeyDomain> Persistable<I, A, E,
     ///
     /// # Returns
     /// Type: `Result<StoredOutcome<A, E>, PersistedRecordError>`.
+    ///
+    /// # Errors
+    /// Returns strict JSON, record shape/version, or outcome codec failure.
     pub fn decode(&self, bytes: &[u8]) -> Result<StoredOutcome<A, E>, PersistedRecordError> {
         if bytes.len() > self.limits.bytes.get() {
             return Err(PersistedRecordError::Codec(SchemaIssue::new(

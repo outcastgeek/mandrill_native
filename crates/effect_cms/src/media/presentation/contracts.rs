@@ -10,6 +10,8 @@ use maud::Markup;
 
 use crate::attachments::MediaAttachmentFormItem;
 use crate::media::assets::MediaAssetRecord;
+
+type MediaListItemHref = Arc<dyn Fn(&MediaAssetRecord) -> String + Send + Sync + 'static>;
 use crate::media::contentmedia::{ContentMediaItem, ContentVideo};
 use crate::media::surface::{MediaQuery, MediaSurfaceRequest};
 use effect_server::Request;
@@ -83,7 +85,7 @@ pub struct MediaPickerFilterPillVM {
 }
 
 /// The rendered picker page.
-#[derive(Clone, Default)]
+#[derive(Default)]
 pub struct MediaPickerPageVM {
     /// Request owner.
     pub request: Option<Request>,
@@ -142,11 +144,48 @@ pub struct MediaPickerPageVM {
     /// Total pages.
     pub pages: i64,
 }
+impl MediaPickerPageVM {
+    ///
+    /// # Errors
+    /// Returns a memory error if the optional request cannot be retained. The original owner is unchanged.
+    pub fn try_clone(&self) -> Result<Self, effect::memory::MemoryError> {
+        Ok(Self {
+            request: self.request.as_ref().map(Request::try_clone).transpose()?,
+            root_id: self.root_id.clone(),
+            create_root_id: self.create_root_id.clone(),
+            scope: self.scope.clone(),
+            role_default: self.role_default.clone(),
+            target_id: self.target_id.clone(),
+            owner_form_id: self.owner_form_id.clone(),
+            owner_content_id: self.owner_content_id.clone(),
+            attach_url: self.attach_url.clone(),
+            error_msg: self.error_msg.clone(),
+            search: self.search.clone(),
+            kind: self.kind.clone(),
+            status: self.status.clone(),
+            sort: self.sort.clone(),
+            create_url: self.create_url.clone(),
+            context_label: self.context_label.clone(),
+            signals: self.signals.clone(),
+            filter_action: self.filter_action.clone(),
+            filter_form_id: self.filter_form_id.clone(),
+            attach_form_id: self.attach_form_id.clone(),
+            filter_submit_action: self.filter_submit_action.clone(),
+            filter_pills: self.filter_pills.clone(),
+            items: self.items.clone(),
+            current_attachments: self.current_attachments.clone(),
+            page: self.page,
+            page_size: self.page_size,
+            total: self.total,
+            pages: self.pages,
+        })
+    }
+}
 
 impl MediaPickerPageVM {
     /// Whether the picker page has no items.
     #[must_use]
-    pub fn is_empty(&self) -> bool {
+    pub const fn is_empty(&self) -> bool {
         self.items.is_empty()
     }
 }
@@ -190,7 +229,7 @@ pub struct MediaPickerPaginationProps {
 }
 
 /// The picker page options.
-#[derive(Clone, Default)]
+#[derive(Default)]
 pub struct MediaPickerPageOptions {
     /// Request.
     pub request: Option<Request>,
@@ -230,11 +269,38 @@ pub struct MediaPickerPageOptions {
     pub total_pages: Option<Arc<dyn Fn(i64, i64) -> i64 + Send + Sync + 'static>>,
     /// Request-scoped translator for the page's filter labels.
     pub translate_key: Option<crate::localization::TranslateKeyFunc<Request>>,
-
+}
+impl MediaPickerPageOptions {
+    ///
+    /// # Errors
+    /// Returns a memory error if the optional request cannot be retained. The original owner is unchanged.
+    pub fn try_clone(&self) -> Result<Self, effect::memory::MemoryError> {
+        Ok(Self {
+            request: self.request.as_ref().map(Request::try_clone).transpose()?,
+            surface: self.surface.clone(),
+            query: self.query.clone(),
+            error_msg: self.error_msg.clone(),
+            total: self.total,
+            default_root_id: self.default_root_id.clone(),
+            default_create_root_id: self.default_create_root_id.clone(),
+            default_role: self.default_role.clone(),
+            default_page_size: self.default_page_size,
+            attach_url: self.attach_url.clone(),
+            create_url: self.create_url.clone(),
+            filter_action: self.filter_action.clone(),
+            filter_submit_action: self.filter_submit_action.clone(),
+            context_label: self.context_label.clone(),
+            signals: self.signals.clone(),
+            current_attachments: self.current_attachments.clone(),
+            items: self.items.clone(),
+            total_pages: self.total_pages.clone(),
+            translate_key: self.translate_key.clone(),
+        })
+    }
 }
 
 /// The picker page-from-state options.
-#[derive(Clone, Default)]
+#[derive(Default)]
 pub struct MediaPickerPageStateOptions {
     /// Request.
     pub request: Option<Request>,
@@ -272,11 +338,37 @@ pub struct MediaPickerPageStateOptions {
     pub total_pages: Option<Arc<dyn Fn(i64, i64) -> i64 + Send + Sync + 'static>>,
     /// Request-scoped translator for the page's filter labels.
     pub translate_key: Option<crate::localization::TranslateKeyFunc<Request>>,
-
+}
+impl MediaPickerPageStateOptions {
+    ///
+    /// # Errors
+    /// Returns a memory error if the optional request cannot be retained. The original owner is unchanged.
+    pub fn try_clone(&self) -> Result<Self, effect::memory::MemoryError> {
+        Ok(Self {
+            request: self.request.as_ref().map(Request::try_clone).transpose()?,
+            surface: self.surface.clone(),
+            query: self.query.clone(),
+            error_msg: self.error_msg.clone(),
+            total: self.total,
+            default_root_id: self.default_root_id.clone(),
+            default_create_root_id: self.default_create_root_id.clone(),
+            default_role: self.default_role.clone(),
+            default_page_size: self.default_page_size,
+            attach_url: self.attach_url.clone(),
+            create_base_path: self.create_base_path.clone(),
+            inline_surface: self.inline_surface.clone(),
+            context_label: self.context_label.clone(),
+            filter_action: self.filter_action.clone(),
+            items: self.items.clone(),
+            current_attachments: self.current_attachments.clone(),
+            total_pages: self.total_pages.clone(),
+            translate_key: self.translate_key.clone(),
+        })
+    }
 }
 
 /// The inline create options.
-#[derive(Clone, Default)]
+#[derive(Default)]
 pub struct MediaInlineCreatePropsOptions {
     /// Request.
     pub request: Option<Request>,
@@ -305,9 +397,31 @@ pub struct MediaInlineCreatePropsOptions {
     /// Asset URL resolver.
     pub resolve_url: Option<crate::media::assets::MediaAssetURLResolver>,
 }
+impl MediaInlineCreatePropsOptions {
+    ///
+    /// # Errors
+    /// Returns a memory error if the optional request cannot be retained. The original owner is unchanged.
+    pub fn try_clone(&self) -> Result<Self, effect::memory::MemoryError> {
+        Ok(Self {
+            request: self.request.as_ref().map(Request::try_clone).transpose()?,
+            form: self.form.clone(),
+            input: self.input.clone(),
+            surface: self.surface.clone(),
+            error_msg: self.error_msg.clone(),
+            attachments: self.attachments.clone(),
+            default_root_id: self.default_root_id.clone(),
+            default_role: self.default_role.clone(),
+            action_url: self.action_url.clone(),
+            preview_url: self.preview_url.clone(),
+            csrf_token: self.csrf_token.clone(),
+            csrf_field_name: self.csrf_field_name.clone(),
+            resolve_url: self.resolve_url.clone(),
+        })
+    }
+}
 
 /// The inline create preview options.
-#[derive(Clone, Default)]
+#[derive(Default)]
 pub struct MediaInlineCreatePreviewOptions {
     /// Request.
     pub request: Option<Request>,
@@ -319,6 +433,20 @@ pub struct MediaInlineCreatePreviewOptions {
     pub root_id: String,
     /// Asset URL resolver.
     pub resolve_url: Option<crate::media::assets::MediaAssetURLResolver>,
+}
+impl MediaInlineCreatePreviewOptions {
+    ///
+    /// # Errors
+    /// Returns a memory error if the optional request cannot be retained. The original owner is unchanged.
+    pub fn try_clone(&self) -> Result<Self, effect::memory::MemoryError> {
+        Ok(Self {
+            request: self.request.as_ref().map(Request::try_clone).transpose()?,
+            form: self.form.clone(),
+            input: self.input.clone(),
+            root_id: self.root_id.clone(),
+            resolve_url: self.resolve_url.clone(),
+        })
+    }
 }
 
 /// The inline create props.
@@ -733,9 +861,9 @@ pub struct ContentMediaDetailSectionProps {
 #[derive(Clone, Default)]
 pub struct MediaAssetListItemOptions {
     /// Detail target resolver.
-    pub detail_href: Option<Arc<dyn Fn(&MediaAssetRecord) -> String + Send + Sync + 'static>>,
+    pub detail_href: Option<MediaListItemHref>,
     /// Delete target resolver.
-    pub delete_href: Option<Arc<dyn Fn(&MediaAssetRecord) -> String + Send + Sync + 'static>>,
+    pub delete_href: Option<MediaListItemHref>,
     /// Preview image kind.
     pub image_kind: String,
     /// Asset URL resolver.

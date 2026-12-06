@@ -1,4 +1,4 @@
-use mandrill_effect::{Defect, DefectKind, LibraryDefect};
+use effect::{Defect, DefectKind, LibraryDefect};
 
 fn main() {
     let defect = Defect::from(LibraryDefect::ResourceScopeEnded);

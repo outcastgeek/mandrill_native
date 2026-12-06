@@ -45,9 +45,9 @@ pub struct ResourceFilterChipVM {
 
 /// Configures a filter toggle URL.
 #[derive(Clone, Default)]
-pub struct FilterToggleURLOptions {
+pub struct FilterToggleURLOptions<'a> {
     /// Request whose query is the toggle base.
-    pub request: Option<Request>,
+    pub request: Option<&'a Request>,
     /// Base path; empty means the request path.
     pub base_path: String,
     /// Filter declaration.
@@ -65,9 +65,9 @@ pub type ResourceFilterChipLabelFunc = Arc<dyn Fn(&[u8], bool) -> (String, Strin
 
 /// Configures tag chip rendering.
 #[derive(Clone, Default)]
-pub struct ResourceTagChipsOptions {
+pub struct ResourceTagChipsOptions<'a> {
     /// Request whose query is the toggle base.
-    pub request: Option<Request>,
+    pub request: Option<&'a Request>,
     /// Base path; empty means the request path.
     pub base_path: String,
     /// Known tags.
@@ -96,27 +96,20 @@ pub fn resource_filter_toggle_url(options: &FilterToggleURLOptions) -> String {
     if base.is_empty()
         && let Some(request) = &options.request
     {
-        base = request.uri().path().to_owned();
+        request.uri().path().clone_into(&mut base);
     }
-    let mut query: QueryValues = match &options.request {
-        Some(request) => match request.uri().query() {
-            Some(raw) => parse_request_query(raw),
-            None => QueryValues::new(),
-        },
-        None => QueryValues::new(),
-    };
+    let mut query: QueryValues = options.request.map_or_else(QueryValues::new, |request| {
+        request
+            .uri()
+            .query()
+            .map_or_else(QueryValues::new, parse_request_query)
+    });
     let param = filter_query_param(&options.definition);
-    let value = options.value.trim().to_owned();
+    let value = options.value.trim();
     if value.is_empty() {
         return append_encoded_query(&base, &query);
     }
-    if resource_filter_mode(&options.definition).as_str() != RESOURCE_FILTER_MODE_MULTI_ALL {
-        if query_first(&query, &param) == value {
-            query.remove(param.as_bytes());
-        } else {
-            query.insert(param.into(), vec![value]);
-        }
-    } else {
+    if resource_filter_mode(&options.definition).as_str() == RESOURCE_FILTER_MODE_MULTI_ALL {
         let normalize_options = FilterValueOptions {
             sort: options.sort_values,
             lowercase: false,
@@ -142,6 +135,10 @@ pub fn resource_filter_toggle_url(options: &FilterToggleURLOptions) -> String {
         } else {
             query.insert(param.into(), next_values);
         }
+    } else if query_first(&query, &param) == value {
+        query.remove(param.as_bytes());
+    } else {
+        query.insert(param.into(), vec![value]);
     }
     if options.reset_page {
         query.remove(PAGE_QUERY_PARAM.as_bytes());
@@ -172,15 +169,17 @@ pub fn build_resource_tag_chips(options: &ResourceTagChipsOptions) -> Vec<Resour
     let mut chips: Vec<ResourceFilterChipVM> = Vec::with_capacity(tags.len());
     for tag in tags {
         let active = selected_set.contains(&tag);
-        let (label, aria_label) = match &options.label {
-            Some(resolve) => resolve(tag.as_bytes(), active),
-            None => (
-                format!("#{}", crate::byte_text::encoding_text(tag.as_bytes())),
-                String::new(),
-            ),
-        };
+        let (label, aria_label) = options.label.as_ref().map_or_else(
+            || {
+                (
+                    format!("#{}", crate::byte_text::encoding_text(tag.as_bytes())),
+                    String::new(),
+                )
+            },
+            |resolve| resolve(tag.as_bytes(), active),
+        );
         let href = resource_filter_toggle_url(&FilterToggleURLOptions {
-            request: options.request.clone(),
+            request: options.request,
             base_path: options.base_path.clone(),
             definition: options.filter.clone(),
             value: tag.clone(),

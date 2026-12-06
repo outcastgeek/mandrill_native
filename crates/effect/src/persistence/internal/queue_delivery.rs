@@ -1,11 +1,10 @@
 //! Atomic in-memory queue claims and settlement.
 
 use super::super::persisted_queue::{
-    MemoryQueueStoreError, PersistedQueueName, PersistedQueueStore,
-    QueueClaim, QueueClaimOptions, QueueClaimToken, QueueDeadLetterReason, QueueMessageId,
-    QueueOffer, QueueOfferOutcome, QueueRecord, QueueRecordState, QueueRequeue,
-    QueueRequeueAttempts, QueueRequeueOutcome, QueueScan, QueueSettlement, QueueSettlementAction,
-    QueueStoreCapacity,
+    MemoryQueueStoreError, PersistedQueueName, PersistedQueueStore, QueueClaim, QueueClaimOptions,
+    QueueClaimToken, QueueDeadLetterReason, QueueMessageId, QueueOffer, QueueOfferOutcome,
+    QueueRecord, QueueRecordState, QueueRequeue, QueueRequeueAttempts, QueueRequeueOutcome,
+    QueueScan, QueueSettlement, QueueSettlementAction, QueueStoreCapacity,
 };
 use crate::{Effect, Layer, UtcMillis};
 use crate::{effect_sync, effect_try_sync};
@@ -96,6 +95,30 @@ struct Candidate {
     exhausted: bool,
 }
 
+fn claim_candidates(state: &State, queue: &PersistedQueueName, now: UtcMillis) -> Vec<Candidate> {
+    let mut candidates = Vec::new();
+    for (address, record) in &state.records {
+        if &address.0 != queue || record.available_at > now {
+            continue;
+        }
+        let due = match &record.state {
+            QueueRecordState::Ready => true,
+            QueueRecordState::Claimed { lease_until, .. } => *lease_until <= now,
+            QueueRecordState::Acknowledged { .. } | QueueRecordState::DeadLetter { .. } => false,
+        };
+        if due {
+            candidates.push(Candidate {
+                address: address.clone(),
+                available_at: record.available_at,
+                sequence: record.sequence,
+                exhausted: record.attempts >= record.policy.maximum_attempts.get(),
+            });
+        }
+    }
+    candidates.sort_unstable_by_key(|candidate| (candidate.available_at, candidate.sequence));
+    candidates
+}
+
 impl PersistedQueueStore for MemoryPersistedQueueStore {
     /// Type alias for error in persistence internal queue delivery.
     type Error = MemoryQueueStoreError;
@@ -154,6 +177,7 @@ impl PersistedQueueStore for MemoryPersistedQueueStore {
                     state: QueueRecordState::Ready,
                 };
                 let removed = state.records.insert(address, record);
+                drop(state);
                 (QueueOfferOutcome::Accepted { sequence }, removed)
             };
             drop(removed);
@@ -181,29 +205,7 @@ impl PersistedQueueStore for MemoryPersistedQueueStore {
                 let mut state = state
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
-                let mut candidates = Vec::new();
-                for (address, record) in &state.records {
-                    if address.0 != queue || record.available_at > now {
-                        continue;
-                    }
-                    let due = match &record.state {
-                        QueueRecordState::Ready => true,
-                        QueueRecordState::Claimed { lease_until, .. } => *lease_until <= now,
-                        QueueRecordState::Acknowledged { .. }
-                        | QueueRecordState::DeadLetter { .. } => false,
-                    };
-                    if due {
-                        candidates.push(Candidate {
-                            address: address.clone(),
-                            available_at: record.available_at,
-                            sequence: record.sequence,
-                            exhausted: record.attempts >= record.policy.maximum_attempts.get(),
-                        });
-                    }
-                }
-                candidates.sort_unstable_by_key(|candidate| {
-                    (candidate.available_at, candidate.sequence)
-                });
+                let candidates = claim_candidates(&state, &queue, now);
                 let claimable = candidates
                     .iter()
                     .filter(|item| !item.exhausted)
@@ -273,6 +275,7 @@ impl PersistedQueueStore for MemoryPersistedQueueStore {
                     });
                 }
                 state.next_generation = next_generation;
+                drop(state);
                 (claims, discarded)
             };
             drop(discarded);
@@ -333,6 +336,7 @@ impl PersistedQueueStore for MemoryPersistedQueueStore {
                     record.available_at = available_at;
                 }
                 let previous = std::mem::replace(&mut record.state, next);
+                drop(state);
                 (QueueSettlement::Applied, previous)
             };
             drop(removed);
@@ -396,7 +400,9 @@ impl PersistedQueueStore for MemoryPersistedQueueStore {
                 .collect();
             records.sort_unstable_by_key(|record| record.sequence);
             records.truncate(scan.limit.get());
-            records.into_iter().cloned().collect()
+            let records = records.into_iter().cloned().collect();
+            drop(state);
+            records
         }, }
     }
 
@@ -436,7 +442,9 @@ impl PersistedQueueStore for MemoryPersistedQueueStore {
                     record.attempts = 0;
                 }
                 record.available_at = request.available_at();
-                std::mem::replace(&mut record.state, QueueRecordState::Ready)
+                let previous = std::mem::replace(&mut record.state, QueueRecordState::Ready);
+                drop(state);
+                previous
             };
             drop(previous);
             QueueRequeueOutcome::Requeued
@@ -458,21 +466,12 @@ impl PersistedQueueStore for MemoryPersistedQueueStore {
                 let mut state = state
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
-                let expired: Vec<_> = state
-                    .records
-                    .iter()
-                    .filter(|((name, _), record)| {
-                        *name == queue
-                            && matches!(&record.state,
+                state.records.extract_if(.., |(name, _), record| {
+                    *name == queue
+                        && matches!(&record.state,
                             QueueRecordState::Acknowledged { retained_until }
                                 if *retained_until <= now)
-                    })
-                    .map(|(address, _)| address.clone())
-                    .collect();
-                expired
-                    .into_iter()
-                    .filter_map(|address| state.records.remove(&address))
-                    .collect::<Vec<_>>()
+                }).map(|(_, record)| record).collect::<Vec<_>>()
             };
             let count = removed.len();
             drop(removed);

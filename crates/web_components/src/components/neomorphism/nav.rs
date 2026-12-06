@@ -1,3 +1,5 @@
+//! Neomorphic nav markup built on the unstyled component contracts.
+
 #![allow(non_snake_case)]
 #![allow(clippy::needless_pass_by_value)]
 
@@ -9,6 +11,7 @@ pub use base::{
     HorizontalNav, Nav, NavItemProps, NavItemWithIcon, NavProps, SimpleNavItem, VerticalNav,
 };
 
+/// Registry entries identifying the renderers exported by this module.
 pub const COMPONENTS: &[ComponentInfo] = &[
     ComponentInfo {
         family: "neomorphism",
@@ -43,6 +46,7 @@ pub const COMPONENTS: &[ComponentInfo] = &[
 ];
 
 #[must_use]
+/// Clones the base properties and merges component classes with the caller's classes.
 fn addNeomorphClasses(props: &NavItemProps) -> NavItemProps {
     let mut props = props.clone();
     let neomorph_class = if props.active {
@@ -57,16 +61,19 @@ fn addNeomorphClasses(props: &NavItemProps) -> NavItemProps {
 }
 
 #[must_use]
+/// Renders `NavItem` using the base markup with this family's styling applied.
 pub fn NavItem(props: &NavItemProps, children: Markup) -> Markup {
     let neo_props = addNeomorphClasses(props);
     base::NavItem(&neo_props, children)
 }
 
 #[cfg(test)]
+/// Rendering and property contract checks for this module.
 mod tests {
     use super::*;
     use maud::html;
     #[test]
+    /// Verifies registry matches neomorphism source components.
     fn registry_matches_neomorphism_source_components() {
         assert_eq!(COMPONENTS.len(), 6);
         assert!(
@@ -103,6 +110,7 @@ mod tests {
     }
 
     #[test]
+    /// Verifies nav item helper adds state specific neomorph classes.
     fn nav_item_helper_adds_state_specific_neomorph_classes() {
         let active = addNeomorphClasses(&NavItemProps::default().with_active(true));
         assert!(active.class.contains("neomorph-sidebar-item"));

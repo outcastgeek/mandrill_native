@@ -1,11 +1,17 @@
+//! Carousel markup, configuration, and rendering helpers.
+
 #![allow(non_snake_case)]
 
-use crate::components::unstyled::navigationarrow::{NavigationArrow, NavigationArrowProps};
-use crate::components::unstyled::paginationdots::{PaginationDots, PaginationDotsProps};
+use crate::components::unstyled::navigationarrow::{NavigationArrowProps, navigation_arrow};
+use crate::components::unstyled::paginationdots::{pagination_dots, signal_prefix};
 use crate::components::{ComponentInfo, shared};
 use maud::{Markup, html};
 use std::collections::BTreeMap;
 
+/// Fallback signal prefix shared by carousel controls and indicators.
+const DEFAULT_STATE_VAR: &str = "carouselState";
+
+/// Registry entries identifying the renderers exported by this module.
 pub const COMPONENTS: &[ComponentInfo] = &[
     ComponentInfo {
         family: "unstyled",
@@ -39,28 +45,63 @@ pub const COMPONENTS: &[ComponentInfo] = &[
     },
 ];
 
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct CarouselProps {
-    pub items_per_view: i32,
-    pub items_per_view_md: i32,
-    pub items_per_view_sm: i32,
-    pub gap: String,
-    pub show_arrows: bool,
-    pub show_pagination: bool,
-    pub arrow_position: String,
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+/// Value describing carousel playback in component rendering.
+pub struct CarouselPlayback {
+    /// Whether carousel slides advance automatically.
     pub auto_play: bool,
-    pub auto_play_delay: i32,
+    /// Whether automatic carousel advancement pauses while hovered.
     pub pause_on_hover: bool,
+}
+
+impl Default for CarouselPlayback {
+    /// Creates the initial property values with `auto_play = false`, `pause_on_hover = true`.
+    fn default() -> Self {
+        Self {
+            auto_play: false,
+            pause_on_hover: true,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+/// Configuration for rendering carousel markup.
+pub struct CarouselProps {
+    /// Playback used when rendering this component.
+    pub playback: CarouselPlayback,
+    /// Number of carousel items visible at the default viewport width.
+    pub items_per_view: i32,
+    /// Number of carousel items visible at the medium viewport breakpoint.
+    pub items_per_view_md: i32,
+    /// Number of carousel items visible at the small viewport breakpoint.
+    pub items_per_view_sm: i32,
+    /// Spacing token between adjacent children.
+    pub gap: String,
+    /// Whether to display arrows.
+    pub show_arrows: bool,
+    /// Whether to display pagination.
+    pub show_pagination: bool,
+    /// Arrow position used when rendering this component.
+    pub arrow_position: String,
+    /// Delay between automatic carousel advances, in milliseconds.
+    pub auto_play_delay: i32,
+    /// Client-side state-variable name used by generated interaction expressions.
     pub state_var: String,
+    /// Additional CSS classes merged into the rendered element's class list.
     pub class: String,
+    /// Additional CSS classes for the container element.
     pub container_class: String,
+    /// Additional CSS classes for each rendered item.
     pub item_class: String,
+    /// Additional named HTML attributes available to the renderer.
     pub attributes: BTreeMap<String, String>,
 }
 
 impl Default for CarouselProps {
+    /// Creates the initial property values with `items_per_view_sm = 1`, `show_arrows = true`, `show_pagination = true`.
     fn default() -> Self {
         Self {
+            playback: CarouselPlayback::default(),
             items_per_view: 3,
             items_per_view_md: 2,
             items_per_view_sm: 1,
@@ -68,10 +109,8 @@ impl Default for CarouselProps {
             show_arrows: true,
             show_pagination: true,
             arrow_position: "outside".to_string(),
-            auto_play: false,
             auto_play_delay: 5000,
-            pause_on_hover: true,
-            state_var: "carouselState".to_string(),
+            state_var: DEFAULT_STATE_VAR.to_owned(),
             class: String::new(),
             container_class: String::new(),
             item_class: String::new(),
@@ -82,17 +121,20 @@ impl Default for CarouselProps {
 
 impl CarouselProps {
     #[must_use]
+    /// Sets `auto_play_delay` and returns the updated properties. Delay between automatic carousel advances, in milliseconds.
     pub const fn with_auto_play(mut self, delay: i32) -> Self {
-        self.auto_play = true;
+        self.playback.auto_play = true;
         self.auto_play_delay = delay;
         self
     }
     #[must_use]
+    /// Computes without auto play for the component's markup or client-side bindings.
     pub const fn without_auto_play(mut self) -> Self {
-        self.auto_play = false;
+        self.playback.auto_play = false;
         self
     }
     #[must_use]
+    /// Sets `items_per_view_sm`, `items_per_view_md`, `items_per_view` and returns the updated properties.
     pub const fn with_items_per_view(mut self, sm: i32, md: i32, lg: i32) -> Self {
         self.items_per_view_sm = sm;
         self.items_per_view_md = md;
@@ -100,128 +142,269 @@ impl CarouselProps {
         self
     }
     #[must_use]
+    /// Sets `show_arrows`, `show_pagination` and returns the updated properties.
     pub const fn with_navigation(mut self, arrows: bool, pagination: bool) -> Self {
         self.show_arrows = arrows;
         self.show_pagination = pagination;
         self
     }
     #[must_use]
+    /// Sets `state_var` and returns the updated properties. Client-side state-variable name used by generated interaction expressions.
     pub fn with_state_var(mut self, value: impl Into<String>) -> Self {
         self.state_var = value.into();
         self
     }
     #[must_use]
+    /// Sets `gap` and returns the updated properties. Spacing token between adjacent children.
     pub fn with_gap(mut self, value: impl Into<String>) -> Self {
         self.gap = value.into();
         self
     }
     #[must_use]
+    /// Sets `class` and returns the updated properties. Additional CSS classes merged into the rendered element's class list.
     pub fn with_class(mut self, value: impl Into<String>) -> Self {
         self.class = value.into();
         self
     }
     #[must_use]
+    /// Sets `container_class` and returns the updated properties.
     pub fn with_container_class(mut self, value: impl Into<String>) -> Self {
         self.container_class = value.into();
         self
     }
     #[must_use]
+    /// Sets `item_class` and returns the updated properties. Additional CSS classes for each rendered item.
     pub fn with_item_class(mut self, value: impl Into<String>) -> Self {
         self.item_class = value.into();
         self
     }
     #[must_use]
+    /// Adds or replaces one named attribute and returns the updated properties.
     pub fn with_attribute(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
         self.attributes.insert(name.into(), value.into());
         self
     }
     #[must_use]
+    /// Builds attributes from component configuration and supplied attribute values.
     pub fn build_attributes(&self) -> BTreeMap<String, String> {
         self.attributes.clone()
     }
 }
 
-#[must_use]
-pub fn buildDatastarSignals(state_var: &str, total: i32) -> String {
-    format!("{{{state_var}Current: 0, {state_var}Total: {total}}}")
+/// Borrowed script fragments; formatting writes directly into the selected output.
+#[derive(Clone, Copy, Debug)]
+pub struct CarouselScript<'a> {
+    /// Signal-name prefix shared by this carousel instance.
+    state_var: &'a str,
+    /// Script operation selected when formatting this fragment.
+    operation: CarouselOperation,
+}
+#[derive(Clone, Copy, Debug)]
+/// Lazy script operations used to initialize, navigate, and select carousel slides.
+enum CarouselOperation {
+    /// Initializes the current-slide index and total slide count.
+    Signals(/** Total slides for initialization, or zero-based slide index for selection. */ i32),
+    /// Moves to the previous slide, wrapping before the first slide.
+    Previous,
+    /// Moves to the next slide, wrapping after the last slide.
+    Next,
+    /// Tests whether the given slide is the current slide.
+    Visibility(/** Total slides for initialization, or zero-based slide index for selection. */ i32),
+    /// Chooses the active or inactive indicator classes for a slide.
+    IndicatorClass(/** Total slides for initialization, or zero-based slide index for selection. */ i32),
+    /// Sets the current slide to the given index.
+    IndicatorClick(/** Total slides for initialization, or zero-based slide index for selection. */ i32),
+}
+impl std::fmt::Display for CarouselScript<'_> {
+    /// Writes the selected carousel operation directly into the supplied formatter.
+    fn fmt(&self, output: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let state_var = self.state_var;
+        match self.operation {
+            CarouselOperation::Signals(total) => write!(
+                output,
+                "{{{state_var}Current: 0, {state_var}Total: {total}}}"
+            ),
+            CarouselOperation::Previous => write!(
+                output,
+                "${state_var}Current = (${state_var}Current - 1 + ${state_var}Total) % ${state_var}Total"
+            ),
+            CarouselOperation::Next => write!(
+                output,
+                "${state_var}Current = (${state_var}Current + 1) % ${state_var}Total"
+            ),
+            CarouselOperation::Visibility(index) => {
+                write!(output, "${state_var}Current === {index}")
+            }
+            CarouselOperation::IndicatorClass(index) => write!(
+                output,
+                "${state_var}Current === {index} ? 'bg-primary' : 'bg-muted-foreground/30 hover:bg-muted-foreground/50'"
+            ),
+            CarouselOperation::IndicatorClick(index) => {
+                write!(output, "${state_var}Current = {index}")
+            }
+        }
+    }
+}
+impl From<CarouselScript<'_>> for String {
+    /// Materializes the lazily formatted carousel script as an owned string.
+    fn from(script: CarouselScript<'_>) -> Self {
+        script.to_string()
+    }
 }
 
 #[must_use]
-pub fn buildPrevClick(state_var: &str) -> String {
-    format!(
-        "${state_var}Current = (${state_var}Current - 1 + ${state_var}Total) % ${state_var}Total"
-    )
+/// Creates a borrowed initializer for the zero-based current-slide index and total slide count.
+pub const fn buildDatastarSignals(state_var: &str, total: i32) -> CarouselScript<'_> {
+    CarouselScript {
+        state_var,
+        operation: CarouselOperation::Signals(total),
+    }
 }
 
 #[must_use]
-pub fn buildNextClick(state_var: &str) -> String {
-    format!("${state_var}Current = (${state_var}Current + 1) % ${state_var}Total")
+/// Creates a borrowed action that decrements the current slide and wraps at the first slide.
+pub const fn buildPrevClick(state_var: &str) -> CarouselScript<'_> {
+    CarouselScript {
+        state_var,
+        operation: CarouselOperation::Previous,
+    }
 }
 
 #[must_use]
-pub fn buildItemVisibility(state_var: &str, index: i32) -> String {
-    format!("${state_var}Current === {index}")
+/// Creates a borrowed action that increments the current slide and wraps at the last slide.
+pub const fn buildNextClick(state_var: &str) -> CarouselScript<'_> {
+    CarouselScript {
+        state_var,
+        operation: CarouselOperation::Next,
+    }
 }
 
 #[must_use]
-pub fn indicatorClassExpression(state_var: &str, index: i32) -> String {
-    format!(
-        "${state_var}Current === {index} ? 'bg-primary' : 'bg-muted-foreground/30 hover:bg-muted-foreground/50'"
-    )
+/// Computes build item visibility for the component's markup or client-side bindings.
+pub const fn buildItemVisibility(state_var: &str, index: i32) -> CarouselScript<'_> {
+    CarouselScript {
+        state_var,
+        operation: CarouselOperation::Visibility(index),
+    }
 }
 
 #[must_use]
-pub fn indicatorClickExpression(state_var: &str, index: i32) -> String {
-    format!("${state_var}Current = {index}")
+/// Computes indicator class expression for the component's markup or client-side bindings.
+pub const fn indicatorClassExpression(state_var: &str, index: i32) -> CarouselScript<'_> {
+    CarouselScript {
+        state_var,
+        operation: CarouselOperation::IndicatorClass(index),
+    }
 }
 
 #[must_use]
+/// Computes indicator click expression for the component's markup or client-side bindings.
+pub const fn indicatorClickExpression(state_var: &str, index: i32) -> CarouselScript<'_> {
+    CarouselScript {
+        state_var,
+        operation: CarouselOperation::IndicatorClick(index),
+    }
+}
+
+#[must_use]
+/// Renders carousel markup.
 pub fn Carousel(props: &CarouselProps, total_items: i32, children: Markup) -> Markup {
-    let attrs = props.build_attributes();
+    render_carousel(
+        &CarouselView {
+            state_var: &props.state_var,
+            class: &props.class,
+            container_class: &props.container_class,
+            show_arrows: props.show_arrows,
+            show_pagination: props.show_pagination,
+            id: shared::attr_value(&props.attributes, "id"),
+            test_id: shared::attr_value(&props.attributes, "data-testid"),
+        },
+        total_items,
+        children,
+    )
+}
+
+/// Borrowed root styling and control-visibility options shared by carousel rendering paths.
+struct CarouselView<'a> {
+    /// Signal-name prefix shared by this carousel instance.
+    state_var: &'a str,
+    /// CSS classes applied to the carousel root.
+    class: &'a str,
+    /// CSS classes applied to the visible slide container.
+    container_class: &'a str,
+    /// Whether previous and next controls are rendered.
+    show_arrows: bool,
+    /// Whether slide indicators are rendered.
+    show_pagination: bool,
+    /// Optional DOM identifier forwarded to the carousel root.
+    id: Option<&'a str>,
+    /// Optional test identifier forwarded to the carousel root.
+    test_id: Option<&'a str>,
+}
+
+/// Render carousel for the component's rendered output.
+fn render_carousel(
+    props: &CarouselView<'_>,
+    total_items: i32,
+    children: impl std::borrow::Borrow<Markup>,
+) -> Markup {
+    let children = children.borrow();
     html! {
         div
-            class=(format!("carousel-wrapper {}", props.class))
-            data-signals=(buildDatastarSignals(&props.state_var, total_items))
-            id=[shared::attr_value(&attrs, "id")]
-            data-testid=[shared::attr_value(&attrs, "data-testid")]
+            class=(maud::display(format_args!("carousel-wrapper {}", props.class)))
+            data-signals=(buildDatastarSignals(props.state_var, total_items))
+            id=[props.id]
+            data-testid=[props.test_id]
         {
-            div class=(format!("relative overflow-hidden {}", props.container_class)) {
+            div class=(maud::display(format_args!("relative overflow-hidden {}", props.container_class))) {
                 div class="carousel-items" {
                     (children)
                 }
             }
             @if props.show_arrows {
                 div class="flex justify-center gap-4 mt-6" {
-                    (NavigationArrow(&NavigationArrowProps::default()
-                        .with_direction(shared::POSITION_LEFT)
-                        .with_size(shared::SIZE_MD)
-                        .with_on_click(buildPrevClick(&props.state_var))))
-                    (NavigationArrow(&NavigationArrowProps::default()
-                        .with_direction(shared::POSITION_RIGHT)
-                        .with_size(shared::SIZE_MD)
-                        .with_on_click(buildNextClick(&props.state_var))))
+                    (navigation_arrow(&NavigationArrowProps::default().with_direction(shared::POSITION_LEFT), Some(buildPrevClick(props.state_var))))
+                    (navigation_arrow(&NavigationArrowProps::default().with_direction(shared::POSITION_RIGHT), Some(buildNextClick(props.state_var))))
                 }
             }
             @if props.show_pagination {
-                (PaginationDots(&PaginationDotsProps::default()
-                    .with_total(total_items)
-                    .with_current(0)
-                    .with_state_var(format!("{}Current", props.state_var))))
+                (pagination_dots(total_items, "", None, None,
+                    format_args!("{}{}Current", signal_prefix(props.state_var), props.state_var)))
             }
         }
     }
 }
 
 #[must_use]
+/// Renders simple carousel markup.
 pub fn SimpleCarousel(total_items: i32, children: Markup) -> Markup {
-    Carousel(&CarouselProps::default(), total_items, children)
+    render_carousel(
+        &CarouselView {
+            state_var: DEFAULT_STATE_VAR,
+            class: "",
+            container_class: "",
+            show_arrows: true,
+            show_pagination: true,
+            id: None,
+            test_id: None,
+        },
+        total_items,
+        children,
+    )
 }
 
 #[must_use]
-pub fn CarouselItem(index: i32, state_var: &str, class: &str, children: Markup) -> Markup {
+/// Renders carousel item markup.
+pub fn CarouselItem(
+    index: i32,
+    state_var: &str,
+    class: &str,
+    children: impl std::borrow::Borrow<Markup>,
+) -> Markup {
+    let children = children.borrow();
     html! {
         div
-            class=(shared::build_classes(&["carousel-item", class]))
+            class=(maud::display(shared::class_list(&["carousel-item", class])))
             data-show=(buildItemVisibility(state_var, index))
             style="display: none"
         {
@@ -231,7 +414,9 @@ pub fn CarouselItem(index: i32, state_var: &str, class: &str, children: Markup) 
 }
 
 #[must_use]
-pub fn CarouselContent(class: &str, children: Markup) -> Markup {
+/// Renders carousel content markup.
+pub fn CarouselContent(class: &str, children: impl std::borrow::Borrow<Markup>) -> Markup {
+    let children = children.borrow();
     html! {
         div class=(shared::build_classes(&["relative overflow-hidden", class])) {
             (children)
@@ -240,15 +425,16 @@ pub fn CarouselContent(class: &str, children: Markup) -> Markup {
 }
 
 #[must_use]
+/// Renders carousel control markup. Emits client-side event bindings for its controls.
 pub fn CarouselControl(direction: &str, state_var: &str, class: &str) -> Markup {
     let is_prev = direction == shared::CAROUSEL_PREV;
     html! {
         button
             type="button"
-            class=(shared::build_classes(&[
+            class=(maud::display(shared::class_list(&[
                 "inline-flex items-center justify-center h-10 w-10 rounded-full bg-background/80 backdrop-blur hover:bg-background transition-colors duration-150",
                 class,
-            ]))
+            ])))
             data-on:click=(if is_prev { buildPrevClick(state_var) } else { buildNextClick(state_var) })
             aria-label=(if is_prev { shared::default_strings().carousel_prev_slide } else { shared::default_strings().carousel_next_slide })
         {
@@ -264,16 +450,17 @@ pub fn CarouselControl(direction: &str, state_var: &str, class: &str) -> Markup 
 }
 
 #[must_use]
+/// Renders carousel indicators markup. Emits client-side event bindings for its controls.
 pub fn CarouselIndicators(total: i32, state_var: &str, class: &str) -> Markup {
     html! {
-        div class=(shared::build_classes(&["flex items-center justify-center gap-2 mt-4", class])) {
+        div class=(maud::display(shared::class_list(&["flex items-center justify-center gap-2 mt-4", class]))) {
             @for index in 0..total {
                 button
                     type="button"
                     class="w-2.5 h-2.5 rounded-full transition-colors duration-150"
                     data-class=(indicatorClassExpression(state_var, index))
                     data-on:click=(indicatorClickExpression(state_var, index))
-                    aria-label=(format!("Go to slide {}", index + 1))
+                    aria-label=(maud::display(format_args!("Go to slide {}", index + 1)))
                 {}
             }
         }
@@ -281,10 +468,12 @@ pub fn CarouselIndicators(total: i32, state_var: &str, class: &str) -> Markup {
 }
 
 #[cfg(test)]
+/// Rendering and property contract checks for this module.
 mod tests {
     use super::*;
 
     #[test]
+    /// Verifies helpers cover defaults builders and datastar expressions.
     fn helpers_cover_defaults_builders_and_datastar_expressions() {
         let props = CarouselProps::default();
         assert_eq!(props.items_per_view, 3);
@@ -294,32 +483,61 @@ mod tests {
         assert!(props.show_arrows);
         assert!(props.show_pagination);
         assert_eq!(props.arrow_position, "outside");
-        assert!(!props.auto_play);
+        assert!(!props.playback.auto_play);
         assert_eq!(props.auto_play_delay, 5000);
-        assert!(props.pause_on_hover);
+        assert!(props.playback.pause_on_hover);
         assert_eq!(props.state_var, "carouselState");
         assert_eq!(
-            buildDatastarSignals("carouselState", 4),
+            buildDatastarSignals("carouselState", 4).to_string(),
             "{carouselStateCurrent: 0, carouselStateTotal: 4}"
         );
         assert_eq!(
-            buildPrevClick("carouselState"),
+            buildPrevClick("carouselState").to_string(),
             "$carouselStateCurrent = ($carouselStateCurrent - 1 + $carouselStateTotal) % $carouselStateTotal"
         );
         assert_eq!(
-            buildNextClick("carouselState"),
+            buildNextClick("carouselState").to_string(),
             "$carouselStateCurrent = ($carouselStateCurrent + 1) % $carouselStateTotal"
         );
+        // Borrowed values format into caller storage and Maud's final output.
+        /// Fixed-capacity formatter used to prove carousel scripts write into caller-provided storage.
+        struct Sink {
+            /// Fixed storage used to verify formatting without a growable string.
+            bytes: [u8; 256],
+            /// Number of initialized bytes currently written into the storage.
+            len: usize,
+        }
+        impl std::fmt::Write for Sink {
+            /// Copies formatted bytes into the remaining fixed buffer, returning an error on overflow.
+            fn write_str(&mut self, value: &str) -> std::fmt::Result {
+                let end = self.len.checked_add(value.len()).ok_or(std::fmt::Error)?;
+                let destination = self.bytes.get_mut(self.len..end).ok_or(std::fmt::Error)?;
+                destination.copy_from_slice(value.as_bytes());
+                self.len = end;
+                Ok(())
+            }
+        }
+        let mut sink = Sink {
+            bytes: [0; 256],
+            len: 0,
+        };
+        assert!(std::fmt::write(&mut sink, format_args!("{}", buildPrevClick("slides"))).is_ok());
+        let expected = b"$slidesCurrent = ($slidesCurrent - 1 + $slidesTotal) % $slidesTotal";
+        assert_eq!(sink.bytes.get(..sink.len), Some(expected.as_slice()));
+        let state = "s<&\"'";
+        let borrowed = html! {div data-signals=(buildDatastarSignals(state, 3)) data-on:click=(buildNextClick(state)) {}};
+        let owned = html! {div data-signals=(format!("{{{state}Current: 0, {state}Total: 3}}")) data-on:click=(format!("${state}Current = (${state}Current + 1) % ${state}Total")) {}};
+        assert_eq!(borrowed.into_string(), owned.into_string());
         assert_eq!(
-            buildItemVisibility("carouselState", 2),
+            buildItemVisibility("carouselState", 2).to_string(),
             "$carouselStateCurrent === 2"
         );
         assert_eq!(
-            indicatorClickExpression("carouselState", 3),
+            indicatorClickExpression("carouselState", 3).to_string(),
             "$carouselStateCurrent = 3"
         );
         assert_eq!(
-            indicatorClassExpression("carouselState", 1),
+            indicatorClassExpression("carouselState", 1).to_string(),
             "$carouselStateCurrent === 1 ? 'bg-primary' : 'bg-muted-foreground/30 hover:bg-muted-foreground/50'"
         );
 
@@ -334,7 +552,7 @@ mod tests {
             .with_container_class("clip")
             .with_item_class("item")
             .with_attribute("data-testid", "carousel");
-        assert!(!built.auto_play);
+        assert!(!built.playback.auto_play);
         assert_eq!(built.auto_play_delay, 3000);
         assert_eq!(built.items_per_view_sm, 1);
         assert_eq!(built.items_per_view_md, 3);
@@ -356,6 +574,7 @@ mod tests {
     }
 
     #[test]
+    /// Verifies carousel renders children navigation pagination and attributes.
     fn carousel_renders_children_navigation_pagination_and_attributes() {
         let rendered = Carousel(
             &CarouselProps::default()
@@ -391,6 +610,7 @@ mod tests {
     }
 
     #[test]
+    /// Verifies carousel supports hidden navigation and simple wrapper.
     fn carousel_supports_hidden_navigation_and_simple_wrapper() {
         let rendered = Carousel(
             &CarouselProps::default().with_navigation(false, false),
@@ -414,6 +634,7 @@ mod tests {
     }
 
     #[test]
+    /// Verifies helper components render exact controls content and indicators.
     fn helper_components_render_exact_controls_content_and_indicators() {
         assert_eq!(
             CarouselContent("clip", html! { "Body" }).into_string(),

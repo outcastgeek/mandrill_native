@@ -20,12 +20,14 @@ enum List {
     Cons(i64, Box<List>),
 }
 
+/// Constructs the diagnostic for an input that does not encode a campaign list.
 fn invalid_list() -> SchemaIssue {
     SchemaIssue::new(SchemaIssueKind::InvalidValue {
         code: Arc::from("campaign-list"),
     })
 }
 
+/// Builds the recursive codec used to round-trip campaign list values.
 fn list_codec() -> Result<PureCodec<List, JsonValue>, SchemaIssue> {
     codec! { recursive_pure; name: "campaign-list", shape: |_| SchemaShape::Opaque, build: |self_codec| {
         let decode_tail = self_codec.clone();
@@ -57,6 +59,7 @@ fn list_codec() -> Result<PureCodec<List, JsonValue>, SchemaIssue> {
 
 // Xorshift64 is a specified, reproducible input generator. The seed and
 // workload are read from the campaign configuration, not production policy.
+/// Advances the seeded xorshift generator used by the schema campaign.
 fn next(state: &mut u64) -> u64 {
     *state ^= *state << 13;
     *state ^= *state >> 7;
@@ -64,6 +67,7 @@ fn next(state: &mut u64) -> u64 {
     *state
 }
 
+/// Reads a numeric schema campaign setting by its path in the configuration.
 fn config_number(root: &JsonValue, path: &[&str]) -> Result<usize, String> {
     path.iter()
         .try_fold(root, |value, key| {
@@ -80,6 +84,7 @@ struct DecodeEnvironment;
 struct EncodeEnvironment;
 struct AlternateDecodeEnvironment;
 
+/// Exercises concurrent first use of the schema under the caller count and policy selected by the campaign.
 fn run_first_use_contention(
     config: &JsonValue,
     policy: ParsePolicy,
@@ -183,6 +188,7 @@ fn run_first_use_contention(
 }
 
 #[test]
+/// Exercises schemas against configured generated seeds and explicit boundary cases.
 fn schema_generation_configured_seeds_and_boundary_corpus() -> Result<(), Box<dyn std::error::Error>>
 {
     let configured = std::env::var_os("EFFECT_CAMPAIGN_CONFIG")

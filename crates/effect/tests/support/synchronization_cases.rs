@@ -1,3 +1,4 @@
+use super::tasks::scope_memory::ScopeMemory;
 use fx::{AtomicRef, Deferred, Effect, Exit, Latch, effect, effect_ref, effect_scope};
 use std::cell::Cell;
 use std::sync::Arc;
@@ -12,7 +13,27 @@ enum Marker {
 #[derive(Debug, PartialEq, Eq)]
 struct Payload(Cell<Marker>); // Neither Clone nor Sync.
 
-pub async fn synchronization_cases() {
+#[allow(
+    dead_code,
+    reason = "standalone consumers supply their selected process backing"
+)]
+/// Run shared synchronization scenarios using local fixture backing.
+pub async fn synchronization_cases() -> Result<(), fx::memory::MemoryError> {
+    exercise(ScopeMemory::prepare_parallel(8, 4).unwrap()).await
+}
+
+#[allow(
+    dead_code,
+    reason = "the corresponding integration test uses its own fixture backing"
+)]
+/// Run shared synchronization scenarios using supplied process backing.
+pub async fn synchronization_cases_in(
+    backing: &'static fx::memory::RegionAllocator<'static>,
+) -> Result<(), fx::memory::MemoryError> {
+    exercise(ScopeMemory::prepare_in(8, 4, true, backing).unwrap()).await
+}
+
+async fn exercise(memory: ScopeMemory<Payload>) -> Result<(), fx::memory::MemoryError> {
     let references: Effect<(Marker, Marker), Payload> = effect! {
         let reference = AtomicRef::make_with(|| Payload(Cell::new(Marker::Initial)))?;
         let previous = effect_ref! { modify; reference: reference, modify: |current| {
@@ -56,8 +77,12 @@ pub async fn synchronization_cases() {
         Exit::Fail(Payload(Cell::new(Marker::Error)))
     );
 
-    let env = Arc::new(super::tasks::Environment::default());
+    let env = Arc::new(super::tasks::Environment::try_default()?);
+    let storage = memory
+        .construction(|_| Payload(Cell::new(Marker::Error)))
+        .unwrap();
     let workflow: Effect<(), Payload, super::tasks::Environment> = effect_scope! {
+    storage: &storage, execution: &memory.execution,
     body: |scope| {
             effect! {
                 let scope = scope.clone(); // Per-run ownership handle for the continuation.
@@ -72,7 +97,13 @@ pub async fn synchronization_cases() {
             }
         },
     };
-    assert_eq!(workflow.run(Arc::clone(&env)).await, Exit::Success(()));
+    assert_eq!(
+        workflow
+            .run_with_frames(Arc::clone(&env), memory.frames.try_clone().unwrap())
+            .await,
+        Exit::Success(()),
+    );
     assert_eq!(env.tasks.submitted(), 1); // Exactly the one latch waiter owned above.
     env.tasks.finish();
+    Ok(())
 }

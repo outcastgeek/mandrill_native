@@ -25,21 +25,28 @@ use crate::{
     TursoRow, TursoStatement, TursoTypeInfo,
 };
 
+/// Turso driver descriptor for installation into `SQLx`'s process-wide Any registry.
 pub const TURSO_ANY_DRIVER: AnyDriver = any_driver();
 
+/// Cache Turso-only Any registry installation to provide stable results across callers.
 static TURSO_ANY_DRIVER_INSTALL: OnceLock<Result<(), String>> = OnceLock::new();
 
 #[cfg(feature = "migrate")]
+/// Construct the `SQLx` Any descriptor for Turso, selecting enabled migration hooks at compile time.
 const fn any_driver() -> AnyDriver {
     AnyDriver::with_migrate::<Turso>()
 }
 
 #[cfg(not(feature = "migrate"))]
+/// Construct the `SQLx` Any descriptor for Turso, selecting enabled migration hooks at compile time.
 const fn any_driver() -> AnyDriver {
     AnyDriver::without_migrate::<Turso>()
 }
 
-/// Installs Turso as the only SQLx `Any` driver
+/// Installs Turso as the only `SQLx` `Any` driver
+///
+/// # Errors
+/// Returns a configuration error if the process-wide driver registry cannot install this driver.
 pub fn install_turso_any_driver() -> sqlx_core::Result<()> {
     let result = TURSO_ANY_DRIVER_INSTALL
         .get_or_init(|| install_drivers(&[TURSO_ANY_DRIVER]).map_err(|error| error.to_string()));
@@ -61,7 +68,7 @@ impl TryFrom<&AnyConnectOptions> for TursoConnectOptions {
     type Error = Error;
 
     fn try_from(options: &AnyConnectOptions) -> Result<Self, Self::Error> {
-        TursoConnectOptions::from_str(options.database_url.as_str())
+        Self::from_str(options.database_url.as_str())
     }
 }
 
@@ -205,7 +212,7 @@ impl TryFrom<TursoRow> for AnyRow {
 
     fn try_from(row: TursoRow) -> Result<Self, Self::Error> {
         let column_names = row.column_names();
-        AnyRow::map_from(&row, column_names)
+        Self::map_from(&row, column_names)
     }
 }
 
@@ -214,7 +221,7 @@ impl TryFrom<TursoStatement> for AnyStatement {
 
     fn try_from(statement: TursoStatement) -> Result<Self, Self::Error> {
         let column_names = statement.column_names();
-        AnyStatement::try_from_statement(statement, column_names)
+        Self::try_from_statement(statement, column_names)
     }
 }
 
@@ -252,6 +259,7 @@ impl From<TursoQueryResult> for AnyQueryResult {
     }
 }
 
+/// Map native declared/storage types to the generic Any type representation.
 fn any_type_info_kind(type_info: &TursoTypeInfo) -> AnyTypeInfoKind {
     if type_info.is_null() {
         AnyTypeInfoKind::Null
@@ -269,6 +277,7 @@ fn any_type_info_kind(type_info: &TursoTypeInfo) -> AnyTypeInfoKind {
 }
 
 #[cfg(test)]
+/// Runtime driver dispatch, type conversion, and Any-row interoperability contracts.
 mod tests {
     use std::{path::Path, process, str::FromStr};
 
@@ -283,6 +292,7 @@ mod tests {
     use crate::install_turso_any_driver;
 
     #[tokio::test]
+    /// Verify query execution through the erased Turso connection.
     async fn any_connection_executes_queries() -> sqlx_core::Result<()> {
         let path = std::env::temp_dir().join(format!("sqlx-turso-any-{}.db", process::id()));
         remove_database_files(&path);
@@ -309,6 +319,7 @@ mod tests {
     }
 
     #[tokio::test]
+    /// Verify that repeated driver installation leaves a usable registry.
     async fn any_driver_install_is_idempotent() -> sqlx_core::Result<()> {
         install_turso_any_driver()?;
         install_turso_any_driver()?;
@@ -317,6 +328,7 @@ mod tests {
     }
 
     #[tokio::test]
+    /// Verify that an erased pool remains usable after rejecting a query.
     async fn any_pool_executes_and_recovers_after_error() -> sqlx_core::Result<()> {
         let path = std::env::temp_dir().join(format!("sqlx-turso-any-pool-{}.db", process::id()));
         remove_database_files(&path);
@@ -350,6 +362,7 @@ mod tests {
     }
 
     #[tokio::test]
+    /// Verify commit and rollback through the erased transaction interface.
     async fn any_transaction_commits_and_rolls_back() -> sqlx_core::Result<()> {
         let path = std::env::temp_dir().join(format!("sqlx-turso-any-tx-{}.db", process::id()));
         remove_database_files(&path);
@@ -385,6 +398,7 @@ mod tests {
 
     #[cfg(feature = "migrate")]
     #[tokio::test]
+    /// Verify file creation and removal through the erased migration interface.
     async fn any_migrate_database_creates_and_drops_files() -> sqlx_core::Result<()> {
         use sqlx_core::migrate::MigrateDatabase;
 

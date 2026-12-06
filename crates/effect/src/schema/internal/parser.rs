@@ -7,28 +7,45 @@ use serde::Serialize;
 use std::io::{self, Write};
 use std::sync::Arc;
 
+/// Stable text fragment used to format byte-positioned JSON syntax diagnostics.
 const JSON_SYNTAX_AT_BYTE: &str = "invalid JSON at byte ";
 
+/// Parser container frame retaining accumulated values and the next permitted grammar transition.
 enum Container<A, O, K> {
+    /// Ordered array container whose children retain their original positional meaning.
     Array {
+        /// Ordered child values or immutable path segments retained by this owner.
         values: A,
+        /// Whether the array grammar requires a value before it may close.
         need_value: bool,
+        /// Whether the current container grammar permits its closing delimiter.
         may_end: bool,
     },
+    /// Named-member object retaining the selected duplicate and member-order policy.
     Object {
+        /// Retained object fields or typed field definitions in the selected representation order.
         fields: O,
+        /// Pending decoded object key retained until its value is committed.
         key: Option<K>,
+        /// Whether the object grammar expects a property name before its next value.
         need_key: bool,
+        /// Whether the current container grammar permits its closing delimiter.
         may_end: bool,
+        /// Number of children or bytes already charged to this container operation.
         count: usize,
     },
 }
+/// Borrowed JSON text cursor carrying byte position and selected syntax-diagnostic backing.
 struct Tokens<'a, 'b> {
+    /// Input text or decoded text backing borrowed or retained by this parser operation.
     text: &'a str,
+    /// Current byte offset into the borrowed input or emitted comparison target.
     offset: usize,
+    /// Selected ordinary or prepared diagnostic/path storage policy.
     mode: PathMode<'b>,
 }
 impl<'a> Tokens<'a, '_> {
+    /// Advances past JSON whitespace without consuming the next significant token.
     fn whitespace(&mut self) {
         while self
             .text
@@ -39,10 +56,12 @@ impl<'a> Tokens<'a, '_> {
             self.offset += 1;
         }
     }
+    /// Skips JSON whitespace and borrows the next significant input byte without consuming it.
     fn byte(&mut self) -> Option<u8> {
         self.whitespace();
         self.text.as_bytes().get(self.offset).copied()
     }
+    /// Constructs a syntax issue at the current byte offset using the selected native or prepared text backing.
     fn syntax(&self) -> SchemaIssue {
         match self.mode {
             PathMode::Ordinary => SchemaIssue::new(SchemaIssueKind::JsonSyntax {
@@ -57,6 +76,7 @@ impl<'a> Tokens<'a, '_> {
             },
         }
     }
+    /// Scans one complete quoted token and returns its original input slice before decoded-text construction.
     fn string_token(&mut self) -> Result<&'a str, SchemaIssue> {
         let start = self.offset;
         self.offset += 1;
@@ -77,6 +97,7 @@ impl<'a> Tokens<'a, '_> {
         }
         Err(self.syntax())
     }
+    /// Decodes quoted text into the selected backend's owned key/text representation.
     fn string<B: Backend>(&mut self, backend: &mut B) -> Result<B::Key, SchemaIssue> {
         let token = self.string_token()?;
         backend.string(token).map_err(|error| match error {
@@ -84,6 +105,7 @@ impl<'a> Tokens<'a, '_> {
             StringDecodeError::Sink(issue) => issue,
         })
     }
+    /// Parses a non-container token into the selected backend while preserving explicit storage failure versus syntax failure.
     fn scalar<B: Backend>(&mut self, backend: &mut B) -> Result<B::Value, SchemaIssue> {
         if self.byte() == Some(b'"') {
             let value = self.string(backend)?;
@@ -108,16 +130,21 @@ impl<'a> Tokens<'a, '_> {
     }
 }
 
+/// Separates invalid quoted-string syntax from failure of the selected decoded-text sink.
 enum StringDecodeError {
+    /// Quoted token or wire input violates the required JSON grammar.
     Syntax,
-    Sink(SchemaIssue),
+    /// Decoded text could not be accepted by the selected storage sink.
+    Sink(/** Original structured issue including its selected path and child ownership. */ SchemaIssue),
 }
 // Both ordinary and prepared backends use this decoder after the same complete
 // token scan, so syntax errors keep the scanner's end-of-token offset.
+/// Decodes JSON escapes and surrogate pairs into the selected fragment sink; syntax and sink failures remain distinct.
 fn decode_quoted(
     token: &str,
     mut emit: impl FnMut(&str) -> Result<(), SchemaIssue>,
 ) -> Result<(), StringDecodeError> {
+    /// Reads exactly four hexadecimal digits for a JSON Unicode escape, refusing incomplete or invalid escapes.
     fn hex(chars: &mut std::str::Chars<'_>) -> Result<u16, StringDecodeError> {
         let mut value = 0u16;
         for _ in 0..4 {
@@ -173,66 +200,95 @@ fn decode_quoted(
     }
     Ok(())
 }
+/// Common iterative-parser stack contract over ordinary or fixed prepared backing.
 trait ParseStack<T> {
+    /// Appends one admitted value/frame to its selected backing; bounded refusal remains a structured memory issue.
     fn push(&mut self, value: T) -> Result<(), SchemaIssue>;
+    /// Takes the newest parser/traversal frame, leaving earlier container state intact.
     fn pop(&mut self) -> Option<T>;
+    /// Borrows the active top parser frame to advance its grammar state in place.
     fn last_mut(&mut self) -> Option<&mut T>;
+    /// Returns the number of retained frames or entries without changing their ownership.
     fn len(&self) -> usize;
+    /// Borrows retained values in their existing order for the lifetime of this owner.
     fn as_slice(&self) -> &[T];
 }
 impl<T> ParseStack<T> for Vec<T> {
+    /// Appends one admitted value/frame to its selected backing; bounded refusal remains a structured memory issue.
     fn push(&mut self, value: T) -> Result<(), SchemaIssue> {
-        Vec::push(self, value);
+        Self::push(self, value);
         Ok(())
     }
+    /// Takes the newest parser/traversal frame, leaving earlier container state intact.
     fn pop(&mut self) -> Option<T> {
-        Vec::pop(self)
+        Self::pop(self)
     }
+    /// Borrows the active top parser frame to advance its grammar state in place.
     fn last_mut(&mut self) -> Option<&mut T> {
         self.as_mut_slice().last_mut()
     }
+    /// Returns the number of retained frames or entries without changing their ownership.
     fn len(&self) -> usize {
-        Vec::len(self)
+        Self::len(self)
     }
+    /// Borrows retained values in their existing order for the lifetime of this owner.
     fn as_slice(&self) -> &[T] {
-        Vec::as_slice(self)
+        Self::as_slice(self)
     }
 }
 impl<T> ParseStack<T> for &mut crate::memory::FixedVector<'static, T> {
+    /// Appends one admitted value/frame to its selected backing; bounded refusal remains a structured memory issue.
     fn push(&mut self, value: T) -> Result<(), SchemaIssue> {
         crate::memory::FixedVector::push(self, value).map_err(|_| {
             SchemaIssue::new(SchemaIssueKind::Memory(crate::memory::MemoryError::NoSlot))
         })
     }
+    /// Takes the newest parser/traversal frame, leaving earlier container state intact.
     fn pop(&mut self) -> Option<T> {
         crate::memory::FixedVector::pop(self)
     }
+    /// Borrows the active top parser frame to advance its grammar state in place.
     fn last_mut(&mut self) -> Option<&mut T> {
         self.as_mut_slice().last_mut()
     }
+    /// Returns the number of retained frames or entries without changing their ownership.
     fn len(&self) -> usize {
         crate::memory::FixedVector::len(self)
     }
+    /// Borrows retained values in their existing order for the lifetime of this owner.
     fn as_slice(&self) -> &[T] {
         crate::memory::FixedVector::as_slice(self)
     }
 }
+/// Representation operations used by the same bounded JSON grammar for native and managed storage.
 trait Backend {
+    /// Backend-owned encoded value representation.
     type Value;
+    /// Backend-owned decoded object key or string text.
     type Key;
+    /// Backend array accumulator holding parsed children.
     type Array;
+    /// Backend object accumulator holding named children.
     type Object;
+    /// Decodes quoted text into the selected backend's owned key/text representation.
     fn string(&mut self, token: &str) -> Result<Self::Key, StringDecodeError>;
+    /// Turns an owned decoded key/text representation into a JSON string node without rescanning its token.
     fn string_value(&mut self, value: Self::Key) -> Result<Self::Value, SchemaIssue>;
+    /// Parses a non-container token into the selected backend while preserving explicit storage failure versus syntax failure.
     fn scalar(&mut self, token: &str) -> Result<Self::Value, Option<SchemaIssue>>;
+    /// Starts an empty array accumulator in the selected backend.
     fn array(&mut self) -> Result<Self::Array, SchemaIssue>;
+    /// Starts an empty object accumulator in the selected backend.
     fn object(&mut self) -> Result<Self::Object, SchemaIssue>;
+    /// Returns the retained child count used for logical collection-width admission.
     fn array_len(&self, array: &Self::Array) -> Result<usize, SchemaIssue>;
+    /// Adds one parsed child after width admission, transferring its ownership into the parent array.
     fn array_push(
         &mut self,
         array: &mut Self::Array,
         value: Self::Value,
     ) -> Result<(), SchemaIssue>;
+    /// Applies duplicate-member policy and transfers a parsed named child into the retained object.
     fn object_insert(
         &mut self,
         object: &mut Self::Object,
@@ -241,16 +297,25 @@ trait Backend {
         policy: DuplicateFields,
         mode: PathMode<'_>,
     ) -> Result<(), SchemaIssue>;
+    /// Completes the backend array accumulator as one owned encoded value.
     fn array_value(&mut self, array: Self::Array) -> Result<Self::Value, SchemaIssue>;
+    /// Completes the backend object accumulator as one owned encoded value.
     fn object_value(&mut self, object: Self::Object) -> Result<Self::Value, SchemaIssue>;
+    /// Borrows a decoded object key so equality/path checks do not require another string owner.
     fn key_text<'a>(&'a self, key: &'a Self::Key) -> Result<&'a str, SchemaIssue>;
 }
+/// Ordinary JSON backend enforcing collection width through the shared parser state machine.
 struct Ordinary;
 impl Backend for Ordinary {
+    /// Backend-owned encoded value representation.
     type Value = JsonValue;
+    /// Backend-owned decoded object key or string text.
     type Key = String;
+    /// Backend array accumulator holding parsed children.
     type Array = Vec<JsonValue>;
+    /// Backend object accumulator holding named children.
     type Object = serde_json::Map<String, JsonValue>;
+    /// Decodes quoted text into the selected backend's owned key/text representation.
     fn string(&mut self, token: &str) -> Result<String, StringDecodeError> {
         let mut output = String::new();
         decode_quoted(token, |text| {
@@ -259,9 +324,11 @@ impl Backend for Ordinary {
         })?;
         Ok(output)
     }
+    /// Turns an owned decoded key/text representation into a JSON string node without rescanning its token.
     fn string_value(&mut self, value: String) -> Result<JsonValue, SchemaIssue> {
         Ok(JsonValue::String(value))
     }
+    /// Parses a non-container token into the selected backend while preserving explicit storage failure versus syntax failure.
     fn scalar(&mut self, token: &str) -> Result<JsonValue, Option<SchemaIssue>> {
         match token {
             "null" => Ok(JsonValue::Null),
@@ -273,19 +340,24 @@ impl Backend for Ordinary {
                 .map_err(|_| None),
         }
     }
+    /// Starts an empty array accumulator in the selected backend.
     fn array(&mut self) -> Result<Self::Array, SchemaIssue> {
         Ok(Vec::new())
     }
+    /// Starts an empty object accumulator in the selected backend.
     fn object(&mut self) -> Result<Self::Object, SchemaIssue> {
         Ok(serde_json::Map::new())
     }
+    /// Returns the retained child count used for logical collection-width admission.
     fn array_len(&self, array: &Self::Array) -> Result<usize, SchemaIssue> {
         Ok(array.len())
     }
+    /// Adds one parsed child after width admission, transferring its ownership into the parent array.
     fn array_push(&mut self, array: &mut Self::Array, value: JsonValue) -> Result<(), SchemaIssue> {
         array.push(value);
         Ok(())
     }
+    /// Applies duplicate-member policy and transfers a parsed named child into the retained object.
     fn object_insert(
         &mut self,
         object: &mut Self::Object,
@@ -305,27 +377,35 @@ impl Backend for Ordinary {
         }
         Ok(())
     }
+    /// Completes the backend array accumulator as one owned encoded value.
     fn array_value(&mut self, array: Self::Array) -> Result<JsonValue, SchemaIssue> {
         Ok(JsonValue::Array(array))
     }
+    /// Completes the backend object accumulator as one owned encoded value.
     fn object_value(&mut self, object: Self::Object) -> Result<JsonValue, SchemaIssue> {
         Ok(JsonValue::Object(object))
     }
+    /// Borrows a decoded object key so equality/path checks do not require another string owner.
     fn key_text<'a>(&'a self, key: &'a String) -> Result<&'a str, SchemaIssue> {
         Ok(key)
     }
 }
-pub(crate) fn parse_json(text: &str, policy: ParsePolicy) -> Result<JsonValue, SchemaIssue> {
+/// Parse a complete JSON input under the selected parsing policy.
+pub fn parse_json(text: &str, policy: ParsePolicy) -> Result<JsonValue, SchemaIssue> {
     let value = parse_machine(text, policy, &mut Ordinary, Vec::new(), PathMode::Ordinary)?;
     check_limits(&value, &policy.limits)?;
     Ok(value)
 }
 #[derive(Clone, Copy)]
+/// Selects native or prepared field-name ownership when decorating parser issues.
 enum PathMode<'a> {
+    /// Native ownership or allocation backend preserving ordinary behavior.
     Ordinary,
-    Prepared(Option<&'a super::super::PreparedIssueMemory>),
+    /// Caller-provisioned counted backing whose capacity and lifetime remain explicit.
+    Prepared(/** Caller-provisioned counted backing whose capacity and lifetime remain explicit. */ Option<&'a super::super::PreparedIssueMemory>),
 }
 impl PathMode<'_> {
+    /// Constructs a field path segment using the selected native or prepared text ownership.
     fn field(self, name: &str) -> Result<super::super::IssueSegment, SchemaIssue> {
         match self {
             Self::Ordinary => Ok(super::super::IssueSegment::Field(name.into())),
@@ -336,6 +416,7 @@ impl PathMode<'_> {
         }
     }
 }
+/// Decorates the issue with the current traversal path while preserving the selected issue-storage refusal.
 fn locate<B: Backend>(
     mut issue: SchemaIssue,
     stack: &[Container<B::Array, B::Object, B::Key>],
@@ -390,6 +471,157 @@ fn locate<B: Backend>(
     }
     issue
 }
+/// Advances the array grammar through a value, comma, or closing bracket using the shared backend.
+fn consume_array_token<B: Backend, S: ParseStack<Container<B::Array, B::Object, B::Key>>>(
+    byte: u8,
+    tokens: &mut Tokens<'_, '_>,
+    backend: &mut B,
+    stack: &mut S,
+    completed: &mut Option<B::Value>,
+) -> Result<bool, SchemaIssue> {
+    match stack.last_mut() {
+        Some(Container::Array {
+            need_value: false, ..
+        }) => {
+            if byte == b']' {
+                tokens.offset += 1;
+                if let Some(Container::Array { values, .. }) = stack.pop() {
+                    *completed = Some(backend.array_value(values)?);
+                }
+                return Ok(true);
+            }
+            if byte != b',' {
+                return Err(tokens.syntax());
+            }
+            tokens.offset += 1;
+            if let Some(Container::Array {
+                need_value,
+                may_end,
+                ..
+            }) = stack.last_mut()
+            {
+                *need_value = true;
+                *may_end = false;
+            }
+            return Ok(true);
+        }
+        Some(Container::Array {
+            need_value: true,
+            may_end: true,
+            ..
+        }) if byte == b']' => {
+            tokens.offset += 1;
+            if let Some(Container::Array { values, .. }) = stack.pop() {
+                *completed = Some(backend.array_value(values)?);
+            }
+            return Ok(true);
+        }
+        Some(Container::Array { .. } | Container::Object { .. }) | None => {}
+    }
+    Ok(false)
+}
+/// Advances object-name/value grammar and duplicate policy through the shared backend.
+fn consume_object_token<B: Backend, S: ParseStack<Container<B::Array, B::Object, B::Key>>>(
+    byte: u8,
+    tokens: &mut Tokens<'_, '_>,
+    backend: &mut B,
+    stack: &mut S,
+    completed: &mut Option<B::Value>,
+) -> Result<bool, SchemaIssue> {
+    match stack.last_mut() {
+        Some(Container::Object {
+            key: None,
+            need_key: false,
+            ..
+        }) => {
+            if byte == b'}' {
+                tokens.offset += 1;
+                if let Some(Container::Object { fields, .. }) = stack.pop() {
+                    *completed = Some(backend.object_value(fields)?);
+                }
+                return Ok(true);
+            }
+            if byte != b',' {
+                return Err(tokens.syntax());
+            }
+            tokens.offset += 1;
+            if let Some(Container::Object {
+                need_key, may_end, ..
+            }) = stack.last_mut()
+            {
+                *need_key = true;
+                *may_end = false;
+            }
+            return Ok(true);
+        }
+        Some(Container::Object {
+            key: None,
+            need_key: true,
+            may_end: true,
+            ..
+        }) if byte == b'}' => {
+            tokens.offset += 1;
+            if let Some(Container::Object { fields, .. }) = stack.pop() {
+                *completed = Some(backend.object_value(fields)?);
+            }
+            return Ok(true);
+        }
+        Some(Container::Object {
+            key: None,
+            need_key: true,
+            ..
+        }) => {
+            if byte != b'"' {
+                return Err(tokens.syntax());
+            }
+            let name = tokens.string(backend)?;
+            if tokens.byte() != Some(b':') {
+                return Err(tokens.syntax());
+            }
+            tokens.offset += 1;
+            if let Some(Container::Object { key, .. }) = stack.last_mut() {
+                *key = Some(name);
+            }
+            return Ok(true);
+        }
+        Some(Container::Array { .. } | Container::Object { .. }) | None => {}
+    }
+    Ok(false)
+}
+/// Rejects the next node when the invocation's logical node limit is exhausted.
+fn check_node_budget<B: Backend, S: ParseStack<Container<B::Array, B::Object, B::Key>>>(
+    nodes: usize,
+    stack: &S,
+    backend: &B,
+    policy: ParsePolicy,
+    mode: PathMode<'_>,
+) -> Result<usize, SchemaIssue> {
+    let depth = stack
+        .len()
+        .checked_add(1)
+        .ok_or_else(|| exceeded(SchemaResource::Depth))?;
+    if depth > policy.limits.depth.get() {
+        return Err(locate(
+            exceeded(SchemaResource::Depth),
+            stack.as_slice(),
+            backend,
+            mode,
+        ));
+    }
+    let nodes = nodes
+        .checked_add(1)
+        .ok_or_else(|| exceeded(SchemaResource::Steps))?;
+    if nodes > policy.limits.nodes.get() {
+        return Err(locate(
+            exceeded(SchemaResource::Steps),
+            stack.as_slice(),
+            backend,
+            mode,
+        ));
+    }
+    Ok(nodes)
+}
+/// Runs the shared iterative JSON grammar with explicit byte/depth/node/width limits and the selected storage backend.
 fn parse_machine<B: Backend, S: ParseStack<Container<B::Array, B::Object, B::Key>>>(
     text: &str,
     policy: ParsePolicy,
@@ -452,123 +684,12 @@ fn parse_machine<B: Backend, S: ParseStack<Container<B::Array, B::Object, B::Key
             }
         }
         let byte = tokens.byte().ok_or_else(|| tokens.syntax())?;
-        match stack.last_mut() {
-            Some(Container::Array {
-                need_value: false, ..
-            }) => {
-                if byte == b']' {
-                    tokens.offset += 1;
-                    if let Some(Container::Array { values, .. }) = stack.pop() {
-                        completed = Some(backend.array_value(values)?);
-                    }
-                    continue;
-                }
-                if byte != b',' {
-                    return Err(tokens.syntax());
-                }
-                tokens.offset += 1;
-                if let Some(Container::Array {
-                    need_value,
-                    may_end,
-                    ..
-                }) = stack.last_mut()
-                {
-                    *need_value = true;
-                    *may_end = false;
-                }
-                continue;
-            }
-            Some(Container::Array {
-                need_value: true,
-                may_end: true,
-                ..
-            }) if byte == b']' => {
-                tokens.offset += 1;
-                if let Some(Container::Array { values, .. }) = stack.pop() {
-                    completed = Some(backend.array_value(values)?);
-                }
-                continue;
-            }
-            Some(Container::Object {
-                key: None,
-                need_key: false,
-                ..
-            }) => {
-                if byte == b'}' {
-                    tokens.offset += 1;
-                    if let Some(Container::Object { fields, .. }) = stack.pop() {
-                        completed = Some(backend.object_value(fields)?);
-                    }
-                    continue;
-                }
-                if byte != b',' {
-                    return Err(tokens.syntax());
-                }
-                tokens.offset += 1;
-                if let Some(Container::Object {
-                    need_key, may_end, ..
-                }) = stack.last_mut()
-                {
-                    *need_key = true;
-                    *may_end = false;
-                }
-                continue;
-            }
-            Some(Container::Object {
-                key: None,
-                need_key: true,
-                may_end: true,
-                ..
-            }) if byte == b'}' => {
-                tokens.offset += 1;
-                if let Some(Container::Object { fields, .. }) = stack.pop() {
-                    completed = Some(backend.object_value(fields)?);
-                }
-                continue;
-            }
-            Some(Container::Object {
-                key: None,
-                need_key: true,
-                ..
-            }) => {
-                if byte != b'"' {
-                    return Err(tokens.syntax());
-                }
-                let name = tokens.string(backend)?;
-                if tokens.byte() != Some(b':') {
-                    return Err(tokens.syntax());
-                }
-                tokens.offset += 1;
-                if let Some(Container::Object { key, .. }) = stack.last_mut() {
-                    *key = Some(name);
-                }
-                continue;
-            }
-            Some(Container::Array { .. } | Container::Object { .. }) | None => {}
+        if consume_array_token(byte, &mut tokens, backend, &mut stack, &mut completed)?
+            || consume_object_token(byte, &mut tokens, backend, &mut stack, &mut completed)?
+        {
+            continue;
         }
-        let depth = stack
-            .len()
-            .checked_add(1)
-            .ok_or_else(|| exceeded(SchemaResource::Depth))?;
-        if depth > policy.limits.depth.get() {
-            return Err(locate(
-                exceeded(SchemaResource::Depth),
-                stack.as_slice(),
-                backend,
-                mode,
-            ));
-        }
-        nodes = nodes
-            .checked_add(1)
-            .ok_or_else(|| exceeded(SchemaResource::Steps))?;
-        if nodes > policy.limits.nodes.get() {
-            return Err(locate(
-                exceeded(SchemaResource::Steps),
-                stack.as_slice(),
-                backend,
-                mode,
-            ));
-        }
+        nodes = check_node_budget(nodes, &stack, backend, policy, mode)?;
         match byte {
             b'[' => {
                 tokens.offset += 1;
@@ -595,7 +716,8 @@ fn parse_machine<B: Backend, S: ParseStack<Container<B::Array, B::Object, B::Key
     }
 }
 
-pub(crate) const fn strict_wire_policy(limits: ParseLimits) -> ParsePolicy {
+/// Select strict wire parsing behavior with the supplied representation limits.
+pub const fn strict_wire_policy(limits: ParseLimits) -> ParsePolicy {
     ParsePolicy {
         limits,
         errors: SchemaErrorMode::First,
@@ -610,10 +732,7 @@ pub(crate) const fn strict_wire_policy(limits: ParseLimits) -> ParsePolicy {
 ///
 /// # Returns
 /// Type: `Result<JsonValue, SchemaIssue>`.
-pub(crate) fn parse_json_bytes(
-    input: &[u8],
-    policy: ParsePolicy,
-) -> Result<JsonValue, SchemaIssue> {
+pub fn parse_json_bytes(input: &[u8], policy: ParsePolicy) -> Result<JsonValue, SchemaIssue> {
     if input.len() > policy.limits.bytes.get() {
         return Err(exceeded(SchemaResource::Bytes));
     }
@@ -627,8 +746,11 @@ pub(crate) fn parse_json_bytes(
 
 /// Typed bounded writer used by schema internal parser.
 struct BoundedWriter {
+    /// Number of children or bytes already charged to this container operation.
     count: usize,
+    /// Caller-selected logical resource bound checked before additional work.
     limit: usize,
+    /// Whether the bounded operation has observed a logical resource overflow.
     exceeded: bool,
 }
 
@@ -669,7 +791,7 @@ impl Write for BoundedWriter {
 /// # Returns
 /// Type: `SchemaIssue`.
 /// Returns `SchemaIssue`.
-fn exceeded(resource: SchemaResource) -> SchemaIssue {
+const fn exceeded(resource: SchemaResource) -> SchemaIssue {
     SchemaIssue::new(SchemaIssueKind::LimitExceeded { resource })
 }
 
@@ -682,7 +804,7 @@ fn exceeded(resource: SchemaResource) -> SchemaIssue {
 ///
 /// # Returns
 /// Type: `Result<(), SchemaIssue>`.
-pub(crate) fn check_limits(value: &JsonValue, limits: &ParseLimits) -> Result<(), SchemaIssue> {
+pub fn check_limits(value: &JsonValue, limits: &ParseLimits) -> Result<(), SchemaIssue> {
     let mut nodes = 0usize;
     let mut pending = vec![(value, 1usize)];
     while let Some((current, depth)) = pending.pop() {
@@ -745,10 +867,7 @@ pub(crate) fn check_limits(value: &JsonValue, limits: &ParseLimits) -> Result<()
 ///
 /// # Returns
 /// Type: `Result<Vec<u8>, SchemaIssue>`.
-pub(crate) fn encode_json_bytes(
-    value: &JsonValue,
-    limits: &ParseLimits,
-) -> Result<Vec<u8>, SchemaIssue> {
+pub fn encode_json_bytes(value: &JsonValue, limits: &ParseLimits) -> Result<Vec<u8>, SchemaIssue> {
     check_limits(value, limits)?;
     let mut bytes = Vec::new();
     let mut serializer = serde_json::Serializer::new(&mut bytes);
@@ -762,10 +881,15 @@ pub(crate) fn encode_json_bytes(
     Ok(bytes)
 }
 
+/// Managed document backing for the shared JSON parser state machine.
 mod prepared;
 pub use prepared::PreparedObjectAssembly;
-pub(crate) use prepared::{AssemblyKind, PreparedArrayAssembly, PreparedDocumentAssembly, PreparedJsonParseReservation, PreparedWriteStageError};
+pub use prepared::{
+    AssemblyKind, PreparedArrayAssembly, PreparedDocumentAssembly, PreparedJsonParseReservation,
+    PreparedWriteStageError,
+};
 pub use prepared::{
     PreparedJsonDocument, PreparedJsonKind, PreparedJsonParserCapacity, PreparedJsonParserDemand,
-    PreparedJsonParserPool, PreparedJsonValue, SharedPreparedJsonValue,
+    PreparedJsonParserPool, PreparedJsonReaderPool, PreparedJsonValue, SharedPreparedJsonValue,
 };
+pub use prepared::{PreparedJsonField, PreparedJsonProjectionError, PreparedJsonShape};

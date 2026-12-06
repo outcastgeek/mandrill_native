@@ -111,13 +111,14 @@ native driver loss and caught loser-value destruction. No E is cloned.
 
 `poll_final` observes future destruction, result publication, execution-owner
 and queue retirement. The worker retains entry/D through final notification.
-Private graph receipts expose no public result aliases. Handoff installs the
-actual entry/D in the receiving root before moving its unchanged Exit into the
-existing Finish. A source child node is retained by its actual origin footer.
+Private graph receipts expose no public result aliases. The retaining handoff
+installs the actual entry/D in the receiving root before moving its unchanged
+Exit into the existing Finish. A source child node is retained by its actual
+origin footer.
 
 A job may outlive the awaiting root or leave an unobserved result behind. A raw
 context/row reference alone is insufficient: that root's last output consumer
-can detach its environment/recipe/prior-result origins. Each scheduled job
+can detach its environment/recipe/prior-result origins. The retaining path
 therefore pre-reserves an immutable origin-prefix branch and D-retirement frame.
 At handoff the old origin head MOVES into that shared prefix; a pre-held root
 anchor and the provider retirement footer share it. The prefix never captures
@@ -134,6 +135,22 @@ and actual task metadata before those owners can disappear. The private task
 cell also retains a pre-admitted, non-observing entry lease, protecting D through
 waiter operations concurrent with another join/closer. That guard cannot inspect
 or extract result data.
+
+The opt-in retiring blocking handoff neither snapshots preceding output owners
+nor attaches entry/D to the receiving root. Its inputs and captures must own
+independent backing through worker and working-set teardown, even on
+abandonment. Its output and any state left by side effects must not depend on
+provider backing after settlement. The synchronous Ready-only factory does not
+reserve the FutureContext frames or its listener. The retiring handoff also
+omits the separate parent cancellation listener; the receipt and retirement
+waiters still register wakers.
+
+After `poll_final`, the retiring handoff takes the private Exit and releases its
+entry ownership, then waits before continuing. Both retirement tickets must
+arrive: the entry ticket after D and its descendants retire and entry/control
+storage is released, and the worker ticket after final notification and
+worker-side cleanup. The retirement wait uses independently backed waker
+owners, not D.
 
 ## Deliberately unchanged boundaries
 

@@ -11,6 +11,7 @@ use crate::cluster::{
     AcceptancePolicy, ClusterClientError, ClusterMessageStore, ClusterObserverId, ClusterPoll,
     ClusterRequestId, EntityProxy, HasClusterMessageStore, MessageAcceptance, StoreMutation,
 };
+use crate::memory::{FramePool, FrameReservation, PinnedValue};
 use crate::rpc::RpcCallId;
 use crate::{Effect, UtcMillis};
 use crate::{effect_map_error, effect_try_sync};
@@ -202,7 +203,7 @@ impl WorkflowCommand {
     ///
     /// # Returns
     /// Type: `&WorkflowRunId`.
-    pub fn run(&self) -> &WorkflowRunId {
+    pub const fn run(&self) -> &WorkflowRunId {
         match self {
             Self::Start { handle, .. } => &handle.run,
             Self::Activity { run, .. }
@@ -231,46 +232,76 @@ impl WorkflowCommand {
     }
 }
 
+/// Caller-selected regional storage for complete cluster workflow replies.
+///
+/// Select frames supporting `Layout::new::<WorkflowSnapshot>()`, with one frame
+/// for each in-flight or retained snapshot reply. Admission precedes engine I/O.
+/// Snapshot history buffers retain their existing owners and storage behavior.
+pub trait HasWorkflowReplyStorage {
+    /// Borrow the explicitly selected snapshot reply frame pool.
+    fn workflow_reply_storage(&self) -> &FramePool<'static>;
+}
+
+/// A complete workflow snapshot owned by one preadmitted regional frame.
+pub struct WorkflowSnapshotReply(PinnedValue<'static, WorkflowSnapshot>);
+
+impl WorkflowSnapshotReply {
+    /// Place a complete snapshot in a caller-funded, already admitted frame.
+    #[must_use]
+    pub fn from_reserved(
+        reservation: FrameReservation<'static, WorkflowSnapshot>,
+        snapshot: WorkflowSnapshot,
+    ) -> Self {
+        Self(reservation.initialize(snapshot))
+    }
+
+    /// Borrow the complete snapshot, including every replay history.
+    #[must_use]
+    pub fn as_snapshot(&self) -> &WorkflowSnapshot {
+        self.0.as_pin_ref().get_ref()
+    }
+
+    /// Transfer all snapshot owners out and return its regional frame.
+    #[must_use]
+    pub fn into_snapshot(self) -> WorkflowSnapshot {
+        self.0.into_inner()
+    }
+}
+
+impl std::ops::Deref for WorkflowSnapshotReply {
+    type Target = WorkflowSnapshot;
+
+    fn deref(&self) -> &Self::Target {
+        self.as_snapshot()
+    }
+}
+
 /// The typed result returned for a workflow command addressed through a proxy.
 pub enum WorkflowReply {
     /// The operation was accepted for processing.
     Accepted,
-    /// The state was reconstructed from a recorded snapshot. Contains `Option<Box<WorkflowSnapshot>>`.
-    Snapshot(Option<Box<WorkflowSnapshot>>),
+    /// The state was reconstructed from a recorded snapshot.
+    Snapshot(/** Stored snapshot, or absence if the run could not be found. */ Option<WorkflowSnapshotReply>),
     /// The workflow is waiting for or executing a named activity. Contains `Option<RecordedActivity>`.
-    Activity(Option<RecordedActivity>),
+    Activity(/** Recorded activity result if the requested entry exists. */ Option<RecordedActivity>),
     /// The workflow is waiting for or recording a named signal. Contains `Option<RecordedSignal>`.
-    Signal(Option<RecordedSignal>),
+    Signal(/** Recorded signal if the requested entry exists. */ Option<RecordedSignal>),
     /// Suspend until the named signal is recorded. Contains `SignalWait`.
-    SignalWait(SignalWait),
+    SignalWait(/** Recorded wait for the requested signal. */ SignalWait),
     /// The workflow is suspended until a child run settles. Contains `ChildWait`.
-    ChildWait(ChildWait),
+    ChildWait(/** Recorded wait for the child workflow to settle. */ ChildWait),
     /// Suspend the run until its recorded deadline. Contains `DeadlineWait`.
-    DeadlineWait(DeadlineWait),
+    DeadlineWait(/** Recorded wait for the workflow deadline. */ DeadlineWait),
     /// Clear a deadline previously registered with the engine. Contains `Box<DeadlineClear>`.
-    DeadlineClear(Box<DeadlineClear>),
+    DeadlineClear(/** Result of clearing the registered deadline. */ Box<DeadlineClear>),
     /// Run the registered recovery action. Contains `RecordedCompensation`.
-    Compensation(RecordedCompensation),
+    Compensation(/** One recorded compensation available to the recovery worker. */ RecordedCompensation),
     /// One or more recovery actions remain recorded. Contains `Vec<RecordedCompensation>`.
-    Compensations(Vec<RecordedCompensation>),
+    Compensations(/** Outstanding recorded compensations returned to recovery. */ Vec<RecordedCompensation>),
     /// The workflow is coordinating a durable race. Contains `Option<RecordedRace>`.
-    Race(Option<RecordedRace>),
+    Race(/** Recorded durable race state if it exists. */ Option<RecordedRace>),
     /// The operation ended because cancellation was requested. Contains `CancellationOutcome`.
-    Cancellation(CancellationOutcome),
-}
-
-impl WorkflowReply {
-    /// Keep the common control replies small while allocating only when a
-    /// complete workflow snapshot is actually returned.
-    ///
-    /// # Parameters
-    /// - `snapshot` (`Option<WorkflowSnapshot>`): The snapshot supplied to this operation.
-    ///
-    /// # Returns
-    /// Type: `Self`.
-    pub fn snapshot(snapshot: Option<WorkflowSnapshot>) -> Self {
-        Self::Snapshot(snapshot.map(Box::new))
-    }
+    Cancellation(/** Recorded decision for the cancellation request. */ CancellationOutcome),
 }
 
 #[derive(Debug)]
@@ -282,7 +313,7 @@ pub enum WorkflowProxyError<Backend> {
     /// The entity identity differs from the required or recorded value.
     EntityIdentityMismatch,
     /// Cluster delivery or ownership coordination failed. Retains the `ClusterClientError<Backend>` detail.
-    Cluster(ClusterClientError<Backend>),
+    Cluster(/** Failure returned by the addressed cluster client. */ ClusterClientError<Backend>),
 }
 
 /// A client façade for sending typed workflow commands through an addressed transport.
@@ -315,7 +346,9 @@ where
     ///
     /// # Returns
     /// Type: `Self`.
-    pub fn new(entity: EntityProxy<WorkflowCommand, WorkflowReply, DomainError, Backend>) -> Self {
+    pub const fn new(
+        entity: EntityProxy<WorkflowCommand, WorkflowReply, DomainError, Backend>,
+    ) -> Self {
         Self { entity }
     }
 

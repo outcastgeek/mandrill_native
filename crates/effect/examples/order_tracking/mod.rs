@@ -2,7 +2,7 @@
 
 use super::cafe_support::{Cafe, parse_policy};
 use effect::effect_die;
-use effect::{Effect, EffectJsonSchema, effect_fail, effect_from_option, json_i64, json_string, service};
+use effect::{Effect, EffectJsonSchema, effect_fail, json_i64, json_string, service};
 use std::{
     collections::BTreeMap,
     sync::{Arc, Mutex},
@@ -122,19 +122,18 @@ pub enum OrderProblem {
 }
 /// Select the café desk with service! and look up the ticket when the recipe executes.
 pub fn lookup_order(request: FindOrder) -> Effect<OrderTicket, OrderProblem, Arc<OrderDesk>> {
-    service! {
-        select: |desk: &Arc<OrderDesk>| desk.clone(),
-        run |desk: &Arc<OrderDesk>| {
-            let number = request.number.clone();
-            let found = desk.tickets.lock()
-                .map(|records| records.get(&number).map(|record| record.ticket.clone()))
-                .map_err(|error| effect::Defect::new(error.to_string()));
-            let found = match found { Ok(found) => found, Err(error) => effect_die! { defect: error, }?, };
-            match found {
-                Some(ticket) => ticket,
-                None => effect_fail! { error: OrderProblem::UnknownTicket, }?,
-            }
-        }
+    let lookup = service! {
+        env: move |desk: &Arc<OrderDesk>| {
+        desk.tickets.lock().map(|records| {
+            records.get(&request.number).map(|record| record.ticket.clone())
+        }).map_err(|error| effect::Defect::new(error.to_string()))
+    }, };
+    effect::effect! {
+        bind; program: lookup, body: |found| match found {
+            Ok(Some(ticket)) => effect::effect_sync! { once; body: move || ticket, },
+            Ok(None) => effect_fail! { error: OrderProblem::UnknownTicket, },
+            Err(error) => effect_die! { defect: error, },
+        },
     }
 }
 
@@ -159,19 +158,23 @@ pub enum Stage {
 pub fn status_history(
     request: FindOrder,
 ) -> Effect<Vec<OrderStatus>, OrderProblem, Arc<OrderDesk>> {
-    service! {
-        select: |desk: &Arc<OrderDesk>| desk.clone(),
-        run |desk: &Arc<OrderDesk>| {
-            let history = desk.tickets.lock().map(|records| records.get(&request.number).map(|record| {
-                record.history.iter().map(|stage| match stage {
-                    Stage::Accepted => OrderStatus::Accepted,
-                    Stage::Preparing => OrderStatus::Preparing,
-                    Stage::Ready => OrderStatus::Ready { customer: record.ticket.customer.clone(), cups: record.ticket.quantity },
-                }).collect::<Vec<_>>()
-            })).map_err(|error| effect::Defect::new(error.to_string()));
-            let history = match history { Ok(history) => history, Err(error) => effect_die! { defect: error, }?, };
-            effect_from_option! { once; value: history, missing { OrderProblem::UnknownTicket }, }?
-
+    let history = service! {
+        env: move |desk: &Arc<OrderDesk>| {
+        desk.tickets.lock().map(|records| records.get(&request.number).map(|record| {
+            record.history.iter().map(|stage| match stage {
+                Stage::Accepted => OrderStatus::Accepted,
+                Stage::Preparing => OrderStatus::Preparing,
+                Stage::Ready => OrderStatus::Ready {
+                    customer: record.ticket.customer.clone(), cups: record.ticket.quantity,
+                },
+            }).collect::<Vec<_>>()
+        })).map_err(|error| effect::Defect::new(error.to_string()))
+    }, };
+    effect::effect! {
+        bind; program: history, body: |found| match found {
+            Ok(Some(history)) => effect::effect_sync! { once; body: move || history, },
+            Ok(None) => effect_fail! { error: OrderProblem::UnknownTicket, },
+            Err(error) => effect_die! { defect: error, },
         },
     }
 }

@@ -26,11 +26,13 @@ const WORK: RegionId = RegionId::named("work");
 const ONE: NonZeroUsize = NonZeroUsize::MIN;
 const TWO: NonZeroUsize = ONE.saturating_add(1);
 
+/// Prepare the shared bounded work region used by the domain admission tests.
 fn memory() -> Result<PreparedMemory<'static>, MemoryError> {
     memory! { total: 128 KiB, mode: prepared, metadata: work, partition work: 128 KiB, }?.prepare()
 }
 
 #[test]
+/// Verify retained chunks refuse further pulls before reading input and released slots support folding.
 fn retained_stream_chunk_refuses_before_pull_and_fold_reuses_slots() -> Result<(), MemoryError> {
     let prepared = memory()?;
     let chunks = PreparedChunkPool::<u32>::prepare(&prepared, WORK, ONE, TWO)?;
@@ -77,6 +79,7 @@ fn retained_stream_chunk_refuses_before_pull_and_fold_reuses_slots() -> Result<(
 }
 
 #[test]
+/// Verify a refused replacement preserves the stored revision and an outstanding reader.
 fn prepared_store_replacement_refusal_preserves_revision_and_reader()
 -> Result<(), PreparedStoreError> {
     let prepared = memory()?;
@@ -122,6 +125,7 @@ fn prepared_store_replacement_refusal_preserves_revision_and_reader()
 }
 
 #[test]
+/// Verify dropped waits unlink registrations and advancement waits for tick acknowledgement.
 fn prepared_clock_unlinks_waiters_and_awaits_last_tick() -> Result<(), PreparedClockError> {
     let prepared = memory()?;
     let clock = PreparedTestClock::prepare(
@@ -174,6 +178,7 @@ impl KeyDomain for Menu {
 }
 
 #[test]
+/// Verify a retained prepared key preserves its stable wire identity and consumes pool capacity.
 fn prepared_stable_key_keeps_wire_identity_while_retained() -> Result<(), Box<dyn std::error::Error>>
 {
     let prepared = memory()?;
@@ -211,6 +216,7 @@ fn prepared_stable_key_keeps_wire_identity_while_retained() -> Result<(), Box<dy
 }
 
 #[test]
+/// Verify prepared cron pages match civil-time resolution and prevent reuse while retained.
 fn prepared_cron_page_matches_civil_resolution_and_refuses_reuse()
 -> Result<(), Box<dyn std::error::Error>> {
     let prepared = memory()?;
@@ -242,6 +248,7 @@ fn prepared_cron_page_matches_civil_resolution_and_refuses_reuse()
 }
 
 #[test]
+/// Verify retained diagnostic pages preserve messages and capacity refusal precedes formatting.
 fn prepared_diagnostic_pages_hold_messages_and_reject_before_formatting()
 -> Result<(), PreparedDiagnosticError> {
     let prepared = memory()?;

@@ -1,13 +1,33 @@
 //! A concrete generated native run with counted reusable root/output records.
 //! Consumer ownership survives rendering and native stdout delivery. This is not
 //! a claim of full Effect-graph/all13/foreign-allocation or 512MiB qualification.
-use effect::memory::{Memory, MemoryError, RegionId, SlotPool, Text, TextLease};
+use effect::memory::{
+    Bytes, FramePool, Memory, MemoryConfiguration, MemoryError, MemoryPolicy, Partition,
+    PreparedMemory, ProgramAllocator, RegionId, SlotPool, StaticBootstrap, Text, TextLease,
+};
 use effect::{
     DynamicRunContract, Exit, LeasedRunResult, PreparedNativeReservation, PreparedRunContext,
     effect_prepare, memory, memory_write,
 };
 use std::io::Write;
 use std::sync::Arc;
+
+// The complete allocator-controlled program budget is fixed before main. The
+// bootstrap's storage AND bookkeeping and global adapter are charged in full;
+// the remainder holds R's control records, payloads and residual process heap.
+const PROGRAM_BYTES: usize = 2 * 1024 * 1024;
+const BOOTSTRAP_BYTES: usize = 256 * 1024;
+const BACKING_BYTES: usize = PROGRAM_BYTES
+    - std::mem::size_of::<StaticBootstrap<BOOTSTRAP_BYTES>>()
+    - std::mem::size_of::<ProgramAllocator>();
+static BOOTSTRAP: StaticBootstrap<BOOTSTRAP_BYTES> = StaticBootstrap::new();
+#[global_allocator]
+static GLOBAL: ProgramAllocator = ProgramAllocator::with_bootstrap(&BOOTSTRAP);
+static mut BACKING: [std::mem::MaybeUninit<u8>; BACKING_BYTES] =
+    [std::mem::MaybeUninit::uninit(); BACKING_BYTES];
+const METADATA: RegionId = RegionId::named("metadata");
+const RECEIPTS: RegionId = RegionId::named("receipts");
+const PROCESS: RegionId = RegionId::named("process");
 struct PriceMenu {
     unit_cents: usize,
 }
@@ -43,6 +63,21 @@ impl std::fmt::Display for ReceiptError {
     }
 }
 impl std::error::Error for ReceiptError {}
+fn setup<T>(
+    stage: &str,
+    memory: &PreparedMemory<'_>,
+    result: Result<T, MemoryError>,
+) -> Result<T, MemoryError> {
+    result.map_err(|error| {
+        let _ = writeln!(
+            std::io::stderr().lock(),
+            "receipt setup {stage}: {error}; receipts {:?}; metadata {:?}",
+            memory.usage(RECEIPTS),
+            memory.usage(METADATA),
+        );
+        error
+    })
+}
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let pricing = effect_prepare! {
         graph;
@@ -105,38 +140,134 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
     let capacity = 2_usize;
     let demand = plan.demand(capacity)?;
-    // Engineering headroom for the full lexical close working set, not a
-    // measured fit, runtime allocation certification or memory SLO claim.
-    let configuration = memory! { total: 512 KiB, mode: prepared, metadata: metadata, partition metadata: 64 KiB, partition receipts: 384 KiB, }?;
-    let prepared = configuration.prepare()?;
-    let metadata = RegionId::named("metadata");
-    let payload = RegionId::named("receipts");
-    let receipts = prepared.texts(payload, capacity, 1024.into())?;
-    let frames = prepared.frames(
-        payload,
-        demand
-            .frames_per_run
-            .checked_mul(capacity)
-            .ok_or(MemoryError::ArithmeticOverflow)?,
-        demand.frame_layout,
+    let receipt_frame_count = demand
+        .frames_per_run
+        .checked_mul(capacity)
+        .ok_or(MemoryError::ArithmeticOverflow)?;
+    // Count actual pool/control layouts and every separately allocated payload.
+    let allocations = capacity
+        .checked_add(receipt_frame_count)
+        .and_then(|count| count.checked_add(price_demand.frames_per_run))
+        .and_then(|count| {
+            price_demand
+                .cleanup_sites
+                .checked_mul(2)
+                .and_then(|cleanup| count.checked_add(cleanup))
+        })
+        .and_then(|count| count.checked_add(5))
+        .ok_or(MemoryError::ArithmeticOverflow)?;
+    // Region headers use three words and free blocks use two. This conservative
+    // reserve also covers 64-byte alignment, rounding and unusable trailing bytes.
+    let allocation_overhead = 8 * std::mem::size_of::<usize>() + 2 * 64;
+    let receipt_bytes = SlotPool::<Text<'static>>::storage_bytes(capacity)?
+        .checked_add(Bytes::new(1024).checked_mul(capacity)?)?
+        .checked_add(FramePool::storage_bytes(
+            receipt_frame_count,
+            demand.frame_layout,
+        )?)?
+        .checked_add(FramePool::storage_bytes(
+            price_demand.frames_per_run,
+            price_demand.frame_layout,
+        )?)?
+        .checked_add(effect::PreparedCleanupPool::<!>::storage_bytes(
+            price_demand.cleanup_sites,
+            4,
+        )?)?
+        .checked_add(FramePool::storage_bytes(
+            price_demand.cleanup_sites,
+            effect::PreparedCleanupPool::<!>::frame_layout(),
+        )?)?
+        .checked_add(Bytes::new(allocation_overhead).checked_mul(allocations)?)?
+        .checked_add(Bytes::new(64))?;
+    let remaining = BACKING_BYTES
+        .checked_sub(64 * 1024)
+        .and_then(|bytes| bytes.checked_sub(receipt_bytes.get()))
+        .ok_or(MemoryError::BudgetExceeded {
+            required: receipt_bytes,
+            available: Bytes::new(BACKING_BYTES - 64 * 1024),
+        })?;
+    // The process partition receives the remaining fixed budget. Its observed
+    // high-water mark is reported below; no unmeasured 1 MiB minimum is imposed.
+    // These capacities are example configuration, pending workload measurement.
+    // BoundedAllocation keeps the process partition usable after R is sealed.
+    let configuration = MemoryConfiguration::new(
+        Bytes::new(BACKING_BYTES),
+        [
+            Partition {
+                id: METADATA,
+                capacity: Bytes::new(64 * 1024),
+            },
+            Partition {
+                id: RECEIPTS,
+                capacity: receipt_bytes,
+            },
+            Partition {
+                id: PROCESS,
+                capacity: Bytes::new(remaining),
+            },
+        ],
+    )?
+    .policy(MemoryPolicy::BoundedAllocation)
+    .metadata(METADATA)?
+    .alignment(64)?;
+    // SAFETY: main executes once; no other code accesses BACKING. Its static
+    // bytes remain exclusive to this memory owner and its derived capabilities
+    // for the process lifetime, including late global frees after main returns.
+    let backing = unsafe {
+        std::slice::from_raw_parts_mut(
+            std::ptr::addr_of_mut!(BACKING).cast::<std::mem::MaybeUninit<u8>>(),
+            BACKING_BYTES,
+        )
+    };
+    let prepared = configuration.prepare_borrowed(backing)?;
+    let metadata = METADATA;
+    let payload = RECEIPTS;
+    let receipts = setup(
+        "texts",
+        &prepared,
+        prepared.texts(payload, capacity, 1024.into()),
     )?;
-    let price_frames = prepared.frames(
-        payload,
-        price_demand.frames_per_run,
-        price_demand.frame_layout,
+    let frames = setup(
+        "receipt frames",
+        &prepared,
+        prepared.frames(
+            payload,
+            demand
+                .frames_per_run
+                .checked_mul(capacity)
+                .ok_or(MemoryError::ArithmeticOverflow)?,
+            demand.frame_layout,
+        ),
+    )?;
+    let price_frames = setup(
+        "price frames",
+        &prepared,
+        prepared.frames(
+            payload,
+            price_demand.frames_per_run,
+            price_demand.frame_layout,
+        ),
     )?;
     // This example selects four retained secondary entries per aggregation site;
     // the pool reserves one additional overflow marker in each buffer.
-    let cleanup_pool = effect::PreparedCleanupPool::<!>::prepare(
+    let cleanup_pool = setup(
+        "cleanup pool",
         &prepared,
-        payload,
-        price_demand.cleanup_sites,
-        4,
+        effect::PreparedCleanupPool::<!>::prepare(
+            &prepared,
+            payload,
+            price_demand.cleanup_sites,
+            4,
+        ),
     )?;
-    let cleanup_frames = prepared.frames(
-        payload,
-        price_demand.cleanup_sites,
-        effect::PreparedCleanupPool::<!>::frame_layout(),
+    let cleanup_frames = setup(
+        "cleanup frames",
+        &prepared,
+        prepared.frames(
+            payload,
+            price_demand.cleanup_sites,
+            effect::PreparedCleanupPool::<!>::frame_layout(),
+        ),
     )?;
     let pricing = pricing.with_cleanup(effect::PreparedCleanupConfig::new(
         cleanup_pool,
@@ -155,8 +286,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
         })
         .map_err(|_| std::io::Error::other("price output is still shared"))?;
+    let memory = prepared.seal();
+    // Prior startup allocations retain bootstrap provenance. Activation retains
+    // the same static backing as R and never falls back to bootstrap or System.
+    GLOBAL.activate(&memory, PROCESS)?;
     let environment = Arc::new(Cafe {
-        memory: prepared.seal(),
+        memory,
         receipts,
         price,
     });
@@ -194,6 +329,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .map_err(|(error, _consumer)| error)?;
     let delivered = futures_executor::block_on(consumer);
     run.close();
+    writeln!(
+        std::io::stderr().lock(),
+        "program memory: receipts {:?}; process {:?}; global {:?}",
+        _pricing_delivery_owner.memory.usage(RECEIPTS),
+        _pricing_delivery_owner.memory.usage(PROCESS),
+        GLOBAL.usage(),
+    )?;
     match &*delivered {
         Ok(()) => Ok(()),
         Err(error) => Err(std::io::Error::other(error.to_string()).into()),

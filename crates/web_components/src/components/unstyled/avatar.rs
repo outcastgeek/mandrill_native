@@ -1,9 +1,12 @@
+//! Avatar markup, configuration, and rendering helpers.
+
 #![allow(non_snake_case)]
 
 use crate::components::{ComponentInfo, shared};
 use maud::{Markup, html};
 use std::collections::BTreeMap;
 
+/// Registry entries identifying the renderers exported by this module.
 pub const COMPONENTS: &[ComponentInfo] = &[
     ComponentInfo {
         family: "unstyled",
@@ -28,19 +31,30 @@ pub const COMPONENTS: &[ComponentInfo] = &[
 ];
 
 #[derive(Clone, Debug, Eq, PartialEq)]
+/// Configuration for rendering avatar markup.
 pub struct AvatarProps {
+    /// Source URL for the rendered media element.
     pub src: String,
+    /// Alternative text describing the rendered image.
     pub alt: String,
+    /// Initials used when rendering this component.
     pub initials: String,
+    /// Size token used to choose dimensions, spacing, or typography.
     pub size: &'static str,
+    /// Shape used when rendering this component.
     pub shape: &'static str,
+    /// Status used when rendering this component.
     pub status: String,
+    /// Additional CSS classes merged into the rendered element's class list.
     pub class: String,
+    /// Additional named HTML attributes available to the renderer.
     pub attributes: BTreeMap<String, String>,
+    /// Accessible name supplied to assistive technology.
     pub aria_label: String,
 }
 
 impl Default for AvatarProps {
+    /// Creates the initial property values with `size = shared::SIZE_MD`, `shape = shared::AVATAR_SHAPE_CIRCLE`.
     fn default() -> Self {
         Self {
             src: String::new(),
@@ -58,60 +72,70 @@ impl Default for AvatarProps {
 
 impl AvatarProps {
     #[must_use]
+    /// Sets `src` and returns the updated properties. Source URL for the rendered media element.
     pub fn with_src(mut self, src: impl Into<String>) -> Self {
         self.src = src.into();
         self
     }
 
     #[must_use]
+    /// Sets `alt` and returns the updated properties. Alternative text describing the rendered image.
     pub fn with_alt(mut self, alt: impl Into<String>) -> Self {
         self.alt = alt.into();
         self
     }
 
     #[must_use]
+    /// Sets `initials` and returns the updated properties.
     pub fn with_initials(mut self, initials: impl Into<String>) -> Self {
         self.initials = initials.into();
         self
     }
 
     #[must_use]
+    /// Sets `size` and returns the updated properties. Size token used to choose dimensions, spacing, or typography.
     pub const fn with_size(mut self, size: &'static str) -> Self {
         self.size = size;
         self
     }
 
     #[must_use]
+    /// Sets `shape` and returns the updated properties.
     pub const fn with_shape(mut self, shape: &'static str) -> Self {
         self.shape = shape;
         self
     }
 
     #[must_use]
+    /// Sets `status` and returns the updated properties.
     pub fn with_status(mut self, status: impl Into<String>) -> Self {
         self.status = status.into();
         self
     }
 
     #[must_use]
+    /// Sets `class` and returns the updated properties. Additional CSS classes merged into the rendered element's class list.
     pub fn with_class(mut self, class: impl Into<String>) -> Self {
         self.class = class.into();
         self
     }
 
     #[must_use]
+    /// Adds or replaces one named attribute and returns the updated properties.
     pub fn with_attribute(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
         self.attributes.insert(name.into(), value.into());
         self
     }
 
     #[must_use]
+    /// Sets `aria_label` and returns the updated properties. Accessible name supplied to assistive technology.
     pub fn with_aria_label(mut self, label: impl Into<String>) -> Self {
         self.aria_label = label.into();
         self
     }
 
     #[must_use]
+    /// Computes classes from `shape`, `size`, `class`.
     pub fn build_classes(&self) -> String {
         let shape_class = match self.shape {
             shared::AVATAR_SHAPE_SQUARE => "rounded-none",
@@ -128,6 +152,7 @@ impl AvatarProps {
     }
 
     #[must_use]
+    /// Builds attributes from component configuration and supplied attribute values.
     pub fn build_attributes(&self) -> BTreeMap<String, String> {
         let mut attrs = self.attributes.clone();
         if !self.aria_label.is_empty() {
@@ -137,6 +162,7 @@ impl AvatarProps {
     }
 
     #[must_use]
+    /// Computes status indicator class from `size`, `status`.
     pub fn status_indicator_class(&self) -> String {
         let size_class = match self.size {
             shared::SIZE_XS => "h-1.5 w-1.5",
@@ -161,6 +187,7 @@ impl AvatarProps {
     }
 }
 
+/// Computes status indicator for the component's markup or client-side bindings.
 fn status_indicator(props: &AvatarProps) -> Markup {
     html! {
         @if !props.status.is_empty() {
@@ -170,7 +197,9 @@ fn status_indicator(props: &AvatarProps) -> Markup {
 }
 
 #[must_use]
-pub fn Avatar(props: &AvatarProps, children: Markup) -> Markup {
+/// Renders avatar markup.
+pub fn Avatar(props: &AvatarProps, children: impl std::borrow::Borrow<Markup>) -> Markup {
+    let children = children.borrow();
     let attrs = props.build_attributes();
     html! {
         span
@@ -208,7 +237,9 @@ pub fn Avatar(props: &AvatarProps, children: Markup) -> Markup {
 }
 
 #[must_use]
-pub fn AvatarWithIcon(props: &AvatarProps, icon: Markup) -> Markup {
+/// Renders avatar with icon markup.
+pub fn AvatarWithIcon(props: &AvatarProps, icon: impl std::borrow::Borrow<Markup>) -> Markup {
+    let icon = icon.borrow();
     let attrs = props.build_attributes();
     html! {
         span
@@ -236,7 +267,13 @@ pub fn AvatarWithIcon(props: &AvatarProps, icon: Markup) -> Markup {
 }
 
 #[must_use]
-pub fn AvatarGroup(class: impl Into<String>, _max_visible: i32, children: Markup) -> Markup {
+/// Renders avatar group markup.
+pub fn AvatarGroup(
+    class: impl Into<String>,
+    _max_visible: i32,
+    children: impl std::borrow::Borrow<Markup>,
+) -> Markup {
+    let children = children.borrow();
     let class = class.into();
     html! {
         div class=(shared::build_classes(&["flex -space-x-2", class.as_str()])) role="group" {
@@ -246,6 +283,7 @@ pub fn AvatarGroup(class: impl Into<String>, _max_visible: i32, children: Markup
 }
 
 #[must_use]
+/// Renders avatar fallback icon markup.
 pub fn AvatarFallbackIcon() -> Markup {
     html! {
         svg class="h-3/5 w-3/5" fill="currentColor" viewBox="0 0 24 24" xmlns="http://www.w3.org/2000/svg" {
@@ -255,10 +293,12 @@ pub fn AvatarFallbackIcon() -> Markup {
 }
 
 #[cfg(test)]
+/// Rendering and property contract checks for this module.
 mod tests {
     use super::*;
 
     #[test]
+    /// Verifies default props match go defaults.
     fn default_props_match_go_defaults() {
         let props = AvatarProps::default();
         assert_eq!(props.size, shared::SIZE_MD);
@@ -268,6 +308,7 @@ mod tests {
     }
 
     #[test]
+    /// Verifies helper methods cover size shape status attrs and classes.
     fn helper_methods_cover_size_shape_status_attrs_and_classes() {
         for (shape, expected) in [
             (shared::AVATAR_SHAPE_CIRCLE, "rounded-full"),
@@ -333,6 +374,7 @@ mod tests {
     }
 
     #[test]
+    /// Verifies avatar renders image fallback initials children status and escaping.
     fn avatar_renders_image_fallback_initials_children_status_and_escaping() {
         let html = Avatar(
             &AvatarProps::default()
@@ -371,6 +413,7 @@ mod tests {
     }
 
     #[test]
+    /// Verifies avatar with icon group and fallback icon render expected html.
     fn avatar_with_icon_group_and_fallback_icon_render_expected_html() {
         let icon_avatar = AvatarWithIcon(
             &AvatarProps::default()

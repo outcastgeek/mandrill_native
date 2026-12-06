@@ -2,11 +2,10 @@
 
 use std::fmt;
 
-#[expect(
-    clippy::expect_used,
-    reason = "the constant printable-character expression is reviewed"
-)]
+/// Write a quoted string with escapes, using raw backticks when requested and permitted by its characters.
 fn quote(output: &mut dyn fmt::Write, value: &str, ascii: bool, raw: bool) -> fmt::Result {
+    static PRINTABLE: std::sync::LazyLock<Result<regex::Regex, regex::Error>> =
+        std::sync::LazyLock::new(|| regex::Regex::new(r"^[\p{L}\p{M}\p{N}\p{P}\p{S} ]$"));
     if raw
         && value
             .chars()
@@ -14,9 +13,6 @@ fn quote(output: &mut dyn fmt::Write, value: &str, ascii: bool, raw: bool) -> fm
     {
         return write!(output, "`{value}`");
     }
-    static PRINTABLE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
-        regex::Regex::new(r"^[\p{L}\p{M}\p{N}\p{P}\p{S} ]$").expect("printable Unicode categories")
-    });
     output.write_char('"')?;
     for c in value.chars() {
         match c {
@@ -31,7 +27,12 @@ fn quote(output: &mut dyn fmt::Write, value: &str, ascii: bool, raw: bool) -> fm
             '\u{b}' => output.write_str("\\v")?,
             _ => {
                 let mut encoded = [0; 4];
-                if (!ascii || c.is_ascii()) && PRINTABLE.is_match(c.encode_utf8(&mut encoded)) {
+                if (!ascii || c.is_ascii())
+                    && PRINTABLE
+                        .as_ref()
+                        .map_err(|_| fmt::Error)?
+                        .is_match(c.encode_utf8(&mut encoded))
+                {
                     output.write_char(c)?;
                 } else if (c as u32) < 0x20 || c == '\u{7f}' {
                     write!(output, "\\x{:02x}", c as u32)?;
@@ -47,14 +48,17 @@ fn quote(output: &mut dyn fmt::Write, value: &str, ascii: bool, raw: bool) -> fm
 }
 
 #[derive(Default)]
+/// Formatting sink counting Unicode scalar values with checked arithmetic.
 struct CharCount(usize);
 impl fmt::Write for CharCount {
+    /// Count the supplied Unicode scalars and reject counter overflow.
     fn write_str(&mut self, text: &str) -> fmt::Result {
         self.0 = self.0.checked_add(text.chars().count()).ok_or(fmt::Error)?;
         Ok(())
     }
 }
 
+/// Write the requested number of ASCII spaces or zeroes in bounded chunks.
 fn padding(output: &mut dyn fmt::Write, mut count: usize, zero: bool) -> fmt::Result {
     let block = if zero {
         "00000000000000000000000000000000"
@@ -68,6 +72,7 @@ fn padding(output: &mut dyn fmt::Write, mut count: usize, zero: bool) -> fmt::Re
     output.write_str(block.get(..count).ok_or(fmt::Error)?)
 }
 
+/// Measure rendered Unicode scalars, then apply left or right padding to the requested width.
 fn write_padded(
     output: &mut dyn fmt::Write,
     width: Option<usize>,
@@ -90,21 +95,22 @@ fn write_padded(
     }
 }
 
+/// Consume the next Unicode scalar from a borrowed input cursor.
 fn next(input: &mut &str) -> Option<char> {
     let character = input.chars().next()?;
     *input = input.get(character.len_utf8()..)?;
     Some(character)
 }
 
+/// Consume the prefix scalar when present and report whether it matched.
 fn strip(input: &mut &str, prefix: char) -> bool {
-    if let Some(rest) = input.strip_prefix(prefix) {
+    input.strip_prefix(prefix).is_some_and(|rest| {
         *input = rest;
         true
-    } else {
-        false
-    }
+    })
 }
 
+/// Consume decimal width or index digits, abandoning the remaining cursor for excessive values.
 fn number(input: &mut &str) -> Option<usize> {
     let initial = *input;
     let mut value = 0usize;
@@ -121,11 +127,15 @@ fn number(input: &mut &str) -> Option<usize> {
     (initial.len() != input.len()).then_some(value)
 }
 
+/// Track the next string argument and whether explicit argument indexing has occurred.
 struct Operand {
+    /// Zero-based index of the next argument consumed by a format verb.
     next: usize,
+    /// Whether explicit indexing suppresses the trailing unused-argument diagnostic.
     reordered: bool,
 }
 
+/// Consume an optional one-based argument index, updating the operand cursor and index validity.
 fn index(input: &mut &str, operand: &mut Operand, valid: &mut bool, count: usize) -> bool {
     if !strip(input, '[') {
         return false;
@@ -150,6 +160,7 @@ fn index(input: &mut &str, operand: &mut Operand, valid: &mut bool, count: usize
     parsed
 }
 
+/// Take at most the requested number of Unicode scalars without splitting UTF-8.
 fn precision_prefix(value: &str, precision: Option<usize>) -> &str {
     let Some(limit) = precision else { return value };
     let end = value
@@ -159,24 +170,48 @@ fn precision_prefix(value: &str, precision: Option<usize>) -> &str {
     value.get(..end).unwrap_or(value)
 }
 
+#[derive(Clone, Copy)]
+/// Bit assignments for the supported percent-format modifiers.
+enum FormatFlag {
+    /// Pad on the right when a width is supplied.
+    Left = 1,
+    /// Use zeroes for leading width padding.
+    Zero = 2,
+    /// Request alternate quoting or hexadecimal prefixes.
+    Sharp = 4,
+    /// Restrict quoted output to ASCII escapes.
+    Plus = 8,
+    /// Separate hexadecimal bytes with spaces.
+    Space = 16,
+}
+
 #[derive(Default)]
+/// Compact set of parsed percent-format modifiers.
 struct Flags {
-    left: bool,
-    zero: bool,
-    sharp: bool,
-    plus: bool,
-    space: bool,
+    /// Bitwise union of the selected modifier discriminants.
+    bits: u8,
 }
 impl Flags {
+    /// Report whether a modifier is present in the set.
+    const fn contains(&self, flag: FormatFlag) -> bool {
+        self.bits & flag as u8 != 0
+    }
+
+    /// Add a modifier while preserving previously parsed modifiers.
+    const fn insert(&mut self, flag: FormatFlag) {
+        self.bits |= flag as u8;
+    }
+
+    /// Consume supported leading modifier characters, stopping at the first other character.
     fn read(input: &mut &str) -> Self {
         let mut flags = Self::default();
         while let Some(character) = input.chars().next() {
             match character {
-                '-' => flags.left = true,
-                '0' => flags.zero = true,
-                '#' => flags.sharp = true,
-                '+' => flags.plus = true,
-                ' ' => flags.space = true,
+                '-' => flags.insert(FormatFlag::Left),
+                '0' => flags.insert(FormatFlag::Zero),
+                '#' => flags.insert(FormatFlag::Sharp),
+                '+' => flags.insert(FormatFlag::Plus),
+                ' ' => flags.insert(FormatFlag::Space),
                 _ => break,
             }
             let _ = next(input);
@@ -185,11 +220,13 @@ impl Flags {
     }
 }
 
-pub(crate) fn format_one_string(label: &str, language: &str) -> String {
+/// Format a label with one string operand using the percent-style formatter.
+pub fn format_one_string(label: &str, language: &str) -> String {
     format_strings(label, &[language])
 }
 
-pub(crate) fn format_strings(label: &str, arguments: &[&str]) -> String {
+/// Format string operands into an owned string, including diagnostics for malformed directives.
+pub fn format_strings(label: &str, arguments: &[&str]) -> String {
     let mut output = String::new();
     let _ = write_format_strings(label, arguments, &mut output);
     output
@@ -197,7 +234,7 @@ pub(crate) fn format_strings(label: &str, arguments: &[&str]) -> String {
 
 /// Format directly into the selected destination, without a temporary quoted,
 /// padded, or hexadecimal operand. A finite writer can reject any expansion.
-pub(crate) fn write_format_strings(
+pub fn write_format_strings(
     mut input: &str,
     arguments: &[&str],
     output: &mut dyn fmt::Write,
@@ -266,13 +303,17 @@ pub(crate) fn write_format_strings(
         let render = |output: &mut dyn fmt::Write| {
             let text = precision_prefix(argument, precision);
             match verb {
-                's' => output.write_str(text),
-                'v' if !flags.sharp => output.write_str(text),
+                'v' if !flags.contains(FormatFlag::Sharp) => output.write_str(text),
                 'v' => quote(output, text, false, false),
-                'q' => quote(output, text, flags.plus, flags.sharp),
+                'q' => quote(
+                    output,
+                    text,
+                    flags.contains(FormatFlag::Plus),
+                    flags.contains(FormatFlag::Sharp),
+                ),
                 'T' => output.write_str(precision_prefix("string", precision)),
                 'x' | 'X' => write_hex(output, argument, precision, &flags, verb == 'x'),
-                'w' if flags.sharp => quote(output, text, false, false),
+                'w' if flags.contains(FormatFlag::Sharp) => quote(output, text, false, false),
                 _ => output.write_str(text),
             }
         };
@@ -280,11 +321,26 @@ pub(crate) fn write_format_strings(
         if unknown {
             write!(output, "%!{verb}(string=")?;
         }
-        write_padded(output, width, flags.left, flags.zero, render)?;
+        write_padded(
+            output,
+            width,
+            flags.contains(FormatFlag::Left),
+            flags.contains(FormatFlag::Zero),
+            render,
+        )?;
         if unknown {
             output.write_char(')')?;
         }
     }
+    write_extra_arguments(output, arguments, &operand)
+}
+
+/// Append unused-argument diagnostics unless explicit argument indexing was used.
+fn write_extra_arguments(
+    output: &mut dyn fmt::Write,
+    arguments: &[&str],
+    operand: &Operand,
+) -> fmt::Result {
     if let Some(extra) = arguments.get(operand.next..)
         && !operand.reordered
         && !extra.is_empty()
@@ -301,6 +357,7 @@ pub(crate) fn write_format_strings(
     Ok(())
 }
 
+/// Render operand bytes as hexadecimal, applying byte precision, spacing, prefixes, and case.
 fn write_hex(
     output: &mut dyn fmt::Write,
     argument: &str,
@@ -314,10 +371,10 @@ fn write_hex(
         .take(limit.unwrap_or(usize::MAX))
         .enumerate()
     {
-        if flags.space && index > 0 {
+        if flags.contains(FormatFlag::Space) && index > 0 {
             output.write_char(' ')?;
         }
-        if flags.sharp && (flags.space || index == 0) {
+        if flags.contains(FormatFlag::Sharp) && (flags.contains(FormatFlag::Space) || index == 0) {
             output.write_str(prefix)?;
         }
         if lowercase {

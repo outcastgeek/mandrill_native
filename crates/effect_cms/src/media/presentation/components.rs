@@ -65,9 +65,10 @@ pub fn media_preview_frame(
         );
         return html! { img src=(preview_url) alt=(alt) class=(class.trim()); };
     }
-    let label = request
-        .map(|request| media_kind_label(translate, request, kind))
-        .unwrap_or_else(|| normalized_kind_label(translate, kind));
+    let label = request.map_or_else(
+        || normalized_kind_label(translate, kind),
+        |request| media_kind_label(translate, request, kind),
+    );
     let class = format!(
         "flex aspect-video w-full items-center justify-center rounded-2xl border border-dashed border-border bg-muted/20 px-4 text-center text-xs font-semibold uppercase tracking-[0.22em] text-muted-foreground {}",
         class.trim()
@@ -83,9 +84,10 @@ pub fn media_type_badge(
     kind: &str,
     class: &str,
 ) -> Markup {
-    let label = request
-        .map(|request| media_kind_label(translate, request, kind))
-        .unwrap_or_else(|| normalized_kind_label(translate, kind));
+    let label = request.map_or_else(
+        || normalized_kind_label(translate, kind),
+        |request| media_kind_label(translate, request, kind),
+    );
     let base = match kind.trim().to_ascii_lowercase().as_str() {
         MEDIA_KIND_VIDEO => "border-border bg-info-muted text-info-foreground",
         MEDIA_KIND_DOCUMENT => "border-border bg-warning-muted text-warning-foreground",
@@ -95,9 +97,12 @@ pub fn media_type_badge(
     web_components::components::unstyled::badge::Badge(
         &web_components::components::unstyled::badge::BadgeProps {
             variant: web_components::components::shared::VARIANT_OUTLINE,
-            size: web_components::components::shared::SIZE_SM, pill: true,
-            class: class.trim().into(), ..Default::default()
-        }, html!{(label)},
+            size: web_components::components::shared::SIZE_SM,
+            pill: true,
+            class: class.trim().into(),
+            ..Default::default()
+        },
+        html! {(label)},
     )
 }
 
@@ -115,27 +120,27 @@ pub fn provider_chip(provider: &str, class: &str) -> Markup {
     web_components::components::unstyled::badge::Badge(
         &web_components::components::unstyled::badge::BadgeProps {
             variant: web_components::components::shared::VARIANT_OUTLINE,
-            size: web_components::components::shared::SIZE_SM, pill: true,
-            class: class.trim().into(), ..Default::default()
-        }, html!{(provider)},
+            size: web_components::components::shared::SIZE_SM,
+            pill: true,
+            class: class.trim().into(),
+            ..Default::default()
+        },
+        html! {(provider)},
     )
 }
 
 /// Render the kind label through the source key.
 #[must_use]
-pub fn normalized_kind_label(
-    translate: Option<&TranslateKeyFunc<Request>>,
-    kind: &str,
-) -> String {
+pub fn normalized_kind_label(translate: Option<&TranslateKeyFunc<Request>>, kind: &str) -> String {
     let key = match kind.trim().to_ascii_lowercase().as_str() {
         MEDIA_KIND_VIDEO => "media.kind.video",
         MEDIA_KIND_DOCUMENT => "media.kind.document",
         _ => "media.kind.image",
     };
-    match translate {
-        Some(translate) => translate_without_request(translate, key),
-        None => key.to_owned(),
-    }
+    translate.map_or_else(
+        || key.to_owned(),
+        |translate| translate_without_request(translate, key),
+    )
 }
 
 fn translate_without_request(translate: &TranslateKeyFunc<Request>, key: &str) -> String {

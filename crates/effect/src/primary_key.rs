@@ -86,6 +86,9 @@ impl<D: KeyDomain> KeyNamespace<D> {
     ///
     /// # Returns
     /// Type: `Result<Self, KeyError>`.
+    ///
+    /// # Errors
+    /// Returns `EmptyDomain` if the domain tag is blank or `EmptyNamespace` if the supplied namespace is blank.
     pub fn new(name: impl Into<Arc<str>>) -> Result<Self, KeyError> {
         if D::TAG.trim().is_empty() {
             return Err(KeyError::EmptyDomain);
@@ -151,6 +154,9 @@ impl<'a> From<&'a KeySegment> for KeySegmentRef<'a> {
 pub trait KeyParts {
     /// # Returns
     /// Type: `Result<Vec<KeySegment>, KeyError>`.
+    ///
+    /// # Errors
+    /// Returns the implementation's key error if its logical identity cannot be represented as valid components.
     fn key_segments(&self) -> Result<Vec<KeySegment>, KeyError>;
 }
 
@@ -177,7 +183,7 @@ impl KeyParts for Arc<str> {
     /// # Returns
     /// Type: `Result<Vec<KeySegment>, KeyError>`.
     fn key_segments(&self) -> Result<Vec<KeySegment>, KeyError> {
-        Ok(vec![KeySegment::Text(Arc::clone(self))])
+        Ok(vec![KeySegment::Text(Self::clone(self))])
     }
 }
 
@@ -204,7 +210,7 @@ impl KeyParts for Arc<[u8]> {
     /// # Returns
     /// Type: `Result<Vec<KeySegment>, KeyError>`.
     fn key_segments(&self) -> Result<Vec<KeySegment>, KeyError> {
-        Ok(vec![KeySegment::Binary(Arc::clone(self))])
+        Ok(vec![KeySegment::Binary(Self::clone(self))])
     }
 }
 
@@ -310,6 +316,9 @@ impl<D: KeyDomain> StableKey<D> {
     ///
     /// # Returns
     /// Type: `Result<Self, KeyError>`.
+    ///
+    /// # Errors
+    /// Returns a key-validation or encoded-size error, or `AllocationFailed` if reserving the canonical encoded bytes fails.
     pub fn new(
         namespace: &KeyNamespace<D>,
         segments: impl IntoIterator<Item = KeySegment>,
@@ -404,6 +413,9 @@ impl<D: KeyDomain> StableKey<D> {
     ///
     /// # Returns
     /// Type: `Result<Self, KeyError>`.
+    ///
+    /// # Errors
+    /// Returns the canonical decoder's key error if the bytes do not represent a valid key for this domain.
     pub fn from_encoded(encoded: Arc<[u8]>) -> Result<Self, KeyError> {
         Self::validate_encoded(&encoded)?;
         Ok(Self {

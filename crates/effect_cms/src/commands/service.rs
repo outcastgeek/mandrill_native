@@ -10,12 +10,14 @@ use std::fmt;
 use std::sync::Arc;
 
 use effect::memory::MemoryError;
-use effect::{AtomicRef, Effect, effect, effect_map_error, effect_ref, effect_try_sync, effect_using};
+use effect::{
+    AtomicRef, Effect, effect, effect_map_error, effect_ref, effect_try_sync, effect_using,
+};
 use effect_server::Request;
 
 use crate::definitions::{
-    RESOURCE_ACTION_TRANSLATE, Registry, ResourceAction, ResourceDefinition, ResourceKind, SharedMap,
-    UnknownResourceKind,
+    RESOURCE_ACTION_TRANSLATE, Registry, ResourceAction, ResourceDefinition, ResourceKind,
+    SharedMap, UnknownResourceKind,
 };
 use crate::queries::{ResourceDetailQuery, ResourceListQuery};
 
@@ -23,7 +25,10 @@ use super::actions::{ActionLabelResolver, SubmitActionVM};
 use super::bindings::ResourceCommandBindings;
 use super::work::PreparedCommandWork;
 
-type SelectedWork<E> = (Arc<PreparedCommandWork>, Arc<dyn Fn(MemoryError) -> E + Send + Sync>);
+type SelectedWork<E> = (
+    Arc<PreparedCommandWork>,
+    Arc<dyn Fn(MemoryError) -> E + Send + Sync>,
+);
 
 /// The invalid-request message.
 pub const ERR_INVALID_REQUEST: &str = "contentmgmt: invalid request";
@@ -39,13 +44,19 @@ pub const ERR_UNSUPPORTED_ACTION: &str = "contentmgmt: unsupported action";
 pub struct InputBytes(Vec<u8>);
 
 impl PartialEq<str> for InputBytes {
-    fn eq(&self, other: &str) -> bool { self.as_bytes() == other.as_bytes() }
+    fn eq(&self, other: &str) -> bool {
+        self.as_bytes() == other.as_bytes()
+    }
 }
 impl PartialEq<&str> for InputBytes {
-    fn eq(&self, other: &&str) -> bool { self.as_bytes() == other.as_bytes() }
+    fn eq(&self, other: &&str) -> bool {
+        self.as_bytes() == other.as_bytes()
+    }
 }
 impl PartialEq<String> for InputBytes {
-    fn eq(&self, other: &String) -> bool { self.as_bytes() == other.as_bytes() }
+    fn eq(&self, other: &String) -> bool {
+        self.as_bytes() == other.as_bytes()
+    }
 }
 
 impl<'de> serde::Deserialize<'de> for InputBytes {
@@ -83,19 +94,22 @@ impl InputBytes {
     }
 
     /// Borrow the bytes as text, or report that they are not text.
+    ///
+    /// # Errors
+    /// Returns a UTF-8 error if the retained bytes are not valid UTF-8.
     pub fn to_str(&self) -> Result<&str, std::str::Utf8Error> {
         std::str::from_utf8(&self.0)
     }
 
     /// Whether the value contains no bytes.
     #[must_use]
-    pub fn is_empty(&self) -> bool {
+    pub const fn is_empty(&self) -> bool {
         self.0.is_empty()
     }
 
     /// The number of owned bytes.
     #[must_use]
-    pub fn len(&self) -> usize {
+    pub const fn len(&self) -> usize {
         self.0.len()
     }
 
@@ -209,11 +223,20 @@ impl Eq for MutationResult {}
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum CommandError<E> {
     /// A malformed or incomplete command request.
-    InvalidRequest(String),
+    InvalidRequest(
+        /// Diagnostic describing the invalid command input.
+        String,
+    ),
     /// An action the definition does not declare.
-    UnsupportedAction(ResourceAction),
+    UnsupportedAction(
+        /// Action identifier refused by the definition.
+        ResourceAction,
+    ),
     /// The consumer's expected validation/execution failure.
-    Consumer(E),
+    Consumer(
+        /// Original validation or execution failure.
+        E,
+    ),
 }
 
 impl<E> CommandError<E> {
@@ -225,13 +248,13 @@ impl<E> CommandError<E> {
 
     /// Build an unsupported-action failure.
     #[must_use]
-    pub fn unsupported_action(action: ResourceAction) -> Self {
+    pub const fn unsupported_action(action: ResourceAction) -> Self {
         Self::UnsupportedAction(action)
     }
 
     /// The consumer's expected failure, when this is a consumer failure.
     #[must_use]
-    pub fn consumer_cause(&self) -> Option<&E> {
+    pub const fn consumer_cause(&self) -> Option<&E> {
         match self {
             Self::InvalidRequest(_) | Self::UnsupportedAction(_) => None,
             Self::Consumer(cause) => Some(cause),
@@ -373,7 +396,11 @@ where
     /// Construct the command service.
     #[must_use]
     pub fn new(resources: Arc<dyn Registry + Send + Sync>, options: Options<E, R>) -> Self {
-        Self { resources, options, work: None }
+        Self {
+            resources,
+            options,
+            work: None,
+        }
     }
 
     /// Use the caller's preprovisioned command workspace and typed refusal mapping.
@@ -394,8 +421,15 @@ where
         program: Effect<A, O, R>,
         map: impl Fn(CommandError<E>) -> O + Send + Sync + 'static,
     ) -> Effect<A, O, R> {
-        let Some((work, on_capacity)) = self.work.clone() else { return program };
-        let request = request.clone();
+        let Some((work, on_capacity)) = self.work.clone() else {
+            return program;
+        };
+        let request = match request.try_clone() {
+            Ok(request) => request,
+            Err(error) => {
+                return effect::effect_from_result! { once; result: Err(map(CommandError::Consumer(on_capacity(error)))), };
+            }
+        };
         let identity = identity.map(|(kind, action)| (kind.clone(), action.clone()));
         effect_using! {
             acquire: effect_try_sync! {
@@ -413,12 +447,16 @@ where
 
     fn check_work_input(&self, input: &CommandInput) -> Result<(), CommandError<E>> {
         if let Some((work, on_capacity)) = &self.work {
-            work.check_input(input).map_err(|error| CommandError::Consumer(on_capacity(error)))?;
+            work.check_input(input)
+                .map_err(|error| CommandError::Consumer(on_capacity(error)))?;
         }
         Ok(())
     }
 
-    pub(crate) fn preflight_input(&self, input: &CommandInputHandle) -> Option<Effect<(), CommandError<E>, R>> {
+    pub(crate) fn preflight_input(
+        &self,
+        input: &CommandInputHandle,
+    ) -> Option<Effect<(), CommandError<E>, R>> {
         self.work.as_ref()?;
         let service = self.clone();
         let input = input.clone();
@@ -443,7 +481,10 @@ where
     ) -> Effect<Vec<SubmitActionVM>, UnknownResourceKind, R> {
         let resources = Arc::clone(&self.resources);
         let label = self.options.resolve_action_label.clone();
-        let request = request.clone();
+        let request = match request.try_clone() {
+            Ok(request) => request,
+            Err(error) => return effect::effect_die! { defect: effect::Defect::from(error), },
+        };
         let kind = kind.clone();
         effect_try_sync! {
             body {
@@ -464,9 +505,12 @@ where
     #[must_use]
     pub fn supports(&self, kind: &ResourceKind, action: &ResourceAction) -> bool {
         let mut supported = false;
-        self.resources.visit_definition(kind, &mut |definition| {
-            supported = decide_action_support(definition, action);
-        }).is_ok() && supported
+        self.resources
+            .visit_definition(kind, &mut |definition| {
+                supported = decide_action_support(definition, action);
+            })
+            .is_ok()
+            && supported
     }
 
     /// Execute the bound executor for a validated input.
@@ -483,7 +527,12 @@ where
         request: &Request,
         input: Option<CommandInputHandle>,
     ) -> Effect<MutationResult, CommandError<E>, R> {
-        self.with_work(request, None, self.execute_admitted(request, input), std::convert::identity)
+        self.with_work(
+            request,
+            None,
+            self.execute_admitted(request, input),
+            std::convert::identity,
+        )
     }
 
     pub(crate) fn execute_admitted(
@@ -492,11 +541,14 @@ where
         input: Option<CommandInputHandle>,
     ) -> Effect<MutationResult, CommandError<E>, R> {
         let service = self.clone();
-        let request = request.clone();
+        let request = match request.try_clone() {
+            Ok(request) => request,
+            Err(error) => return effect::effect_die! { defect: effect::Defect::from(error), },
+        };
         effect! {
             let service = service.clone();
-            let request = request.clone();
             let input = input.clone();
+            let request = match request.try_clone() { Ok(request) => request, Err(error) => effect::effect_die! { defect: effect::Defect::from(error), }? };
             let input = effect_try_sync! {
                 once;
                 body: move || {
@@ -510,14 +562,7 @@ where
                 reference: validation_input,
                 modify: move |value| {
                     service_for_validation.check_work_input(value)?;
-                    match service_for_validation
-                        .options
-                        .validate_command_input
-                        .as_ref()
-                    {
-                        Some(validate) => validate(value).map_err(CommandError::Consumer),
-                        None => Ok(()),
-                    }
+                    service_for_validation.options.validate_command_input.as_ref().map_or_else(|| Ok(()), |validate| validate(value).map_err(CommandError::Consumer))
                 },
             }?;
             effect_try_sync! {
@@ -597,7 +642,7 @@ where
     R: Send + Sync + 'static,
 {
     fn supports(&self, kind: &ResourceKind, action: &ResourceAction) -> bool {
-        CommandService::supports(self, kind, action)
+        Self::supports(self, kind, action)
     }
 }
 
@@ -626,11 +671,18 @@ fn resolve_available_actions(
     for index in 0..action_count {
         // Capture the current element after the preceding callback. Release the
         // shared-list read lock before invoking consumer code.
-        let action = definition.actions.with(|actions| actions[index].clone());
-        out.push(SubmitActionVM {
-            label: resolve_action_label(label, request, kind, &action),
-            action,
-        });
+        // action_count is this immutable header's length. Safe SharedList
+        // construction validates the visible range, and shared backing never
+        // shrinks; preceding callbacks may overwrite slots but cannot remove one.
+        if let Some(action) = definition
+            .actions
+            .with(|actions| actions.get(index).cloned())
+        {
+            out.push(SubmitActionVM {
+                label: resolve_action_label(label, request, kind, &action),
+                action,
+            });
+        }
     }
     if !definition.widgets.is_empty() {
         let action = ResourceAction::new(RESOURCE_ACTION_TRANSLATE);
@@ -649,10 +701,10 @@ fn resolve_action_label(
     kind: &ResourceKind,
     action: &ResourceAction,
 ) -> String {
-    match label {
-        Some(resolve) => resolve(request, kind, action),
-        None => action.as_str().to_owned(),
-    }
+    label.map_or_else(
+        || action.as_str().to_owned(),
+        |resolve| resolve(request, kind, action),
+    )
 }
 
 /// Decide action support for one resolved definition.

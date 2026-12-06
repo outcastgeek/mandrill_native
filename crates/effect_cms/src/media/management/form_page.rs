@@ -8,23 +8,23 @@
 
 use std::sync::Arc;
 
+type MediaFormInputSelection = (MediaAssetFormInput, ResourceViewMode, Vec<(String, String)>);
+
 use effect::{Effect, effect, effect_sync};
 use effect_server::Request;
 use maud::Markup;
 
+use super::media_form::media_asset_resource_form_state;
 use crate::definitions::{
     RESOURCE_VIEW_MODE_EDIT, RESOURCE_VIEW_MODE_NEW, Registry, ResourceKind, ResourceViewMode,
 };
-use crate::forms::{
-    FormPageBinding, FormPageSource, ResourceFormPageVM, build_resource_form_page,
-};
+use crate::forms::{FormPageBinding, FormPageSource, ResourceFormPageVM, build_resource_form_page};
 use crate::localization::TranslateKeyFunc;
 use crate::media::assets::MediaAssetFormInput;
 use crate::media::assets::{
     default_media_asset_form_input, media_asset_form_input_from_record,
     media_asset_form_input_from_request as parse_media_asset_form_input,
 };
-use super::media_form::media_asset_resource_form_state;
 use crate::queries::path_value;
 use crate::routing::RoutePathBuilder;
 use crate::validation::ValidationResult;
@@ -67,14 +67,16 @@ where
     pub translate_key: Option<TranslateKeyFunc<Request>>,
 }
 
-impl<C, E, R> Clone for MediaAssetFormPageOptions<C, E, R>
+impl<C, E, R> MediaAssetFormPageOptions<C, E, R>
 where
     E: Send + 'static,
     R: Send + Sync + 'static,
 {
-    fn clone(&self) -> Self {
-        Self {
-            request: self.request.clone(),
+    /// # Errors
+    /// Returns a memory error if retaining the request fails; the original options remain intact.
+    pub fn try_clone(&self) -> Result<Self, effect::memory::MemoryError> {
+        Ok(Self {
+            request: self.request.try_clone()?,
             forms: self.forms.clone(),
             context: Arc::clone(&self.context),
             resources: Arc::clone(&self.resources),
@@ -85,7 +87,7 @@ where
             validation: self.validation.clone(),
             route_path: self.route_path.clone(),
             translate_key: self.translate_key.clone(),
-        }
+        })
     }
 }
 
@@ -139,9 +141,8 @@ where
 }
 
 /// Builds one media asset form page for a request and validation result.
-pub type MediaFormPageBuilder<E, R> = Arc<
-    dyn Fn(&Request, ValidationResult) -> Effect<Option<Markup>, E, R> + Send + Sync + 'static,
->;
+pub type MediaFormPageBuilder<E, R> =
+    Arc<dyn Fn(&Request, ValidationResult) -> Effect<Option<Markup>, E, R> + Send + Sync + 'static>;
 
 /// Construct the store-backed form page builder.
 #[must_use]
@@ -154,12 +155,16 @@ where
     R: Send + Sync + 'static,
 {
     Arc::new(move |request, result| {
-        let request = request.clone();
+        let request = match request.try_clone() {
+            Ok(request) => request,
+            Err(error) => return effect::effect_die! {defect:effect::Defect::from(error),},
+        };
         let options = options.clone();
         effect! {
-            let request = request.clone();
+            let request_capture = request.try_clone();
             let options = options.clone();
             let result = result.clone();
+            let request = crate::media::assets::checked_media_capture(request_capture)?;
             let (input, mode, edit_params) = load_media_asset_form_input(
                 &options.context,
                 &request,
@@ -169,8 +174,9 @@ where
                 options.form_policy,
                 options.invalid_request_error.clone(),
             )?;
+            let page_request = crate::media::assets::checked_media_capture(request.try_clone())?;
             let page = build_media_asset_form_page(MediaAssetFormPageOptions {
-                request: request.clone(),
+                request: page_request,
                 forms: options.forms.clone(),
                 context: Arc::clone(&options.context),
                 resources: Arc::clone(&options.resources),
@@ -182,16 +188,12 @@ where
                 route_path: options.route_path.clone(),
                 translate_key: options.translate_key.clone(),
             })?;
-            match options.render_page.as_ref() {
-                Some(render) => Some(render(&request, &page)),
-                None => None,
-            }
+            options.render_page.as_ref().map(|render| render(&request, &page))
         }
     })
 }
 
 /// Build the media asset form page.
-#[must_use]
 pub fn build_media_asset_form_page<C, E, R>(
     options: MediaAssetFormPageOptions<C, E, R>,
 ) -> Effect<ResourceFormPageVM, E, R>
@@ -200,7 +202,10 @@ where
     E: Send + 'static,
     R: Send + Sync + 'static,
 {
-    let request = options.request.clone();
+    let request = match options.request.try_clone() {
+        Ok(request) => request,
+        Err(error) => return effect::effect_die! {defect:effect::Defect::from(error),},
+    };
     let kind = if options.kind.as_str().is_empty() {
         ResourceKind::new(crate::definitions::RESOURCE_KIND_MEDIA)
     } else {
@@ -212,13 +217,16 @@ where
         options.mode.clone()
     };
     effect! {
-        let request = request.clone();
-        let options = options.clone();
+        let request_capture = request.try_clone();
+        let options_capture = options.try_clone();
         let kind = kind.clone();
         let mode = mode.clone();
-        let state_request = request.clone();
+        let state_request_capture = request.try_clone();
         let state_input = options.input.clone();
         let state_translate = options.translate_key.clone();
+        let request = crate::media::assets::checked_media_capture(request_capture)?;
+        let options = crate::media::assets::checked_media_capture(options_capture)?;
+        let state_request = crate::media::assets::checked_media_capture(state_request_capture)?;
         let state = effect_sync! {
             body {
                 media_asset_resource_form_state(
@@ -257,21 +265,25 @@ fn load_media_asset_form_input<C, E, R>(
     result: &ValidationResult,
     form_policy: crate::attachments::MediaFormPolicy,
     invalid_request_error: MediaInvalidRequest<E>,
-) -> Effect<(MediaAssetFormInput, ResourceViewMode, Vec<(String, String)>), E, R>
+) -> Effect<MediaFormInputSelection, E, R>
 where
     C: Send + Sync + 'static,
     E: Send + 'static,
     R: Send + Sync + 'static,
 {
     let _ = context;
-    let request = request.clone();
+    let request = match request.try_clone() {
+        Ok(request) => request,
+        Err(error) => return effect::effect_die! {defect:effect::Defect::from(error),},
+    };
     let runtime = runtime.clone();
     let result = result.clone();
     effect! {
-        let request = request.clone();
+        let request_capture = request.try_clone();
         let runtime = runtime.clone();
         let result = result.clone();
         let invalid_request_error = invalid_request_error.clone();
+        let request = crate::media::assets::checked_media_capture(request_capture)?;
         let mode = media_asset_form_mode(&request, &result);
         if !request.method().as_str().eq_ignore_ascii_case("GET") {
             let input = parse_media_asset_form_input::<E, R>(
@@ -294,18 +306,18 @@ where
                 (true, _) | (false, None) => None,
                 (false, Some(store)) => store.get_by_id(id.into())?,
             };
-            match loaded {
-                Some(record) => (
-                    media_asset_form_input_from_record(&record),
-                    mode.clone(),
-                    vec![("id".to_owned(), path_value(&request, "id"))],
-                ),
-                None => (
+            loaded.map_or_else(
+                || (
                     default_media_asset_form_input(),
                     mode.clone(),
                     media_asset_form_edit_params(&request, &mode),
                 ),
-            }
+                |record| (
+                    media_asset_form_input_from_record(&record),
+                    mode.clone(),
+                    vec![("id".to_owned(), path_value(&request, "id"))],
+                ),
+            )
         }
     }
 }
@@ -322,7 +334,10 @@ pub fn media_asset_form_mode(request: &Request, result: &ValidationResult) -> Re
     }
 }
 
-fn media_asset_form_edit_params(request: &Request, mode: &ResourceViewMode) -> Vec<(String, String)> {
+fn media_asset_form_edit_params(
+    request: &Request,
+    mode: &ResourceViewMode,
+) -> Vec<(String, String)> {
     if mode.as_str() != RESOURCE_VIEW_MODE_EDIT {
         return Vec::new();
     }

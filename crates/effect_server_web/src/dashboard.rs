@@ -67,7 +67,7 @@ pub struct DashboardPage {
 pub struct DashboardPresentation<E: Send + 'static, R: Send + Sync + 'static> {
     /// Initial finite operator page.
     pub page: Arc<dyn Fn(DashboardPage) -> Effect<HtmlContent, E, R> + Send + Sync>,
-    /// Finite live fragment retaining FRAGMENT_TARGET in application markup.
+    /// Finite live fragment retaining `FRAGMENT_TARGET` in application markup.
     pub fragment: Arc<dyn Fn(DashboardPage) -> Effect<HtmlContent, E, R> + Send + Sync>,
     /// Finite compatibility view selected by application policy.
     pub compatibility: Arc<dyn Fn(DashboardPage) -> Effect<HtmlContent, E, R> + Send + Sync>,
@@ -107,13 +107,20 @@ pub struct DashboardPolicy {
 
 /// Dedicated finite HTML, SSE output and live session owners for protected operational routes.
 pub struct PreparedDashboardOutput {
+    /// Prepared finite HTML destinations for dashboard page responses.
     pages: SlotPool<'static, Buffer<'static>>,
+    /// Prepared finite byte destinations for live dashboard fragments.
     frames: SlotPool<'static, Buffer<'static>>,
-    sessions: Arc<PreparedProviderAdmission>,
+    /// Prepared live-dashboard session admission authority.
+    sessions: PreparedProviderAdmission,
+    /// Selected maximum simultaneous dashboard sessions.
     capacity: NonZeroUsize,
 }
 impl PreparedDashboardOutput {
     /// Region bytes for both buffers and live session admission, excluding allocator overhead.
+    ///
+    /// # Errors
+    /// Returns a layout or arithmetic error if prepared page, frame, or session backing cannot be represented.
     pub fn storage_bytes(
         pages: usize,
         html_bytes: Bytes,
@@ -128,6 +135,9 @@ impl PreparedDashboardOutput {
     }
 
     /// Provision finite views, live frames and the selected session limit.
+    ///
+    /// # Errors
+    /// Returns the actual layout, arithmetic, or regional allocation refusal while provisioning dashboard output.
     pub fn prepare(
         memory: &PreparedMemory<'static>,
         region: RegionId,
@@ -141,18 +151,23 @@ impl PreparedDashboardOutput {
         Ok(Self {
             pages: memory.buffers(region, pages, html_bytes)?,
             frames: memory.buffers(region, frames, frame_bytes)?,
-            sessions: Arc::new(PreparedProviderAdmission::prepare(
-                memory, region, sessions, 0,
-            )?),
+            sessions: PreparedProviderAdmission::prepare(memory, region, sessions, 0)?,
             capacity: sessions,
         })
     }
 }
 
-#[derive(Clone)]
 enum DashboardSessions {
     Ordinary(SessionAdmission),
-    Prepared(Arc<PreparedProviderAdmission>),
+    Prepared(Arc<PreparedDashboardOutput>),
+}
+impl DashboardSessions {
+    fn try_clone(&self) -> Result<Self, MemoryError> {
+        match self {
+            Self::Ordinary(owner) => owner.try_clone().map(Self::Ordinary),
+            Self::Prepared(owner) => Ok(Self::Prepared(Arc::clone(owner))),
+        }
+    }
 }
 /// Prepared protected route set, distinct from public availability aliases.
 #[must_use]
@@ -171,6 +186,9 @@ impl<E: Send + 'static, R: Send + Sync + 'static> Clone for ProtectedDashboard<E
 impl<E: Send + 'static, R: HasRequest + Send + Sync + 'static> ProtectedDashboard<E, R> {
     /// Build protected initial/live/compatibility routes. The sampler remains host
     /// owned; every live session acquires a permit in the actual native body scope.
+    ///
+    /// # Errors
+    /// Returns native Server registration, configuration, or memory failure while constructing the dashboard routes.
     pub fn new<S: Send + 'static>(
         policy: DashboardPolicy,
         access: OperatorAccess<E, R>,
@@ -191,6 +209,9 @@ impl<E: Send + 'static, R: HasRequest + Send + Sync + 'static> ProtectedDashboar
     }
 
     /// Build the protected routes with independent finite view and frame backing.
+    ///
+    /// # Errors
+    /// Returns a session-capacity mismatch or native Server registration, configuration, or memory failure.
     pub fn new_prepared<S: Send + 'static>(
         policy: DashboardPolicy,
         access: OperatorAccess<E, R>,
@@ -224,237 +245,51 @@ impl<E: Send + 'static, R: HasRequest + Send + Sync + 'static> ProtectedDashboar
             Some(storage) if storage.capacity != policy.sessions => {
                 return Err(ServerError::Invalid("dashboard session capacity".into()));
             }
-            Some(storage) => DashboardSessions::Prepared(storage.sessions.clone()),
+            Some(storage) => DashboardSessions::Prepared(Arc::clone(storage)),
             None => DashboardSessions::Ordinary(SessionAdmission::new(policy.sessions)),
         };
         let inject = Arc::new(inject);
         let native_error: Arc<dyn Fn(ServerError) -> E + Send + Sync> = Arc::new(native_error);
         let mut routes = router! {}?;
         let methods = HttpMethodSet::new(vec![http::Method::GET])?;
-        for (path, render) in [
-            (policy.page.clone(), presentation.page.clone()),
-            (
-                policy.compatibility.clone(),
-                presentation.compatibility.clone(),
-            ),
-        ] {
-            let access = access.clone();
-            let sampler = sampler.clone();
-            let inject = inject.clone();
-            let render = render.clone();
-            let path_for_view = path.clone();
-            let bound = policy.html_bytes;
-            let page_error = native_error.clone();
-            let page_output = output.clone();
-            let reply = effect! {
-                let access = access.clone();
-                let sampler = sampler.clone();
-                let inject = inject.clone();
-                let render = render.clone();
-                let path = path_for_view.clone();
-                let page_error = page_error.clone();
-                let page_output = page_output.clone();
-                let reserve_error = page_error.clone();
-                let reserved = effect_try_sync! {
-                    body: move || page_output.as_ref()
-                        .map(|storage| storage.pages.try_checkout())
-                        .transpose(),
-                    on_error: move |error| reserve_error(ServerError::Memory(error)),
-                }?;
-                let request = server! { request; }?;
-                (access.authorize)(request)?;
-                let status = effect_map_error! { program: sampler.status(), map: move |error| inject(error), }?;
-                let html = render(DashboardPage {
-                    snapshot: status.sample.clone(),
-                    degraded: status.failure.is_some(),
-                    path,
-                    interval: sampler.interval,
-                })?;
-                effect::effect_from_result! { once; result: finite_html(html, bound, &page_error, reserved), }?
-            };
-            routes = router! {
-                source: routes,
-                methods(methods.clone(), path.as_ref(), registered! {
-                    endpoint(endpoint! { effect(reply) }),
-                }),
-            }?;
-        }
-        let live_policy = policy.clone();
-        let live_access = access.clone();
-        let live_sampler = sampler.clone();
-        let live_inject = inject.clone();
-        let live_errors = native_error.clone();
-        let live_presentation = presentation.clone();
-        let live_output = output;
-        let live = endpoint! {
-            body: move |context| {
-            let policy = live_policy.clone();
-            let sampler = live_sampler.clone();
-            let presentation = live_presentation.clone();
-            let inject = live_inject.clone();
-            let errors = live_errors.clone();
-            let admission = admission.clone();
-            let access = live_access.clone();
-            let output = live_output.clone();
-            async move {
-                let request = effect! { bind_in_context; context: context, program: server! { request; }, }
-                    .await?;
-                effect! { bind_in_context; context: context, program: (access.authorize)(request.clone()), }.await?;
-                let cursor = effect_server::sse_cursor(&request, policy.sse).map_err({
-                    let errors = errors.clone();
-                    move |error| errors(error)
-                });
-                effect! { bind_in_context; context: context, program: effect::effect_from_result! { once; result: cursor, }, }.await?;
-                let admitted = match admission {
-                    DashboardSessions::Ordinary(admission) => {
-                        let reservation = effect! { bind_in_context; context: context, program: admission.reservation(), }.await?;
-                        reservation.with(|result| result.as_ref().map(|_| ()).map_err(|error| *error))
-                            .map_err(Exit::Die)?
-                    }
-                    DashboardSessions::Prepared(admission) => {
-                        let reservation = effect! {
-                            bind_in_context;
-                            context: context,
-                            program: effect_using! {
-                            binding;
-                            acquire: effect_sync! { body: move || admission.admit() },
-                        },
-                        }.await?;
-                        reservation.with(|result| match result {
-                            Ok(_) => Ok(Ok(())),
-                            Err(PreparedAdmissionError::Admission(denial)) => Ok(Err(*denial)),
-                            Err(PreparedAdmissionError::Memory(error)) => Err(*error),
-                        }).map_err(Exit::Die)?
-                            .map_err(|error| Exit::Fail(errors(ServerError::Memory(error))))?
-                    }
-                };
-                if let Err(denial) = admitted {
-                    let reserved = output.as_ref().map(|storage| storage.pages.try_checkout()).transpose()
-                        .map_err(|error| Exit::Fail(errors(ServerError::Memory(error))))?;
-                    let html = effect! { bind_in_context; context: context, program: (presentation.capacity)(denial), }.await?;
-                    let reply =
-                        finite_html(html, policy.html_bytes, &errors, reserved).map_err(Exit::Fail)?;
-                    let status =
-                        effect_server::BodyStatus::new(http::StatusCode::SERVICE_UNAVAILABLE)
-                            .map_err(|error| Exit::Fail(errors(error)))?;
-                    return Ok(reply! { status(status); source(reply); });
-                }
-                let source = sampler.changes_with({
-                    let inject = inject.clone();
-                    move |error| inject(error)
-                });
-                let fragment = presentation.fragment.clone();
-                let native_error = errors.clone();
-                let view_policy = policy.clone();
-                let interval = sampler.interval;
-                let program = stream! {
-                    source: source,
-                    write: move |status, writer| {
-                        let errors = native_error.clone();
-                        let policy = view_policy.clone();
-                        let fragment = fragment.clone();
-                        let output = output.clone();
-                        effect_future! {
-                            exit_with_context; body: move |env: Arc<R>, context| {
-                                let errors = errors.clone();
-                                let policy = policy.clone();
-                                let fragment = fragment.clone();
-                                let output = output.clone();
-                                let writer = writer.clone();
-                                let status = status.clone();
-                                async move {
-                                    let reserved = match output.as_ref().map(|slots| slots.frames.try_checkout()).transpose() {
-                                        Ok(reserved) => reserved,
-                                        Err(error) => return Exit::Fail(errors(ServerError::Memory(error))),
-                                    };
-                                    let html = match effect::effect! {
-                                        run_in_context;
-                                        context: context,
-                                        program: fragment(DashboardPage {
-                                        snapshot: status.sample.clone(),
-                                        degraded: status.failure.is_some(),
-                                        path: policy.page.clone(),
-                                        interval,
-                                    }),
-                                        environment: env.clone(),
-                                    }.await.into_failure() {
-                                        Ok(html) => html,
-                                        Err(failure) => return failure,
-                                    };
-                                    let reply: Reply<E,R> = reply! { html(html) };
-                                    let finite = match reply.into_finite(policy.html_bytes) {
-                                        Ok(finite) => finite,
-                                        Err(error) => return Exit::Fail(errors(error)),
-                                    };
-                                    let html = match std::str::from_utf8(&finite.bytes) {
-                                        Ok(html) => html,
-                                        Err(_) => return Exit::Fail(errors(ServerError::Invalid("diagnostic HTML UTF-8".into()))),
-                                    };
-                                    if let Some(buffer) = reserved {
-                                        let view = match prepared_fragment(buffer, html, policy.sse) {
-                                            Ok(view) => view,
-                                            Err(error) => return Exit::Fail(errors(error)),
-                                        };
-                                        drop(finite);
-                                        effect::effect! {
-                                            run_in_context;
-                                            context: context,
-                                            program: effect_server::stream! { write_lease; writer: writer, view: view, },
-                                            environment: env,
-                                        }.await
-                                    } else {
-                                        let mut data = String::new();
-                                        for (index, line) in html.lines().enumerate() {
-                                            if index != 0 {
-                                                data.push('\n');
-                                            }
-                                            data.push_str("elements ");
-                                            data.push_str(line);
-                                        }
-                                        drop(finite);
-                                        effect::effect! {
-                                            run_in_context;
-                                            context: context,
-                                            program: effect_server::stream! {
-                                                sse;
-                                                writer: writer,
-                                                record: SseRecord {
-                                            event: Some("datastar-patch-elements".into()),
-                                            id: None,
-                                            retry: None,
-                                            data,
-                                        },
-                                                policy: policy.sse,
-                                            },
-                                            environment: env,
-                                        }.await
-                                    }
-                                }
-                            },
-                        }
-                    },
-
-                };
-                Ok(reply! {
-                    header(
-                        http::header::CACHE_CONTROL,
-                        http::HeaderValue::from_static("no-store"),
-                    );
-                    header(
-                        http::header::VARY,
-                        http::HeaderValue::from_static("Authorization, Cookie"),
-                    );
-                    sse(program);
-                })
-            }
+        routes = dashboard_page_routes(
+            routes,
+            &methods,
+            &PageRouteSetup {
+                policy: &policy,
+                access: &access,
+                presentation: &presentation,
+                sampler: &sampler,
+                inject: &inject,
+                native_error: &native_error,
+                output: &output,
             },
-        };
+        )?;
+        let live_policy = policy.clone();
+        let live_access = access;
+        let live_sampler = sampler.try_clone().map_err(ServerError::Memory)?;
+        let live_inject = inject;
+        let live_errors = native_error.clone();
+        let live_presentation = presentation;
+        let live_output = output;
+        let live = dashboard_live_endpoint(LiveDashboardSetup {
+            live_policy,
+            live_sampler,
+            live_presentation,
+            live_inject,
+            live_errors,
+            admission,
+            live_access,
+            live_output,
+        });
         routes = router! {
             source: routes,
             methods(methods, policy.live.as_ref(), registered! {
                 endpoint(live),
             }),
         }?;
+        drop(policy);
+        drop(sampler);
         Ok(Self { routes })
     }
     /// Consume protected registrations into the existing server/router assembly.
@@ -462,6 +297,340 @@ impl<E: Send + 'static, R: HasRequest + Send + Sync + 'static> ProtectedDashboar
     pub fn routes(self) -> Router<E, R> {
         self.routes
     }
+}
+
+struct LiveDashboardSetup<E: Send + 'static, R: Send + Sync + 'static, S: Send + 'static, I> {
+    /// Checked path, timing and session bounds for the live endpoint.
+    live_policy: DashboardPolicy,
+    /// Runtime sampler retained by the live dashboard stream.
+    live_sampler: RuntimeSampler<S>,
+    /// Selected application renderers for safe diagnostic projections.
+    live_presentation: DashboardPresentation<E, R>,
+    /// Selected diagnostic error injection callback.
+    live_inject: Arc<I>,
+    /// Selected native Server error mapper for the live endpoint.
+    live_errors: Arc<dyn Fn(ServerError) -> E + Send + Sync>,
+    /// Live session admission using its selected ordinary or prepared owner.
+    admission: DashboardSessions,
+    /// Operator authorization checked before live diagnostic access.
+    live_access: OperatorAccess<E, R>,
+    /// Optional physical output and session capacity for live dashboards.
+    live_output: Option<Arc<PreparedDashboardOutput>>,
+}
+
+fn dashboard_live_endpoint<E, R, S, I>(
+    setup: LiveDashboardSetup<E, R, S, I>,
+) -> effect_server::Endpoint<E, R>
+where
+    E: Send + 'static,
+    R: HasRequest + Send + Sync + 'static,
+    S: Send + 'static,
+    I: Fn(DiagnosticsError<S>) -> E + Send + Sync + 'static,
+{
+    let LiveDashboardSetup {
+        live_policy,
+        live_sampler,
+        live_presentation,
+        live_inject,
+        live_errors,
+        admission,
+        live_access,
+        live_output,
+    } = setup;
+    endpoint! {
+        body: move |context| {
+        let policy = live_policy.clone();
+        let sampler = live_sampler.try_clone();
+        let presentation = live_presentation.clone();
+        let inject = live_inject.clone();
+        let errors = live_errors.clone();
+        let admission = admission.try_clone();
+        let access = live_access.clone();
+        let output = live_output.clone();
+        async move {
+            let sampler = sampler.map_err(|error| Exit::Fail(inject(DiagnosticsError::Memory(error))))?;
+            let admission = admission.map_err(|error| Exit::Fail(inject(DiagnosticsError::Memory(error))))?;
+            let request = effect! { bind_in_context; context: context, program: server! { request; }, }
+                .await?;
+            let authorized_request = request.try_clone().map_err(|error| Exit::Die(effect::Defect::from(error)))?;
+            effect! { bind_in_context; context: context, program: (access.authorize)(authorized_request), }.await?;
+            let cursor = effect_server::sse_cursor(&request, policy.sse).map_err({
+                let errors = errors.clone();
+                move |error| errors(error)
+            });
+            effect! { bind_in_context; context: context, program: effect::effect_from_result! { once; result: cursor, }, }.await?;
+            let admitted = match admission {
+                DashboardSessions::Ordinary(admission) => {
+                    let reservation = effect! { bind_in_context; context: context, program: admission.reservation(), }.await?;
+                    reservation.with(|result| result.as_ref().map(|_| ()).map_err(|error| *error))
+                        .map_err(Exit::Die)?
+                }
+                DashboardSessions::Prepared(storage) => {
+                    let reservation = effect! {
+                        bind_in_context;
+                        context: context,
+                        program: effect_using! {
+                        binding;
+                        acquire: effect_sync! { body: move || storage.sessions.admit() },
+                    },
+                    }.await?;
+                    reservation.with(|result| match result {
+                        Ok(_) => Ok(Ok(())),
+                        Err(PreparedAdmissionError::Admission(denial)) => Ok(Err(*denial)),
+                        Err(PreparedAdmissionError::Memory(error)) => Err(*error),
+                    }).map_err(Exit::Die)?
+                        .map_err(|error| Exit::Fail(errors(ServerError::Memory(error))))?
+                }
+            };
+            if let Err(denial) = admitted {
+                let reserved = output.as_ref().map(|storage| storage.pages.try_checkout()).transpose()
+                    .map_err(|error| Exit::Fail(errors(ServerError::Memory(error))))?;
+                let html = effect! { bind_in_context; context: context, program: (presentation.capacity)(denial), }.await?;
+                let reply =
+                    finite_html(html, policy.html_bytes, &errors, reserved).map_err(Exit::Fail)?;
+                let status =
+                    effect_server::BodyStatus::new(http::StatusCode::SERVICE_UNAVAILABLE)
+                        .map_err(|error| Exit::Fail(errors(error)))?;
+                return Ok(reply! { status(status); source(reply); });
+            }
+            let source = sampler.changes_with({
+                let inject = inject.clone();
+                move |error| inject(error)
+            });
+            let fragment = presentation.fragment.clone();
+            let native_error = errors.clone();
+            let view_policy = policy.clone();
+            let interval = sampler.interval;
+            let program = dashboard_fragment_stream(source, fragment, native_error, view_policy, interval, output);
+            Ok(reply! {
+                header(
+                    http::header::CACHE_CONTROL,
+                    http::HeaderValue::from_static("no-store"),
+                );
+                header(
+                    http::header::VARY,
+                    http::HeaderValue::from_static("Authorization, Cookie"),
+                );
+                sse(program);
+            })
+        }
+        },
+    }
+}
+
+type DashboardStatusStream<S, E, R> =
+    effect::Stream<effect::PubSubValue<crate::diagnostics::RuntimeStatus<S>>, E, R>;
+type DashboardFragmentRender<E, R> =
+    Arc<dyn Fn(DashboardPage) -> Effect<HtmlContent, E, R> + Send + Sync>;
+
+fn dashboard_fragment_stream<S: Send + 'static, E: Send + 'static, R: Send + Sync + 'static>(
+    source: DashboardStatusStream<S, E, R>,
+    fragment: DashboardFragmentRender<E, R>,
+    native_error: Arc<dyn Fn(ServerError) -> E + Send + Sync>,
+    view_policy: DashboardPolicy,
+    interval: Duration,
+    output: Option<Arc<PreparedDashboardOutput>>,
+) -> effect_server::BodyProgram<E, R> {
+    stream! {
+        source: source,
+        write: move |status, writer| {
+            let errors = native_error.clone();
+            let policy = view_policy.clone();
+            let fragment = fragment.clone();
+            let output = output.clone();
+            effect_future! {
+                exit_with_context; body: move |env: Arc<R>, context| {
+                    let errors = errors.clone();
+                    let policy = policy.clone();
+                    let fragment = fragment.clone();
+                    let output = output.clone();
+                    let writer = writer.clone();
+                    let status = status.try_clone();
+                    async move {
+                        let status = match status {
+                            Ok(status) => status,
+                            Err(error) => return Exit::Fail(errors(ServerError::Memory(error))),
+                        };
+                        let reserved = match output.as_ref().map(|slots| slots.frames.try_checkout()).transpose() {
+                            Ok(reserved) => reserved,
+                            Err(error) => return Exit::Fail(errors(ServerError::Memory(error))),
+                        };
+                        let html = match effect::effect! {
+                            run_in_context;
+                            context: context,
+                            program: fragment(DashboardPage {
+                            snapshot: status.sample.clone(),
+                            degraded: status.failure.is_some(),
+                            path: policy.page.clone(),
+                            interval,
+                        }),
+                            environment: env.clone(),
+                        }.await.into_failure() {
+                            Ok(html) => html,
+                            Err(failure) => return failure,
+                        };
+                        let reply: Reply<E,R> = reply! { html(html) };
+                        let finite = match reply.into_finite(policy.html_bytes) {
+                            Ok(finite) => finite,
+                            Err(error) => return Exit::Fail(errors(error)),
+                        };
+                        let Ok(html) = std::str::from_utf8(&finite.bytes) else {
+                            return Exit::Fail(errors(ServerError::Invalid("diagnostic HTML UTF-8".into())));
+                        };
+                        if let Some(buffer) = reserved {
+                            let view = match prepared_fragment(buffer, html, policy.sse) {
+                                Ok(view) => view,
+                                Err(error) => return Exit::Fail(errors(error)),
+                            };
+                            drop(finite);
+                            effect::effect! {
+                                run_in_context;
+                                context: context,
+                                program: effect_server::stream! { write_lease; writer: writer, view: view, },
+                                environment: env,
+                            }.await
+                        } else {
+                            let data = match dashboard_fragment_data(html) {
+                                Ok(data) => data,
+                                Err(error) => return Exit::Fail(errors(ServerError::Memory(error))),
+                            };
+                            drop(finite);
+                            effect::effect! {
+                                run_in_context;
+                                context: context,
+                                program: effect_server::stream! {
+                                    sse;
+                                    writer: writer,
+                                    record: SseRecord {
+                                event: Some("datastar-patch-elements".into()),
+                                id: None,
+                                retry: None,
+                                data,
+                            },
+                                    policy: policy.sse,
+                                },
+                                environment: env,
+                            }.await
+                        }
+                    }
+                },
+            }
+        },
+
+    }
+}
+
+fn dashboard_fragment_data(html: &str) -> Result<String, MemoryError> {
+    let len = html
+        .lines()
+        .enumerate()
+        .try_fold(0_usize, |size, (index, line)| {
+            size.checked_add(usize::from(index != 0))?
+                .checked_add("elements ".len())?
+                .checked_add(line.len())
+        })
+        .ok_or(MemoryError::ArithmeticOverflow)?;
+    let mut data = String::new();
+    data.try_reserve_exact(len)
+        .map_err(|_| MemoryError::CollectionReservationFailed)?;
+    for (index, line) in html.lines().enumerate() {
+        if index != 0 {
+            data.push('\n');
+        }
+        data.push_str("elements ");
+        data.push_str(line);
+    }
+    Ok(data)
+}
+
+struct PageRouteSetup<'a, E: Send + 'static, R: Send + Sync + 'static, S: Send + 'static, I> {
+    /// Borrowed checked dashboard route and refresh policy.
+    policy: &'a DashboardPolicy,
+    /// Borrowed operator authorization for protected page routes.
+    access: &'a OperatorAccess<E, R>,
+    /// Borrowed selected dashboard renderers.
+    presentation: &'a DashboardPresentation<E, R>,
+    /// Borrowed runtime sampler feeding page snapshots.
+    sampler: &'a RuntimeSampler<S>,
+    /// Borrowed diagnostic failure injection callback.
+    inject: &'a Arc<I>,
+    /// Borrowed native Server error mapper.
+    native_error: &'a Arc<dyn Fn(ServerError) -> E + Send + Sync>,
+    /// Optional prepared output backing retained by dashboard routes.
+    output: &'a Option<Arc<PreparedDashboardOutput>>,
+}
+
+fn dashboard_page_routes<E, R, S, I>(
+    mut routes: Router<E, R>,
+    methods: &HttpMethodSet,
+    setup: &PageRouteSetup<'_, E, R, S, I>,
+) -> Result<Router<E, R>, ServerError>
+where
+    E: Send + 'static,
+    R: HasRequest + Send + Sync + 'static,
+    S: Send + 'static,
+    I: Fn(DiagnosticsError<S>) -> E + Send + Sync + 'static,
+{
+    let PageRouteSetup {
+        policy,
+        access,
+        presentation,
+        sampler,
+        inject,
+        native_error,
+        output,
+    } = *setup;
+    for (path, render) in [
+        (policy.page.clone(), presentation.page.clone()),
+        (
+            policy.compatibility.clone(),
+            presentation.compatibility.clone(),
+        ),
+    ] {
+        let access = access.clone();
+        let sampler = sampler.try_clone().map_err(ServerError::Memory)?;
+        let inject = inject.clone();
+        let render = render.clone();
+        let path_for_view = path.clone();
+        let bound = policy.html_bytes;
+        let page_error = native_error.clone();
+        let page_output = output.clone();
+        let reply = effect! {
+            let access = access.clone();
+            let sampler = sampler.try_clone();
+            let inject = inject.clone();
+            let render = render.clone();
+            let path = path_for_view.clone();
+            let page_error = page_error.clone();
+            let page_output = page_output.clone();
+            let reserve_error = page_error.clone();
+            let sampler = sampler.map_err(|error| inject(DiagnosticsError::Memory(error)));
+            let sampler = effect::effect_from_result! { once; result: sampler, }?;
+            let reserved = effect_try_sync! {
+                body: move || page_output.as_ref()
+                    .map(|storage| storage.pages.try_checkout())
+                    .transpose(),
+                on_error: move |error| reserve_error(ServerError::Memory(error)),
+            }?;
+            let request = server! { request; }?;
+            (access.authorize)(request)?;
+            let status = effect_map_error! { program: sampler.status(), map: move |error| inject(error), }?;
+            let html = render(DashboardPage {
+                snapshot: status.sample.clone(),
+                degraded: status.failure.is_some(),
+                path,
+                interval: sampler.interval,
+            })?;
+            effect::effect_from_result! { once; result: finite_html(html, bound, &page_error, reserved), }?
+        };
+        routes = router! {
+            source: routes,
+            methods(methods.clone(), path.as_ref(), registered! {
+                endpoint(endpoint! { effect(reply) }),
+            }),
+        }?;
+    }
+    Ok(routes)
 }
 
 /// Bound every finite application view before it can enter native delivery.

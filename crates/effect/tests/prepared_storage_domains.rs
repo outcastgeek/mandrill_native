@@ -32,15 +32,18 @@ impl KeyDomain for TestDomain {
     const TAG: &'static str = "prepared-history-test";
 }
 
+/// Convert typed setup failures into diagnostic strings for these integration tests.
 fn checked<T, E: Debug>(result: Result<T, E>) -> Result<T, String> {
     result.map_err(|error| format!("{error:?}"))
 }
 
+/// Build a stable test-domain key from an unsigned history segment.
 fn key(segment: u64) -> Result<StableKey<TestDomain>, String> {
     let namespace = checked(KeyNamespace::new("prepared-history"))?;
     checked(StableKey::new(&namespace, [KeySegment::Unsigned(segment)]))
 }
 
+/// Drive an effect to completion and report every unsuccessful exit as a test error.
 fn run<A: Send + 'static, E: Debug + Send + 'static>(effect: Effect<A, E>) -> Result<A, String> {
     match block_on(effect.run(Arc::new(()))) {
         Exit::Success(value) => Ok(value),
@@ -52,6 +55,7 @@ fn run<A: Send + 'static, E: Debug + Send + 'static>(effect: Effect<A, E>) -> Re
 }
 
 #[test]
+/// Verify retained event pages preserve payloads across compaction and prevent premature slot reuse.
 fn prepared_event_page_preserves_payload_across_compaction_and_refuses_while_retained()
 -> Result<(), String> {
     let plan = checked(memory! {
@@ -142,6 +146,7 @@ fn prepared_event_page_preserves_payload_across_compaction_and_refuses_while_ret
 }
 
 #[test]
+/// Verify workflow history changes invalidate continuations while retained pages remain readable.
 fn prepared_workflow_history_continuations_fence_changes_but_pages_remain_valid()
 -> Result<(), String> {
     let plan = checked(memory! {
@@ -224,6 +229,7 @@ fn prepared_workflow_history_continuations_fence_changes_but_pages_remain_valid(
 }
 
 #[test]
+/// Verify refused prepared cluster claims leave the fenced attempt available for admission.
 fn prepared_cluster_claim_refusal_does_not_consume_a_fenced_attempt() -> Result<(), String> {
     use effect::cluster::{
         AcceptancePolicy, ActivationId, ActivationOutcome, ClaimOptions, ClusterActivationStore,

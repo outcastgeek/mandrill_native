@@ -97,7 +97,9 @@ pub enum ClusterScheduleError<ZoneError> {
     Deadline(TimeError),
 }
 
-/// Pure recurring schedule description. A caller supplies zone, search
+/// Pure recurring schedule description.
+///
+/// A caller supplies zone, search
 /// limits, the wall-clock reading, and whether earlier work is still active.
 /// No timer, executor, process-local clock, or implicit catch-up rule is used.
 pub struct ClusterSchedule {
@@ -123,7 +125,7 @@ impl ClusterSchedule {
     ///
     /// # Returns
     /// Type: `Self`.
-    pub fn new(
+    pub const fn new(
         id: ClusterScheduleId,
         cron: Cron,
         transitions: CalendarTransitionPolicy,
@@ -146,7 +148,7 @@ impl ClusterSchedule {
     ///
     /// # Returns
     /// Type: `&ClusterScheduleId`.
-    pub fn id(&self) -> &ClusterScheduleId {
+    pub const fn id(&self) -> &ClusterScheduleId {
         &self.id
     }
 
@@ -167,6 +169,9 @@ impl ClusterSchedule {
     ///
     /// # Returns
     /// Type: `Result<Vec<PlannedOccurrence>, ClusterScheduleError<Zone::Error>>`.
+    ///
+    /// # Errors
+    /// Returns the selected calendar occurrence or checked deadline conversion failure.
     pub fn plan_due<Zone: CalendarZone>(
         &self,
         after: UtcMillis,

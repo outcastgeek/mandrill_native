@@ -1,9 +1,12 @@
+//! Aspectratio markup, configuration, and rendering helpers.
+
 #![allow(non_snake_case)]
 
 use crate::components::{ComponentInfo, shared};
 use maud::{Markup, html};
 use std::collections::BTreeMap;
 
+/// Registry entries identifying the renderers exported by this module.
 pub const COMPONENTS: &[ComponentInfo] = &[ComponentInfo {
     family: "unstyled",
     module: "aspectratio",
@@ -11,13 +14,18 @@ pub const COMPONENTS: &[ComponentInfo] = &[ComponentInfo {
 }];
 
 #[derive(Clone, Debug, Eq, PartialEq)]
+/// Configuration for rendering aspect ratio markup.
 pub struct AspectRatioProps {
+    /// Ratio used when rendering this component.
     pub ratio: String,
+    /// Additional CSS classes merged into the rendered element's class list.
     pub class: String,
+    /// Additional named HTML attributes available to the renderer.
     pub attributes: BTreeMap<String, String>,
 }
 
 impl Default for AspectRatioProps {
+    /// Creates the initial property values with `ratio = shared::ASPECT_RATIO_16X9.to_string()`.
     fn default() -> Self {
         Self {
             ratio: shared::ASPECT_RATIO_16X9.to_string(),
@@ -29,24 +37,28 @@ impl Default for AspectRatioProps {
 
 impl AspectRatioProps {
     #[must_use]
+    /// Sets `ratio` and returns the updated properties.
     pub fn with_ratio(mut self, ratio: impl Into<String>) -> Self {
         self.ratio = ratio.into();
         self
     }
 
     #[must_use]
+    /// Sets `class` and returns the updated properties. Additional CSS classes merged into the rendered element's class list.
     pub fn with_class(mut self, class: impl Into<String>) -> Self {
         self.class = class.into();
         self
     }
 
     #[must_use]
+    /// Adds or replaces one named attribute and returns the updated properties.
     pub fn with_attribute(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
         self.attributes.insert(name.into(), value.into());
         self
     }
 
     #[must_use]
+    /// Computes ratio class from `ratio`.
     pub fn ratio_class(&self) -> String {
         match self.ratio.as_str() {
             shared::ASPECT_RATIO_16X9 => "aspect-video".to_string(),
@@ -58,6 +70,7 @@ impl AspectRatioProps {
     }
 
     #[must_use]
+    /// Computes classes from `ratio_class`, `class`.
     pub fn build_classes(&self) -> String {
         shared::build_classes(&[
             "relative w-full",
@@ -67,13 +80,16 @@ impl AspectRatioProps {
     }
 
     #[must_use]
+    /// Builds attributes from component configuration and supplied attribute values.
     pub fn build_attributes(&self) -> BTreeMap<String, String> {
         self.attributes.clone()
     }
 }
 
 #[must_use]
-pub fn AspectRatio(props: &AspectRatioProps, children: Markup) -> Markup {
+/// Renders aspect ratio markup.
+pub fn AspectRatio(props: &AspectRatioProps, children: impl std::borrow::Borrow<Markup>) -> Markup {
+    let children = children.borrow();
     let attrs = props.build_attributes();
     html! {
         div
@@ -88,9 +104,11 @@ pub fn AspectRatio(props: &AspectRatioProps, children: Markup) -> Markup {
 }
 
 #[cfg(test)]
+/// Rendering and property contract checks for this module.
 mod tests {
     use super::*;
 
+    /// Supported ratios exercised by the rendering contract checks.
     const RATIOS: &[(&str, &str)] = &[
         (shared::ASPECT_RATIO_16X9, "aspect-video"),
         (shared::ASPECT_RATIO_4X3, "aspect-[4/3]"),
@@ -100,6 +118,7 @@ mod tests {
     ];
 
     #[test]
+    /// Verifies default props match go defaults.
     fn default_props_match_go_defaults() {
         let props = AspectRatioProps::default();
         assert_eq!(props.ratio, shared::ASPECT_RATIO_16X9);
@@ -108,6 +127,7 @@ mod tests {
     }
 
     #[test]
+    /// Verifies helper methods cover all ratio classes and attributes.
     fn helper_methods_cover_all_ratio_classes_and_attributes() {
         for &(ratio, expected) in RATIOS {
             let props = AspectRatioProps::default()
@@ -126,6 +146,7 @@ mod tests {
     }
 
     #[test]
+    /// Verifies renders actual html with escaped attributes and children.
     fn renders_actual_html_with_escaped_attributes_and_children() {
         let html = AspectRatio(
             &AspectRatioProps::default()

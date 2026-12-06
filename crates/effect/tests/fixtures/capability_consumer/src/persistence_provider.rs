@@ -10,24 +10,33 @@ use std::num::NonZeroUsize;
 use std::sync::{Arc, Mutex};
 
 #[derive(Debug)]
+/// Consumer store refusal preserving record capacity and revision exhaustion separately.
 pub enum StoreError {
+    /// The selected record capacity cannot admit a new key.
     Capacity,
+    /// The next store revision cannot be represented.
     RevisionExhausted,
 }
 
+/// Records and revision frontier updated together under the store lock.
 struct State {
+    /// Entries indexed by exact key bytes, including entries awaiting expiration cleanup.
     entries: BTreeMap<Arc<[u8]>, StoreEntry>,
+    /// Last revision assigned by a successful write.
     next_revision: u64,
 }
 
 /// A consumer-authored KeyValueStore. It intentionally implements no claim,
 /// compare-and-set or durability contract through the ordinary store trait.
 pub struct ExternalKeyValueStore {
+    /// Shared state retained by each deferred store operation.
     state: Arc<Mutex<State>>,
+    /// Maximum number of keys present in the map at one time.
     capacity: NonZeroUsize,
 }
 
 impl ExternalKeyValueStore {
+    /// Create an empty consumer-authored store with an explicit record bound.
     pub fn new(capacity: NonZeroUsize) -> Self {
         Self {
             state: Arc::new(Mutex::new(State {
@@ -38,6 +47,7 @@ impl ExternalKeyValueStore {
         }
     }
 
+    /// Classifies one entry at the caller's time without removing expired storage.
     fn classify(entry: Option<&StoreEntry>, now: UtcMillis) -> StoreRead {
         match entry {
             None => StoreRead::Missing,
@@ -50,8 +60,10 @@ impl ExternalKeyValueStore {
 }
 
 impl KeyValueStore for ExternalKeyValueStore {
+    /// Distinguishes the store's record-capacity and revision refusals.
     type Error = StoreError;
 
+    /// Defers a single-key lookup and classifies its expiration at the supplied time.
     fn get(&self, key: Arc<[u8]>, now: UtcMillis) -> Effect<StoreRead, Self::Error> {
         let state = Arc::clone(&self.state);
         effect_sync! { once; body: move || {
@@ -62,6 +74,7 @@ impl KeyValueStore for ExternalKeyValueStore {
         }, }
     }
 
+    /// Reads the input keys under a common lock and preserves request order.
     fn get_many(
         &self,
         keys: Vec<Arc<[u8]>>,
@@ -81,6 +94,7 @@ impl KeyValueStore for ExternalKeyValueStore {
         }, }
     }
 
+    /// Inserts or replaces a value with the next revision, retiring the displaced entry outside the lock.
     fn put(&self, key: Arc<[u8]>, value: StoredValue) -> Effect<StoreRevision, Self::Error> {
         let state = Arc::clone(&self.state);
         let capacity = self.capacity;
@@ -107,6 +121,7 @@ impl KeyValueStore for ExternalKeyValueStore {
             }, on_error: std::convert::identity, }
     }
 
+    /// Removes an entry and transfers it to the caller if present.
     fn remove(&self, key: Arc<[u8]>) -> Effect<Option<StoreEntry>, Self::Error> {
         let state = Arc::clone(&self.state);
         effect_sync! { once; body: move || {
@@ -118,6 +133,7 @@ impl KeyValueStore for ExternalKeyValueStore {
         }, }
     }
 
+    /// Removes entries at or beyond their deadline and retires their values after unlocking.
     fn cleanup_expired(&self, now: UtcMillis) -> Effect<usize, Self::Error> {
         let state = Arc::clone(&self.state);
         effect_sync! { once; body: move || {

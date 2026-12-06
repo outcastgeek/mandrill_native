@@ -3,16 +3,16 @@
 //! Group factories build inert Server registration descriptions. Request decoding,
 //! native Identity operations and renderer Effects execute only under Server's
 //! existing request scope and body lifetime. Custom routes retain the same rules.
-//! Native HTTP groups with compatible contracts may use IdentityDefinition::native_http
+//! Native HTTP groups with compatible contracts may use `IdentityDefinition::native_http`
 //! to retain their public protocol handlers and private codecs under scoped diagnostics;
 //! selected callbacks provide their actual native state and native router/service.
 //! Paths, decoding policies, permitted modes and public response fields stay explicit.
 
-use crate::{IdentityError, identity};
 use crate::capabilities::{NativeBackend, StoreSelection};
 use crate::definition::{IdentityComponents, IdentityDefinition, PreparedIdentityInvocation};
+use crate::{IdentityError, identity};
 use effect::memory::{BufferLease, BufferView};
-use effect::{Effect, Exit, effect, effect_future, effect_try_future, effect_try_sync, service};
+use effect::{Effect, Exit, effect, effect_future, effect_try_future, effect_try_sync};
 use effect_server::{BodyLimit, HasRequest, HttpMethodSet, Reply, Request, Router, ServerError};
 use effect_server::{endpoint, registered, reply, route, router};
 use std::sync::Arc;
@@ -39,11 +39,20 @@ pub fn authorized_guard<D: Send + Sync + 'static, E: Send + 'static, R: Send + S
     let guard = Arc::new(guard);
     move |identity, request| {
         let guard = guard.clone();
-        let authorized = authorize(request.clone());
+        let authorization_request = match request.try_clone() {
+            Ok(request) => request,
+            Err(error) => return effect::effect_die! { defect: effect::Defect::from(error), },
+        };
+        let authorized = authorize(authorization_request);
         effect! {
             let guard = guard.clone();
             let identity = identity.clone();
-            let request = request.clone();
+            let request = request.try_clone();
+            let authorized = authorized.clone();
+            let request = effect! { from_exit_once; exit: match request {
+                Ok(request) => Exit::Success(request),
+                Err(error) => Exit::Die(effect::Defect::from(error)),
+            }, }?;
             authorized.clone()?;
             guard(identity, request)?
         }
@@ -54,11 +63,11 @@ pub fn authorized_guard<D: Send + Sync + 'static, E: Send + 'static, R: Send + S
 #[derive(Debug)]
 pub enum EndpointError {
     /// Native Server route/prefix/registration configuration was invalid.
-    Server(ServerError),
+    Server(#[doc = "Original checked Server registration failure."] ServerError),
     /// A selected native Identity group rejected its component/mode configuration.
-    Native(http::StatusCode),
+    Native(#[doc = "Selected native group rejection status."] http::StatusCode),
     /// The same semantic group was selected more than once.
-    DuplicateGroup(EndpointGroup),
+    DuplicateGroup(#[doc = "Semantic group selected more than once."] EndpointGroup),
 }
 impl From<ServerError> for EndpointError {
     /// Preserve the actual typed route configuration failure.
@@ -112,6 +121,10 @@ pub enum EndpointGroup {
 /// Typed inert group factory receiving the exact installed Identity definition.
 pub trait IdentityGroup<D, E: Send + 'static, R: Send + Sync + 'static> {
     /// Build registrations without evaluating input, workflow or renderer Effects.
+    ///
+    /// # Errors
+    ///
+    /// Returns the selected group registration or route-validation error.
     fn build(self, identity: Arc<D>) -> Result<Router<E, R>, EndpointError>;
 }
 impl<D, E: Send + 'static, R: Send + Sync + 'static, F> IdentityGroup<D, E, R> for F
@@ -196,8 +209,15 @@ impl<
             let render = Arc::clone(&render);
             let guard = guard.clone();
             let identity = Arc::clone(&identity);
-            let request = service! { env |env: &R| { env.request().clone() }, }?;
-            if let Some(guard) = guard { guard(identity.clone(), request.clone())?; }
+            let request = effect_server::server! { request; }?;
+            let guard_identity = identity.clone();
+            if let Some(guard) = guard {
+                let guarded = effect! { from_exit_once; exit: match request.try_clone() {
+                    Ok(request) => Exit::Success(request),
+                    Err(error) => Exit::Die(effect::Defect::from(error)),
+                }, }?;
+                guard(guard_identity, guarded)?;
+            }
             let value = input(request)?;
             let value = workflow(identity, value)?;
             render(value)?
@@ -223,14 +243,19 @@ pub struct PreparedIdentityInput {
     pub decoded: BufferLease<'static>,
 }
 
+/// Typed decoder consuming the route's already admitted request and byte destinations.
 type PreparedInput<I, E, R> = dyn Fn(PreparedIdentityInput) -> Effect<I, E, R> + Send + Sync;
+/// Workflow consuming the definition-bound invocation token and decoded input once.
 type PreparedWorkflow<D, B, I, O, E, R> =
     dyn Fn(Arc<D>, PreparedIdentityInvocation<B>, I) -> Effect<O, E, R> + Send + Sync;
+/// Renderer consuming workflow output and the route's admitted output buffer.
 type PreparedRenderer<O, E, R> =
     dyn Fn(O, BufferLease<'static>) -> Effect<Reply<E, R>, E, R> + Send + Sync;
 
 /// A typed Identity route using the host's already-admitted request byte pools
-/// and the definition's prepared invocation. The route takes the admitted
+/// and the definition's prepared invocation.
+///
+/// The route takes the admitted
 /// decoded and output buffers before its optional guard. Authorization
 /// precedes the route's own invocation reservation and input decoder. The
 /// workflow passes its affine invocation to
@@ -244,11 +269,17 @@ pub struct PreparedWorkflowGroup<
     E: Send + 'static,
     R: Send + Sync + 'static,
 > {
+    /// Native method and path selected at inert group construction.
     route: (http::Method, String),
+    /// Explicit encoded request-body ceiling applied before input decoding.
     limit: BodyLimit,
+    /// Selected decoder consuming the preadmitted request input.
     input: Arc<PreparedInput<I, E, R>>,
+    /// Selected workflow consuming the definition-bound native invocation token.
     workflow: Arc<PreparedWorkflow<D, B, I, O, E, R>>,
+    /// Selected renderer consuming the model and admitted output backing.
     render: Arc<PreparedRenderer<O, E, R>>,
+    /// Optional resource policy checked before input decoding.
     guard: Option<Arc<RequestGuard<D, E, R>>>,
 }
 
@@ -306,6 +337,7 @@ where
     E: Send + 'static,
     R: HasRequest + Send + Sync + 'static,
 {
+    /// Register the prepared workflow route with its guard, byte admission and native invocation boundary.
     fn build(
         self,
         identity: Arc<IdentityDefinition<S, C, P, M>>,
@@ -324,15 +356,23 @@ where
             let render = render.clone();
             let guard = guard.clone();
             let identity = identity.clone();
-            let request = service! { env |env: &R| { env.request().clone() }, }?;
-            let buffers = request.clone();
+            let request = effect_server::server! { request; }?;
+            let errors = identity.clone();
+            let buffers = effect::effect_from_result! { once; result: request.try_clone().map_err(move |error| errors.map_error(IdentityError::Input(ServerError::Memory(error)))), }?;
             let errors = identity.clone();
             let (decoded, output) = effect_try_sync! {
                 once;
                 body { Ok::<_, ServerError>((buffers.take_prepared_decoded_buffer()?, buffers.take_prepared_output_buffer()?)) },
                 on_error: move |error| errors.map_error(IdentityError::Input(error)),
             }?;
-            if let Some(guard) = guard { guard(identity.clone(), request.clone())?; }
+            let guard_identity = identity.clone();
+            if let Some(guard) = guard {
+                let errors = guard_identity.clone();
+                let guarded = effect::effect_from_result! { once; result: request.try_clone().map_err(move |error| errors.map_error(IdentityError::Input(ServerError::Memory(error)))), }?;
+                guard(guard_identity, guarded)?;
+            }
+            let errors = identity.clone();
+            let body = effect::effect_from_result! { once; result: request.try_clone().map_err(move |error| errors.map_error(IdentityError::Input(ServerError::Memory(error)))), }?;
             let admit = identity.clone();
             let invocation = effect_future! {
                 exit_with_context;
@@ -346,7 +386,6 @@ where
                     }
                 },
             }?;
-            let body = request.clone();
             let errors = identity.clone();
             let encoded = effect_try_future! {
                 once;
@@ -371,7 +410,8 @@ where
 }
 
 /// One public native HTTP handler composed as an actual scoped Effect route.
-/// The selected callback uses IdentityDefinition::native_http to bind its native
+///
+/// The selected callback uses `IdentityDefinition::native_http` to bind its native
 /// state/service to the invocation backend. Native protocol decoding and response
 /// codecs remain native, and the original response body moves directly into Reply.
 pub struct NativeHttpGroup<D, E: Send + 'static, R: Send + Sync + 'static> {
@@ -409,7 +449,7 @@ impl<D: Send + Sync + 'static, E: Send + 'static, R: HasRequest + Send + Sync + 
         let program = effect! {
             let workflow = Arc::clone(&workflow);
             let identity = Arc::clone(&identity);
-            let request = service! { env |env: &R| { env.request().clone() }, }?;
+            let request = effect_server::server! { request; }?;
             let response = workflow(identity, request)?;
             reply! { native(response) }
         };
@@ -424,6 +464,7 @@ impl<D: Send + Sync + 'static, E: Send + 'static, R: HasRequest + Send + Sync + 
     }
 }
 /// One nonempty semantic group containing heterogeneous typed workflow routes.
+///
 /// Each route retains its own input/output types and composes through Server's
 /// request scope. Construction retains callbacks; building performs route validation only.
 pub struct WorkflowRoutes<D, E: Send + 'static, R: Send + Sync + 'static> {
@@ -438,6 +479,7 @@ impl<D: 'static, E: Send + 'static, R: Send + Sync + 'static> WorkflowRoutes<D, 
         }
     }
     /// Add another typed workflow or native group in declaration order without I/O.
+    #[must_use]
     pub fn route<G: IdentityGroup<D, E, R> + Send + 'static>(mut self, route: G) -> Self {
         self.routes
             .push(Box::new(move |identity| route.build(identity)));
@@ -475,6 +517,10 @@ impl<D: Send + Sync + 'static, E: Send + 'static, R: Send + Sync + 'static>
     IdentityEndpoints<D, E, R>
 {
     /// Retain the definition and validate prefix without executing request work.
+    ///
+    /// # Errors
+    ///
+    /// Returns prefix validation or router construction errors.
     pub fn new(identity: D, prefix: &str) -> Result<Self, EndpointError> {
         route! { literal: prefix }?;
         Ok(Self {
@@ -491,6 +537,10 @@ impl<D: Send + Sync + 'static, E: Send + 'static, R: Send + Sync + 'static>
         self.identity.clone()
     }
     /// Build one actual native/Effect route group using the installed definition.
+    ///
+    /// # Errors
+    ///
+    /// Rejects a duplicate group and propagates its route-construction errors.
     pub fn group(
         mut self,
         kind: EndpointGroup,
@@ -506,6 +556,10 @@ impl<D: Send + Sync + 'static, E: Send + 'static, R: Send + Sync + 'static>
     }
     /// Contextually type an inline group at the installed definition's native boundary.
     /// The callback builds only inert routes and executes exactly once, as group does.
+    ///
+    /// # Errors
+    ///
+    /// Rejects a duplicate group and propagates the supplied group factory error.
     pub fn group_with(
         self,
         kind: EndpointGroup,
@@ -516,6 +570,10 @@ impl<D: Send + Sync + 'static, E: Send + 'static, R: Send + Sync + 'static>
     /// Contextually type route input, authorization, workflow and renderer from this definition.
     /// Only inert registration is built now. Each request runs its guard first, then
     /// moves decoded input and workflow output once through the existing Server owner.
+    ///
+    /// # Errors
+    ///
+    /// Propagates group registration and route-construction errors.
     pub fn workflow_route<I: Send + 'static, O: Send + 'static>(
         self,
         kind: Option<EndpointGroup>,
@@ -549,6 +607,7 @@ impl<D: Send + Sync + 'static, E: Send + 'static, R: Send + Sync + 'static>
         self
     }
     /// Retain selected expected-error Effect rendering without recursively rendering renderer errors.
+    #[must_use]
     pub fn on_error(
         mut self,
         render: impl Fn(E) -> Effect<Reply<E, R>, E, R> + Send + Sync + 'static,
@@ -557,6 +616,10 @@ impl<D: Send + Sync + 'static, E: Send + 'static, R: Send + Sync + 'static>
         self
     }
     /// Finish the actual scoped native Server group; the root prefix includes directly.
+    ///
+    /// # Errors
+    ///
+    /// Returns the completed router validation error.
     pub fn finish(self) -> Result<Router<E, R>, EndpointError> {
         if self.prefix == "/" {
             Ok(self.router)

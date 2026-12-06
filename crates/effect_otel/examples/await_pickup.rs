@@ -8,12 +8,19 @@
 //! returns a typed wait-window error. Only transient native reads are retried;
 //! malformed/missing files fail immediately. No failure or readiness is invented.
 //! The existing native environment supplies Tokio's clock, tasks and blocking I/O.
+#[path = "../../effect/examples/support/program_memory.rs"]
+/// Shared example program-memory setup and bootstrap allocation accounting.
+mod program_memory;
+
 #[cfg(feature = "server")]
 /// Existing native provider composition shared with the timeline host.
 pub mod cafe_telemetry;
 #[cfg(feature = "server")]
+/// Order pickup workflow and bounded status-file parsing used by the executable example.
 mod pickup {
     use super::cafe_telemetry::{Environment, TelemetryCapacity};
+    use super::program_memory::{self, ScopedExecution};
+    use effect::memory::{Bytes, MemoryError, MemoryPlan, Partition, RegionAllocator, RegionId};
     use effect::{
         Deterministic, Effect, Exit, Schedule, effect, effect_all_concurrent, effect_race,
         effect_repeat, effect_retry, effect_timeout, effect_try_blocking, schedule,
@@ -27,24 +34,39 @@ mod pickup {
         south: Arc<PathBuf>,
         window: Duration,
         poll: Duration,
+        control: Arc<ScopedExecution<Environment, PickupError>>,
     ) -> Effect<StatusRow, PickupError, Environment> {
+        let snapshots = effect_all_concurrent! {
+            storage: &control.storage, execution: &control.execution,
+            concurrency: NonZeroUsize::MIN.saturating_add(1),
+            items: vec![
+                read_status(&control, north.clone(), "north"),
+                read_status(&control, south.clone(), "south"),
+            ],
+        };
+        let continuation = Arc::clone(&control);
         effect! {
-            let north = north.clone(); let south = south.clone();
-            let snapshots = effect_all_concurrent! {
-                concurrency: NonZeroUsize::MIN.saturating_add(1),
-                items: vec![read_status(north.clone(), "north"), read_status(south.clone(), "south")],
-            }?;
-            for row in snapshots { println!("{}: ticket {}, ready={}", row.outlet, row.ticket, row.ready); }
-            effect_timeout! {
-                duration: window, on_timeout { PickupError::WaitWindow },
-                program: effect_race! {
-                    program: wait_for_ready(north, "north", poll), right: wait_for_ready(south, "south", poll),
-                },
-            }?
+            bind; storage: &control.storage, program: snapshots,
+            body: move |rows: Vec<StatusRow>| {
+                for row in rows {
+                    println!("{}: ticket {}, ready={}", row.outlet, row.ticket, row.ready);
+                }
+                let control = &continuation;
+                effect_timeout! {
+                    storage: &control.storage, execution: &control.execution,
+                    duration: window, on_timeout: || PickupError::WaitWindow,
+                    program: effect_race! {
+                        storage: &control.storage, execution: &control.execution,
+                        program: wait_for_ready(control, north.clone(), "north", poll),
+                        right: wait_for_ready(control, south.clone(), "south", poll),
+                    },
+                }
+            },
         }
     }
     /// Poll until an actual file reports ready; retries cover transient reads only.
     fn wait_for_ready(
+        control: &ScopedExecution<Environment, PickupError>,
         path: Arc<PathBuf>,
         outlet: &'static str,
         poll: Duration,
@@ -63,23 +85,27 @@ mod pickup {
             },
         };
         effect_repeat! {
-            schedule: until_ready,
-            program: effect_retry! { schedule: retry, program: read_status(path, outlet) },
+            storage: &control.storage, schedule: until_ready,
+            program: effect_retry! {
+                storage: &control.storage, schedule: retry, program: read_status(control, path, outlet),
+            },
         }
     }
     /// Each selected blocking job reads the caller's current record, including later staff edits.
     fn read_status(
+        control: &ScopedExecution<Environment, PickupError>,
         path: Arc<PathBuf>,
         outlet: &'static str,
     ) -> Effect<StatusRow, PickupError, Environment> {
         effect_try_blocking! {
-            body |_cancel| {
+            storage: &control.storage,
+            body: move |_cancel| {
                 let text = std::fs::read_to_string(path.as_ref()).map_err(PickupError::Io)?;
                 let (ticket, state) = text.trim().split_once(',').ok_or(PickupError::Record)?;
                 if ticket != "104" { return Err(PickupError::Record); }
                 let ready = match state { "pending" => false, "ready" => true, _ => return Err(PickupError::Record) };
                 Ok(StatusRow { outlet, ticket: ticket.to_owned(), ready })
-            },
+            }, on_error: std::convert::identity,
         }
     }
     /// Readiness belongs to a supplied ticket record, not an attempt counter.
@@ -96,14 +122,18 @@ mod pickup {
     #[derive(Debug)]
     enum PickupError {
         /// Original native file-read error.
-        Io(std::io::Error),
+        Io(#[doc = "Original typed cause retained for this failure."] std::io::Error),
         /// Input is not the declared ticket/status record.
         Record,
         /// Neither outlet reported ready within the caller's wait window.
         WaitWindow,
+        /// The selected recipe or execution storage refused admission.
+        Memory(#[doc = "Original typed cause retained for this failure."] MemoryError),
     }
     /// Borrow native providers, await cancellation/settlement, then join their original owners.
-    pub fn run() -> Result<(), Box<dyn std::error::Error>> {
+    pub fn run(
+        backing: &'static RegionAllocator<'static>,
+    ) -> Result<(), Box<dyn std::error::Error>> {
         let mut args = std::env::args().skip(1);
         let north = Arc::new(PathBuf::from(
             args.next().ok_or("provide north status file")?,
@@ -126,6 +156,25 @@ mod pickup {
         let metrics = opentelemetry_sdk::metrics::SdkMeterProvider::builder().build();
         let logs = opentelemetry_sdk::logs::SdkLoggerProvider::builder().build();
         let maximum = NonZeroUsize::MIN.saturating_add(7);
+        let region = RegionId::named("await-pickup-telemetry");
+        let capacity = Bytes::new(8 * 1024 * 1024);
+        let memory = MemoryPlan::new(
+            capacity,
+            &[Partition {
+                id: region,
+                capacity,
+            }],
+        )?
+        .metadata(region)?
+        .alignment(64)?
+        .prepare_in(backing)?;
+        let controls =
+            memory.frames(region, 128, std::alloc::Layout::from_size_align(8192, 64)?)?;
+        let control = Arc::new(program_memory::scoped(
+            backing,
+            "await-pickup-execution",
+            PickupError::Memory,
+        )?);
         let env = Arc::new(Environment::new(
             runtime.clone(),
             BorrowedProviders::new(&traces, &metrics, &logs),
@@ -134,11 +183,16 @@ mod pickup {
                 metric_descriptors: maximum,
                 series_per_descriptor: maximum,
             },
+            &memory,
+            region,
+            &controls,
         )?);
-        let pickup = find_pickup(north, south, window, poll);
-        let result = runtime.block_on(effect! { run; program: &pickup, environment: env.clone(), });
-        runtime.block_on(env.tasks.stop().wait());
-        runtime.block_on(env.blocking.stop().wait());
+        let _memory = memory.seal();
+        let pickup = find_pickup(north, south, window, poll, Arc::clone(&control));
+        let result =
+            runtime.block_on(pickup.run_with_frames(env.clone(), control.frames.try_clone()?));
+        runtime.block_on(env.tasks.stop().wait())?;
+        runtime.block_on(env.blocking.stop().wait())?;
         logs.shutdown()?;
         metrics.shutdown()?;
         traces.shutdown()?;
@@ -153,6 +207,7 @@ mod pickup {
                 )?;
                 Ok(())
             }
+            Exit::Fail(PickupError::Memory(error)) => Err(error.into()),
             other @ (Exit::Fail(_)
             | Exit::Die(_)
             | Exit::Interrupted
@@ -168,8 +223,11 @@ mod pickup {
 /// Execute the caller-selected native pickup wait.
 #[cfg(feature = "server")]
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    pickup::run()
+    pickup::run(program_memory::initialize(64 * 1024 * 1024)?)
 }
 /// Without native server provider support this example remains inert.
 #[cfg(not(feature = "server"))]
-fn main() {}
+fn main() -> Result<(), effect::memory::ProgramAllocatorError> {
+    let _backing = program_memory::initialize(64 * 1024 * 1024)?;
+    Ok(())
+}

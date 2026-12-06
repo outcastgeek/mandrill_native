@@ -53,9 +53,14 @@
 //!
 //! This owner produces data for form/rendering owners and no HTML.
 
+/// Action values and action-label resolution.
 mod actions;
+/// Consumer-supplied command executor bindings.
 mod bindings;
+/// The command service: input/result contracts, action availability/support and
+/// consumer executor invocation.
 mod service;
+/// Startup storage and input limits for one selected command lifetime.
 mod work;
 
 pub use self::work::{CommandWorkLimits, PreparedCommandWork};

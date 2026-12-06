@@ -1,3 +1,5 @@
+//! Analytics markup, configuration, and rendering helpers.
+
 #![allow(non_snake_case)]
 
 use crate::components::ComponentInfo;
@@ -5,6 +7,7 @@ use maud::{Markup, html};
 use serde_json::{Map, Value, json};
 use std::collections::BTreeMap;
 
+/// Registry entries identifying the renderers exported by this module.
 pub const COMPONENTS: &[ComponentInfo] = &[
     ComponentInfo {
         family: "unstyled",
@@ -18,37 +21,77 @@ pub const COMPONENTS: &[ComponentInfo] = &[
     },
 ];
 
+/// Fallback global queue name used when the configured name is not a JavaScript identifier.
 const DEFAULT_DATA_LAYER_NAME: &str = "dataLayer";
+/// Fallback global analytics function name for invalid or empty identifiers.
 const DEFAULT_GTAG_FUNCTION_NAME: &str = "gtag";
+/// Default Google tag script endpoint before query parameters are appended.
 const DEFAULT_GTAG_SCRIPT_BASE: &str = "https://www.googletagmanager.com/gtag/js";
+/// Script MIME type that delegates analytics execution to Partytown.
 const DEFAULT_WORKER_SCRIPT_TYPE: &str = "text/partytown";
 
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct GoogleAnalyticsPartytownProps {
-    pub gtag_id: String,
-    pub partytown_url: String,
-    pub gtag_script_base_url: String,
-    pub data_layer_name: String,
-    pub gtag_function_name: String,
-    pub worker_script_type: String,
-    pub forward: Vec<String>,
-    pub partytown_config: Map<String, Value>,
-    pub gtag_config_params: Map<String, Value>,
-    pub disable_rendering: bool,
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+/// Independent switches for omitting Partytown preload, loader, or configuration markup.
+pub struct PartytownRendering {
+    /// Whether to omit the loader script preload link.
     pub skip_partytown_preload: bool,
+    /// Whether to omit the Partytown loader script element.
     pub skip_partytown_script: bool,
+    /// Whether to omit the Partytown configuration script.
     pub skip_partytown_config: bool,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+/// Independent switches for omitting the Google tag script or initialization markup.
+pub struct GtagRendering {
+    /// Whether to omit the Google tag worker script element.
     pub skip_gtag_script: bool,
+    /// Whether to omit the Google tag initialization script.
     pub skip_gtag_init: bool,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+/// Configuration for rendering google analytics partytown markup.
+pub struct GoogleAnalyticsPartytownProps {
+    /// Gtag rendering used when rendering this component.
+    pub gtag_rendering: GtagRendering,
+    /// Partytown rendering used when rendering this component.
+    pub partytown_rendering: PartytownRendering,
+    /// Google Analytics measurement/tag ID sent in the script URL and initialization call.
+    pub gtag_id: String,
+    /// URL of the Partytown loader script; a blank URL suppresses all analytics markup.
+    pub partytown_url: String,
+    /// Source URL used to load the gtag script base.
+    pub gtag_script_base_url: String,
+    /// Global analytics queue identifier; invalid identifiers fall back to `dataLayer`.
+    pub data_layer_name: String,
+    /// Global analytics function identifier; invalid identifiers fall back to `gtag`.
+    pub gtag_function_name: String,
+    /// MIME type assigned to scripts executed by Partytown; defaults to `text/partytown`.
+    pub worker_script_type: String,
+    /// Global calls forwarded to the worker; an empty list defaults to the resolved data layer's `push`.
+    pub forward: Vec<String>,
+    /// Additional Partytown configuration; resolved forwarding replaces any `forward` key.
+    pub partytown_config: Map<String, Value>,
+    /// JSON object passed as the configuration argument to the Google tag initialization call.
+    pub gtag_config_params: Map<String, Value>,
+    /// Whether to suppress all analytics markup regardless of configured IDs and URLs.
+    pub disable_rendering: bool,
+    /// Named HTML attributes supplied for the partytown preload element.
     pub partytown_preload_attributes: BTreeMap<String, String>,
+    /// Named HTML attributes supplied for the partytown script element.
     pub partytown_script_attributes: BTreeMap<String, String>,
+    /// Named HTML attributes supplied for the partytown config element.
     pub partytown_config_attributes: BTreeMap<String, String>,
+    /// Named HTML attributes supplied for the gtag script element.
     pub gtag_script_attributes: BTreeMap<String, String>,
+    /// Named HTML attributes supplied for the gtag init element.
     pub gtag_init_attributes: BTreeMap<String, String>,
 }
 
 impl GoogleAnalyticsPartytownProps {
     #[must_use]
+    /// Constructs this value from the supplied configuration.
     pub fn new(gtag_id: impl Into<String>, partytown_url: impl Into<String>) -> Self {
         Self {
             gtag_id: gtag_id.into(),
@@ -58,6 +101,7 @@ impl GoogleAnalyticsPartytownProps {
     }
 
     #[must_use]
+    /// Returns true when rendering is enabled and both the tag ID and Partytown URL contain non-whitespace text.
     pub fn should_render(&self) -> bool {
         !self.disable_rendering
             && !self.gtag_id.trim().is_empty()
@@ -65,11 +109,13 @@ impl GoogleAnalyticsPartytownProps {
     }
 
     #[must_use]
+    /// Trims surrounding whitespace from the configured Partytown loader URL.
     pub fn resolved_partytown_url(&self) -> String {
         self.partytown_url.trim().to_string()
     }
 
     #[must_use]
+    /// Builds the tag script URL with an encoded tag ID and, for a custom queue name, an encoded `l` parameter. Preserves an existing query by appending with `&`.
     pub fn resolved_gtag_script_url(&self) -> String {
         let base = if self.gtag_script_base_url.trim().is_empty() {
             DEFAULT_GTAG_SCRIPT_BASE
@@ -90,6 +136,7 @@ impl GoogleAnalyticsPartytownProps {
     }
 
     #[must_use]
+    /// Clones the configuration object and replaces `forward` with the resolved forwarding list.
     pub fn resolved_partytown_config(&self) -> Value {
         let mut config = self.partytown_config.clone();
         config.insert("forward".to_string(), json!(self.resolved_forward()));
@@ -97,6 +144,7 @@ impl GoogleAnalyticsPartytownProps {
     }
 
     #[must_use]
+    /// Trims forwarding entries and drops empty entries; defaults to the resolved queue's `push` when none remain.
     pub fn resolved_forward(&self) -> Vec<String> {
         let forward: Vec<String> = self
             .forward
@@ -113,6 +161,7 @@ impl GoogleAnalyticsPartytownProps {
     }
 
     #[must_use]
+    /// Returns the trimmed MIME type or `text/partytown` when it is blank.
     pub fn resolved_worker_script_type(&self) -> String {
         if self.worker_script_type.trim().is_empty() {
             DEFAULT_WORKER_SCRIPT_TYPE.to_string()
@@ -122,6 +171,7 @@ impl GoogleAnalyticsPartytownProps {
     }
 
     #[must_use]
+    /// Returns a valid trimmed JavaScript queue identifier, falling back to `dataLayer`.
     pub fn resolved_data_layer_name(&self) -> String {
         let value = self.data_layer_name.trim();
         if is_js_identifier(value) {
@@ -132,6 +182,7 @@ impl GoogleAnalyticsPartytownProps {
     }
 
     #[must_use]
+    /// Returns a valid trimmed JavaScript function identifier, falling back to `gtag`.
     pub fn resolved_gtag_function_name(&self) -> String {
         let value = self.gtag_function_name.trim();
         if is_js_identifier(value) {
@@ -142,17 +193,20 @@ impl GoogleAnalyticsPartytownProps {
     }
 
     #[must_use]
+    /// Computes trimmed gtag id for the component's markup or client-side bindings.
     pub fn trimmed_gtag_id(&self) -> String {
         self.gtag_id.trim().to_string()
     }
 
     #[must_use]
+    /// Returns gtag config params for the current component configuration.
     pub fn resolved_gtag_config_params(&self) -> Value {
         Value::Object(self.gtag_config_params.clone())
     }
 }
 
 #[must_use]
+/// Renders default google analytics partytown props markup.
 pub fn DefaultGoogleAnalyticsPartytownProps(
     gtag_id: impl Into<String>,
     partytown_url: impl Into<String>,
@@ -161,6 +215,7 @@ pub fn DefaultGoogleAnalyticsPartytownProps(
 }
 
 #[must_use]
+/// Checks that a nonempty identifier begins with an ASCII letter, underscore, or dollar sign and continues with those characters or digits.
 pub fn is_js_identifier(value: &str) -> bool {
     let mut chars = value.chars();
     let Some(first) = chars.next() else {
@@ -173,6 +228,7 @@ pub fn is_js_identifier(value: &str) -> bool {
 }
 
 #[must_use]
+/// Percent-encodes bytes outside the unreserved ASCII set for use in query parameters.
 pub fn encode_query(value: &str) -> String {
     value
         .bytes()
@@ -186,6 +242,7 @@ pub fn encode_query(value: &str) -> String {
 }
 
 #[must_use]
+/// Serializes JSON and escapes HTML delimiters so values cannot terminate the enclosing script element.
 pub fn json_for_script(value: &Value) -> String {
     value
         .to_string()
@@ -195,16 +252,19 @@ pub fn json_for_script(value: &Value) -> String {
 }
 
 #[must_use]
+/// Encodes a string as a JSON literal with script-safe delimiter escaping.
 fn json_string_for_script(value: &str) -> String {
     json_for_script(&json!(value))
 }
 
 #[must_use]
+/// Computes attr for the component's markup or client-side bindings.
 fn attr<'a>(attrs: &'a BTreeMap<String, String>, name: &str) -> Option<&'a str> {
     crate::components::shared::attr_value(attrs, name)
 }
 
 #[must_use]
+/// Renders the configured preload, Partytown loader/configuration, and Google tag worker scripts. Returns empty markup when required configuration is absent or rendering is disabled.
 pub fn GoogleAnalyticsPartytownHead(props: &GoogleAnalyticsPartytownProps) -> Markup {
     if !props.should_render() {
         return html! {};
@@ -226,7 +286,7 @@ pub fn GoogleAnalyticsPartytownHead(props: &GoogleAnalyticsPartytownProps) -> Ma
     );
 
     html! {
-        @if !props.skip_partytown_preload {
+        @if !props.partytown_rendering.skip_partytown_preload {
             link
                 rel="preload"
                 href=(partytown_url)
@@ -235,7 +295,7 @@ pub fn GoogleAnalyticsPartytownHead(props: &GoogleAnalyticsPartytownProps) -> Ma
                 data-testid=[attr(&props.partytown_preload_attributes, "data-testid")]
             {}
         }
-        @if !props.skip_partytown_script {
+        @if !props.partytown_rendering.skip_partytown_script {
             script
                 src=(props.resolved_partytown_url())
                 defer
@@ -243,7 +303,7 @@ pub fn GoogleAnalyticsPartytownHead(props: &GoogleAnalyticsPartytownProps) -> Ma
                 data-testid=[attr(&props.partytown_script_attributes, "data-testid")]
             {}
         }
-        @if !props.skip_partytown_config {
+        @if !props.partytown_rendering.skip_partytown_config {
             script
                 defer
                 id=[attr(&props.partytown_config_attributes, "id")]
@@ -252,7 +312,7 @@ pub fn GoogleAnalyticsPartytownHead(props: &GoogleAnalyticsPartytownProps) -> Ma
                 (partytown_config_script)
             }
         }
-        @if !props.skip_gtag_script {
+        @if !props.gtag_rendering.skip_gtag_script {
             script
                 type=(worker_type.as_str())
                 src=(gtag_url)
@@ -260,7 +320,7 @@ pub fn GoogleAnalyticsPartytownHead(props: &GoogleAnalyticsPartytownProps) -> Ma
                 data-testid=[attr(&props.gtag_script_attributes, "data-testid")]
             {}
         }
-        @if !props.skip_gtag_init {
+        @if !props.gtag_rendering.skip_gtag_init {
             script
                 type=(worker_type)
                 defer
@@ -274,19 +334,23 @@ pub fn GoogleAnalyticsPartytownHead(props: &GoogleAnalyticsPartytownProps) -> Ma
 }
 
 #[must_use]
+/// Renders the same analytics head markup as `GoogleAnalyticsPartytownHead`.
 pub fn GoogleAnalyticsPartytown(props: &GoogleAnalyticsPartytownProps) -> Markup {
     GoogleAnalyticsPartytownHead(props)
 }
 
 #[cfg(test)]
+/// Rendering and property contract checks for this module.
 mod tests {
     use super::*;
 
+    /// Asserts contains in rendered HTML, reporting the output on failure.
     fn assert_contains(html: &str, expected: &str) {
         assert!(html.contains(expected), "missing `{expected}` in `{html}`");
     }
 
     #[test]
+    /// Verifies analytics helpers cover defaults custom values and invalid identifiers.
     fn analytics_helpers_cover_defaults_custom_values_and_invalid_identifiers() {
         let props =
             DefaultGoogleAnalyticsPartytownProps(" G-NVR7S8D4JP ", " /~partytown/partytown.js ");
@@ -337,6 +401,7 @@ mod tests {
     }
 
     #[test]
+    /// Verifies analytics renders defaults custom skips alias and escaping.
     fn analytics_renders_defaults_custom_skips_alias_and_escaping() {
         let html = GoogleAnalyticsPartytownHead(&DefaultGoogleAnalyticsPartytownProps(
             "G-NVR7S8D4JP",
@@ -389,11 +454,11 @@ mod tests {
         assert_contains(&custom_html, r#"\u003c/script\u003e"#);
         assert!(!custom_html.contains("</script><script>alert"));
 
-        custom.skip_partytown_preload = true;
-        custom.skip_partytown_script = true;
-        custom.skip_partytown_config = true;
-        custom.skip_gtag_script = true;
-        custom.skip_gtag_init = true;
+        custom.partytown_rendering.skip_partytown_preload = true;
+        custom.partytown_rendering.skip_partytown_script = true;
+        custom.partytown_rendering.skip_partytown_config = true;
+        custom.gtag_rendering.skip_gtag_script = true;
+        custom.gtag_rendering.skip_gtag_init = true;
         assert_eq!(GoogleAnalyticsPartytownHead(&custom).into_string(), "");
         assert_eq!(
             GoogleAnalyticsPartytownHead(&GoogleAnalyticsPartytownProps::new("G", " "))

@@ -8,6 +8,7 @@ use crate::{
     PubSubError, PubSubOptions, ReplayPolicy,
 };
 use std::sync::{Arc, Mutex};
+/// Lease alias keeping a checked-out subscriber record alive for a subscription or operation.
 type SubRef<T> = Arc<SlotLease<'static, Subscriber<T>>>;
 
 /// Caller-selected physical capacities. Logical buffering remains in `PubSubOptions`.
@@ -25,53 +26,94 @@ pub struct PreparedPubSubCapacity {
 /// Preparation failure keeps physical admission distinct from policy validation.
 #[derive(Debug)]
 pub enum PreparedPubSubError {
-    Memory(MemoryError),
-    Policy(PubSubError),
+    /// Physical hub or subscriber storage admission failed.
+    Memory(
+        /// Regional admission or storage failure.
+        MemoryError,
+    ),
+    /// The requested broadcast configuration violates its policy.
+    Policy(
+        /// Reason the selected broadcast policy is invalid.
+        PubSubError,
+    ),
 }
 impl From<MemoryError> for PreparedPubSubError {
+    /// Represent backing storage failure in the memory variant.
     fn from(value: MemoryError) -> Self {
         Self::Memory(value)
     }
 }
+/// Physical subscriber record shared by its subscription and outstanding takes.
 struct Subscriber<T: Send + Sync + 'static> {
+    /// Bounded queue of payload views awaiting this subscriber.
     buffer: Mutex<FixedVector<'static, PreparedPayloadView<T>>>,
+    /// Event notifying waiting takes when messages or terminal state become available.
     changed: prepared_notification::Event,
 }
+/// Active subscriber registry entry.
 struct Indexed<T: Send + Sync + 'static> {
+    /// Identity used to distinguish a live subscription from a reused slot.
     id: u64,
+    /// Lag count delivered on the next observation.
     dropped: usize,
+    /// Lease retaining the subscriber record.
     subscriber: SubRef<T>,
 }
+/// Broadcast state shared under the hub mutex.
 struct HubState<T: Send + Sync + 'static> {
+    /// Whether shutdown has closed new publication and subscriptions.
     closed: bool,
+    /// Next subscriber identity, or absence after the identity sequence is exhausted.
     next_id: Option<u64>,
+    /// Registry of currently subscribed records.
     subscribers: FixedVector<'static, Indexed<T>>,
+    /// Bounded replay history for newly admitted subscriptions.
     history: FixedVector<'static, PreparedPayloadView<T>>,
+    /// Latest retained payload when current-value tracking is enabled.
     current: Option<PreparedPayloadView<T>>,
 }
+/// Reserved scratch used to publish and retire views without allocating during commit.
 struct PublishScratch<T: Send + Sync + 'static> {
+    /// Preclaimed payload links available for fanout and replay.
     links: FixedVector<'static, PreparedPayloadLink<T>>,
+    /// Subscriber references whose take listeners require notification.
     notifications: FixedVector<'static, SubRef<T>>,
+    /// Retired payload views to drop after releasing the hub mutex.
     discarded: FixedVector<'static, PreparedPayloadView<T>>,
 }
+/// Independent scratch backing subscription close.
 struct CloseScratch<T: Send + Sync + 'static> {
+    /// Queued payload views retired by closing the subscriber.
     discarded: FixedVector<'static, PreparedPayloadView<T>>,
 }
+/// Shared hub backing connecting admission pools to synchronized publication state.
 struct Hub<T: Send + Sync + 'static> {
+    /// Hub metadata guarded across commit, subscription, and shutdown.
     state: Mutex<HubState<T>>,
+    /// Event for publishers waiting on subscriber capacity.
     space: prepared_notification::Event,
+    /// Pool storing payloads retained by subscribers and readers.
     payloads: PreparedPayloadPool<T>,
+    /// Physical records retained for reuse once all lease aliases have retired.
     subscribers: Mutex<FixedVector<'static, SubRef<T>>>,
+    /// Pool supplying bounded scratch to concurrent publications.
     publishers: SlotPool<'static, PublishScratch<T>>,
+    /// Pool supplying independent scratch to subscription close.
     closes: SlotPool<'static, CloseScratch<T>>,
+    /// Publication-shaped scratch reserved for shutdown.
     shutdown: Mutex<Option<SlotLease<'static, PublishScratch<T>>>>,
+    /// Logical buffer capacity, replay, and overflow policy.
     options: PubSubOptions,
+    /// Physical capacities selected at preparation.
     capacity: PreparedPubSubCapacity,
+    /// Whether publication updates the retained current value.
     retain_current: bool,
+    /// Diagnostic pool used to capture publication panics.
     panics: crate::PreparedPanicPool,
 }
 /// A bounded hub with physical payload, publisher and subscriber backing.
 pub struct PreparedPubSub<T: Send + Sync + 'static> {
+    /// Shared regional owner of the hub backing.
     hub: SharedSlot<'static, Hub<T>>,
 }
 /// Physical region demand; cleanup and diagnostic pools are separate dependencies.
@@ -88,14 +130,15 @@ pub struct PreparedPubSubDemand {
     /// Startup System Arc controls; one per physical subscriber record.
     /// Private aliases are limited by admitted subscribers, take listeners,
     /// publishers and shutdown owners. Each alias clones an existing Arc; a
-    /// record can be reused only after every alias retires and Arc::get_mut
+    /// record can be reused only after every alias retires and `Arc::get_mut`
     /// confirms the registry is the unique owner.
     pub startup_system_arc_controls: usize,
-    /// Bytes in the controls' SlotLease payloads (count times its layout size).
+    /// Bytes in the controls' `SlotLease` payloads (count times its layout size).
     /// Arc headers, padding and System allocator rounding are additional; this
     /// is not an exact heap or RSS measurement.
     pub startup_system_arc_payload_bytes: Bytes,
 }
+/// Compute the array layout in bytes, reporting invalid sizes before reservation.
 fn array<T>(n: usize) -> Result<Bytes, MemoryError> {
     Ok(Bytes::new(
         std::alloc::Layout::array::<T>(n)
@@ -103,11 +146,15 @@ fn array<T>(n: usize) -> Result<Bytes, MemoryError> {
             .size(),
     ))
 }
+/// Check capacity arithmetic and report overflow as a memory error.
 fn checked_add(a: usize, b: usize) -> Result<usize, MemoryError> {
     a.checked_add(b).ok_or(MemoryError::ArithmeticOverflow)
 }
 impl<T: Send + Sync + 'static> PreparedPubSub<T> {
     /// Report actual preallocated storage; cleanup and diagnostic authorities are separate.
+    ///
+    /// # Errors
+    /// Returns invalid replay policy or actual checked backing-layout/arithmetic refusal.
     pub fn demand(
         options: PubSubOptions,
         capacity: PreparedPubSubCapacity,
@@ -176,6 +223,7 @@ impl<T: Send + Sync + 'static> PreparedPubSub<T> {
 }
 impl<T: Send + Sync + 'static> PreparedPubSub<T> {
     // The hub is not exposed until its fresh reserved current cell is filled.
+    /// Prepare an unpublished hub with a retained initial value, returning the value on failure.
     #[allow(clippy::result_large_err)]
     pub(crate) fn prepare_current(
         memory: &PreparedMemory<'static>,
@@ -215,6 +263,9 @@ impl<T: Send + Sync + 'static> PreparedPubSub<T> {
         Ok(hub)
     }
     /// Provision all hub storage before publication or subscriber callbacks.
+    ///
+    /// # Errors
+    /// Returns invalid policy or actual layout, region, and allocation refusal while preparing the hub.
     pub fn prepare(
         memory: &PreparedMemory<'static>,
         region: RegionId,
@@ -302,6 +353,9 @@ impl<T: Send + Sync + 'static> PreparedPubSub<T> {
         })
     }
     /// Fallibly retain the same physical hub.
+    ///
+    /// # Errors
+    /// Returns the actual memory refusal if existing regional ownership cannot be retained.
     pub fn try_clone(&self) -> Result<Self, MemoryError> {
         Ok(Self {
             hub: self.hub.try_clone()?,
@@ -312,65 +366,106 @@ impl<T: Send + Sync + 'static> PreparedPubSub<T> {
 /// Unique unsubscribe authority. Take futures retain the physical subscriber
 /// record but cannot delay this authority's removal from the hub.
 pub struct PreparedSubscription<T: Send + Sync + 'static> {
+    /// Hub retained for the subscription lifetime.
     hub: PreparedPubSub<T>,
+    /// Lease holding the physical subscriber.
     subscriber: SubRef<T>,
+    /// Identity used when removing this subscription from the registry.
     id: u64,
+    /// Preclaimed scratch owner consumed by subscription close.
     close: Option<CloseOwner<T>>,
 }
-struct CloseOwner<T: Send + Sync + 'static> {
-    slot: Option<SlotLease<'static, CloseScratch<T>>>,
+/// Capture cleanup panics while continuing to drain reserved owners.
+struct CleanupPanics {
+    /// First panic payload eligible to resume after cleanup.
+    first: Option<Box<dyn std::any::Any + Send>>,
+    /// Whether the first cleanup panic may become the primary unwind.
+    propagate: bool,
 }
-struct ContinueClose<'a, T: Send + Sync + 'static> {
-    owner: &'a mut CloseOwner<T>,
-    armed: bool,
-}
-impl<T: Send + Sync + 'static> Drop for ContinueClose<'_, T> {
-    fn drop(&mut self) {
-        if self.armed {
-            self.owner.clear();
+impl CleanupPanics {
+    /// Allow one cleanup panic to propagate when no unwind is already active.
+    fn new() -> Self {
+        Self {
+            first: None,
+            propagate: !std::thread::panicking(),
+        }
+    }
+    /// Retire cleanup panics while preserving a separate primary panic.
+    fn secondary() -> Self {
+        Self {
+            first: None,
+            propagate: false,
+        }
+    }
+    /// Run cleanup, retaining the first eligible panic and retiring any secondary payload.
+    fn capture(&mut self, cleanup: impl FnOnce()) {
+        if let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(cleanup)) {
+            if self.propagate && self.first.is_none() {
+                self.first = Some(payload);
+            } else {
+                crate::defect::retire_panic_payload(payload);
+            }
+        }
+    }
+    /// Resume the first captured panic once cleanup has completed.
+    fn finish(self) {
+        if let Some(payload) = self.first {
+            std::panic::resume_unwind(payload);
         }
     }
 }
+
+/// Lease dedicated to dropping buffered views during subscription close.
+struct CloseOwner<T: Send + Sync + 'static> {
+    /// Reserved publication-independent close scratch.
+    slot: SlotLease<'static, CloseScratch<T>>,
+}
 impl<T: Send + Sync + 'static> CloseOwner<T> {
+    /// Drain discarded payloads before giving the close slot back to its pool.
     fn clear(&mut self) {
-        while let Some(value) = self
-            .slot
-            .as_mut()
-            .and_then(|slot| slot.discarded.remove_first())
-        {
-            let mut continuation = ContinueClose {
-                owner: self,
-                armed: true,
-            };
-            drop(value);
-            continuation.armed = false;
+        let mut failures = CleanupPanics::new();
+        while let Some(value) = self.slot.discarded.remove_first() {
+            failures.capture(|| drop(value));
         }
-        drop(self.slot.take());
+        failures.finish();
     }
 }
 impl<T: Send + Sync + 'static> Drop for CloseOwner<T> {
+    /// Clear any remaining retired views before dropping the close lease.
     fn drop(&mut self) {
         self.clear();
     }
 }
 impl<T: Send + Sync + 'static> PreparedPubSub<T> {
     /// Reserve a physical subscriber and its independent close authority before publication.
+    ///
+    /// # Errors
+    /// Returns shutdown policy refusal or actual subscription, listener, close-control, and ownership capacity refusal.
     pub fn subscribe(&self) -> Result<PreparedSubscription<T>, PreparedPubSubError> {
         self.subscribe_inner(false)
             .map(|(_, subscription)| subscription)
     }
     /// Atomically retain the current value and register without replaying history.
-    #[allow(clippy::unreachable)] // The same gated admission requires and retains current.
+    ///
+    /// # Errors
+    /// Returns shutdown policy refusal, missing current value, or actual subscription/control/ownership admission refusal.
     pub fn subscribe_current(
         &self,
     ) -> Result<(PreparedPayloadView<T>, PreparedSubscription<T>), PreparedPubSubError> {
         let (current, subscription) = self.subscribe_inner(true)?;
-        match current {
-            Some(value) => Ok((value, subscription)),
-            None => unreachable!("current registration validates current under the hub gate"),
-        }
+        current.map_or_else(
+            || {
+                Err(PreparedPubSubError::Memory(
+                    MemoryError::ConstructionUnbound,
+                ))
+            },
+            |value| Ok((value, subscription)),
+        )
     }
     /// Retain the committed current value under the publication gate.
+    ///
+    /// # Errors
+    /// Returns shutdown policy refusal if the hub is closed or has no current value, or actual retained-value ownership refusal.
     pub fn current(&self) -> Result<PreparedPayloadView<T>, PreparedPubSubError> {
         let state = self
             .hub
@@ -384,15 +479,18 @@ impl<T: Send + Sync + 'static> PreparedPubSub<T> {
             .current
             .as_ref()
             .ok_or(PreparedPubSubError::Policy(PubSubError::Shutdown))?;
-        Ok(value.try_clone()?)
+        let retained = value.try_clone();
+        drop(state);
+        Ok(retained?)
     }
+    /// Reserve a subscriber with independent close storage and optionally capture the current value.
     fn subscribe_inner(
         &self,
         current_only: bool,
     ) -> Result<(Option<PreparedPayloadView<T>>, PreparedSubscription<T>), PreparedPubSubError>
     {
         let hub = self.try_clone()?;
-        let subscriber = {
+        let selected = {
             let mut registry = self
                 .hub
                 .subscribers
@@ -405,11 +503,13 @@ impl<T: Send + Sync + 'static> PreparedPubSub<T> {
                     break;
                 }
             }
-            selected.ok_or(PreparedPubSubError::Memory(MemoryError::NoSlot))?
+            drop(registry);
+            selected
         };
+        let subscriber = selected.ok_or(PreparedPubSubError::Memory(MemoryError::NoSlot))?;
         let index_owner = Arc::clone(&subscriber);
         let mut close = CloseOwner {
-            slot: Some(self.hub.closes.checkout()?),
+            slot: self.hub.closes.checkout()?,
         };
         let mut state = self
             .hub
@@ -435,8 +535,7 @@ impl<T: Send + Sync + 'static> PreparedPubSub<T> {
         ))?;
         // History views are copied into pre-reserved close scratch first. A failed
         // retain cannot change the subscriber/index or destroy history under the gate.
-        #[allow(clippy::expect_used)]
-        let scratch = close.slot.as_mut().expect("admitted close scratch");
+        let scratch = &mut close.slot;
         if !current_only {
             for value in state.history.as_slice() {
                 scratch.discarded.push_reserved(value.try_clone()?);
@@ -450,6 +549,7 @@ impl<T: Send + Sync + 'static> PreparedPubSub<T> {
             while let Some(value) = scratch.discarded.remove_first() {
                 buffer.push_reserved(value);
             }
+            drop(buffer);
         }
         state.next_id = id.checked_add(1);
         state.subscribers.push_reserved(Indexed {
@@ -486,13 +586,10 @@ impl<T: Send + Sync + 'static> PreparedSubscription<T> {
         }) else {
             return false;
         };
-        #[allow(clippy::expect_used)]
-        let removed = state
-            .subscribers
-            .remove_at(index)
-            .expect("matched subscription index");
-        #[allow(clippy::expect_used)]
-        let scratch = close.slot.as_mut().expect("admitted close scratch");
+        let Some(removed) = state.subscribers.remove_at(index) else {
+            return false;
+        };
+        let scratch = &mut close.slot;
         {
             let mut buffer = self
                 .subscriber
@@ -504,14 +601,17 @@ impl<T: Send + Sync + 'static> PreparedSubscription<T> {
             }
         }
         drop(state);
-        self.subscriber.changed.notify_all();
-        self.hub.hub.space.notify_all();
-        drop(removed);
-        drop(close);
+        let mut failures = CleanupPanics::new();
+        failures.capture(|| self.subscriber.changed.notify_all());
+        failures.capture(|| self.hub.hub.space.notify_all());
+        failures.capture(|| drop(removed));
+        failures.capture(|| drop(close));
+        failures.finish();
         true
     }
 }
 impl<T: Send + Sync + 'static> Drop for PreparedSubscription<T> {
+    /// Close and unregister the subscription when its unique owner drops.
     fn drop(&mut self) {
         let _ = self.close_now();
     }
@@ -519,24 +619,43 @@ impl<T: Send + Sync + 'static> Drop for PreparedSubscription<T> {
 
 /// One bounded subscription observation. Item views retain physical backing.
 pub enum PreparedSubscriptionEvent<T: Send + Sync + 'static> {
-    Item(PreparedPayloadView<T>),
-    Lagged(std::num::NonZeroUsize),
+    /// Next payload view, retaining its physical backing.
+    Item(
+        /// Payload view that can outlive the take operation.
+        PreparedPayloadView<T>,
+    ),
+    /// Count of messages skipped because this subscriber lagged.
+    Lagged(
+        /// Nonzero number of missed publications.
+        std::num::NonZeroUsize,
+    ),
+    /// The subscription has ended and no further messages remain.
     End,
 }
+/// Prepared source of cancellation for a pending take or publication.
 enum Cancellation {
-    Native(crate::internal::runtime::prepared_graph::PreparedCancellationControl),
+    /// Use the running effect's prepared cancellation control.
+    Native(
+        /// Controller owned by the prepared interpreter.
+        crate::internal::runtime::prepared_graph::PreparedCancellationControl,
+    ),
+    /// Use a standalone token and its reserved wait registration.
     Standalone {
+        /// Preclaimed future registering cancellation wakeups.
         wait: crate::PreparedCancellationSignalWait,
+        /// Token queried synchronously for a cancellation request.
         token: crate::PreparedCancellation,
     },
 }
 impl Cancellation {
+    /// Read whether the selected token has requested cancellation.
     fn requested(&self) -> bool {
         match self {
             Self::Native(control) => control.is_requested(),
             Self::Standalone { token, .. } => token.is_requested(),
         }
     }
+    /// Register the current task with the selected cancellation source.
     fn register(&mut self, cx: &mut std::task::Context<'_>) {
         match self {
             Self::Native(control) => {
@@ -550,15 +669,23 @@ impl Cancellation {
 }
 /// An admitted subscription take, retaining the actual subscriber slot.
 pub struct PreparedSubscriptionTake<T: Send + Sync + 'static> {
+    /// Reserved listener registering the take's interest in subscriber changes.
     listener: prepared_notification::Registration,
+    /// Lease retaining the physical record even if the subscription closes.
     subscriber: SubRef<T>,
+    /// Hub retained for state checks and publisher notification.
     hub: PreparedPubSub<T>,
+    /// Subscription identity checked against the active registry.
     id: u64,
+    /// Cancellation source for interruption of the pending take.
     cancellation: Cancellation,
 }
 impl<T: Send + Sync + 'static> Unpin for PreparedSubscriptionTake<T> {}
 impl<T: Send + Sync + 'static> PreparedSubscription<T> {
     /// Admit one bounded listener before waiting with a prepared cancellation token.
+    ///
+    /// # Errors
+    /// Returns actual notification-listener, cancellation-wait, or ownership admission refusal before starting the take.
     pub fn take(
         &self,
         token: &crate::PreparedCancellation,
@@ -578,6 +705,9 @@ impl<T: Send + Sync + 'static> PreparedSubscription<T> {
     }
     /// Admit a listener while retaining the existing prepared future context.
     #[allow(clippy::result_large_err)]
+    ///
+    /// # Errors
+    /// Returns actual listener, cancellation, or ownership admission refusal together with the original caller context.
     pub fn take_with_context<E: Send + 'static>(
         &self,
         context: crate::internal::runtime::prepared_graph::FutureContext<E>,
@@ -608,7 +738,9 @@ impl<T: Send + Sync + 'static> PreparedSubscription<T> {
     }
 }
 impl<T: Send + Sync + 'static> std::future::Future for PreparedSubscriptionTake<T> {
+    /// Exit containing the next item, lag report, subscription end, or interruption.
     type Output = crate::Exit<PreparedSubscriptionEvent<T>, PubSubError>;
+    /// Register interest and try to consume a buffered item or terminal observation.
     fn poll(
         mut self: std::pin::Pin<&mut Self>,
         cx: &mut std::task::Context<'_>,
@@ -636,18 +768,25 @@ impl<T: Send + Sync + 'static> std::future::Future for PreparedSubscriptionTake<
             Some(entry) => {
                 if let Some(lag) = std::num::NonZeroUsize::new(std::mem::take(&mut entry.dropped)) {
                     (Some(PreparedSubscriptionEvent::Lagged(lag)), false)
-                } else if let Some(value) = entry
-                    .subscriber
-                    .buffer
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .remove_first()
-                {
-                    (Some(PreparedSubscriptionEvent::Item(value)), true)
-                } else if closed {
-                    (Some(PreparedSubscriptionEvent::End), false)
                 } else {
-                    (None, false)
+                    let value = {
+                        entry
+                            .subscriber
+                            .buffer
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .remove_first()
+                    };
+                    value.map_or_else(
+                        || {
+                            if closed {
+                                (Some(PreparedSubscriptionEvent::End), false)
+                            } else {
+                                (None, false)
+                            }
+                        },
+                        |value| (Some(PreparedSubscriptionEvent::Item(value)), true),
+                    )
                 }
             }
         };
@@ -655,81 +794,99 @@ impl<T: Send + Sync + 'static> std::future::Future for PreparedSubscriptionTake<
         if freed {
             this.hub.hub.space.notify_all();
         }
-        match outcome {
-            Some(value) => std::task::Poll::Ready(crate::Exit::Success(value)),
-            None => std::task::Poll::Pending,
-        }
+        outcome.map_or(std::task::Poll::Pending, |value| {
+            std::task::Poll::Ready(crate::Exit::Success(value))
+        })
     }
 }
 
+/// Lease that cleans and returns preclaimed publication scratch.
 struct PublishOwner<T: Send + Sync + 'static> {
-    slot: Option<SlotLease<'static, PublishScratch<T>>>,
+    /// Reserved scratch containing fanout links, notifications, and retired views.
+    slot: SlotLease<'static, PublishScratch<T>>,
 }
-struct ContinuePublish<'a, T: Send + Sync + 'static> {
-    owner: &'a mut PublishOwner<T>,
-    armed: bool,
-}
-impl<T: Send + Sync + 'static> Drop for ContinuePublish<'_, T> {
-    fn drop(&mut self) {
-        if self.armed {
-            self.owner.clear();
-        }
-    }
-}
+/// One scratch entry pending destruction during publication cleanup.
 enum PublishDrop<T: Send + Sync + 'static> {
-    Link(PreparedPayloadLink<T>),
-    Notification(SubRef<T>),
-    Value(PreparedPayloadView<T>),
+    /// An unused preclaimed payload link.
+    Link(
+        /// Link held until publication scratch retires.
+        PreparedPayloadLink<T>,
+    ),
+    /// A subscriber reference retained for notification.
+    Notification(
+        /// Lease alias to release during notification cleanup.
+        SubRef<T>,
+    ),
+    /// A retired payload view.
+    Value(
+        /// View to destroy outside the hub lock.
+        PreparedPayloadView<T>,
+    ),
 }
 impl<T: Send + Sync + 'static> PublishOwner<T> {
-    #[allow(clippy::expect_used)]
+    /// Borrow the active publication scratch mutably.
     fn get(&mut self) -> &mut PublishScratch<T> {
-        self.slot
-            .as_deref_mut()
-            .expect("admitted publication scratch")
+        &mut self.slot
     }
+    /// Deliver queued notifications and retire discarded views, collecting cleanup panics.
+    fn notify_and_retire_into(&mut self, failures: &mut CleanupPanics) {
+        while let Some(owner) = self.slot.notifications.remove_first() {
+            failures.capture(|| owner.changed.notify_all());
+            failures.capture(|| drop(owner));
+        }
+        while let Some(value) = self.slot.discarded.remove_first() {
+            failures.capture(|| drop(value));
+        }
+    }
+    /// Drain remaining scratch entries before releasing the slot.
     fn clear(&mut self) {
+        let mut failures = CleanupPanics::new();
         loop {
-            let next = self.slot.as_mut().and_then(|slot| {
-                slot.notifications
-                    .remove_first()
-                    .map(PublishDrop::Notification)
-                    .or_else(|| slot.discarded.remove_first().map(PublishDrop::Value))
-                    .or_else(|| slot.links.remove_first().map(PublishDrop::Link))
-            });
+            let slot = &mut self.slot;
+            let next = slot
+                .notifications
+                .remove_first()
+                .map(PublishDrop::Notification)
+                .or_else(|| slot.discarded.remove_first().map(PublishDrop::Value))
+                .or_else(|| slot.links.remove_first().map(PublishDrop::Link));
             let Some(value) = next else { break };
-            let mut continuation = ContinuePublish {
-                owner: self,
-                armed: true,
-            };
-            match value {
+            failures.capture(|| match value {
                 PublishDrop::Link(value) => drop(value),
                 PublishDrop::Notification(value) => drop(value),
                 PublishDrop::Value(value) => drop(value),
-            }
-            continuation.armed = false;
+            });
         }
-        drop(self.slot.take());
+        failures.finish();
     }
 }
 impl<T: Send + Sync + 'static> Drop for PublishOwner<T> {
+    /// Clear scratch before returning the leased publication slot.
     fn drop(&mut self) {
         self.clear();
     }
 }
 /// Preclaimed physical publication cell and fanout links.
 pub struct PreparedPublication<T: Send + Sync + 'static> {
+    /// Reserved registration for waiting on publisher capacity.
     listener: prepared_notification::Registration,
+    /// Scratch with the preclaimed publication links and retirement space.
     scratch: PublishOwner<T>,
+    /// Uninitialized payload cell consumed when the candidate is available.
     writer: Option<PreparedPayloadReservation<T>>,
+    /// Hub retained from admission through commit and cleanup.
     hub: PreparedPubSub<T>,
+    /// Reserved diagnostic backing when the publication path captures a panic.
     diagnostic: Option<crate::PreparedPanicReservation>,
 }
 impl<T: Send + Sync + 'static> PreparedPubSub<T> {
     /// Reserve every physical publication owner before the candidate factory.
+    ///
+    /// # Errors
+    /// Returns actual publication listener, payload, scratch, or ownership admission refusal before invoking a producer.
     pub fn admit_publication(&self) -> Result<PreparedPublication<T>, MemoryError> {
         self.admit_publication_mode(true)
     }
+    /// Preclaim publication resources, optionally reserving panic diagnostic storage.
     pub(crate) fn admit_publication_mode(
         &self,
         diagnostic_required: bool,
@@ -737,7 +894,7 @@ impl<T: Send + Sync + 'static> PreparedPubSub<T> {
         let listener = self.hub.space.listen()?;
         let writer = self.hub.payloads.reserve()?;
         let mut scratch = PublishOwner {
-            slot: Some(self.hub.publishers.checkout()?),
+            slot: self.hub.publishers.checkout()?,
         };
         let count = Self::demand(self.hub.options, self.hub.capacity, self.hub.retain_current)
             .map_err(|error| match error {
@@ -763,44 +920,84 @@ impl<T: Send + Sync + 'static> PreparedPubSub<T> {
         })
     }
 }
+/// Result of attempting one publication while holding hub state.
 enum Attempt {
+    /// Backpressure requires waiting for subscriber space before retrying.
     Wait,
-    Complete(crate::PublishReport),
+    /// Publication committed to the selected recipients.
+    Complete(
+        /// Counts of delivered and dropped items.
+        crate::PublishReport,
+    ),
+    /// The publication guard declined the candidate.
     Skipped,
+    /// Cancellation prevented commit.
     Interrupted,
-    Failed(PubSubError),
+    /// The publication failed before commit.
+    Failed(
+        /// Policy or storage error preventing publication.
+        PubSubError,
+    ),
 }
 impl<T: Send + Sync + 'static> PreparedPublication<T> {
     // The caller supplies a non-backpressured hub and an infallible metadata
     // commit. All publication checks and links precede it; wakes follow it.
-    #[allow(clippy::expect_used, clippy::unreachable)]
+    /// Commit metadata only after publication preflight succeeds, then wake observers.
     pub(crate) fn publish_committed(
         mut self,
         candidate: T,
         commit: impl FnOnce(&T),
     ) -> Result<crate::PublishReport, PubSubError> {
-        let writer = self.writer.take().expect("fresh publication");
+        let mut failures = CleanupPanics::new();
+        let Some(writer) = self.writer.take() else {
+            failures.capture(|| drop(commit));
+            failures.capture(|| drop(candidate));
+            failures.capture(|| drop(self));
+            failures.finish();
+            return Err(PubSubError::Memory(MemoryError::ConstructionUnbound));
+        };
         let value = match writer.publish(candidate) {
             Ok(value) => value,
-            Err(_) => unreachable!("fresh candidate"),
+            Err((writer, candidate)) => {
+                failures.capture(|| drop(candidate));
+                failures.capture(|| drop(writer));
+                failures.capture(|| drop(commit));
+                failures.capture(|| drop(self));
+                failures.finish();
+                return Err(PubSubError::Memory(MemoryError::UnsupportedRunContract));
+            }
         };
         let commit = std::cell::Cell::new(Some(commit));
-        let guard = |candidate: &T| {
-            commit.take().expect("single publication attempt")(candidate);
-            true
-        };
-        match self.attempt(&value, Some(&guard), None) {
-            Attempt::Complete(report) => {
-                self.notify_and_retire();
-                Ok(report)
-            }
-            Attempt::Failed(error) => Err(error),
-            Attempt::Wait | Attempt::Skipped | Attempt::Interrupted => {
-                unreachable!("synchronous commit requires a dropping overflow policy")
-            }
-        }
+        let mut result = None;
+        failures.capture(|| {
+            let guard = |candidate: &T| {
+                let Some(commit) = commit.take() else {
+                    return false;
+                };
+                commit(candidate);
+                true
+            };
+            result = Some(match self.attempt(&value, Some(&guard), None) {
+                Attempt::Complete(report) => {
+                    self.notify_and_retire();
+                    Ok(report)
+                }
+                Attempt::Failed(error) => Err(error),
+                Attempt::Wait | Attempt::Skipped | Attempt::Interrupted => {
+                    Err(PubSubError::Memory(MemoryError::UnsupportedRunContract))
+                }
+            });
+        });
+        failures.capture(|| drop(commit.into_inner()));
+        failures.capture(|| drop(value));
+        failures.capture(|| drop(self));
+        failures.finish();
+        result.unwrap_or(Err(PubSubError::Memory(
+            MemoryError::UnsupportedRunContract,
+        )))
     }
 
+    /// Attempt one publication using the admitted candidate view and caller checks.
     fn attempt(
         &mut self,
         value: &PreparedPayloadView<T>,
@@ -823,33 +1020,21 @@ impl<T: Send + Sync + 'static> PreparedPublication<T> {
             cancel,
         )
     }
+    /// Wake affected subscribers and drop retired payloads after the state lock is released.
     fn notify_and_retire(&mut self) {
-        while let Some(owner) = self.scratch.get().notifications.remove_first() {
-            owner.changed.notify_all();
-            drop(owner);
-        }
-        while let Some(value) = self.scratch.get().discarded.remove_first() {
-            drop(value);
-        }
+        let mut failures = CleanupPanics::new();
+        self.scratch.notify_and_retire_into(&mut failures);
+        failures.finish();
     }
 }
 
-#[allow(clippy::expect_used, clippy::unreachable)]
-fn attempt_locked<T: Send + Sync + 'static>(
-    state: &mut HubState<T>,
+/// Check delivery, replay, and retirement capacity before changing hub state.
+fn publication_capacity_locked<T: Send + Sync + 'static>(
+    state: &HubState<T>,
     options: PubSubOptions,
     retain_current: bool,
     scratch: &mut PublishOwner<T>,
-    value: &PreparedPayloadView<T>,
-    guard: Option<&dyn Fn(&T) -> bool>,
-    cancel: Option<&Cancellation>,
-) -> Attempt {
-    if cancel.is_some_and(Cancellation::requested) {
-        return Attempt::Interrupted;
-    }
-    if state.closed {
-        return Attempt::Failed(PubSubError::Shutdown);
-    }
+) -> Result<(usize, bool, usize), Attempt> {
     let limit = options.capacity.get();
     let full = state
         .subscribers
@@ -866,7 +1051,7 @@ fn attempt_locked<T: Send + Sync + 'static>(
         })
         .count();
     if full != 0 && matches!(options.overflow, crate::PubSubOverflow::Backpressure) {
-        return Attempt::Wait;
+        return Err(Attempt::Wait);
     }
     if state.subscribers.as_slice().iter().any(|entry| {
         entry.dropped == usize::MAX
@@ -878,81 +1063,147 @@ fn attempt_locked<T: Send + Sync + 'static>(
                 .len()
                 == limit
     }) {
-        return Attempt::Failed(PubSubError::LagCountOverflow);
+        return Err(Attempt::Failed(PubSubError::LagCountOverflow));
     }
-    // Acquire each actual notification owner before the trusted commit hook.
+    let replay = matches!(options.replay, ReplayPolicy::Last(_));
+    let recipients = if matches!(options.overflow, crate::PubSubOverflow::DropNewest) {
+        state.subscribers.len() - full
+    } else {
+        state.subscribers.len()
+    };
+    let required = recipients
+        .checked_add(usize::from(replay))
+        .and_then(|count| count.checked_add(usize::from(retain_current)));
+    let Some(required) = required else {
+        return Err(Attempt::Failed(PubSubError::Memory(
+            MemoryError::ArithmeticOverflow,
+        )));
+    };
+    let displaced = if matches!(options.overflow, crate::PubSubOverflow::DropOldest) {
+        full
+    } else {
+        0
+    };
+    let displaced = displaced
+        .checked_add(usize::from(replay))
+        .and_then(|count| count.checked_add(usize::from(retain_current)));
+    let PublishScratch {
+        notifications,
+        discarded,
+        ..
+    } = scratch.get();
+    if notifications
+        .len()
+        .checked_add(state.subscribers.len())
+        .is_none_or(|count| count > notifications.capacity())
+        || displaced
+            .and_then(|count| discarded.len().checked_add(count))
+            .is_none_or(|count| count > discarded.capacity())
+    {
+        return Err(Attempt::Failed(PubSubError::Memory(
+            MemoryError::UnsupportedRunContract,
+        )));
+    }
+    Ok((full, replay, required))
+}
+
+/// Check cancellation and capacity, then commit publication under the hub lock.
+fn attempt_locked<T: Send + Sync + 'static>(
+    state: &mut HubState<T>,
+    options: PubSubOptions,
+    retain_current: bool,
+    scratch: &mut PublishOwner<T>,
+    value: &PreparedPayloadView<T>,
+    guard: Option<&dyn Fn(&T) -> bool>,
+    cancel: Option<&Cancellation>,
+) -> Attempt {
+    if cancel.is_some_and(Cancellation::requested) {
+        return Attempt::Interrupted;
+    }
+    if state.closed {
+        return Attempt::Failed(PubSubError::Shutdown);
+    }
+    let (full, replay, required) =
+        match publication_capacity_locked(state, options, retain_current, scratch) {
+            Ok(capacity) => capacity,
+            Err(attempt) => return attempt,
+        };
+    let limit = options.capacity.get();
+    let PublishScratch {
+        links,
+        notifications,
+        discarded,
+    } = scratch.get();
+    // Validate count, publication and exact generation before the trusted guard.
+    // The exclusive link borrow keeps that proof valid throughout delivery.
+    let mut views = match value.validate_links(links, required) {
+        Ok(views) => views,
+        Err(error) => return Attempt::Failed(PubSubError::Memory(error)),
+    };
+    let replay_view = if replay {
+        let Some(view) = views.next() else {
+            return Attempt::Failed(PubSubError::Memory(MemoryError::UnsupportedRunContract));
+        };
+        Some(view)
+    } else {
+        None
+    };
+    let current_view = if retain_current {
+        let Some(view) = views.next() else {
+            return Attempt::Failed(PubSubError::Memory(MemoryError::UnsupportedRunContract));
+        };
+        Some(view)
+    } else {
+        None
+    };
+    // A skipped preflight can drop these aliases under the gate: value retains
+    // the same published cell, so none can release its last payload owner.
     for entry in state.subscribers.as_slice() {
-        scratch
-            .get()
-            .notifications
-            .push_reserved(Arc::clone(&entry.subscriber))
+        notifications.push_reserved(Arc::clone(&entry.subscriber));
     }
     if guard.is_some_and(|guard| !guard(value)) {
         return Attempt::Skipped;
     }
-    let mut delivered = 0usize;
-    for entry in state.subscribers.as_mut_slice() {
-        let mut buffer = entry
-            .subscriber
-            .buffer
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if buffer.len() == limit {
-            entry.dropped += 1;
-            match options.overflow {
-                crate::PubSubOverflow::DropNewest => continue,
-                crate::PubSubOverflow::DropOldest => {
-                    if let Some(old) = buffer.remove_first() {
-                        scratch.get().discarded.push_reserved(old);
-                    }
+    // Takes, subscription changes, close and every other publication hold this
+    // same hub gate before touching a buffer. Its preflight length stays valid.
+    let recipients = state
+        .subscribers
+        .as_mut_slice()
+        .iter_mut()
+        .filter_map(|entry| {
+            let mut buffer = entry
+                .subscriber
+                .buffer
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if buffer.len() == limit {
+                entry.dropped += 1;
+                if matches!(options.overflow, crate::PubSubOverflow::DropNewest) {
+                    return None;
                 }
-                crate::PubSubOverflow::Backpressure => {
-                    unreachable!("capacity checked under the hub gate")
+                if let Some(old) = buffer.remove_first() {
+                    discarded.push_reserved(old);
                 }
             }
-        }
-        let link = scratch
-            .get()
-            .links
-            .remove_first()
-            .expect("preclaimed subscriber link");
-        let view = match link.into_view() {
-            Ok(view) => view,
-            Err(_) => unreachable!("candidate is published before commit"),
-        };
+            Some(buffer)
+        });
+    let mut delivered = 0;
+    for (mut buffer, view) in recipients.zip(views) {
         buffer.push_reserved(view);
         delivered += 1;
     }
-    if let ReplayPolicy::Last(limit) = options.replay {
+    if let (ReplayPolicy::Last(limit), Some(view)) = (options.replay, replay_view) {
         if state.history.len() == limit.get()
             && let Some(old) = state.history.remove_first()
         {
-            scratch.get().discarded.push_reserved(old);
+            discarded.push_reserved(old);
         }
-        let link = scratch
-            .get()
-            .links
-            .remove_first()
-            .expect("preclaimed replay link");
-        let view = match link.into_view() {
-            Ok(view) => view,
-            Err(_) => unreachable!("published candidate"),
-        };
         state.history.push_reserved(view);
     }
-    if retain_current {
-        let link = scratch
-            .get()
-            .links
-            .remove_first()
-            .expect("preclaimed current link");
-        let view = match link.into_view() {
-            Ok(view) => view,
-            Err(_) => unreachable!("published candidate"),
-        };
-        if let Some(old) = state.current.replace(view) {
-            scratch.get().discarded.push_reserved(old);
-        }
+    if let Some(view) = current_view
+        && let Some(old) = state.current.replace(view)
+    {
+        discarded.push_reserved(old);
     }
     Attempt::Complete(crate::PublishReport {
         delivered,
@@ -962,8 +1213,16 @@ fn attempt_locked<T: Send + Sync + 'static>(
 
 /// A candidate can fail in its policy channel or propagate an existing defect.
 pub enum PreparedCandidateFailure {
-    Policy(PubSubError),
-    Defect(crate::Defect),
+    /// Broadcast policy or shutdown rejected the operation.
+    Policy(
+        /// Broadcast error returned through the expected error channel.
+        PubSubError,
+    ),
+    /// Operation construction failed outside the expected policy channel.
+    Defect(
+        /// Defect propagated through the effect's defect channel.
+        crate::Defect,
+    ),
 }
 
 /// A single admitted publication. Its factory runs on first poll.
@@ -972,11 +1231,17 @@ pub struct PreparedPublish<
     F: Send + 'static,
     G: Fn(&T) -> bool + Send + 'static = fn(&T) -> bool,
 > {
+    /// Admitted publication held until the operation ends.
     publication: Option<PreparedPublication<T>>,
+    /// Candidate factory taken on the first poll.
     factory: Option<F>,
+    /// Adapter that invokes the factory and classifies candidate construction failures.
     apply: fn(F) -> Result<T, PreparedCandidateFailure>,
+    /// Initialized candidate retained while backpressure prevents publication.
     value: Option<PreparedPayloadView<T>>,
+    /// Prepared cancellation source for the operation.
     cancellation: Cancellation,
+    /// Guard checked before committing the candidate.
     guard: Option<G>,
 }
 impl<T: Send + Sync + 'static, F: Send + 'static, G: Fn(&T) -> bool + Send + 'static> Unpin
@@ -986,6 +1251,9 @@ impl<T: Send + Sync + 'static, F: Send + 'static, G: Fn(&T) -> bool + Send + 'st
 impl<T: Send + Sync + 'static> PreparedPublication<T> {
     /// Attach a standalone cancellation owner before the candidate factory starts.
     #[allow(clippy::result_large_err)]
+    ///
+    /// # Errors
+    /// Returns actual cancellation-wait or ownership admission refusal with this publication and its uninvoked factory.
     pub fn run<F: FnOnce() -> Result<T, PubSubError> + Send + 'static>(
         self,
         token: &crate::PreparedCancellation,
@@ -1041,6 +1309,7 @@ impl<T: Send + Sync + 'static> PreparedPublication<T> {
         }
     }
     // The caller is responsible for the existing trusted metadata-only guard contract.
+    /// Bind the guarded publication to the prepared run's cancellation control.
     pub(crate) fn run_guarded_with_context<
         E: Send + 'static,
         F: FnOnce() -> Result<T, PubSubError> + Send + 'static,
@@ -1064,7 +1333,7 @@ impl<T: Send + Sync + 'static> PreparedPublication<T> {
 impl<T: Send + Sync + 'static, F: Send + 'static, G: Fn(&T) -> bool + Send + 'static>
     PreparedPublish<T, F, G>
 {
-    #[allow(clippy::expect_used, clippy::unreachable)]
+    /// Build the candidate once and attempt to commit, waiting if subscribers are full.
     fn step(
         &mut self,
         cx: &mut std::task::Context<'_>,
@@ -1074,6 +1343,16 @@ impl<T: Send + Sync + 'static, F: Send + 'static, G: Fn(&T) -> bool + Send + 'st
             return std::task::Poll::Ready(crate::Exit::Interrupted);
         }
         if let Some(factory) = self.factory.take() {
+            let writer = self
+                .publication
+                .as_mut()
+                .and_then(|publication| publication.writer.take());
+            let Some(writer) = writer else {
+                self.retire();
+                return std::task::Poll::Ready(crate::Exit::Die(
+                    MemoryError::ConstructionUnbound.into(),
+                ));
+            };
             let value = match (self.apply)(factory) {
                 Ok(value) => value,
                 Err(PreparedCandidateFailure::Policy(error)) => {
@@ -1087,19 +1366,25 @@ impl<T: Send + Sync + 'static, F: Send + 'static, G: Fn(&T) -> bool + Send + 'st
                     return std::task::Poll::Ready(crate::Exit::Die(defect));
                 }
             };
-            let writer = self
-                .publication
-                .as_mut()
-                .expect("live publication")
-                .writer
-                .take()
-                .expect("admitted candidate");
             self.value = Some(match writer.publish(value) {
                 Ok(view) => view,
-                Err(_) => unreachable!("fresh candidate cell"),
+                Err((writer, value)) => {
+                    drop(value);
+                    drop(writer);
+                    self.retire();
+                    return std::task::Poll::Ready(crate::Exit::Fail(PreparedPubSubError::Memory(
+                        MemoryError::UnsupportedRunContract,
+                    )));
+                }
             });
         }
-        let publication = self.publication.as_mut().expect("live publication");
+        let (Some(publication), Some(value)) = (self.publication.as_mut(), self.value.as_ref())
+        else {
+            self.retire();
+            return std::task::Poll::Ready(crate::Exit::Die(
+                MemoryError::ConstructionUnbound.into(),
+            ));
+        };
         publication.listener.reset();
         let _ = publication.listener.poll(cx);
         self.cancellation.register(cx);
@@ -1108,7 +1393,7 @@ impl<T: Send + Sync + 'static, F: Send + 'static, G: Fn(&T) -> bool + Send + 'st
             return std::task::Poll::Ready(crate::Exit::Interrupted);
         }
         let attempt = publication.attempt(
-            self.value.as_ref().expect("published candidate"),
+            value,
             self.guard
                 .as_ref()
                 .map(|guard| guard as &dyn Fn(&T) -> bool),
@@ -1130,34 +1415,26 @@ impl<T: Send + Sync + 'static, F: Send + 'static, G: Fn(&T) -> bool + Send + 'st
         self.retire();
         std::task::Poll::Ready(outcome)
     }
-    fn retire(&mut self) {
-        drop(self.value.take());
-        drop(self.publication.take());
+    /// Drop the candidate and publication owners while collecting cleanup panics.
+    fn retire_with(&mut self, failures: &mut CleanupPanics) {
+        let value = self.value.take();
+        failures.capture(|| drop(value));
+        let publication = self.publication.take();
+        failures.capture(|| drop(publication));
     }
-}
-struct PublicationUnwind<
-    'a,
-    T: Send + Sync + 'static,
-    F: Send + 'static,
-    G: Fn(&T) -> bool + Send + 'static,
-> {
-    future: &'a mut PreparedPublish<T, F, G>,
-    armed: bool,
-}
-impl<T: Send + Sync + 'static, F: Send + 'static, G: Fn(&T) -> bool + Send + 'static> Drop
-    for PublicationUnwind<'_, T, F, G>
-{
-    fn drop(&mut self) {
-        if self.armed {
-            self.future.retire();
-        }
+    /// Release candidate and scratch ownership, resuming the first eligible cleanup panic.
+    fn retire(&mut self) {
+        let mut failures = CleanupPanics::new();
+        self.retire_with(&mut failures);
+        failures.finish();
     }
 }
 impl<T: Send + Sync + 'static, F: Send + 'static, G: Fn(&T) -> bool + Send + 'static>
     std::future::Future for PreparedPublish<T, F, G>
 {
+    /// Complete publication exit with delivery counts or an expected error.
     type Output = crate::Exit<crate::PublishReport, PreparedPubSubError>;
-    #[allow(clippy::expect_used)]
+    /// Run one publication step and use the reserved diagnostic for a caught panic.
     fn poll(
         mut self: std::pin::Pin<&mut Self>,
         cx: &mut std::task::Context<'_>,
@@ -1166,41 +1443,51 @@ impl<T: Send + Sync + 'static, F: Send + 'static, G: Fn(&T) -> bool + Send + 'st
         let diagnostic = this
             .publication
             .as_mut()
-            .expect("live publication")
-            .diagnostic
-            .take()
-            .expect("preadmitted diagnostic");
-        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let mut guard = PublicationUnwind {
-                future: this,
-                armed: true,
-            };
-            let result = guard.future.step(cx);
-            guard.armed = false;
-            result
-        })) {
+            .and_then(|publication| publication.diagnostic.take());
+        let Some(diagnostic) = diagnostic else {
+            this.retire();
+            return std::task::Poll::Ready(crate::Exit::Die(
+                MemoryError::ConstructionUnbound.into(),
+            ));
+        };
+        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| this.step(cx))) {
             Ok(std::task::Poll::Pending) => {
-                this.publication
-                    .as_mut()
-                    .expect("pending publication")
-                    .diagnostic = Some(diagnostic);
+                let Some(publication) = this.publication.as_mut() else {
+                    this.retire();
+                    return std::task::Poll::Ready(crate::Exit::Die(
+                        MemoryError::ConstructionUnbound.into(),
+                    ));
+                };
+                publication.diagnostic = Some(diagnostic);
                 std::task::Poll::Pending
             }
             Ok(std::task::Poll::Ready(outcome)) => std::task::Poll::Ready(outcome),
-            Err(payload) => std::task::Poll::Ready(crate::Exit::Die(diagnostic.capture(payload))),
+            Err(payload) => {
+                // Freeze the primary step failure before any candidate destructor.
+                let defect = diagnostic.capture(payload);
+                let mut cleanup = CleanupPanics::secondary();
+                this.retire_with(&mut cleanup);
+                std::task::Poll::Ready(crate::Exit::Die(defect))
+            }
         }
     }
 }
 impl<T: Send + Sync + 'static> PreparedPubSub<T> {
     /// First shutdown policy wins. Shutdown has independent preheld scratch.
+    ///
+    /// # Errors
+    /// Returns `ConstructionUnbound` before mutating the hub if its preheld shutdown scratch is missing while open.
+    /// Concurrent or repeated shutdown observes the closed hub and returns `Ok(false)`.
     pub fn shutdown_now(&self, mode: crate::PubSubShutdown) -> Result<bool, MemoryError> {
-        if self
+        // Declare scratch before the gate so unwinding releases the gate
+        // before scratch retirement can run user destructors.
+        let mut scratch: PublishOwner<T>;
+        let mut state = self
             .hub
             .state
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .closed
-        {
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if state.closed {
             return Ok(false);
         }
         let reserved = self
@@ -1210,26 +1497,9 @@ impl<T: Send + Sync + 'static> PreparedPubSub<T> {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .take();
         let Some(slot) = reserved else {
-            if self
-                .hub
-                .state
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .closed
-            {
-                return Ok(false);
-            }
-            return Err(MemoryError::Busy);
+            return Err(MemoryError::ConstructionUnbound);
         };
-        let mut scratch = PublishOwner { slot: Some(slot) };
-        let mut state = self
-            .hub
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if state.closed {
-            return Ok(false);
-        }
+        scratch = PublishOwner { slot };
         for entry in state.subscribers.as_slice() {
             scratch
                 .get()
@@ -1256,25 +1526,27 @@ impl<T: Send + Sync + 'static> PreparedPubSub<T> {
             }
         }
         drop(state);
-        self.hub.space.notify_all();
-        while let Some(owner) = scratch.get().notifications.remove_first() {
-            owner.changed.notify_all();
-            drop(owner);
-        }
-        while let Some(value) = scratch.get().discarded.remove_first() {
-            drop(value);
-        }
+        let mut failures = CleanupPanics::new();
+        failures.capture(|| self.hub.space.notify_all());
+        scratch.notify_and_retire_into(&mut failures);
+        failures.capture(|| drop(scratch));
+        failures.finish();
         Ok(true)
     }
 }
 
 /// Synchronous callback facade with caller-selected contention behavior.
 pub struct PreparedCallbackPubSub<T: Send + Sync + 'static> {
+    /// Prepared hub that supplies storage for callback publications.
     hub: PreparedPubSub<T>,
+    /// Action to take if another operation holds the hub mutex.
     contention: crate::CallbackContention,
 }
 impl<T: Send + Sync + 'static> PreparedCallbackPubSub<T> {
     /// Fallibly retain the existing prepared hub without allocating a new control.
+    ///
+    /// # Errors
+    /// Returns the actual memory refusal if existing regional ownership cannot be retained.
     pub fn try_clone(&self) -> Result<Self, MemoryError> {
         Ok(Self {
             hub: self.hub.try_clone()?,
@@ -1282,6 +1554,9 @@ impl<T: Send + Sync + 'static> PreparedCallbackPubSub<T> {
         })
     }
     /// Prepare the same finite hub with synchronous overflow policies.
+    ///
+    /// # Errors
+    /// Returns invalid policy or actual regional backing refusal while preparing the callback hub.
     pub fn prepare(
         memory: &PreparedMemory<'static>,
         region: RegionId,
@@ -1311,11 +1586,14 @@ impl<T: Send + Sync + 'static> PreparedCallbackPubSub<T> {
     }
     /// Access the underlying subscription and shutdown methods.
     #[must_use]
-    pub fn hub(&self) -> &PreparedPubSub<T> {
+    pub const fn hub(&self) -> &PreparedPubSub<T> {
         &self.hub
     }
     /// Admit resources before invoking the candidate factory; this path does not catch panics.
     #[allow(clippy::result_large_err, clippy::unreachable)]
+    ///
+    /// # Errors
+    /// Returns actual publication admission refusal together with the uninvoked factory, or the selected callback publication refusal.
     pub fn try_publish_with<F: FnOnce() -> T>(
         &self,
         factory: F,
@@ -1328,6 +1606,9 @@ impl<T: Send + Sync + 'static> PreparedCallbackPubSub<T> {
     }
     /// Physical refusal returns the original value without invoking publication.
     #[allow(clippy::result_large_err)]
+    ///
+    /// # Errors
+    /// Returns actual publication admission refusal together with the original value, or the selected callback publication refusal.
     pub fn try_publish(
         &self,
         value: T,
@@ -1338,57 +1619,469 @@ impl<T: Send + Sync + 'static> PreparedCallbackPubSub<T> {
         };
         Ok(self.publish_admitted(publication, value))
     }
-    #[allow(clippy::unreachable)]
+    /// Publish an admitted callback value without blocking on the hub mutex.
     fn publish_admitted(
         &self,
         mut publication: PreparedPublication<T>,
         value: T,
     ) -> Result<crate::CallbackPublish, PubSubError> {
+        let mut failures = CleanupPanics::new();
         let Some(writer) = publication.writer.take() else {
-            unreachable!("admitted candidate")
+            failures.capture(|| drop(value));
+            failures.capture(|| drop(publication));
+            failures.finish();
+            return Err(PubSubError::Memory(MemoryError::ConstructionUnbound));
         };
         let value = match writer.publish(value) {
             Ok(value) => value,
-            Err(_) => unreachable!("fresh candidate"),
+            Err((writer, value)) => {
+                failures.capture(|| drop(value));
+                failures.capture(|| drop(writer));
+                failures.capture(|| drop(publication));
+                failures.finish();
+                return Err(PubSubError::Memory(MemoryError::UnsupportedRunContract));
+            }
         };
-        let mut state = match self.hub.hub.state.try_lock() {
-            Ok(state) => state,
-            Err(std::sync::TryLockError::Poisoned(error)) => error.into_inner(),
-            Err(std::sync::TryLockError::WouldBlock) => {
-                return match self.contention {
-                    crate::CallbackContention::DropNewest => Ok(crate::CallbackPublish::Dropped(
-                        crate::CallbackDrop::Contended,
-                    )),
-                    crate::CallbackContention::Reject => Err(PubSubError::Contended),
+        let mut result = None;
+        failures.capture(|| {
+            let attempt = {
+                let mut state = match self.hub.hub.state.try_lock() {
+                    Ok(state) => state,
+                    Err(std::sync::TryLockError::Poisoned(error)) => error.into_inner(),
+                    Err(std::sync::TryLockError::WouldBlock) => {
+                        result = Some(match self.contention {
+                            crate::CallbackContention::DropNewest => Ok(
+                                crate::CallbackPublish::Dropped(crate::CallbackDrop::Contended),
+                            ),
+                            crate::CallbackContention::Reject => Err(PubSubError::Contended),
+                        });
+                        return;
+                    }
                 };
-            }
-        };
-        let attempt = attempt_locked(
-            &mut state,
-            self.hub.hub.options,
-            false,
-            &mut publication.scratch,
-            &value,
-            None,
-            None,
-        );
-        drop(state);
-        match attempt {
-            Attempt::Complete(report) => {
-                publication.notify_and_retire();
-                if report.delivered == 0 && report.dropped > 0 {
-                    Ok(crate::CallbackPublish::Dropped(crate::CallbackDrop::Full(
-                        report,
-                    )))
-                } else {
-                    Ok(crate::CallbackPublish::Accepted(report))
+                attempt_locked(
+                    &mut state,
+                    self.hub.hub.options,
+                    false,
+                    &mut publication.scratch,
+                    &value,
+                    None,
+                    None,
+                )
+            };
+            result = Some(match attempt {
+                Attempt::Complete(report) => {
+                    publication.notify_and_retire();
+                    if report.delivered == 0 && report.dropped > 0 {
+                        Ok(crate::CallbackPublish::Dropped(crate::CallbackDrop::Full(
+                            report,
+                        )))
+                    } else {
+                        Ok(crate::CallbackPublish::Accepted(report))
+                    }
                 }
-            }
-            Attempt::Failed(PubSubError::Shutdown) => Ok(crate::CallbackPublish::Closed),
-            Attempt::Failed(error) => Err(error),
-            Attempt::Wait | Attempt::Interrupted | Attempt::Skipped => {
-                unreachable!("callback policy has no backpressure, cancellation, or guard")
+                Attempt::Failed(PubSubError::Shutdown) => Ok(crate::CallbackPublish::Closed),
+                Attempt::Failed(error) => Err(error),
+                Attempt::Wait | Attempt::Interrupted | Attempt::Skipped => {
+                    Err(PubSubError::Memory(MemoryError::UnsupportedRunContract))
+                }
+            });
+        });
+        failures.capture(|| drop(value));
+        failures.capture(|| drop(publication));
+        failures.finish();
+        result.unwrap_or(Err(PubSubError::Memory(
+            MemoryError::UnsupportedRunContract,
+        )))
+    }
+}
+
+/// Regressions for publication preflight, unwind priority, and shutdown notification.
+#[cfg(test)]
+mod preflight_tests {
+    use super::*;
+    use crate::memory::{MemoryPlan, Partition};
+    use std::fmt::Debug;
+    use std::num::NonZeroUsize;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    /// Format fixture errors for propagation through the enclosing regression test.
+    fn checked<T, E: Debug>(result: Result<T, E>) -> Result<T, String> {
+        result.map_err(|error| format!("{error:?}"))
+    }
+
+    /// Verify insufficient fanout links reject before a publication changes hub state.
+    #[test]
+    fn publication_preflight_missing_link_refuses_before_commit_and_preserves_hub()
+    -> Result<(), String> {
+        let region = RegionId(0);
+        let bytes = Bytes::new(256 * 1024);
+        let partitions = [Partition {
+            id: region,
+            capacity: bytes,
+        }];
+        let memory = checked(MemoryPlan::new(bytes, &partitions))?;
+        let memory = checked(checked(memory.metadata(region))?.prepare())?;
+        let panics = checked(crate::PreparedPanicPool::prepare(
+            &memory,
+            region,
+            crate::PreparedPanicConfig {
+                slots: 1,
+                bytes_per_message: Bytes::new(64),
+                overflow: crate::PanicMessageOverflow::Utf8Prefix,
+            },
+        ))?;
+        let hub = checked(PreparedPubSub::prepare_current(
+            &memory,
+            region,
+            PubSubOptions {
+                capacity: NonZeroUsize::MIN,
+                overflow: crate::PubSubOverflow::DropOldest,
+                replay: ReplayPolicy::Last(NonZeroUsize::MIN),
+            },
+            PreparedPubSubCapacity {
+                payloads: 3,
+                publishers: 1,
+                subscribers: 1,
+                takers_per_subscriber: 0,
+            },
+            &panics,
+            7_u8,
+        ))?;
+        let mut subscription = checked(hub.subscribe())?;
+        let seeded = checked(checked(hub.admit_publication())?.publish_committed(8, |_| ()))?;
+        assert_eq!(seeded.delivered, 1);
+        assert_eq!(seeded.dropped, 0);
+        let original = checked(hub.current())?;
+        assert_eq!(hub.hub.publishers.active(), 0);
+
+        let mut publication = checked(hub.admit_publication())?;
+        assert_eq!(publication.scratch.get().links.len(), 3);
+        let removed = publication
+            .scratch
+            .get()
+            .links
+            .remove_first()
+            .ok_or_else(|| "required preclaimed link is missing from the fixture".to_owned())?;
+        drop(removed);
+        let callbacks = AtomicUsize::new(0);
+        let result = publication.publish_committed(9, |_| {
+            callbacks.fetch_add(1, Ordering::SeqCst);
+        });
+        assert_eq!(
+            result,
+            Err(PubSubError::Memory(MemoryError::UnsupportedRunContract))
+        );
+        assert_eq!(callbacks.load(Ordering::SeqCst), 0);
+        assert_eq!(hub.hub.publishers.active(), 0);
+        {
+            let state = hub
+                .hub
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            assert!(!state.closed);
+            assert!(
+                state
+                    .current
+                    .as_ref()
+                    .is_some_and(|value| value.same_payload(&original))
+            );
+            assert_eq!(state.history.len(), 1);
+            assert!(
+                state
+                    .history
+                    .as_slice()
+                    .iter()
+                    .all(|value| value.same_payload(&original))
+            );
+            assert_eq!(state.subscribers.len(), 1);
+            assert!(
+                state
+                    .subscribers
+                    .as_slice()
+                    .iter()
+                    .all(|entry| entry.dropped == 0)
+            );
+            let buffer = subscription
+                .subscriber
+                .buffer
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            assert_eq!(buffer.len(), 1);
+            assert!(
+                buffer
+                    .as_slice()
+                    .iter()
+                    .all(|value| value.same_payload(&original))
+            );
+        }
+        // The original committed payload occupies one of three physical cells.
+        // Both remaining cells must be available again after refused publication.
+        let first = checked(hub.hub.payloads.reserve())?;
+        let second = checked(hub.hub.payloads.reserve())?;
+        assert!(matches!(
+            hub.hub.payloads.reserve(),
+            Err(MemoryError::NoSlot)
+        ));
+        drop(first);
+        drop(second);
+        assert!(subscription.close_now());
+        drop(subscription);
+        drop(original);
+        drop(hub);
+        Ok(())
+    }
+
+    /// Test value that panics when publication retires it.
+    struct PanickingCandidate(
+        /// Counter recording candidate destruction.
+        std::sync::Arc<AtomicUsize>,
+    );
+    impl Drop for PanickingCandidate {
+        /// Record destruction and trigger the candidate panic.
+        fn drop(&mut self) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            std::panic::resume_unwind(Box::new("candidate destructor panic"));
+        }
+    }
+    /// Trigger the publication guard panic used to check unwind priority.
+    fn panicking_guard(_: &PanickingCandidate) -> bool {
+        std::panic::resume_unwind(Box::new("publication guard panic"));
+    }
+
+    /// Verify guard failure remains primary and the candidate and scratch retire.
+    #[test]
+    fn publication_guard_panic_precedes_panicking_candidate_retirement_and_returns_scratch()
+    -> Result<(), String> {
+        let region = RegionId(0);
+        let bytes = Bytes::new(256 * 1024);
+        let partitions = [Partition {
+            id: region,
+            capacity: bytes,
+        }];
+        let memory = checked(MemoryPlan::new(bytes, &partitions))?;
+        let memory = checked(checked(memory.metadata(region))?.prepare())?;
+        let panics = checked(crate::PreparedPanicPool::prepare(
+            &memory,
+            region,
+            crate::PreparedPanicConfig {
+                slots: 1,
+                bytes_per_message: Bytes::new(64),
+                overflow: crate::PanicMessageOverflow::Utf8Prefix,
+            },
+        ))?;
+        let hub = checked(PreparedPubSub::<PanickingCandidate>::prepare(
+            &memory,
+            region,
+            PubSubOptions {
+                capacity: NonZeroUsize::MIN,
+                overflow: crate::PubSubOverflow::DropOldest,
+                replay: ReplayPolicy::None,
+            },
+            PreparedPubSubCapacity {
+                payloads: 1,
+                publishers: 1,
+                subscribers: 0,
+                takers_per_subscriber: 0,
+            },
+            false,
+            &panics,
+        ))?;
+        let token = checked(crate::PreparedCancellation::prepare(&memory, region, 1, 1))?;
+        let drops = std::sync::Arc::new(AtomicUsize::new(0));
+        let candidate_drops = std::sync::Arc::clone(&drops);
+        let publication = checked(hub.admit_publication())?;
+        let mut future = publication
+            .run(&token, move || Ok(PanickingCandidate(candidate_drops)))
+            .map_err(|(error, _, _)| format!("{error:?}"))?;
+        future.guard = Some(panicking_guard);
+        let outcome = std::future::Future::poll(
+            std::pin::Pin::new(&mut future),
+            &mut std::task::Context::from_waker(std::task::Waker::noop()),
+        );
+        assert!(
+            matches!(&outcome, std::task::Poll::Ready(crate::Exit::Die(defect))
+            if defect.kind() == crate::DefectKind::CallbackPanic && defect.message() == "publication guard panic")
+        );
+        assert_eq!(drops.load(Ordering::SeqCst), 1);
+        assert!(future.value.is_none());
+        assert!(future.publication.is_none());
+        assert_eq!(hub.hub.publishers.active(), 0);
+        let payload = checked(hub.hub.payloads.reserve())?;
+        drop(payload);
+        drop(outcome);
+        drop(future);
+        let admitted = checked(hub.admit_publication())?;
+        drop(admitted);
+        assert_eq!(hub.hub.publishers.active(), 0);
+        assert_eq!(drops.load(Ordering::SeqCst), 1);
+        Ok(())
+    }
+
+    /// Verify a committed publication resumes the commit panic and returns scratch after candidate retirement.
+    #[test]
+    fn committed_publication_resumes_commit_panic_after_candidate_drop_and_returns_scratch()
+    -> Result<(), String> {
+        let region = RegionId(0);
+        let bytes = Bytes::new(256 * 1024);
+        let partitions = [Partition {
+            id: region,
+            capacity: bytes,
+        }];
+        let memory = checked(MemoryPlan::new(bytes, &partitions))?;
+        let memory = checked(checked(memory.metadata(region))?.prepare())?;
+        let panics = checked(crate::PreparedPanicPool::prepare(
+            &memory,
+            region,
+            crate::PreparedPanicConfig {
+                slots: 1,
+                bytes_per_message: Bytes::new(64),
+                overflow: crate::PanicMessageOverflow::Utf8Prefix,
+            },
+        ))?;
+        let hub = checked(PreparedPubSub::<PanickingCandidate>::prepare(
+            &memory,
+            region,
+            PubSubOptions {
+                capacity: NonZeroUsize::MIN,
+                overflow: crate::PubSubOverflow::DropOldest,
+                replay: ReplayPolicy::None,
+            },
+            PreparedPubSubCapacity {
+                payloads: 1,
+                publishers: 1,
+                subscribers: 0,
+                takers_per_subscriber: 0,
+            },
+            false,
+            &panics,
+        ))?;
+        let drops = std::sync::Arc::new(AtomicUsize::new(0));
+        let candidate_drops = std::sync::Arc::clone(&drops);
+        let publication = checked(hub.admit_publication())?;
+        let failure = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+            publication.publish_committed(PanickingCandidate(candidate_drops), |_| {
+                std::panic::resume_unwind(Box::new("direct commit panic"));
+            })
+        }));
+        assert!(matches!(failure, Err(payload)
+            if payload.downcast_ref::<&str>() == Some(&"direct commit panic")));
+        assert_eq!(drops.load(Ordering::SeqCst), 1);
+        assert_eq!(hub.hub.publishers.active(), 0);
+        let payload = checked(hub.hub.payloads.reserve())?;
+        drop(payload);
+        let admitted = checked(hub.admit_publication())?;
+        drop(admitted);
+        assert_eq!(hub.hub.publishers.active(), 0);
+        assert_eq!(drops.load(Ordering::SeqCst), 1);
+        Ok(())
+    }
+
+    /// Shutdown test waker with a selectable wake panic.
+    struct ShutdownWake {
+        /// Number of times the shutdown path woke this listener.
+        calls: std::sync::Arc<AtomicUsize>,
+        /// Whether waking should panic after recording delivery.
+        failure: bool,
+    }
+    impl std::task::Wake for ShutdownWake {
+        /// Record a wake and panic if the fixture selected failure.
+        fn wake(self: std::sync::Arc<Self>) {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            if self.failure {
+                std::panic::resume_unwind(Box::new("shutdown space wake panic"));
             }
         }
+    }
+
+    /// Verify shutdown stays committed and wakes later subscribers when an earlier waker panics.
+    #[test]
+    fn shutdown_wake_panic_preserves_closed_state_and_delivers_later_subscriber_wake()
+    -> Result<(), String> {
+        let region = RegionId(0);
+        let bytes = Bytes::new(256 * 1024);
+        let partitions = [Partition {
+            id: region,
+            capacity: bytes,
+        }];
+        let memory = checked(MemoryPlan::new(bytes, &partitions))?;
+        let memory = checked(checked(memory.metadata(region))?.prepare())?;
+        let panics = checked(crate::PreparedPanicPool::prepare(
+            &memory,
+            region,
+            crate::PreparedPanicConfig {
+                slots: 1,
+                bytes_per_message: Bytes::new(64),
+                overflow: crate::PanicMessageOverflow::Utf8Prefix,
+            },
+        ))?;
+        let hub = checked(PreparedPubSub::<u8>::prepare(
+            &memory,
+            region,
+            PubSubOptions {
+                capacity: NonZeroUsize::MIN,
+                overflow: crate::PubSubOverflow::DropOldest,
+                replay: ReplayPolicy::None,
+            },
+            PreparedPubSubCapacity {
+                payloads: 1,
+                publishers: 1,
+                subscribers: 1,
+                takers_per_subscriber: 1,
+            },
+            false,
+            &panics,
+        ))?;
+        let subscription = checked(hub.subscribe())?;
+        let seeded = checked(checked(hub.admit_publication())?.publish_committed(7, |_| ()))?;
+        assert_eq!(seeded.delivered, 1);
+        let space = checked(hub.hub.space.listen())?;
+        let changed = checked(subscription.subscriber.changed.listen())?;
+        let space_calls = std::sync::Arc::new(AtomicUsize::new(0));
+        let changed_calls = std::sync::Arc::new(AtomicUsize::new(0));
+        let space_waker = std::task::Waker::from(std::sync::Arc::new(ShutdownWake {
+            calls: std::sync::Arc::clone(&space_calls),
+            failure: true,
+        }));
+        let changed_waker = std::task::Waker::from(std::sync::Arc::new(ShutdownWake {
+            calls: std::sync::Arc::clone(&changed_calls),
+            failure: false,
+        }));
+        assert!(
+            space
+                .poll(&mut std::task::Context::from_waker(&space_waker))
+                .is_pending()
+        );
+        assert!(
+            changed
+                .poll(&mut std::task::Context::from_waker(&changed_waker))
+                .is_pending()
+        );
+        let failure = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            hub.shutdown_now(crate::PubSubShutdown::Discard)
+        }));
+        assert!(matches!(failure, Err(payload)
+            if payload.downcast_ref::<&str>() == Some(&"shutdown space wake panic")));
+        assert_eq!(space_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(changed_calls.load(Ordering::SeqCst), 1);
+        assert!(
+            hub.hub
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .closed
+        );
+        assert!(
+            subscription
+                .subscriber
+                .buffer
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .is_empty()
+        );
+        let payload = checked(hub.hub.payloads.reserve())?;
+        drop(payload);
+        assert!(!checked(hub.shutdown_now(crate::PubSubShutdown::Drain))?);
+        Ok(())
     }
 }

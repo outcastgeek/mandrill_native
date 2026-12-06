@@ -46,6 +46,10 @@ pub struct GrantPolicy {
 }
 impl GrantPolicy {
     /// Reject nonpositive lifetimes and recent authority broader than ordinary authority.
+    ///
+    /// # Errors
+    ///
+    /// Returns a configuration error for nonpositive lifetimes or recent authority broader than ordinary authority.
     pub fn validate(self) -> Result<Self, IdentityError> {
         if self.self_lifetime <= Duration::ZERO
             || self.recent_lifetime <= Duration::ZERO
@@ -77,7 +81,7 @@ struct GrantBinding {
 /// Verified ordinary self authority. Clone retains the same binding and expiry;
 /// it does not renew authentication or establish one-use protocol consumption.
 #[derive(Clone)]
-pub struct SelfGrant(Arc<GrantBinding>);
+pub struct SelfGrant(#[doc = "Verified immutable actor, version and expiry binding."] Arc<GrantBinding>);
 impl SelfGrant {
     /// Stable actor ID for application-owned permission/resource selection.
     #[must_use]
@@ -164,15 +168,15 @@ pub struct PermissionDecision {
 #[derive(Clone, PartialEq, Eq)]
 pub enum PermissionTarget {
     /// One stable native account identity.
-    Account(UserId),
+    Account(#[doc = "Exact stable account identity authorized by the decision."] UserId),
     /// One stable native role identity.
-    Role(RoleId),
+    Role(#[doc = "Exact stable role identity authorized by the decision."] RoleId),
     /// Explicit account query/creation scope, subject to per-record visibility.
     Accounts,
     /// Explicit role query/creation scope, subject to per-record visibility.
     Roles,
     /// Application-owned non-native resource identity; it cannot substitute for a native target.
-    Application(Arc<str>),
+    Application(#[doc = "Exact application-selected resource or operation identity."] Arc<str>),
 }
 /// Native operation binding prevents a valid read grant authorizing a different mutation.
 /// Application policy still selects its own action/resource strings and revision.
@@ -199,7 +203,7 @@ pub enum PermissionOperation {
     /// Remove one claim from the exact native role.
     RoleClaimRemove,
     /// Application-owned callback operation, requiring its exact selected name.
-    Application(Arc<str>),
+    Application(#[doc = "Exact application-selected resource or operation identity."] Arc<str>),
 }
 /// Private actor/action/resource/revision-bound application permission authority.
 pub struct PermissionGrant {
@@ -221,12 +225,12 @@ pub struct PermissionGrant {
 impl PermissionGrant {
     /// Inspect the original immutable target binding without manufacturing a grant.
     #[must_use]
-    pub fn target(&self) -> &PermissionTarget {
+    pub const fn target(&self) -> &PermissionTarget {
         &self.target
     }
     /// Inspect the exact operation without broadening private authority.
     #[must_use]
-    pub fn operation(&self) -> &PermissionOperation {
+    pub const fn operation(&self) -> &PermissionOperation {
         &self.operation
     }
 }
@@ -238,12 +242,12 @@ pub struct ScopeGrant {
 impl ScopeGrant {
     /// Inspect the original selected query collection without broadening permission.
     #[must_use]
-    pub fn target(&self) -> &PermissionTarget {
+    pub const fn target(&self) -> &PermissionTarget {
         self.permission.target()
     }
     /// Original operation selection used by query workflows.
     #[must_use]
-    pub fn operation(&self) -> &PermissionOperation {
+    pub const fn operation(&self) -> &PermissionOperation {
         self.permission.operation()
     }
 }
@@ -256,7 +260,7 @@ pub struct RoleGrant {
     /// Native role concurrency revision checked before administrative mutation.
     concurrency: ConcurrencyStamp,
 }
-/// Trusted grant issuer retaining one real SQLx backend, clock and explicit policy.
+/// Trusted grant issuer retaining one real `SQLx` backend, clock and explicit policy.
 #[derive(Clone)]
 pub struct IdentityAuthority<B: NativeBackend> {
     /// Exact selected native account/role persistence, never memory fallback.
@@ -269,7 +273,11 @@ pub struct IdentityAuthority<B: NativeBackend> {
     pub(crate) identity: Arc<AuthorityIdentity>,
 }
 impl<B: NativeBackend> IdentityAuthority<B> {
-    /// Construct inert checked authority around the selected actual SQLx backend.
+    /// Construct inert checked authority around the selected actual `SQLx` backend.
+    ///
+    /// # Errors
+    ///
+    /// Returns a configuration error for incompatible UTC clocks or invalid grant lifetimes.
     pub fn new(
         backend: B,
         clock: IdentityClock,
@@ -291,11 +299,11 @@ impl<B: NativeBackend> IdentityAuthority<B> {
         })
     }
     /// Borrow the real backend for native interoperation and selected component factories.
-    pub fn backend(&self) -> &B {
+    pub const fn backend(&self) -> &B {
         &self.backend
     }
     /// Borrow the selected UTC capability without creating a default clock.
-    pub fn clock(&self) -> IdentityClock {
+    pub const fn clock(&self) -> IdentityClock {
         self.clock
     }
     /// Retain the same private grant owner while binding the whole invocation's
@@ -355,6 +363,10 @@ impl<B: NativeBackend> IdentityAuthority<B> {
         })))
     }
     /// Revalidate a verifier-produced native completion against currently persisted versions.
+    ///
+    /// # Errors
+    ///
+    /// Propagates account-load errors and rejects missing accounts, stale versions or unrepresentable grant expiry.
     pub async fn from_completed(
         &self,
         completed: &CompletedAuthentication,
@@ -372,6 +384,10 @@ impl<B: NativeBackend> IdentityAuthority<B> {
     }
     /// Native access-token validation reloads the account and invokes the selected
     /// provider/purpose before issuing self authority; arbitrary extensions are ignored.
+    ///
+    /// # Errors
+    ///
+    /// Propagates native token validation, backend diagnostic or grant revalidation errors. An unrecognized token returns `Ok(None)`.
     pub async fn bearer<P: identity_rs::identity::tokens::UserTokenProvider<IdentityUser>>(
         &self,
         provider: &P,
@@ -390,6 +406,10 @@ impl<B: NativeBackend> IdentityAuthority<B> {
     }
     /// Recheck owner, expiry, clock direction, existence and both native versions
     /// immediately before mutation or each emitted authorized view.
+    ///
+    /// # Errors
+    ///
+    /// Rejects a foreign, expired or stale grant, a missing account, and backend account-load failures.
     pub async fn revalidate(&self, grant: &SelfGrant) -> Result<IdentityUser, IdentityError> {
         if !Arc::ptr_eq(&self.identity, &grant.0.authority) {
             return Err(IdentityError::WrongConfiguration);
@@ -426,6 +446,10 @@ impl<B: NativeBackend> IdentityAuthority<B> {
         Ok(RecentSelfGrant { actor, expires })
     }
     /// Revalidate the tighter recent proof before a sensitive self operation.
+    ///
+    /// # Errors
+    ///
+    /// Rejects expired recent proof and propagates ordinary self-grant revalidation errors.
     pub async fn revalidate_recent(
         &self,
         grant: &RecentSelfGrant,
@@ -436,6 +460,10 @@ impl<B: NativeBackend> IdentityAuthority<B> {
         self.revalidate(&grant.actor).await
     }
     /// Invoke native origin/session-bound CSRF validation after current self verification.
+    ///
+    /// # Errors
+    ///
+    /// Propagates self-grant revalidation failures and native browser authorization errors.
     pub async fn protect_request<
         Browser: identity_rs::identity::axum::browser::BrowserRequestSecurity,
     >(
@@ -456,6 +484,10 @@ impl<B: NativeBackend> IdentityAuthority<B> {
         })
     }
     /// Reject request-proof reuse at another target and revalidate actual native browser state.
+    ///
+    /// # Errors
+    ///
+    /// Rejects a different request target and propagates actor or native browser revalidation errors.
     pub async fn revalidate_protected<
         Browser: identity_rs::identity::axum::browser::BrowserRequestSecurity,
     >(
@@ -475,6 +507,10 @@ impl<B: NativeBackend> IdentityAuthority<B> {
         Ok(user)
     }
     /// Invoke the selected application decision before privately minting exact permission authority.
+    ///
+    /// # Errors
+    ///
+    /// Propagates actor revalidation and decision errors; rejects a denied or expired decision.
     pub async fn permission<F, Fut>(
         &self,
         actor: &SelfGrant,
@@ -503,6 +539,10 @@ impl<B: NativeBackend> IdentityAuthority<B> {
         })
     }
     /// Revalidate actor/action/resource/current decision revision at the actual protected action.
+    ///
+    /// # Errors
+    ///
+    /// Rejects stale action, resource, revision, target, operation or expiry and propagates actor and decision errors.
     pub async fn revalidate_permission<F, Fut>(
         &self,
         grant: &PermissionGrant,
@@ -533,6 +573,10 @@ impl<B: NativeBackend> IdentityAuthority<B> {
         Ok(user)
     }
     /// Retain an approved query scope; each emitted record must revalidate its policy.
+    ///
+    /// # Errors
+    ///
+    /// Returns a wrong-configuration error when the permission belongs to another authority.
     pub fn scope(&self, permission: PermissionGrant) -> Result<ScopeGrant, IdentityError> {
         if !Arc::ptr_eq(&self.identity, &permission.actor.0.authority) {
             return Err(IdentityError::WrongConfiguration);
@@ -540,6 +584,10 @@ impl<B: NativeBackend> IdentityAuthority<B> {
         Ok(ScopeGrant { permission })
     }
     /// Revalidate one emitted view without keeping a SQL transaction open for its client.
+    ///
+    /// # Errors
+    ///
+    /// Propagates permission revalidation, backend and decision errors for the retained scope.
     pub async fn revalidate_scope<F, Fut>(
         &self,
         scope: &ScopeGrant,
@@ -558,6 +606,10 @@ impl<B: NativeBackend> IdentityAuthority<B> {
         .await
     }
     /// Bind approved role authority to the current stable ID/concurrency revision.
+    ///
+    /// # Errors
+    ///
+    /// Rejects foreign or incompatible role permission and propagates actor and role-load failures.
     pub async fn role(
         &self,
         permission: PermissionGrant,
@@ -581,6 +633,10 @@ impl<B: NativeBackend> IdentityAuthority<B> {
         })
     }
     /// Revalidate selected permission and native role revision immediately before administration.
+    ///
+    /// # Errors
+    ///
+    /// Rejects incompatible operations or stale role versions and propagates permission and role-load failures.
     pub async fn revalidate_role<F, Fut>(
         &self,
         grant: &RoleGrant,
@@ -648,14 +704,6 @@ impl<B: NativeBackend> IdentityAuthority<B> {
         }
         Ok(())
     }
-    /// Bind a real native stored registration ceremony to privately minted recent authority.
-    pub(crate) fn enrollment(
-        &self,
-        recent: RecentSelfGrant,
-        options: Arc<identity_rs::identity::passkeys::PublicKeyCredentialCreationOptions>,
-    ) -> EnrollmentGrant {
-        EnrollmentGrant { recent, options }
-    }
     /// Revalidate enrollment owner/freshness before native ceremony consumption and attestation validation.
     pub(crate) async fn validate_enrollment(
         &self,
@@ -664,6 +712,10 @@ impl<B: NativeBackend> IdentityAuthority<B> {
         self.revalidate_recent(&enrollment.recent).await
     }
     /// Invoke the selected native external verifier before minting primary external authority.
+    ///
+    /// # Errors
+    ///
+    /// Propagates native verification errors and rejects unrepresentable grant expiry. Unverified evidence returns `Ok(None)`.
     pub async fn external<
         E: Sync + ?Sized,
         V: identity_rs::identity::external::ExternalIdentityVerifier<E>,
@@ -701,5 +753,15 @@ impl<B: NativeBackend> IdentityAuthority<B> {
             return Err(IdentityError::StaleGrant);
         }
         Ok(())
+    }
+}
+
+impl EnrollmentGrant {
+    /// Bind a real native stored registration ceremony to privately minted recent authority.
+    pub(crate) const fn new(
+        recent: RecentSelfGrant,
+        options: Arc<identity_rs::identity::passkeys::PublicKeyCredentialCreationOptions>,
+    ) -> Self {
+        Self { recent, options }
     }
 }

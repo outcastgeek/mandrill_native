@@ -45,7 +45,19 @@ impl<A: Send + 'static, E: Send + 'static, R: Send + Sync + 'static> ScopedBody<
             run: Arc::new(move |scope| {
                 let factory = Arc::clone(&factory);
                 Effect::new(move |env, context, finish| {
-                    let bridge = MacroContext::with_scope(env, context, scope.clone());
+                    let retained = match scope.try_clone() {
+                        Ok(retained) => retained,
+                        Err(error) => {
+                            return runtime::finish(
+                                finish,
+                                runtime::frame_capacity_failure(
+                                    scope.authority().map(|(_, mapper)| mapper),
+                                    error,
+                                ),
+                            );
+                        }
+                    };
+                    let bridge = MacroContext::with_scope(env, context, retained);
                     let factory = Arc::clone(&factory);
                     Step::composed(Box::pin(async move {
                         let result = AssertUnwindSafe(async { factory(bridge).await })
@@ -68,7 +80,12 @@ impl<A: Send + 'static, E: Send + 'static, R: Send + Sync + 'static> ScopedBody<
     pub fn evaluate(&self, scope: Scope<E>) -> Effect<A, E, R> {
         let run = Arc::clone(&self.run);
         {
-            let __dsl_factory = move || run(scope.clone());
+            let __dsl_factory = move || match scope.try_clone() {
+                Ok(retained) => run(retained),
+                Err(error) => {
+                    crate::effect! { from_exit_once; exit: runtime::frame_capacity_failure(scope.authority().map(|(_, mapper)| mapper), error), }
+                }
+            };
             effect! { __dsl_factory()? }
         }
     }

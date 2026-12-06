@@ -1,9 +1,12 @@
+//! Durationbadge markup, configuration, and rendering helpers.
+
 #![allow(non_snake_case)]
 
 use crate::components::{ComponentInfo, shared};
 use maud::{Markup, html};
 use std::collections::BTreeMap;
 
+/// Registry entries identifying the renderers exported by this module.
 pub const COMPONENTS: &[ComponentInfo] = &[
     ComponentInfo {
         family: "unstyled",
@@ -18,15 +21,22 @@ pub const COMPONENTS: &[ComponentInfo] = &[
 ];
 
 #[derive(Clone, Debug, Eq, PartialEq)]
+/// Configuration for rendering duration badge markup.
 pub struct DurationBadgeProps {
+    /// Duration used when rendering this component.
     pub duration: String,
+    /// Size token used to choose dimensions, spacing, or typography.
     pub size: &'static str,
+    /// Whether to display icon.
     pub show_icon: bool,
+    /// Additional CSS classes merged into the rendered element's class list.
     pub class: String,
+    /// Additional named HTML attributes available to the renderer.
     pub attributes: BTreeMap<String, String>,
 }
 
 impl Default for DurationBadgeProps {
+    /// Creates the initial property values with `size = shared::SIZE_SM`, `show_icon = true`.
     fn default() -> Self {
         Self {
             duration: String::new(),
@@ -40,36 +50,42 @@ impl Default for DurationBadgeProps {
 
 impl DurationBadgeProps {
     #[must_use]
+    /// Sets `duration` and returns the updated properties.
     pub fn with_duration(mut self, duration: impl Into<String>) -> Self {
         self.duration = duration.into();
         self
     }
 
     #[must_use]
-    pub fn with_size(mut self, size: &'static str) -> Self {
+    /// Sets `size` and returns the updated properties. Size token used to choose dimensions, spacing, or typography.
+    pub const fn with_size(mut self, size: &'static str) -> Self {
         self.size = size;
         self
     }
 
     #[must_use]
+    /// Sets `show_icon` and returns the updated properties.
     pub const fn with_icon(mut self, show: bool) -> Self {
         self.show_icon = show;
         self
     }
 
     #[must_use]
+    /// Sets `class` and returns the updated properties. Additional CSS classes merged into the rendered element's class list.
     pub fn with_class(mut self, class: impl Into<String>) -> Self {
         self.class = class.into();
         self
     }
 
     #[must_use]
+    /// Adds or replaces one named attribute and returns the updated properties.
     pub fn with_attribute(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
         self.attributes.insert(name.into(), value.into());
         self
     }
 
     #[must_use]
+    /// Computes classes from `class`.
     pub fn build_classes(&self) -> String {
         shared::build_classes(&[
             "inline-flex items-center gap-1 px-2 py-1 text-xs font-medium rounded",
@@ -78,12 +94,14 @@ impl DurationBadgeProps {
     }
 
     #[must_use]
+    /// Builds attributes from component configuration and supplied attribute values.
     pub fn build_attributes(&self) -> BTreeMap<String, String> {
         self.attributes.clone()
     }
 }
 
 #[must_use]
+/// Renders duration badge markup.
 pub fn DurationBadge(props: &DurationBadgeProps) -> Markup {
     let attrs = props.build_attributes();
     html! {
@@ -104,15 +122,18 @@ pub fn DurationBadge(props: &DurationBadgeProps) -> Markup {
 }
 
 #[must_use]
+/// Renders simple duration badge markup.
 pub fn SimpleDurationBadge(duration: impl Into<String>) -> Markup {
     DurationBadge(&DurationBadgeProps::default().with_duration(duration))
 }
 
 #[cfg(test)]
+/// Rendering and property contract checks for this module.
 mod tests {
     use super::*;
 
     #[test]
+    /// Verifies default props match go defaults.
     fn default_props_match_go_defaults() {
         let props = DurationBadgeProps::default();
         assert_eq!(props.size, shared::SIZE_SM);
@@ -121,6 +142,7 @@ mod tests {
     }
 
     #[test]
+    /// Verifies helper methods build classes and attributes.
     fn helper_methods_build_classes_and_attributes() {
         let props = DurationBadgeProps::default()
             .with_duration("3:45")
@@ -142,6 +164,7 @@ mod tests {
     }
 
     #[test]
+    /// Verifies duration badge renders icon optional and escaped duration.
     fn duration_badge_renders_icon_optional_and_escaped_duration() {
         for show_icon in [false, true] {
             let html = DurationBadge(
@@ -160,6 +183,7 @@ mod tests {
     }
 
     #[test]
+    /// Verifies simple duration badge uses default props.
     fn simple_duration_badge_uses_default_props() {
         let html = SimpleDurationBadge("1:23").into_string();
         assert!(html.contains("<svg "));

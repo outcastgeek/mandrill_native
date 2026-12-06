@@ -7,7 +7,7 @@ use quote::quote;
 use syn::Expr;
 
 /// Detect a supported leading mode without mistaking an ordinary statement for it.
-pub(crate) fn has_mode(tokens: &TokenStream, modes: &[&str]) -> bool {
+pub fn has_mode(tokens: &TokenStream, modes: &[&str]) -> bool {
     let mut tokens = tokens.clone().into_iter();
     matches!((tokens.next(), tokens.next(), tokens.next(), tokens.next()),
         (Some(proc_macro2::TokenTree::Ident(name)), Some(proc_macro2::TokenTree::Punct(semi)), Some(proc_macro2::TokenTree::Ident(_)), Some(next))
@@ -15,9 +15,18 @@ pub(crate) fn has_mode(tokens: &TokenStream, modes: &[&str]) -> bool {
             matches!(next, proc_macro2::TokenTree::Punct(_) | proc_macro2::TokenTree::Group(_)))
 }
 /// Named map/modify/update syntax over the current transactional evaluator.
-/// Both state roles use TxRef::update's borrowed snapshot and Result<(replacement,result),E>.
-pub(crate) fn transaction(input: Input) -> syn::Result<TokenStream> {
-    let mode = input.mode(&["map_error", "modify", "update", "prepare_domain", "atomically"], "default")?;
+/// Both state roles use `TxRef::update`'s borrowed snapshot and Result<(replacement,result),E>.
+pub fn transaction(input: Input) -> syn::Result<TokenStream> {
+    let mode = input.mode(
+        &[
+            "map_error",
+            "modify",
+            "update",
+            "prepare_domain",
+            "atomically",
+        ],
+        "default",
+    )?;
     let mut fields = input.fields;
     let path = crate::expand::effect_crate_path()?;
     if mode == "atomically" {
@@ -29,7 +38,9 @@ pub(crate) fn transaction(input: Input) -> syn::Result<TokenStream> {
         let memory = fields.take("memory")?;
         let region = fields.take("region")?;
         let capacity = fields.take("capacity")?;
-        return fields.finish(quote!(#path::transactional::TransactionDomain::prepare(#memory, #region, #capacity)));
+        return fields.finish(
+            quote!(#path::transactional::TransactionDomain::prepare(#memory, #region, #capacity)),
+        );
     }
     let output = if mode == "map_error" {
         let program = fields.take("program")?;
@@ -81,19 +92,54 @@ pub(crate) fn transaction(input: Input) -> syn::Result<TokenStream> {
     }
 }
 /// Map a standalone tracked program before registration, keeping its dependency context.
-pub(crate) fn atom(input: Input) -> syn::Result<TokenStream> {
-    input.mode(&["map_error"], "map_error")?;
+pub fn atom(input: Input) -> syn::Result<TokenStream> {
+    let mode = input.mode(&["factory", "map", "map_error", "flat_map"], "map_error")?;
     let mut fields = input.fields;
-    let program = fields.take("program")?;
-    let map = fields.role("map", 1, BodyCategory::Native)?;
-    fields.finish(quote!((#program).map_error(#map)))
+    let storage = fields.take("storage")?;
+    let output = match mode.as_str() {
+        "factory" => {
+            let path = crate::expand::effect_crate_path()?;
+            let body = fields.role("body", 1, BodyCategory::Native)?;
+            quote!(#path::reactivity::AtomProgram::new(#storage, #body))
+        }
+        "map" => {
+            let program = fields.take("program")?;
+            let map = fields.role("map", 1, BodyCategory::Native)?;
+            quote!((#program).map(#storage, #map))
+        }
+        "flat_map" => {
+            let program = fields.take("program")?;
+            let next = fields.role("next", 1, BodyCategory::Native)?;
+            quote!((#program).flat_map(#storage, #next))
+        }
+        _ => {
+            let program = fields.take("program")?;
+            let cleanup = fields.take("cleanup")?;
+            let map = fields.role("map", 1, BodyCategory::Native)?;
+            quote!((#program).map_error(#storage, #cleanup, #map))
+        }
+    };
+    fields.finish(output)
 }
 /// Lower durable error mapping/traversal and delegate named retry/compensation operations.
 /// Retry uses the existing branch/policy; compensation's body is an activity Effect
 /// at its documented engine boundary, not an arbitrary durable coordination body.
-pub(crate) fn workflow(input: Input) -> syn::Result<TokenStream> {
+pub fn workflow(input: Input) -> syn::Result<TokenStream> {
     let mode = input.mode(
-        &["map_error", "for_each", "retry", "compensate", "result", "prepare_engine", "run", "register", "start", "cancel", "wait_deferred"],
+        &[
+            "map_error",
+            "for_each",
+            "retry",
+            "compensate",
+            "result",
+            "prepare_engine",
+            "run",
+            "register",
+            "start",
+            "cancel",
+            "wait_deferred",
+            "child",
+        ],
         "default",
     )?;
     let mut fields = input.fields;
@@ -128,6 +174,15 @@ pub(crate) fn workflow(input: Input) -> syn::Result<TokenStream> {
             let input = fields.take("input")?;
             quote!((#workflow).run(#run, #input))
         }
+        "child" => {
+            let storage = fields.take("storage")?;
+            let parent = fields.take("parent")?;
+            let run = fields.take("run")?;
+            let definition = fields.take("definition")?;
+            let input = fields.take("input")?;
+            let body = fields.role("body", 1, BodyCategory::EffectFactory)?;
+            quote!(#path::workflow::DurableChild::run(#storage, #parent, #run, #definition, #input, #body))
+        }
         "prepare_engine" => {
             let memory = fields.take("memory")?;
             let region = fields.take("region")?;
@@ -145,35 +200,7 @@ pub(crate) fn workflow(input: Input) -> syn::Result<TokenStream> {
         }
         "for_each" => {
             let values = fields.role("produce", 0, BodyCategory::Native)?;
-            let callback = fields.transform("body", |expr, inline| {
-                if !inline {
-                    return Ok(quote!(#expr));
-                }
-                let Expr::Closure(closure) = expr else {
-                    return Err(syn::Error::new_spanned(
-                        expr,
-                        "durable body requires one input",
-                    ));
-                };
-                if closure.inputs.len() != 1
-                    || closure.asyncness.is_some()
-                    || !matches!(closure.output, syn::ReturnType::Default)
-                {
-                    return Err(syn::Error::new_spanned(
-                        closure,
-                        "durable body requires one synchronous parameter",
-                    ));
-                }
-                let Expr::Block(block) = *closure.body else {
-                    return Err(syn::Error::new_spanned(
-                        closure.body,
-                        "durable body must be braced",
-                    ));
-                };
-                let inputs = closure.inputs;
-                let body = crate::durable_expand::expand_once(block.block.stmts)?;
-                Ok(quote!(move |#inputs| #body))
-            })?;
+            let callback = fields.transform("body", durable_iteration_callback)?;
             quote!(#path::workflow::Durable::for_each(#values, #callback))
         }
         "retry" => {
@@ -197,8 +224,39 @@ pub(crate) fn workflow(input: Input) -> syn::Result<TokenStream> {
     };
     fields.finish(output)
 }
+/// Lower an inline durable iteration body or retain an existing typed callback.
+fn durable_iteration_callback(expr: Expr, inline: bool) -> syn::Result<TokenStream> {
+    if !inline {
+        return Ok(quote!(#expr));
+    }
+    let Expr::Closure(closure) = expr else {
+        return Err(syn::Error::new_spanned(
+            expr,
+            "durable body requires one input",
+        ));
+    };
+    if closure.inputs.len() != 1
+        || closure.asyncness.is_some()
+        || !matches!(closure.output, syn::ReturnType::Default)
+    {
+        return Err(syn::Error::new_spanned(
+            closure,
+            "durable body requires one synchronous parameter",
+        ));
+    }
+    let Expr::Block(block) = *closure.body else {
+        return Err(syn::Error::new_spanned(
+            closure.body,
+            "durable body must be braced",
+        ));
+    };
+    let inputs = closure.inputs;
+    let body = crate::durable_expand::expand_once(block.block.stmts)?;
+    Ok(quote!(move |#inputs| #body))
+}
+
 /// Context-explicit entity acquisition uses the current externally owned activation context.
-pub(crate) fn entity_resource(input: Input) -> syn::Result<TokenStream> {
+pub fn entity_resource(input: Input) -> syn::Result<TokenStream> {
     input.mode(&[], "default")?;
     let mut fields = input.fields;
     let path = crate::expand::effect_crate_path()?;

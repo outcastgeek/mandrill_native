@@ -1,13 +1,13 @@
 //! Typed entity registration and dispatch.
 
 use super::{ClusterAddress, ClusterEntityType, ReplyKind, SavedReply};
+use crate::effect;
 use crate::encoding::{FrameDecodeFailure, FrameDecoder};
 use crate::rpc::{
     OperationId, RpcEnvelope, RpcEnvelopeKind, RpcEnvelopePolicy, RpcHandler, RpcVersion,
     RpcWireError,
 };
 use crate::{Effect, SchemaIssue};
-use crate::effect;
 use std::collections::BTreeMap;
 use std::marker::PhantomData;
 use std::sync::{Arc, Mutex};
@@ -69,7 +69,7 @@ pub trait ClusterExecutor<R: Send + Sync + 'static>: Send + Sync + 'static {
     ///
     /// # Parameters
     /// - `address` (`ClusterAddress`): Stable destination address of the entity receiving this request.
-    /// - `encoded_request` (`Arc<[u8]>`): The encoded request supplied to this operation.
+    /// - `encoded_request` (`BufferView<'static>`): The encoded request supplied to this operation.
     ///
     /// # Returns
     /// Type: `Effect<SavedReply, Self::Error, R>`.
@@ -77,7 +77,7 @@ pub trait ClusterExecutor<R: Send + Sync + 'static>: Send + Sync + 'static {
     fn execute(
         &self,
         address: ClusterAddress,
-        encoded_request: Arc<[u8]>,
+        encoded_request: crate::memory::BufferView<'static>,
     ) -> Effect<SavedReply, Self::Error, R>;
 }
 
@@ -153,6 +153,9 @@ impl<R: Send + Sync + 'static> EntityDispatcher<R> {
     ///
     /// # Returns
     /// Type: `Result<Self, EntityRegistrationError>`.
+    ///
+    /// # Errors
+    /// Returns the selected handler registration failure, including an already registered entity type.
     pub fn from_handler<Q, A, E>(
         policy: RpcEnvelopePolicy,
         entity_type: ClusterEntityType,
@@ -182,6 +185,9 @@ impl<R: Send + Sync + 'static> EntityDispatcher<R> {
     ///
     /// # Returns
     /// Type: `Result<Self, EntityRegistrationError>`.
+    ///
+    /// # Errors
+    /// Returns the selected addressed-handler registration failure, including a duplicate entity/operation identity.
     pub fn from_addressed_handler<Q, A, E>(
         policy: RpcEnvelopePolicy,
         entity_type: ClusterEntityType,
@@ -212,6 +218,9 @@ impl<R: Send + Sync + 'static> EntityDispatcher<R> {
     ///
     /// # Returns
     /// Type: `Result<(), EntityRegistrationError>`.
+    ///
+    /// # Errors
+    /// Returns duplicate entity/operation registration failure before installing the handler.
     pub fn register<Q, A, E>(
         &mut self,
         entity_type: ClusterEntityType,
@@ -242,6 +251,9 @@ impl<R: Send + Sync + 'static> EntityDispatcher<R> {
     ///
     /// # Returns
     /// Type: `Result<(), EntityRegistrationError>`.
+    ///
+    /// # Errors
+    /// Returns `EntityRegistrationError::Duplicate` when the addressed operation is already registered.
     pub fn register_addressed<Q, A, E>(
         &mut self,
         entity_type: ClusterEntityType,
@@ -325,32 +337,12 @@ impl<R: Send + Sync + 'static> EntityDispatcher<R> {
                             .lock()
                             .unwrap_or_else(std::sync::PoisonError::into_inner)
                             .take();
-                        let Some(mut envelope) = envelope else {
+                        let Some(envelope) = envelope else {
                             return crate::effect_from_result! { once; result: Err(
                                 EntityDispatchError::InputConsumed,
                             ), };
                         };
-                        let kind = if result.is_ok() {
-                            envelope.kind = RpcEnvelopeKind::Success;
-                            ReplyKind::Success
-                        } else {
-                            envelope.kind = RpcEnvelopeKind::DomainError;
-                            ReplyKind::DomainError
-                        };
-                        envelope.sequence = None;
-                        envelope.payload = payload;
-                        let encoded = envelope
-                            .encode(policy)
-                            .map_err(EntityDispatchError::Wire)
-                            .and_then(|frame| {
-                                frame.into_bytes().map_err(|error| {
-                                    EntityDispatchError::Wire(RpcWireError::Frame(error))
-                                })
-                            })
-                            .map(|bytes| SavedReply {
-                                kind,
-                                payload: Arc::from(bytes),
-                            });
+                        let encoded = encode_entity_reply(envelope, payload, result.is_ok(), policy);
                         crate::effect_from_result! { once; result: encoded, }
                     },
                 }
@@ -365,7 +357,7 @@ impl<R: Send + Sync + 'static> EntityDispatcher<R> {
     ///
     /// # Parameters
     /// - `address` (`ClusterAddress`): Stable destination address of the entity receiving this request.
-    /// - `encoded_request` (`Arc<[u8]>`): The encoded request supplied to this operation.
+    /// - `encoded_request` (`BufferView<'static>`): The encoded request supplied to this operation.
     ///
     /// # Returns
     /// Type: `Effect<SavedReply, EntityDispatchError, R>`.
@@ -373,12 +365,21 @@ impl<R: Send + Sync + 'static> EntityDispatcher<R> {
     fn dispatch(
         &self,
         address: ClusterAddress,
-        encoded_request: Arc<[u8]>,
+        encoded_request: crate::memory::BufferView<'static>,
     ) -> Effect<SavedReply, EntityDispatchError, R> {
         let dispatcher = self.clone();
+        let encoded_request = Mutex::new(Some(encoded_request));
         {
-            let __dsl_factory =
-                move || dispatcher.dispatch_now(address.clone(), Arc::clone(&encoded_request));
+            let __dsl_factory = move || {
+                let Some(encoded_request) = encoded_request
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .take()
+                else {
+                    return crate::effect_fail! { error: EntityDispatchError::InputConsumed, };
+                };
+                dispatcher.dispatch_now(address.clone(), &encoded_request)
+            };
             effect! { __dsl_factory()? }
         }
     }
@@ -389,7 +390,7 @@ impl<R: Send + Sync + 'static> EntityDispatcher<R> {
     ///
     /// # Parameters
     /// - `address` (`ClusterAddress`): Stable destination address of the entity receiving this request.
-    /// - `encoded_request` (`Arc<[u8]>`): The encoded request supplied to this operation.
+    /// - `encoded_request` (`BufferView<'static>`): The encoded request supplied to this operation.
     ///
     /// # Returns
     /// Type: `Effect<SavedReply, EntityDispatchError, R>`.
@@ -397,10 +398,10 @@ impl<R: Send + Sync + 'static> EntityDispatcher<R> {
     fn dispatch_now(
         &self,
         address: ClusterAddress,
-        encoded_request: Arc<[u8]>,
+        encoded_request: &crate::memory::BufferView<'static>,
     ) -> Effect<SavedReply, EntityDispatchError, R> {
         let mut decoder = FrameDecoder::new(self.policy.frame);
-        let frames = match decoder.push(&encoded_request) {
+        let frames = match decoder.push(encoded_request.as_ref()) {
             Ok(frames) => frames,
             Err(FrameDecodeFailure { error, .. }) => {
                 return crate::effect_from_result! {
@@ -458,7 +459,7 @@ impl<R: Send + Sync + 'static> ClusterExecutor<R> for EntityDispatcher<R> {
     ///
     /// # Parameters
     /// - `address` (`ClusterAddress`): Stable destination address of the entity receiving this request.
-    /// - `encoded_request` (`Arc<[u8]>`): The encoded request supplied to this operation.
+    /// - `encoded_request` (`BufferView<'static>`): The encoded request supplied to this operation.
     ///
     /// # Returns
     /// Type: `Effect<SavedReply, Self::Error, R>`.
@@ -466,8 +467,37 @@ impl<R: Send + Sync + 'static> ClusterExecutor<R> for EntityDispatcher<R> {
     fn execute(
         &self,
         address: ClusterAddress,
-        encoded_request: Arc<[u8]>,
+        encoded_request: crate::memory::BufferView<'static>,
     ) -> Effect<SavedReply, Self::Error, R> {
         self.dispatch(address, encoded_request)
     }
+}
+
+fn encode_entity_reply(
+    mut envelope: RpcEnvelope,
+    payload: crate::JsonValue,
+    success: bool,
+    policy: RpcEnvelopePolicy,
+) -> Result<SavedReply, EntityDispatchError> {
+    let kind = if success {
+        envelope.kind = RpcEnvelopeKind::Success;
+        ReplyKind::Success
+    } else {
+        envelope.kind = RpcEnvelopeKind::DomainError;
+        ReplyKind::DomainError
+    };
+    envelope.sequence = None;
+    envelope.payload = payload;
+    envelope
+        .encode(policy)
+        .map_err(EntityDispatchError::Wire)
+        .and_then(|frame| {
+            frame
+                .into_bytes()
+                .map_err(|error| EntityDispatchError::Wire(RpcWireError::Frame(error)))
+        })
+        .map(|bytes| SavedReply {
+            kind,
+            payload: Arc::from(bytes),
+        })
 }

@@ -7,11 +7,14 @@ use super::{
 use crate::codec;
 use crate::duration::UtcMillis;
 use crate::primary_key::{KeyDomain, StableKey};
+use std::ptr::NonNull;
 use std::sync::Arc;
 
 // Stable diagnostic names for encoded-side refinements. They identify the
 // same rule in AST metadata and typed issues, independent of display text.
+/// Stable constraint identifier used for structured definition or encoding diagnostics.
 const DECIMAL_SYNTAX: &str = "decimal_syntax";
+/// Stable constraint identifier used for structured definition or encoding diagnostics.
 const STABLE_KEY_ENCODING: &str = "stable_key_encoding";
 
 #[must_use]
@@ -58,9 +61,9 @@ pub fn json_null() -> PureCodec<(), JsonValue> {
         } else {
             Err(mismatch(ValueKind::Null, value))
         }
-    }, encode: |_| Ok(JsonValue::Null), }
-    .with_type_validator(|_| Ok(()))
-    .with_writer(|_, writer| writer.null())
+    }, encode: |()| Ok(JsonValue::Null), }
+    .with_type_validator(|()| Ok(()))
+    .with_writer(|(), writer| writer.null())
 }
 
 /// A boolean codec with independent borrowed validation, direct writing and semantic equality.
@@ -103,34 +106,58 @@ pub fn json_string() -> PureCodec<String, JsonValue> {
 
 /// A decoded string retaining the complete prepared document that owns its bytes.
 pub struct PreparedJsonString {
+    /// Retained backing owner preventing its payload or document generation from being reused.
     owner: super::SharedPreparedJsonValue,
+    /// Input text or decoded text backing borrowed or retained by this parser operation.
+    text: NonNull<str>,
 }
+// SAFETY: new projects validated immutable text from this same retained document.
+// Its shared owner keeps regional backing stable and excludes reset; transferring
+// the projection requires the owner to retain its existing thread-safety bounds.
+unsafe impl Send for PreparedJsonString where super::SharedPreparedJsonValue: Send + Sync {}
+// SAFETY: shared access exposes only text borrowed for &self, while the same
+// immutable document owner retains its backing through cross-thread destruction.
+unsafe impl Sync for PreparedJsonString where super::SharedPreparedJsonValue: Send + Sync {}
 impl PreparedJsonString {
     /// Copy a name into an admitted managed string document without JSON text roundtripping.
-    pub fn copy_from(text: &str, parser: &super::PreparedJsonParserPool, policy: super::ParsePolicy) -> Result<Self, SchemaIssue> {
+    ///
+    /// # Errors
+    /// Returns a parser admission, string policy, or document construction issue.
+    pub fn copy_from(
+        text: &str,
+        parser: &super::PreparedJsonParserPool,
+        policy: super::ParsePolicy,
+    ) -> Result<Self, SchemaIssue> {
         parser.prepare_name(text, policy)
     }
+    /// Creates the typed descriptor or cursor from its supplied owners without invoking deferred child codec callbacks.
     pub(super) fn new(owner: super::SharedPreparedJsonValue) -> Result<Self, SchemaIssue> {
-        if owner.view().as_str().is_none() {
-            return Err(SchemaIssue::new(SchemaIssueKind::InvalidDefinition));
-        }
-        Ok(Self { owner })
+        let text = NonNull::from(
+            owner
+                .view()
+                .as_str()
+                .ok_or_else(|| SchemaIssue::new(SchemaIssueKind::InvalidDefinition))?,
+        );
+        Ok(Self { owner, text })
     }
     /// Borrow the retained decoded UTF-8 string.
     #[must_use]
-    #[allow(clippy::expect_used)] // The private constructor proves this immutable subtree is a string.
-    pub fn as_str(&self) -> &str {
-        self.owner
-            .view()
-            .as_str()
-            .expect("prepared string invariant")
+    pub const fn as_str(&self) -> &str {
+        // SAFETY: private construction validates this exact document's string.
+        // The owner prevents backing movement/reset throughout this borrow.
+        unsafe { self.text.as_ref() }
     }
     /// Retain another owner of the complete backing document.
+    ///
+    /// # Errors
+    /// Returns a memory error if the complete immutable string document cannot be retained.
     pub fn try_clone(&self) -> Result<Self, crate::memory::MemoryError> {
         Ok(Self {
             owner: self.owner.try_clone()?,
+            text: self.text,
         })
     }
+    /// Retains the complete managed document owning this borrowed scalar text.
     pub(super) fn retain_value(
         &self,
     ) -> Result<super::SharedPreparedJsonValue, crate::memory::MemoryError> {
@@ -138,17 +165,21 @@ impl PreparedJsonString {
     }
 }
 impl std::ops::Deref for PreparedJsonString {
+    /// Borrowed payload or mutable scratch exposed by this retained ownership adapter.
     type Target = str;
+    /// Borrows the retained payload without changing physical storage or generation identity.
     fn deref(&self) -> &str {
         self.as_str()
     }
 }
+/// Classifies a managed JSON view without constructing a native JSON value.
 pub(super) fn prepared_value_kind(
     value: &super::SharedPreparedJsonValue,
 ) -> Result<ValueKind, SchemaIssue> {
     prepared_view_kind(value.view())
 }
 #[doc(hidden)]
+/// Classify a borrowed prepared JSON view by its representation kind.
 pub fn prepared_view_kind(value: super::PreparedJsonValue<'_>) -> Result<ValueKind, SchemaIssue> {
     use super::PreparedJsonKind;
     Ok(
@@ -209,12 +240,14 @@ pub fn json_prepared_string() -> PureCodec<PreparedJsonString, super::SharedPrep
     .with_equivalence(|left, right| left.as_str() == right.as_str())
 }
 
+/// Builds a type-mismatch issue from the expected kind and actual managed view.
 fn prepared_mismatch(expected: ValueKind, value: &super::SharedPreparedJsonValue) -> SchemaIssue {
     match prepared_value_kind(value) {
         Ok(actual) => SchemaIssue::new(SchemaIssueKind::TypeMismatch { expected, actual }),
         Err(issue) => issue,
     }
 }
+/// Checks a managed numeric token for the requested scalar type without changing the retained document identity.
 fn prepared_number(
     value: &super::SharedPreparedJsonValue,
 ) -> Result<Option<super::managed_number::ManagedNumber<'_>>, SchemaIssue> {
@@ -225,6 +258,7 @@ fn prepared_number(
         .map(Some)
         .ok_or_else(|| SchemaIssue::new(SchemaIssueKind::InvalidDefinition))
 }
+/// Counts digits in the borrowed numeric token against the selected invocation limit.
 fn check_prepared_number_digits(
     number: &super::managed_number::ManagedNumber<'_>,
     context: Option<&super::ParseContext>,
@@ -269,8 +303,8 @@ pub fn json_prepared_null(
             )
         },
     )
-    .with_type_validator(|_| Ok(()))
-    .with_writer(|_, writer| writer.null())
+    .with_type_validator(|()| Ok(()))
+    .with_writer(|(), writer| writer.null())
 }
 /// Managed boolean codec with explicit document and parser policy owners for encoding.
 #[must_use]
@@ -487,45 +521,7 @@ pub fn json_prepared_array<A: Send + 'static>(
     let codec = PureCodec::with_context_ast(
         ast,
         move |encoded: &super::SharedPreparedJsonValue, context| {
-            if encoded.view().kind() != Some(super::PreparedJsonKind::Array) {
-                return Err(prepared_mismatch(ValueKind::Sequence, encoded));
-            }
-            let len = encoded.view().len();
-            if context.is_some_and(|ctx| len > ctx.policy().parse.limits.collection.get())
-                || maximum.is_some_and(|limit| len > limit.get())
-            {
-                return Err(SchemaIssue::new(SchemaIssueKind::LimitExceeded {
-                    resource: super::SchemaResource::Width,
-                }));
-            }
-            let mut result = arrays
-                .reserve()
-                .map_err(|error| SchemaIssue::new(SchemaIssueKind::Memory(error)))?;
-            if len > result.capacity() {
-                return Err(SchemaIssue::new(SchemaIssueKind::Memory(
-                    crate::memory::MemoryError::NoSlot,
-                )));
-            }
-            for index in 0..len {
-                let child_context =
-                    super::parse_context::child(context, IssueSegment::Index(index))?;
-                let child = encoded
-                    .try_get_index(index)
-                    .map_err(|error| {
-                        super::prepared_issue_at(context, SchemaIssue::new(SchemaIssueKind::Memory(error)), IssueSegment::Index(index))
-                    })?
-                    .ok_or_else(|| SchemaIssue::new(SchemaIssueKind::InvalidDefinition))?;
-                let item = decode
-                    .decode_in_ref(&child, child_context.as_ref())
-                    .map_err(|issue| super::prepared_issue_at(context, issue, IssueSegment::Index(index)))?;
-                if let Err(item) = result.push(item) {
-                    drop(item);
-                    return Err(SchemaIssue::new(SchemaIssueKind::Memory(
-                        crate::memory::MemoryError::NoSlot,
-                    )));
-                }
-            }
-            Ok(result)
+            decode_prepared_array(encoded, context, &arrays, &decode, maximum)
         },
         move |decoded: &super::PreparedJsonArray<A>, context| {
             let values = decoded.as_slice();
@@ -547,7 +543,9 @@ pub fn json_prepared_array<A: Send + 'static>(
                         super::parse_context::child(context, IssueSegment::Index(index))?;
                     element
                         .encode_in_ref(item, child_context.as_ref())
-                        .map_err(|issue| super::prepared_issue_at(context, issue, IssueSegment::Index(index)))
+                        .map_err(|issue| {
+                            super::prepared_issue_at(context, issue, IssueSegment::Index(index))
+                        })
                 },
             )
         },
@@ -568,7 +566,9 @@ pub fn json_prepared_array<A: Send + 'static>(
                         value,
                         super::parse_context::child(context, IssueSegment::Index(index))?.as_ref(),
                     )
-                    .map_err(|issue| super::prepared_issue_at(context, issue, IssueSegment::Index(index)))?;
+                    .map_err(|issue| {
+                        super::prepared_issue_at(context, issue, IssueSegment::Index(index))
+                    })?;
             }
             Ok(())
         })
@@ -595,6 +595,60 @@ pub fn json_prepared_array<A: Send + 'static>(
     }
 }
 
+/// Decodes retained managed children in input order using the selected child codec and issue policy.
+fn decode_prepared_array<A: Send + 'static>(
+    encoded: &super::SharedPreparedJsonValue,
+    context: Option<&super::ParseContext>,
+    arrays: &super::PreparedJsonArrayPool<A>,
+    decode: &PureCodec<A, super::SharedPreparedJsonValue>,
+    maximum: Option<std::num::NonZeroUsize>,
+) -> Result<super::PreparedJsonArray<A>, SchemaIssue> {
+    if encoded.view().kind() != Some(super::PreparedJsonKind::Array) {
+        return Err(prepared_mismatch(ValueKind::Sequence, encoded));
+    }
+    let len = encoded.view().len();
+    if context.is_some_and(|ctx| len > ctx.policy().parse.limits.collection.get())
+        || maximum.is_some_and(|limit| len > limit.get())
+    {
+        return Err(SchemaIssue::new(SchemaIssueKind::LimitExceeded {
+            resource: super::SchemaResource::Width,
+        }));
+    }
+    let mut result = arrays
+        .reserve()
+        .map_err(|error| SchemaIssue::new(SchemaIssueKind::Memory(error)))?;
+    if len > result.capacity() {
+        return Err(SchemaIssue::new(SchemaIssueKind::Memory(
+            crate::memory::MemoryError::NoSlot,
+        )));
+    }
+    for index in 0..len {
+        let child_context = super::parse_context::child(context, IssueSegment::Index(index))?;
+        let child = encoded
+            .try_get_index(index)
+            .map_err(|error| {
+                super::prepared_issue_at(
+                    context,
+                    SchemaIssue::new(SchemaIssueKind::Memory(error)),
+                    IssueSegment::Index(index),
+                )
+            })?
+            .ok_or_else(|| SchemaIssue::new(SchemaIssueKind::InvalidDefinition))?;
+        let item = decode
+            .decode_in_ref(&child, child_context.as_ref())
+            .map_err(|issue| {
+                super::prepared_issue_at(context, issue, IssueSegment::Index(index))
+            })?;
+        if let Err(item) = result.push(item) {
+            drop(item);
+            return Err(SchemaIssue::new(SchemaIssueKind::Memory(
+                crate::memory::MemoryError::NoSlot,
+            )));
+        }
+    }
+    Ok(result)
+}
+
 /// A pair over managed JSON, retaining the ordinary tuple witness rules.
 #[must_use]
 pub fn json_prepared_tuple2<A: Send + 'static, B: Send + 'static>(
@@ -618,37 +672,7 @@ pub fn json_prepared_tuple2<A: Send + 'static, B: Send + 'static>(
     let codec = PureCodec::with_context_ast(
         ast,
         move |encoded: &super::SharedPreparedJsonValue, context| {
-            if encoded.view().kind() != Some(super::PreparedJsonKind::Array) {
-                return Err(prepared_mismatch(ValueKind::Sequence, encoded));
-            }
-            let len = encoded.view().len();
-            if len != 2 {
-                return Err(SchemaIssue::new(SchemaIssueKind::LengthMismatch {
-                    expected: 2,
-                    actual: len,
-                }));
-            }
-            let left_context = super::parse_context::child(context, IssueSegment::Index(0))?;
-            let left = encoded
-                .try_get_index(0)
-                .map_err(|error| {
-                    super::prepared_issue_at(context, SchemaIssue::new(SchemaIssueKind::Memory(error)), IssueSegment::Index(0))
-                })?
-                .ok_or_else(|| SchemaIssue::new(SchemaIssueKind::InvalidDefinition))?;
-            let left = decode_first
-                .decode_in_ref(&left, left_context.as_ref())
-                .map_err(|issue| super::prepared_issue_at(context, issue, IssueSegment::Index(0)))?;
-            let right_context = super::parse_context::child(context, IssueSegment::Index(1))?;
-            let right = encoded
-                .try_get_index(1)
-                .map_err(|error| {
-                    super::prepared_issue_at(context, SchemaIssue::new(SchemaIssueKind::Memory(error)), IssueSegment::Index(1))
-                })?
-                .ok_or_else(|| SchemaIssue::new(SchemaIssueKind::InvalidDefinition))?;
-            let right = decode_second
-                .decode_in_ref(&right, right_context.as_ref())
-                .map_err(|issue| super::prepared_issue_at(context, issue, IssueSegment::Index(1)))?;
-            Ok((left, right))
+            decode_prepared_tuple2(encoded, context, &decode_first, &decode_second)
         },
         move |(left, right): &(A, B), context| {
             output.assemble_array(2, super::parse_context::policy(context, policy), |index| {
@@ -658,13 +682,17 @@ pub fn json_prepared_tuple2<A: Send + 'static, B: Send + 'static>(
                             left,
                             super::parse_context::child(context, IssueSegment::Index(0))?.as_ref(),
                         )
-                        .map_err(|issue| super::prepared_issue_at(context, issue, IssueSegment::Index(0))),
+                        .map_err(|issue| {
+                            super::prepared_issue_at(context, issue, IssueSegment::Index(0))
+                        }),
                     1 => second
                         .encode_in_ref(
                             right,
                             super::parse_context::child(context, IssueSegment::Index(1))?.as_ref(),
                         )
-                        .map_err(|issue| super::prepared_issue_at(context, issue, IssueSegment::Index(1))),
+                        .map_err(|issue| {
+                            super::prepared_issue_at(context, issue, IssueSegment::Index(1))
+                        }),
                     _ => Err(SchemaIssue::new(SchemaIssueKind::InvalidDefinition)),
                 }
             })
@@ -677,7 +705,9 @@ pub fn json_prepared_tuple2<A: Send + 'static, B: Send + 'static>(
                     first,
                     super::parse_context::child(context, IssueSegment::Index(0))?.as_ref(),
                 )
-                .map_err(|issue| super::prepared_issue_at(context, issue, IssueSegment::Index(0)))?;
+                .map_err(|issue| {
+                    super::prepared_issue_at(context, issue, IssueSegment::Index(0))
+                })?;
             validation_second
                 .validate_in_ref(
                     second,
@@ -704,11 +734,62 @@ pub fn json_prepared_tuple2<A: Send + 'static, B: Send + 'static>(
     }
 }
 
-/// Constrain JSON strings with the existing prepared StringPattern expression.
+/// Decode the validated managed pair from left to right with its child paths.
+fn decode_prepared_tuple2<A: Send + 'static, B: Send + 'static>(
+    encoded: &super::SharedPreparedJsonValue,
+    context: Option<&super::ParseContext>,
+    first: &PureCodec<A, super::SharedPreparedJsonValue>,
+    second: &PureCodec<B, super::SharedPreparedJsonValue>,
+) -> Result<(A, B), SchemaIssue> {
+    if encoded.view().kind() != Some(super::PreparedJsonKind::Array) {
+        return Err(prepared_mismatch(ValueKind::Sequence, encoded));
+    }
+    let len = encoded.view().len();
+    if len != 2 {
+        return Err(SchemaIssue::new(SchemaIssueKind::LengthMismatch {
+            expected: 2,
+            actual: len,
+        }));
+    }
+    let left_context = super::parse_context::child(context, IssueSegment::Index(0))?;
+    let left = encoded
+        .try_get_index(0)
+        .map_err(|error| {
+            super::prepared_issue_at(
+                context,
+                SchemaIssue::new(SchemaIssueKind::Memory(error)),
+                IssueSegment::Index(0),
+            )
+        })?
+        .ok_or_else(|| SchemaIssue::new(SchemaIssueKind::InvalidDefinition))?;
+    let left = first
+        .decode_in_ref(&left, left_context.as_ref())
+        .map_err(|issue| super::prepared_issue_at(context, issue, IssueSegment::Index(0)))?;
+    let right_context = super::parse_context::child(context, IssueSegment::Index(1))?;
+    let right = encoded
+        .try_get_index(1)
+        .map_err(|error| {
+            super::prepared_issue_at(
+                context,
+                SchemaIssue::new(SchemaIssueKind::Memory(error)),
+                IssueSegment::Index(1),
+            )
+        })?
+        .ok_or_else(|| SchemaIssue::new(SchemaIssueKind::InvalidDefinition))?;
+    let right = second
+        .decode_in_ref(&right, right_context.as_ref())
+        .map_err(|issue| super::prepared_issue_at(context, issue, IssueSegment::Index(1)))?;
+    Ok((left, right))
+}
+
+/// Constrain JSON strings with the existing prepared `StringPattern` expression.
 ///
 /// Configured traversal is forwarded through the source string codec. This legacy
-/// pattern surface remains distinct from the explicitly budgeted CheckedPattern
-/// used by json_string_constraints.
+/// pattern surface remains distinct from the explicitly budgeted `CheckedPattern`
+/// used by `json_string_constraints`.
+///
+/// # Errors
+/// Returns a pattern definition or schema construction issue.
 pub fn json_string_pattern(
     pattern: StringPattern,
     issue_code: impl Into<Arc<str>>,
@@ -897,7 +978,7 @@ pub fn json_decimal() -> PureCodec<Decimal, JsonValue> {
     }
 }
 
-/// Represent UtcMillis using its existing checked millisecond JSON encoding and direct-writer witness.
+/// Represent `UtcMillis` using its existing checked millisecond JSON encoding and direct-writer witness.
 #[must_use]
 pub fn json_utc_millis() -> PureCodec<UtcMillis, JsonValue> {
     let integer = json_i64();
@@ -1257,7 +1338,7 @@ pub fn json_prepared_bytes(
             while let Some(value) = child {
                 let item = if let Some(token) = value.number_token() {
                     super::managed_number::ManagedNumber::parse(token)
-                        .and_then(|n| n.as_u64())
+                        .and_then(super::managed_number::ManagedNumber::as_u64)
                         .and_then(|n| u8::try_from(n).ok())
                         .ok_or_else(|| SchemaIssue::new(SchemaIssueKind::OutOfRange))
                 } else {
@@ -1266,7 +1347,9 @@ pub fn json_prepared_bytes(
                         actual: prepared_view_kind(value)?,
                     }))
                 }
-                .map_err(|issue| super::prepared_issue_at(context, issue, IssueSegment::Index(index)))?;
+                .map_err(|issue| {
+                    super::prepared_issue_at(context, issue, IssueSegment::Index(index))
+                })?;
                 bytes.push(item).map_err(|_| {
                     SchemaIssue::new(SchemaIssueKind::Memory(crate::memory::MemoryError::NoSlot))
                 })?;
@@ -1402,6 +1485,9 @@ pub fn json_bytes(maximum: Option<std::num::NonZeroUsize>) -> PureCodec<Vec<u8>,
 /// Encoding and the direct writer reproduce the retained literal; the typed unit
 /// validator is independent of decoding. Equality follows the existing literal
 /// codec's representation comparison.
+///
+/// # Errors
+/// Returns a schema preparation, writer/parser admission, value encoding, or parse policy issue.
 pub fn json_prepared_literal(
     value: Arc<JsonValue>,
     output: &super::PreparedJsonParserPool,
@@ -1421,15 +1507,15 @@ pub fn json_prepared_literal(
                 Err(SchemaIssue::new(SchemaIssueKind::LiteralMismatch))
             }
         },
-        move |_: &(), _| {
+        move |(): &(), _| {
             template
                 .try_clone()
                 .map_err(|error| SchemaIssue::new(SchemaIssueKind::Memory(error)))
         },
     );
     Ok(codec
-        .with_type_validator(|_| Ok(()))
-        .with_writer(move |_, output| writer.view().write_to(output)))
+        .with_type_validator(|()| Ok(()))
+        .with_writer(move |(), output| writer.view().write_to(output)))
 }
 
 /// Accept one application-supplied ordinary JSON literal and decode it as unit.
@@ -1445,15 +1531,16 @@ pub fn json_literal(value: Arc<JsonValue>) -> PureCodec<(), JsonValue> {
         } else {
             Err(SchemaIssue::new(SchemaIssueKind::LiteralMismatch))
         }
-    }, encode: move |_| Ok(value.as_ref().clone()), };
-    let codec = codec.with_type_validator(|_| Ok(()));
+    }, encode: move |()| Ok(value.as_ref().clone()), };
+    let codec = codec.with_type_validator(|()| Ok(()));
     if has_writer {
-        codec.with_writer(move |_, writer| writer.tree(&write))
+        codec.with_writer(move |(), writer| writer.tree(&write))
     } else {
         codec
     }
 }
 
+/// Checks scalar length/byte accounting using the active invocation context.
 fn check_string_budget(
     value: &str,
     context: Option<&super::ParseContext>,
@@ -1472,7 +1559,8 @@ fn check_string_budget(
     Ok(())
 }
 
-fn check_collection_budget(
+/// Checks collection width against the selected logical parse policy before child processing.
+const fn check_collection_budget(
     observed: usize,
     context: Option<&super::ParseContext>,
 ) -> Result<(), SchemaIssue> {
@@ -1489,6 +1577,7 @@ fn check_collection_budget(
     Ok(())
 }
 
+/// Checks numeric digit demand before scalar conversion or validation.
 fn check_digit_budget(
     value: &str,
     context: Option<&super::ParseContext>,

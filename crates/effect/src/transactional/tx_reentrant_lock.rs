@@ -4,9 +4,9 @@ use super::{
     HasTransactionDomain, Transaction, TransactionDomain, TransactionDomainError, TransactionError,
     TransactionPolicy, TxRef, TxValue,
 };
+use crate::transaction;
 use crate::{Effect, ResourceValue, Scope};
 use crate::{KeyDomain, StableKey};
-use crate::transaction;
 use std::sync::Arc;
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -84,6 +84,8 @@ impl TxReentrantLock {
     ///
     /// # Returns
     /// Type: `Result<Self, TransactionDomainError>`.
+    /// # Errors
+    /// Returns the selected transaction domain's cell capacity, identity or memory admission refusal.
     pub fn new(domain: &TransactionDomain) -> Result<Self, TransactionDomainError> {
         domain
             .reference(LockState {
@@ -108,13 +110,13 @@ impl TxReentrantLock {
             transaction! {
             let state = __dsl_transaction.clone()?; match &state.owner {
                         Some(current) if current != &owner => Transaction::retry(),
-                        _ => match state.depth.checked_add(1) {
-                            Some(depth) => cell.write(Arc::new(LockState {
+                        _ => state.depth.checked_add(1).map_or_else(
+                            || Transaction::fail_with(|| TxLockError::DepthExhausted),
+                            |depth| cell.write(Arc::new(LockState {
                                 owner: Some(owner.clone()),
                                 depth,
                             })),
-                            None => Transaction::fail_with(|| TxLockError::DepthExhausted),
-                        },
+                        ),
                     }?
             }
         }

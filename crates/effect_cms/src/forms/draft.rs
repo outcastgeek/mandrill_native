@@ -23,9 +23,17 @@ use std::sync::Arc;
 use effect::{Effect, effect, effect_map_error, effect_try_sync};
 use effect_server::{ByteFormPolicy, Request};
 
+type SlugTargetListing<'a, Row, E> =
+    dyn Fn(&Request, &[u8]) -> Result<Vec<Row>, E> + Send + Sync + 'a;
+type ParentSlugTargetListing<'a, Row, E> =
+    dyn Fn(&Request, &[u8], &[u8]) -> Result<Vec<Row>, E> + Send + Sync + 'a;
+type TargetMetadataSelector<'a, Row> = dyn Fn(&[Row]) -> Option<Row> + Send + Sync + 'a;
+
 use crate::attachments::MediaAttachmentFormItem;
 use crate::commands::CommandInput;
-use crate::definitions::{RESOURCE_ACTION_CREATE, RESOURCE_ACTION_UPDATE, ResourceAction, ResourceKind};
+use crate::definitions::{
+    RESOURCE_ACTION_CREATE, RESOURCE_ACTION_UPDATE, ResourceAction, ResourceKind,
+};
 use crate::queries::QueryService;
 use crate::validation::{ActionValidationError, build_command_input};
 
@@ -56,20 +64,17 @@ pub type DraftBuildFunc<Row, Mutation, E> =
     Arc<dyn Fn(&Request, &mut CommandInput, Row) -> Result<Mutation, E> + Send + Sync + 'static>;
 
 /// Projects the rendered row from the mutation and fallback row.
-pub type DraftRowFunc<Row, Mutation> =
-    Arc<dyn Fn(&Mutation, Row) -> Row + Send + Sync + 'static>;
+pub type DraftRowFunc<Row, Mutation> = Arc<dyn Fn(&Mutation, Row) -> Row + Send + Sync + 'static>;
 
 /// Projects the localized drafts from the mutation.
-pub type DraftsFunc<Draft, Mutation> =
-    Arc<dyn Fn(&Mutation) -> Vec<Draft> + Send + Sync + 'static>;
+pub type DraftsFunc<Draft, Mutation> = Arc<dyn Fn(&Mutation) -> Vec<Draft> + Send + Sync + 'static>;
 
 /// Projects the presented attachments from the mutation.
 pub type DraftMediaFunc<Mutation> =
     Arc<dyn Fn(&Mutation) -> Vec<MediaAttachmentFormItem> + Send + Sync + 'static>;
 
 /// Projects the caller's extra value from the mutation.
-pub type DraftExtraFunc<Extra, Mutation> =
-    Arc<dyn Fn(&Mutation) -> Extra + Send + Sync + 'static>;
+pub type DraftExtraFunc<Extra, Mutation> = Arc<dyn Fn(&Mutation) -> Extra + Send + Sync + 'static>;
 
 /// Configures one draft render projection.
 pub struct ResourceDraftRenderStateOptions<Row, Draft, Mutation, Extra, E> {
@@ -97,7 +102,8 @@ pub struct ResourceDraftRenderStateOptions<Row, Draft, Mutation, Extra, E> {
     pub zero_extra: Extra,
 }
 
-impl<Row, Draft, Mutation, Extra, E> Clone for ResourceDraftRenderStateOptions<Row, Draft, Mutation, Extra, E>
+impl<Row, Draft, Mutation, Extra, E> Clone
+    for ResourceDraftRenderStateOptions<Row, Draft, Mutation, Extra, E>
 where
     Row: Clone,
     Extra: Clone,
@@ -123,9 +129,15 @@ where
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum DraftFlowError<E> {
     /// The request input was refused by the command-input parser.
-    Request(ActionValidationError),
+    Request(
+        /// Request parsing error retained by the draft flow.
+        ActionValidationError,
+    ),
     /// The consumer's invalid-request or build callback failed.
-    Consumer(E),
+    Consumer(
+        /// Original consumer failure.
+        E,
+    ),
 }
 
 impl<E: fmt::Display> fmt::Display for DraftFlowError<E> {
@@ -166,12 +178,15 @@ where
     E: Send + 'static,
     R: Send + Sync + 'static,
 {
-    let request = request.clone();
+    let request = match request.try_clone() {
+        Ok(request) => request,
+        Err(error) => return effect::effect_die! { defect: effect::Defect::from(error), },
+    };
     let invalid_request = Arc::new(invalid_request);
     effect! {
         let options = options.clone();
         let invalid_request = Arc::clone(&invalid_request);
-        let request = request.clone();
+        let request = match request.try_clone() { Ok(request) => request, Err(error) => effect::effect_die! { defect: effect::Defect::from(error), }? };
         let action = if options.is_edit {
             ResourceAction::new(RESOURCE_ACTION_UPDATE)
         } else {
@@ -188,7 +203,6 @@ where
             program: input_effect,
             map |error| { DraftFlowError::Request(error) },
         }?;
-        let request = request.clone();
         let state = effect_try_sync! {
             once;
             body: move || {
@@ -235,8 +249,8 @@ where
 pub fn resolve_slug_update_target<Row, E>(
     request: &Request,
     input: Option<&CommandInput>,
-    list: Option<&(dyn Fn(&Request, &[u8]) -> Result<Vec<Row>, E> + Send + Sync)>,
-    select_metadata: Option<&(dyn Fn(&[Row]) -> Option<Row> + Send + Sync)>,
+    list: Option<&SlugTargetListing<'_, Row, E>>,
+    select_metadata: Option<&TargetMetadataSelector<'_, Row>>,
     invalid_request: &(dyn Fn() -> E + Send + Sync),
 ) -> Result<(Vec<Row>, Row), E> {
     let (Some(input), Some(list), Some(select_metadata)) = (input, list, select_metadata) else {
@@ -265,8 +279,8 @@ pub fn resolve_slug_update_target<Row, E>(
 pub fn resolve_parent_slug_update_target<Row, E>(
     request: &Request,
     input: Option<&CommandInput>,
-    list: Option<&(dyn Fn(&Request, &[u8], &[u8]) -> Result<Vec<Row>, E> + Send + Sync)>,
-    select_metadata: Option<&(dyn Fn(&[Row]) -> Option<Row> + Send + Sync)>,
+    list: Option<&ParentSlugTargetListing<'_, Row, E>>,
+    select_metadata: Option<&TargetMetadataSelector<'_, Row>>,
     invalid_request: &(dyn Fn() -> E + Send + Sync),
 ) -> Result<(Vec<Row>, Row), E> {
     let (Some(input), Some(list), Some(select_metadata)) = (input, list, select_metadata) else {

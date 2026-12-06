@@ -59,11 +59,10 @@ impl DurableClock {
         R: HasWorkflowEngine + HasWallClock + Send + Sync + 'static,
     {
         {
-            let __dsl_program =
-                effect_map_error! { program: crate::effect! { wall_now; }, map: DurableClockError::Clock, };
+            let __dsl_program = effect_map_error! { program: crate::effect! { wall_now; }, map: DurableClockError::Clock, };
             effect! { let deadline = deadline.clone(); let run = run.clone(); let now = __dsl_program.clone()?; {
                             { let __dsl_program = service! { env: |env: &R| env.workflow_engine(), }; let run = run.clone();
-            let deadline = deadline.clone(); effect! { let __dsl_program = __dsl_program.clone(); let deadline = deadline.clone(); let run = run.clone(); let engine = __dsl_program?; {
+            let deadline = deadline; effect! { let __dsl_program = __dsl_program.clone(); let deadline = deadline.clone(); let run = run.clone(); let engine = __dsl_program?; {
                                     effect_provide_some! { program: effect_map_error! { program: engine
                                         .wait_deadline(run.clone(), deadline.clone(), now), map: DurableClockError::Engine, }, project: |_: &R| (), }
                                 }? } }
@@ -94,7 +93,7 @@ impl DurableClock {
             let __dsl_program = service! { env: |env: &R| env.workflow_engine(), };
             effect! { let deadline = deadline.clone(); let run = run.clone(); let engine = __dsl_program.clone()?; {
                 effect_provide_some! { program: engine
-                    .set_deadline(run.clone(), deadline.clone()), project: |_: &R| (), }
+                    .set_deadline(run.clone(), deadline), project: |_: &R| (), }
             }? }
         }
     }
@@ -122,7 +121,7 @@ impl DurableClock {
             let __dsl_program = service! { env: |env: &R| env.workflow_engine(), };
             effect! { let expected = expected.clone(); let run = run.clone(); let engine = __dsl_program.clone()?; {
                 effect_provide_some! { program: engine
-                    .clear_deadline(run.clone(), expected.clone()), project: |_: &R| (), }
+                    .clear_deadline(run.clone(), expected), project: |_: &R| (), }
             }? }
         }
     }
@@ -139,8 +138,7 @@ impl DurableClock {
         R: HasWorkflowEngine + HasWallClock + Send + Sync + 'static,
     {
         {
-            let __dsl_program =
-                effect_map_error! { program: crate::effect! { wall_now; }, map: DurableClockError::Clock, };
+            let __dsl_program = effect_map_error! { program: crate::effect! { wall_now; }, map: DurableClockError::Clock, };
             effect! { let now = __dsl_program.clone()?; {
                 { let __dsl_program = service! { env: |env: &R| env.workflow_engine(), }; effect! { let engine = __dsl_program.clone()?; {
                     effect_provide_some! { program: effect_map_error! { program: engine
@@ -169,11 +167,10 @@ impl DurableClock {
         R: HasWorkflowEngine + HasWallClock + Send + Sync + 'static,
     {
         {
-            let __dsl_program =
-                effect_map_error! { program: crate::effect! { wall_now; }, map: DurableClockError::Clock, };
+            let __dsl_program = effect_map_error! { program: crate::effect! { wall_now; }, map: DurableClockError::Clock, };
             effect! { let expected = expected.clone(); let run = run.clone(); let now = __dsl_program.clone()?; {
                             { let __dsl_program = service! { env: |env: &R| env.workflow_engine(), }; let run = run.clone();
-            let expected = expected.clone(); effect! { let __dsl_program = __dsl_program.clone(); let expected = expected.clone(); let run = run.clone(); let engine = __dsl_program?; {
+            let expected = expected; effect! { let __dsl_program = __dsl_program.clone(); let expected = expected.clone(); let run = run.clone(); let engine = __dsl_program?; {
                                     effect_provide_some! { program: effect_map_error! { program: engine
                                         .wake_deadline(run.clone(), expected.clone(), now), map: DurableClockError::Engine, }, project: |_: &R| (), }
                                 }? } }

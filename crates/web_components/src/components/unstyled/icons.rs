@@ -1,3 +1,5 @@
+//! Icons markup, configuration, and rendering helpers.
+
 #![allow(non_snake_case)]
 #![allow(clippy::too_many_lines)]
 
@@ -5,6 +7,7 @@ use crate::components::{ComponentInfo, shared};
 use maud::{Markup, html};
 use std::collections::BTreeMap;
 
+/// Registry entries identifying the renderers exported by this module.
 pub const COMPONENTS: &[ComponentInfo] = &[
     ComponentInfo {
         family: "unstyled",
@@ -464,13 +467,18 @@ pub const COMPONENTS: &[ComponentInfo] = &[
 ];
 
 #[derive(Clone, Debug, Eq, PartialEq)]
+/// Configuration for rendering icon markup.
 pub struct IconProps {
+    /// Size token used to choose dimensions, spacing, or typography.
     pub size: &'static str,
+    /// Additional CSS classes merged into the rendered element's class list.
     pub class: String,
+    /// Additional named HTML attributes available to the renderer.
     pub attributes: BTreeMap<String, String>,
 }
 
 impl Default for IconProps {
+    /// Creates the initial property values with `size = shared::SIZE_MD`.
     fn default() -> Self {
         Self {
             size: shared::SIZE_MD,
@@ -482,40 +490,47 @@ impl Default for IconProps {
 
 impl IconProps {
     #[must_use]
-    pub fn with_size(mut self, size: &'static str) -> Self {
+    /// Sets `size` and returns the updated properties. Size token used to choose dimensions, spacing, or typography.
+    pub const fn with_size(mut self, size: &'static str) -> Self {
         self.size = size;
         self
     }
 
     #[must_use]
+    /// Sets `class` and returns the updated properties. Additional CSS classes merged into the rendered element's class list.
     pub fn with_class(mut self, class: impl Into<String>) -> Self {
         self.class = class.into();
         self
     }
 
     #[must_use]
+    /// Adds or replaces one named attribute and returns the updated properties.
     pub fn with_attribute(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
         self.attributes.insert(name.into(), value.into());
         self
     }
 
     #[must_use]
+    /// Computes size classes from `size`.
     pub fn build_size_classes(&self) -> &'static str {
         size_classes(self.size)
     }
 
     #[must_use]
+    /// Computes classes from `build_size_classes`, `class`.
     pub fn build_classes(&self) -> String {
         shared::build_classes(&[self.build_size_classes(), self.class.as_str()])
     }
 
     #[must_use]
+    /// Builds attributes from component configuration and supplied attribute values.
     pub fn build_attributes(&self) -> BTreeMap<String, String> {
         self.attributes.clone()
     }
 }
 
 #[must_use]
+/// Computes size classes for the selected configuration.
 pub fn size_classes(size: &str) -> &'static str {
     match size {
         shared::SIZE_XS => "w-3 h-3",
@@ -527,6 +542,7 @@ pub fn size_classes(size: &str) -> &'static str {
 }
 
 #[must_use]
+/// Renders chevron left markup. Initializes the client-side signals used by its bindings. Emits client-side event bindings for its controls.
 pub fn ChevronLeft(props: &IconProps) -> Markup {
     let attrs = props.build_attributes();
     html! {
@@ -555,6 +571,7 @@ pub fn ChevronLeft(props: &IconProps) -> Markup {
 }
 
 #[must_use]
+/// Renders chevron right markup. Initializes the client-side signals used by its bindings. Emits client-side event bindings for its controls.
 pub fn ChevronRight(props: &IconProps) -> Markup {
     let attrs = props.build_attributes();
     html! {
@@ -583,6 +600,7 @@ pub fn ChevronRight(props: &IconProps) -> Markup {
 }
 
 #[must_use]
+/// Renders chevron down markup. Initializes the client-side signals used by its bindings. Emits client-side event bindings for its controls.
 pub fn ChevronDown(props: &IconProps) -> Markup {
     let attrs = props.build_attributes();
     html! {
@@ -612,6 +630,7 @@ pub fn ChevronDown(props: &IconProps) -> Markup {
 }
 
 #[must_use]
+/// Renders chevron up markup. Initializes the client-side signals used by its bindings. Emits client-side event bindings for its controls.
 pub fn ChevronUp(props: &IconProps) -> Markup {
     let attrs = props.build_attributes();
     html! {
@@ -640,6 +659,7 @@ pub fn ChevronUp(props: &IconProps) -> Markup {
 }
 
 #[must_use]
+/// Renders arrow left markup. Initializes the client-side signals used by its bindings. Emits client-side event bindings for its controls.
 pub fn ArrowLeft(props: &IconProps) -> Markup {
     let attrs = props.build_attributes();
     html! {
@@ -669,6 +689,7 @@ pub fn ArrowLeft(props: &IconProps) -> Markup {
 }
 
 #[must_use]
+/// Renders arrow right markup. Initializes the client-side signals used by its bindings. Emits client-side event bindings for its controls.
 pub fn ArrowRight(props: &IconProps) -> Markup {
     let attrs = props.build_attributes();
     html! {
@@ -698,6 +719,7 @@ pub fn ArrowRight(props: &IconProps) -> Markup {
 }
 
 #[must_use]
+/// Renders plus markup. Initializes the client-side signals used by its bindings. Emits client-side event bindings for its controls.
 pub fn Plus(props: &IconProps) -> Markup {
     let attrs = props.build_attributes();
     html! {
@@ -727,6 +749,7 @@ pub fn Plus(props: &IconProps) -> Markup {
 }
 
 #[must_use]
+/// Renders edit markup. Initializes the client-side signals used by its bindings. Emits client-side event bindings for its controls.
 pub fn Edit(props: &IconProps) -> Markup {
     let attrs = props.build_attributes();
     html! {
@@ -755,6 +778,7 @@ pub fn Edit(props: &IconProps) -> Markup {
 }
 
 #[must_use]
+/// Renders trash markup. Initializes the client-side signals used by its bindings. Emits client-side event bindings for its controls.
 pub fn Trash(props: &IconProps) -> Markup {
     let attrs = props.build_attributes();
     html! {
@@ -783,6 +807,7 @@ pub fn Trash(props: &IconProps) -> Markup {
 }
 
 #[must_use]
+/// Renders close markup. Initializes the client-side signals used by its bindings. Emits client-side event bindings for its controls.
 pub fn Close(props: &IconProps) -> Markup {
     let attrs = props.build_attributes();
     html! {
@@ -811,6 +836,7 @@ pub fn Close(props: &IconProps) -> Markup {
 }
 
 #[must_use]
+/// Renders refresh markup. Initializes the client-side signals used by its bindings. Emits client-side event bindings for its controls.
 pub fn Refresh(props: &IconProps) -> Markup {
     let attrs = props.build_attributes();
     html! {
@@ -839,6 +865,7 @@ pub fn Refresh(props: &IconProps) -> Markup {
 }
 
 #[must_use]
+/// Renders thumb up markup. Initializes the client-side signals used by its bindings. Emits client-side event bindings for its controls.
 pub fn ThumbUp(props: &IconProps) -> Markup {
     let attrs = props.build_attributes();
     html! {
@@ -868,6 +895,7 @@ pub fn ThumbUp(props: &IconProps) -> Markup {
 }
 
 #[must_use]
+/// Renders thumb down markup. Initializes the client-side signals used by its bindings. Emits client-side event bindings for its controls.
 pub fn ThumbDown(props: &IconProps) -> Markup {
     let attrs = props.build_attributes();
     html! {
@@ -897,6 +925,7 @@ pub fn ThumbDown(props: &IconProps) -> Markup {
 }
 
 #[must_use]
+/// Renders more vertical markup. Initializes the client-side signals used by its bindings. Emits client-side event bindings for its controls.
 pub fn MoreVertical(props: &IconProps) -> Markup {
     let attrs = props.build_attributes();
     html! {
@@ -927,6 +956,7 @@ pub fn MoreVertical(props: &IconProps) -> Markup {
 }
 
 #[must_use]
+/// Renders search markup. Initializes the client-side signals used by its bindings. Emits client-side event bindings for its controls.
 pub fn Search(props: &IconProps) -> Markup {
     let attrs = props.build_attributes();
     html! {
@@ -956,6 +986,7 @@ pub fn Search(props: &IconProps) -> Markup {
 }
 
 #[must_use]
+/// Renders sun markup. Initializes the client-side signals used by its bindings. Emits client-side event bindings for its controls.
 pub fn Sun(props: &IconProps) -> Markup {
     let attrs = props.build_attributes();
     html! {
@@ -992,6 +1023,7 @@ pub fn Sun(props: &IconProps) -> Markup {
 }
 
 #[must_use]
+/// Renders moon markup. Initializes the client-side signals used by its bindings. Emits client-side event bindings for its controls.
 pub fn Moon(props: &IconProps) -> Markup {
     let attrs = props.build_attributes();
     html! {
@@ -1020,6 +1052,7 @@ pub fn Moon(props: &IconProps) -> Markup {
 }
 
 #[must_use]
+/// Renders search plus markup. Initializes the client-side signals used by its bindings. Emits client-side event bindings for its controls.
 pub fn SearchPlus(props: &IconProps) -> Markup {
     let attrs = props.build_attributes();
     html! {
@@ -1050,6 +1083,7 @@ pub fn SearchPlus(props: &IconProps) -> Markup {
 }
 
 #[must_use]
+/// Renders search minus markup. Initializes the client-side signals used by its bindings. Emits client-side event bindings for its controls.
 pub fn SearchMinus(props: &IconProps) -> Markup {
     let attrs = props.build_attributes();
     html! {
@@ -1079,6 +1113,7 @@ pub fn SearchMinus(props: &IconProps) -> Markup {
 }
 
 #[must_use]
+/// Renders key markup. Initializes the client-side signals used by its bindings. Emits client-side event bindings for its controls.
 pub fn Key(props: &IconProps) -> Markup {
     let attrs = props.build_attributes();
     html! {
@@ -1110,6 +1145,7 @@ pub fn Key(props: &IconProps) -> Markup {
 }
 
 #[must_use]
+/// Renders lock markup. Initializes the client-side signals used by its bindings. Emits client-side event bindings for its controls.
 pub fn Lock(props: &IconProps) -> Markup {
     let attrs = props.build_attributes();
     html! {
@@ -1139,6 +1175,7 @@ pub fn Lock(props: &IconProps) -> Markup {
 }
 
 #[must_use]
+/// Renders check markup. Initializes the client-side signals used by its bindings. Emits client-side event bindings for its controls.
 pub fn Check(props: &IconProps) -> Markup {
     let attrs = props.build_attributes();
     html! {
@@ -1167,6 +1204,7 @@ pub fn Check(props: &IconProps) -> Markup {
 }
 
 #[must_use]
+/// Renders check circle markup. Initializes the client-side signals used by its bindings. Emits client-side event bindings for its controls.
 pub fn CheckCircle(props: &IconProps) -> Markup {
     let attrs = props.build_attributes();
     html! {
@@ -1195,6 +1233,7 @@ pub fn CheckCircle(props: &IconProps) -> Markup {
 }
 
 #[must_use]
+/// Renders circle check markup. Initializes the client-side signals used by its bindings. Emits client-side event bindings for its controls.
 pub fn CircleCheck(props: &IconProps) -> Markup {
     let attrs = props.build_attributes();
     html! {
@@ -1224,6 +1263,7 @@ pub fn CircleCheck(props: &IconProps) -> Markup {
 }
 
 #[must_use]
+/// Renders xcircle markup. Initializes the client-side signals used by its bindings. Emits client-side event bindings for its controls.
 pub fn XCircle(props: &IconProps) -> Markup {
     let attrs = props.build_attributes();
     html! {
@@ -1254,6 +1294,7 @@ pub fn XCircle(props: &IconProps) -> Markup {
 }
 
 #[must_use]
+/// Renders alert triangle markup. Initializes the client-side signals used by its bindings. Emits client-side event bindings for its controls.
 pub fn AlertTriangle(props: &IconProps) -> Markup {
     let attrs = props.build_attributes();
     html! {
@@ -1284,6 +1325,7 @@ pub fn AlertTriangle(props: &IconProps) -> Markup {
 }
 
 #[must_use]
+/// Renders document markup. Initializes the client-side signals used by its bindings. Emits client-side event bindings for its controls.
 pub fn Document(props: &IconProps) -> Markup {
     let attrs = props.build_attributes();
     html! {
@@ -1313,6 +1355,7 @@ pub fn Document(props: &IconProps) -> Markup {
 }
 
 #[must_use]
+/// Renders folder markup. Initializes the client-side signals used by its bindings. Emits client-side event bindings for its controls.
 pub fn Folder(props: &IconProps) -> Markup {
     let attrs = props.build_attributes();
     html! {
@@ -1341,6 +1384,7 @@ pub fn Folder(props: &IconProps) -> Markup {
 }
 
 #[must_use]
+/// Renders hive markup. Initializes the client-side signals used by its bindings. Emits client-side event bindings for its controls.
 pub fn Hive(props: &IconProps) -> Markup {
     let attrs = props.build_attributes();
     html! {
@@ -1372,6 +1416,7 @@ pub fn Hive(props: &IconProps) -> Markup {
 }
 
 #[must_use]
+/// Renders image markup. Initializes the client-side signals used by its bindings. Emits client-side event bindings for its controls.
 pub fn Image(props: &IconProps) -> Markup {
     let attrs = props.build_attributes();
     html! {
@@ -1402,6 +1447,7 @@ pub fn Image(props: &IconProps) -> Markup {
 }
 
 #[must_use]
+/// Renders slides markup. Initializes the client-side signals used by its bindings. Emits client-side event bindings for its controls.
 pub fn Slides(props: &IconProps) -> Markup {
     let attrs = props.build_attributes();
     html! {
@@ -1435,6 +1481,7 @@ pub fn Slides(props: &IconProps) -> Markup {
 }
 
 #[must_use]
+/// Renders presentation markup. Initializes the client-side signals used by its bindings. Emits client-side event bindings for its controls.
 pub fn Presentation(props: &IconProps) -> Markup {
     let attrs = props.build_attributes();
     html! {
@@ -1463,6 +1510,7 @@ pub fn Presentation(props: &IconProps) -> Markup {
 }
 
 #[must_use]
+/// Renders paperclip markup. Initializes the client-side signals used by its bindings. Emits client-side event bindings for its controls.
 pub fn Paperclip(props: &IconProps) -> Markup {
     let attrs = props.build_attributes();
     html! {
@@ -1491,6 +1539,7 @@ pub fn Paperclip(props: &IconProps) -> Markup {
 }
 
 #[must_use]
+/// Renders book markup. Initializes the client-side signals used by its bindings. Emits client-side event bindings for its controls.
 pub fn Book(props: &IconProps) -> Markup {
     let attrs = props.build_attributes();
     html! {
@@ -1519,6 +1568,7 @@ pub fn Book(props: &IconProps) -> Markup {
 }
 
 #[must_use]
+/// Renders home markup. Initializes the client-side signals used by its bindings. Emits client-side event bindings for its controls.
 pub fn Home(props: &IconProps) -> Markup {
     let attrs = props.build_attributes();
     html! {
@@ -1548,6 +1598,7 @@ pub fn Home(props: &IconProps) -> Markup {
 }
 
 #[must_use]
+/// Renders message square markup. Initializes the client-side signals used by its bindings. Emits client-side event bindings for its controls.
 pub fn MessageSquare(props: &IconProps) -> Markup {
     let attrs = props.build_attributes();
     html! {
@@ -1576,6 +1627,7 @@ pub fn MessageSquare(props: &IconProps) -> Markup {
 }
 
 #[must_use]
+/// Renders clipboard markup. Initializes the client-side signals used by its bindings. Emits client-side event bindings for its controls.
 pub fn Clipboard(props: &IconProps) -> Markup {
     let attrs = props.build_attributes();
     html! {
@@ -1605,6 +1657,7 @@ pub fn Clipboard(props: &IconProps) -> Markup {
 }
 
 #[must_use]
+/// Renders gift markup. Initializes the client-side signals used by its bindings. Emits client-side event bindings for its controls.
 pub fn Gift(props: &IconProps) -> Markup {
     let attrs = props.build_attributes();
     html! {
@@ -1637,6 +1690,7 @@ pub fn Gift(props: &IconProps) -> Markup {
 }
 
 #[must_use]
+/// Renders trophy markup. Initializes the client-side signals used by its bindings. Emits client-side event bindings for its controls.
 pub fn Trophy(props: &IconProps) -> Markup {
     let attrs = props.build_attributes();
     html! {
@@ -1669,6 +1723,7 @@ pub fn Trophy(props: &IconProps) -> Markup {
 }
 
 #[must_use]
+/// Renders medal markup. Initializes the client-side signals used by its bindings. Emits client-side event bindings for its controls.
 pub fn Medal(props: &IconProps) -> Markup {
     let attrs = props.build_attributes();
     html! {
@@ -1700,6 +1755,7 @@ pub fn Medal(props: &IconProps) -> Markup {
 }
 
 #[must_use]
+/// Renders diamond markup. Initializes the client-side signals used by its bindings. Emits client-side event bindings for its controls.
 pub fn Diamond(props: &IconProps) -> Markup {
     let attrs = props.build_attributes();
     html! {
@@ -1730,6 +1786,7 @@ pub fn Diamond(props: &IconProps) -> Markup {
 }
 
 #[must_use]
+/// Renders sparkles markup. Initializes the client-side signals used by its bindings. Emits client-side event bindings for its controls.
 pub fn Sparkles(props: &IconProps) -> Markup {
     let attrs = props.build_attributes();
     html! {
@@ -1760,6 +1817,7 @@ pub fn Sparkles(props: &IconProps) -> Markup {
 }
 
 #[must_use]
+/// Renders user markup. Initializes the client-side signals used by its bindings. Emits client-side event bindings for its controls.
 pub fn User(props: &IconProps) -> Markup {
     let attrs = props.build_attributes();
     html! {
@@ -1789,6 +1847,7 @@ pub fn User(props: &IconProps) -> Markup {
 }
 
 #[must_use]
+/// Renders user plus markup. Initializes the client-side signals used by its bindings. Emits client-side event bindings for its controls.
 pub fn UserPlus(props: &IconProps) -> Markup {
     let attrs = props.build_attributes();
     html! {
@@ -1820,6 +1879,7 @@ pub fn UserPlus(props: &IconProps) -> Markup {
 }
 
 #[must_use]
+/// Renders users markup. Initializes the client-side signals used by its bindings. Emits client-side event bindings for its controls.
 pub fn Users(props: &IconProps) -> Markup {
     let attrs = props.build_attributes();
     html! {
@@ -1851,6 +1911,7 @@ pub fn Users(props: &IconProps) -> Markup {
 }
 
 #[must_use]
+/// Renders log out markup. Initializes the client-side signals used by its bindings. Emits client-side event bindings for its controls.
 pub fn LogOut(props: &IconProps) -> Markup {
     let attrs = props.build_attributes();
     html! {
@@ -1881,6 +1942,7 @@ pub fn LogOut(props: &IconProps) -> Markup {
 }
 
 #[must_use]
+/// Renders globe markup. Initializes the client-side signals used by its bindings. Emits client-side event bindings for its controls.
 pub fn Globe(props: &IconProps) -> Markup {
     let attrs = props.build_attributes();
     html! {
@@ -1911,6 +1973,7 @@ pub fn Globe(props: &IconProps) -> Markup {
 }
 
 #[must_use]
+/// Renders clock markup. Initializes the client-side signals used by its bindings. Emits client-side event bindings for its controls.
 pub fn Clock(props: &IconProps) -> Markup {
     let attrs = props.build_attributes();
     html! {
@@ -1940,6 +2003,7 @@ pub fn Clock(props: &IconProps) -> Markup {
 }
 
 #[must_use]
+/// Renders calendar markup. Initializes the client-side signals used by its bindings. Emits client-side event bindings for its controls.
 pub fn Calendar(props: &IconProps) -> Markup {
     let attrs = props.build_attributes();
     html! {
@@ -1971,6 +2035,7 @@ pub fn Calendar(props: &IconProps) -> Markup {
 }
 
 #[must_use]
+/// Renders bell markup. Initializes the client-side signals used by its bindings. Emits client-side event bindings for its controls.
 pub fn Bell(props: &IconProps) -> Markup {
     let attrs = props.build_attributes();
     html! {
@@ -2000,6 +2065,7 @@ pub fn Bell(props: &IconProps) -> Markup {
 }
 
 #[must_use]
+/// Renders map pin markup. Initializes the client-side signals used by its bindings. Emits client-side event bindings for its controls.
 pub fn MapPin(props: &IconProps) -> Markup {
     let attrs = props.build_attributes();
     html! {
@@ -2029,6 +2095,7 @@ pub fn MapPin(props: &IconProps) -> Markup {
 }
 
 #[must_use]
+/// Renders help circle markup. Initializes the client-side signals used by its bindings. Emits client-side event bindings for its controls.
 pub fn HelpCircle(props: &IconProps) -> Markup {
     let attrs = props.build_attributes();
     html! {
@@ -2059,6 +2126,7 @@ pub fn HelpCircle(props: &IconProps) -> Markup {
 }
 
 #[must_use]
+/// Renders quiz plus markup. Initializes the client-side signals used by its bindings. Emits client-side event bindings for its controls.
 pub fn QuizPlus(props: &IconProps) -> Markup {
     let attrs = props.build_attributes();
     html! {
@@ -2093,6 +2161,7 @@ pub fn QuizPlus(props: &IconProps) -> Markup {
 }
 
 #[must_use]
+/// Renders slides plus markup. Initializes the client-side signals used by its bindings. Emits client-side event bindings for its controls.
 pub fn SlidesPlus(props: &IconProps) -> Markup {
     let attrs = props.build_attributes();
     html! {
@@ -2129,6 +2198,7 @@ pub fn SlidesPlus(props: &IconProps) -> Markup {
 }
 
 #[must_use]
+/// Renders stop circle markup. Initializes the client-side signals used by its bindings. Emits client-side event bindings for its controls.
 pub fn StopCircle(props: &IconProps) -> Markup {
     let attrs = props.build_attributes();
     html! {
@@ -2158,6 +2228,7 @@ pub fn StopCircle(props: &IconProps) -> Markup {
 }
 
 #[must_use]
+/// Renders play markup. Initializes the client-side signals used by its bindings. Emits client-side event bindings for its controls.
 pub fn Play(props: &IconProps) -> Markup {
     let attrs = props.build_attributes();
     html! {
@@ -2186,6 +2257,7 @@ pub fn Play(props: &IconProps) -> Markup {
 }
 
 #[must_use]
+/// Renders cloud upload markup. Initializes the client-side signals used by its bindings. Emits client-side event bindings for its controls.
 pub fn CloudUpload(props: &IconProps) -> Markup {
     let attrs = props.build_attributes();
     html! {
@@ -2216,6 +2288,7 @@ pub fn CloudUpload(props: &IconProps) -> Markup {
 }
 
 #[must_use]
+/// Renders cloud upload bounce markup. Initializes the client-side signals used by its bindings. Emits client-side event bindings for its controls.
 pub fn CloudUploadBounce(props: &IconProps) -> Markup {
     let attrs = props.build_attributes();
     html! {
@@ -2244,6 +2317,7 @@ pub fn CloudUploadBounce(props: &IconProps) -> Markup {
 }
 
 #[must_use]
+/// Renders stop markup. Initializes the client-side signals used by its bindings. Emits client-side event bindings for its controls.
 pub fn Stop(props: &IconProps) -> Markup {
     let attrs = props.build_attributes();
     html! {
@@ -2272,6 +2346,7 @@ pub fn Stop(props: &IconProps) -> Markup {
 }
 
 #[must_use]
+/// Renders play filled markup. Initializes the client-side signals used by its bindings. Emits client-side event bindings for its controls.
 pub fn PlayFilled(props: &IconProps) -> Markup {
     let attrs = props.build_attributes();
     html! {
@@ -2300,6 +2375,7 @@ pub fn PlayFilled(props: &IconProps) -> Markup {
 }
 
 #[must_use]
+/// Renders chevron down filled markup. Initializes the client-side signals used by its bindings. Emits client-side event bindings for its controls.
 pub fn ChevronDownFilled(props: &IconProps) -> Markup {
     let attrs = props.build_attributes();
     html! {
@@ -2328,6 +2404,7 @@ pub fn ChevronDownFilled(props: &IconProps) -> Markup {
 }
 
 #[must_use]
+/// Renders grid four filled markup. Initializes the client-side signals used by its bindings. Emits client-side event bindings for its controls.
 pub fn GridFourFilled(props: &IconProps) -> Markup {
     let attrs = props.build_attributes();
     html! {
@@ -2359,6 +2436,7 @@ pub fn GridFourFilled(props: &IconProps) -> Markup {
 }
 
 #[must_use]
+/// Renders graduation cap markup. Initializes the client-side signals used by its bindings. Emits client-side event bindings for its controls.
 pub fn GraduationCap(props: &IconProps) -> Markup {
     let attrs = props.build_attributes();
     html! {
@@ -2387,6 +2465,7 @@ pub fn GraduationCap(props: &IconProps) -> Markup {
 }
 
 #[must_use]
+/// Renders book open markup. Initializes the client-side signals used by its bindings. Emits client-side event bindings for its controls.
 pub fn BookOpen(props: &IconProps) -> Markup {
     let attrs = props.build_attributes();
     html! {
@@ -2415,6 +2494,7 @@ pub fn BookOpen(props: &IconProps) -> Markup {
 }
 
 #[must_use]
+/// Renders monitor markup. Initializes the client-side signals used by its bindings. Emits client-side event bindings for its controls.
 pub fn Monitor(props: &IconProps) -> Markup {
     let attrs = props.build_attributes();
     html! {
@@ -2445,6 +2525,7 @@ pub fn Monitor(props: &IconProps) -> Markup {
 }
 
 #[must_use]
+/// Renders layout grid markup. Initializes the client-side signals used by its bindings. Emits client-side event bindings for its controls.
 pub fn LayoutGrid(props: &IconProps) -> Markup {
     let attrs = props.build_attributes();
     html! {
@@ -2476,6 +2557,7 @@ pub fn LayoutGrid(props: &IconProps) -> Markup {
 }
 
 #[must_use]
+/// Renders arrow up markup. Initializes the client-side signals used by its bindings. Emits client-side event bindings for its controls.
 pub fn ArrowUp(props: &IconProps) -> Markup {
     let attrs = props.build_attributes();
     html! {
@@ -2505,6 +2587,7 @@ pub fn ArrowUp(props: &IconProps) -> Markup {
 }
 
 #[must_use]
+/// Renders robot markup. Initializes the client-side signals used by its bindings. Emits client-side event bindings for its controls.
 pub fn Robot(props: &IconProps) -> Markup {
     let attrs = props.build_attributes();
     html! {
@@ -2538,6 +2621,7 @@ pub fn Robot(props: &IconProps) -> Markup {
 }
 
 #[must_use]
+/// Renders message circle markup. Initializes the client-side signals used by its bindings. Emits client-side event bindings for its controls.
 pub fn MessageCircle(props: &IconProps) -> Markup {
     let attrs = props.build_attributes();
     html! {
@@ -2566,6 +2650,7 @@ pub fn MessageCircle(props: &IconProps) -> Markup {
 }
 
 #[must_use]
+/// Renders info markup. Initializes the client-side signals used by its bindings. Emits client-side event bindings for its controls.
 pub fn Info(props: &IconProps) -> Markup {
     let attrs = props.build_attributes();
     html! {
@@ -2596,6 +2681,7 @@ pub fn Info(props: &IconProps) -> Markup {
 }
 
 #[must_use]
+/// Renders text align left markup. Initializes the client-side signals used by its bindings. Emits client-side event bindings for its controls.
 pub fn TextAlignLeft(props: &IconProps) -> Markup {
     let attrs = props.build_attributes();
     html! {
@@ -2626,6 +2712,7 @@ pub fn TextAlignLeft(props: &IconProps) -> Markup {
 }
 
 #[must_use]
+/// Renders file text markup. Initializes the client-side signals used by its bindings. Emits client-side event bindings for its controls.
 pub fn FileText(props: &IconProps) -> Markup {
     let attrs = props.build_attributes();
     html! {
@@ -2654,6 +2741,7 @@ pub fn FileText(props: &IconProps) -> Markup {
 }
 
 #[must_use]
+/// Renders shield markup. Initializes the client-side signals used by its bindings. Emits client-side event bindings for its controls.
 pub fn Shield(props: &IconProps) -> Markup {
     let attrs = props.build_attributes();
     html! {
@@ -2682,6 +2770,7 @@ pub fn Shield(props: &IconProps) -> Markup {
 }
 
 #[must_use]
+/// Renders shield check markup. Initializes the client-side signals used by its bindings. Emits client-side event bindings for its controls.
 pub fn ShieldCheck(props: &IconProps) -> Markup {
     let attrs = props.build_attributes();
     html! {
@@ -2711,6 +2800,7 @@ pub fn ShieldCheck(props: &IconProps) -> Markup {
 }
 
 #[must_use]
+/// Renders settings markup. Initializes the client-side signals used by its bindings. Emits client-side event bindings for its controls.
 pub fn Settings(props: &IconProps) -> Markup {
     let attrs = props.build_attributes();
     html! {
@@ -2740,6 +2830,7 @@ pub fn Settings(props: &IconProps) -> Markup {
 }
 
 #[must_use]
+/// Renders link2 markup. Initializes the client-side signals used by its bindings. Emits client-side event bindings for its controls.
 pub fn Link2(props: &IconProps) -> Markup {
     let attrs = props.build_attributes();
     html! {
@@ -2770,6 +2861,7 @@ pub fn Link2(props: &IconProps) -> Markup {
 }
 
 #[must_use]
+/// Renders code brackets markup. Initializes the client-side signals used by its bindings. Emits client-side event bindings for its controls.
 pub fn CodeBrackets(props: &IconProps) -> Markup {
     let attrs = props.build_attributes();
     html! {
@@ -2799,6 +2891,7 @@ pub fn CodeBrackets(props: &IconProps) -> Markup {
 }
 
 #[must_use]
+/// Renders activity markup. Initializes the client-side signals used by its bindings. Emits client-side event bindings for its controls.
 pub fn Activity(props: &IconProps) -> Markup {
     let attrs = props.build_attributes();
     html! {
@@ -2827,6 +2920,7 @@ pub fn Activity(props: &IconProps) -> Markup {
 }
 
 #[must_use]
+/// Renders mail markup. Initializes the client-side signals used by its bindings. Emits client-side event bindings for its controls.
 pub fn Mail(props: &IconProps) -> Markup {
     let attrs = props.build_attributes();
     html! {
@@ -2856,6 +2950,7 @@ pub fn Mail(props: &IconProps) -> Markup {
 }
 
 #[must_use]
+/// Renders at sign markup. Initializes the client-side signals used by its bindings. Emits client-side event bindings for its controls.
 pub fn AtSign(props: &IconProps) -> Markup {
     let attrs = props.build_attributes();
     html! {
@@ -2885,6 +2980,7 @@ pub fn AtSign(props: &IconProps) -> Markup {
 }
 
 #[must_use]
+/// Renders star markup. Initializes the client-side signals used by its bindings. Emits client-side event bindings for its controls.
 pub fn Star(props: &IconProps) -> Markup {
     let attrs = props.build_attributes();
     html! {
@@ -2913,6 +3009,7 @@ pub fn Star(props: &IconProps) -> Markup {
 }
 
 #[must_use]
+/// Renders bar chart markup. Initializes the client-side signals used by its bindings. Emits client-side event bindings for its controls.
 pub fn BarChart(props: &IconProps) -> Markup {
     let attrs = props.build_attributes();
     html! {
@@ -2943,6 +3040,7 @@ pub fn BarChart(props: &IconProps) -> Markup {
 }
 
 #[must_use]
+/// Renders wallet markup. Initializes the client-side signals used by its bindings. Emits client-side event bindings for its controls.
 pub fn Wallet(props: &IconProps) -> Markup {
     let attrs = props.build_attributes();
     html! {
@@ -2971,6 +3069,7 @@ pub fn Wallet(props: &IconProps) -> Markup {
 }
 
 #[must_use]
+/// Renders circle dollar markup. Initializes the client-side signals used by its bindings. Emits client-side event bindings for its controls.
 pub fn CircleDollar(props: &IconProps) -> Markup {
     let attrs = props.build_attributes();
     html! {
@@ -2999,6 +3098,7 @@ pub fn CircleDollar(props: &IconProps) -> Markup {
 }
 
 #[must_use]
+/// Renders layers markup. Initializes the client-side signals used by its bindings. Emits client-side event bindings for its controls.
 pub fn Layers(props: &IconProps) -> Markup {
     let attrs = props.build_attributes();
     html! {
@@ -3029,6 +3129,7 @@ pub fn Layers(props: &IconProps) -> Markup {
 }
 
 #[must_use]
+/// Renders grid dots markup. Initializes the client-side signals used by its bindings. Emits client-side event bindings for its controls.
 pub fn GridDots(props: &IconProps) -> Markup {
     let attrs = props.build_attributes();
     html! {
@@ -3058,6 +3159,7 @@ pub fn GridDots(props: &IconProps) -> Markup {
 }
 
 #[must_use]
+/// Renders grip dots markup. Initializes the client-side signals used by its bindings. Emits client-side event bindings for its controls.
 pub fn GripDots(props: &IconProps) -> Markup {
     let attrs = props.build_attributes();
     html! {
@@ -3091,6 +3193,7 @@ pub fn GripDots(props: &IconProps) -> Markup {
 }
 
 #[must_use]
+/// Renders you tube filled markup. Initializes the client-side signals used by its bindings. Emits client-side event bindings for its controls.
 pub fn YouTubeFilled(props: &IconProps) -> Markup {
     let attrs = props.build_attributes();
     html! {
@@ -3119,6 +3222,7 @@ pub fn YouTubeFilled(props: &IconProps) -> Markup {
 }
 
 #[must_use]
+/// Renders linked in filled markup. Initializes the client-side signals used by its bindings. Emits client-side event bindings for its controls.
 pub fn LinkedInFilled(props: &IconProps) -> Markup {
     let attrs = props.build_attributes();
     html! {
@@ -3147,6 +3251,7 @@ pub fn LinkedInFilled(props: &IconProps) -> Markup {
 }
 
 #[must_use]
+/// Renders discord filled markup. Initializes the client-side signals used by its bindings. Emits client-side event bindings for its controls.
 pub fn DiscordFilled(props: &IconProps) -> Markup {
     let attrs = props.build_attributes();
     html! {
@@ -3175,6 +3280,7 @@ pub fn DiscordFilled(props: &IconProps) -> Markup {
 }
 
 #[must_use]
+/// Renders whats app filled markup. Initializes the client-side signals used by its bindings. Emits client-side event bindings for its controls.
 pub fn WhatsAppFilled(props: &IconProps) -> Markup {
     let attrs = props.build_attributes();
     html! {
@@ -3203,14 +3309,13 @@ pub fn WhatsAppFilled(props: &IconProps) -> Markup {
 }
 
 #[must_use]
+/// Normalize symbol for the component's rendered output.
 pub fn normalize_symbol(symbol: &str) -> String {
-    symbol
-        .trim()
-        .replace('\u{FE0F}', "")
-        .replace('\u{FE0E}', "")
+    symbol.trim().replace(['\u{FE0F}', '\u{FE0E}'], "")
 }
 
 #[must_use]
+/// Renders icon from alias markup.
 pub fn IconFromAlias(alias: &str, props: &IconProps) -> Option<Markup> {
     let normalized = alias.trim().to_ascii_lowercase().replace('-', "_");
     match normalized.as_str() {
@@ -3228,7 +3333,7 @@ pub fn IconFromAlias(alias: &str, props: &IconProps) -> Option<Markup> {
         "dashboard" | "grid" | "layout" => Some(LayoutGrid(props)),
         "graduation" | "graduation_cap" | "student" => Some(GraduationCap(props)),
         "settings" | "gear" => Some(Settings(props)),
-        "activity" | "flare" | "lightning" | "bolt" | "spark" => Some(Activity(props)),
+        "activity" | "flare" | "lightning" | "bolt" | "spark" | "fire" => Some(Activity(props)),
         "wallet" | "money" | "billing" | "currency" => Some(Wallet(props)),
         "mail" | "mailbox" | "envelope" => Some(Mail(props)),
         "lock" | "locked" | "unlock" => Some(Lock(props)),
@@ -3254,12 +3359,12 @@ pub fn IconFromAlias(alias: &str, props: &IconProps) -> Option<Markup> {
         "gift" | "bonus" | "reward" => Some(Gift(props)),
         "log_out" | "logout" | "exit" | "signout" => Some(LogOut(props)),
         "stop_circle" | "end_session" => Some(StopCircle(props)),
-        "fire" => Some(Activity(props)),
         _ => None,
     }
 }
 
 #[must_use]
+/// Renders icon from symbol markup.
 pub fn IconFromSymbol(symbol: &str, props: &IconProps) -> Option<Markup> {
     let value = normalize_symbol(symbol);
     if value.is_empty() {
@@ -3274,51 +3379,48 @@ pub fn IconFromSymbol(symbol: &str, props: &IconProps) -> Option<Markup> {
         "📊" | "📈" | "📉" => Some(BarChart(props)),
         "🔔" => Some(Bell(props)),
         "📚" | "📖" => Some(BookOpen(props)),
-        "👥" | "👤" | "👨‍🎓" | "🧑" | "👨" | "👩" => Some(Users(props)),
+        "👥" | "👤" | "👨‍🎓" | "🧑" | "👨" | "👩" | "🎭" => Some(Users(props)),
         "🔐" | "🔑" | "🔒" | "🔓" => Some(Lock(props)),
-        "📢" | "📣" => Some(MessageCircle(props)),
+        "📢" | "📣" | "💬" | "💭" | "🗨" | "👁" | "👀" => Some(MessageCircle(props)),
         "💰" | "🪙" | "💳" => Some(Wallet(props)),
         "🛠" | "⚙" | "🔧" => Some(Settings(props)),
         "📋" | "🗒" | "🧾" => Some(Clipboard(props)),
         "🔎" | "🔍" => Some(Search(props)),
-        "💬" | "💭" | "🗨" => Some(MessageCircle(props)),
         "🏠" => Some(Home(props)),
         "🚪" => Some(LogOut(props)),
         "📌" | "📍" => Some(MapPin(props)),
-        "🧩" | "🧠" | "🟢" | "⚡" => Some(Activity(props)),
-        "✨" => Some(Sparkles(props)),
-        "🔥" => Some(Activity(props)),
+        "🧩" | "🧠" | "🟢" | "⚡" | "🔥" => Some(Activity(props)),
+        "✨" | "🌟" => Some(Sparkles(props)),
         "⚠" | "💥" => Some(AlertTriangle(props)),
         "✅" => Some(CheckCircle(props)),
         "❌" | "⛔" => Some(XCircle(props)),
         "🎁" | "🎉" => Some(Gift(props)),
         "💎" => Some(Diamond(props)),
-        "🎭" => Some(Users(props)),
         "🎯" | "⭐" => Some(Star(props)),
-        "🌟" => Some(Sparkles(props)),
         "📝" | "📄" => Some(FileText(props)),
         "🧱" | "🪟" => Some(LayoutGrid(props)),
         "🏆" => Some(Trophy(props)),
         "🏅" | "🎖" => Some(Medal(props)),
         "📅" => Some(Calendar(props)),
         "📤" => Some(CloudUpload(props)),
-        "🎞" | "🎬" => Some(Presentation(props)),
+        "🎞" | "🎬" | "🧪" => Some(Presentation(props)),
         "📬" | "📭" | "✉" | "📧" => Some(Mail(props)),
         "🚀" => Some(Play(props)),
         "⏱" | "🕒" | "🕑" | "🕰" => Some(Clock(props)),
         "🗣" => Some(MessageSquare(props)),
-        "🧪" => Some(Presentation(props)),
-        "👁" | "👀" => Some(MessageCircle(props)),
         _ => None,
     }
 }
 
 #[cfg(test)]
+/// Rendering and property contract checks for this module.
 mod tests {
     use super::*;
 
+    /// Function signature shared by icon renderers in the glyph coverage table.
     type IconRenderer = fn(&IconProps) -> Markup;
 
+    /// Named icon renderers paired with expected glyphs for registry coverage checks.
     const ICON_CASES: &[(&str, IconRenderer, &str)] = &[
         (
             "ChevronLeft",
@@ -3730,6 +3832,7 @@ mod tests {
     ];
 
     #[test]
+    /// Verifies component registry lists every icon function.
     fn component_registry_lists_every_icon_function() {
         assert_eq!(COMPONENTS.len(), ICON_CASES.len());
         for (component, (name, _, _)) in COMPONENTS.iter().zip(ICON_CASES.iter()) {
@@ -3740,6 +3843,7 @@ mod tests {
     }
 
     #[test]
+    /// Verifies icon props helpers cover all sizes classes and attributes.
     fn icon_props_helpers_cover_all_sizes_classes_and_attributes() {
         let cases = [
             (shared::SIZE_XS, "w-3 h-3"),
@@ -3768,6 +3872,7 @@ mod tests {
     }
 
     #[test]
+    /// Verifies every icon renders real svg children from the templ source.
     fn every_icon_renders_real_svg_children_from_the_templ_source() {
         for (name, render, expected_child) in ICON_CASES {
             let html = render(&IconProps::default()).into_string();
@@ -3791,6 +3896,7 @@ mod tests {
     }
 
     #[test]
+    /// Verifies icon attributes render with maud escaping and datastar colons.
     fn icon_attributes_render_with_maud_escaping_and_datastar_colons() {
         let props = IconProps::default()
             .with_size(shared::SIZE_LG)
@@ -3811,6 +3917,7 @@ mod tests {
     }
 
     #[test]
+    /// Verifies aliases cover every declared alias and render expected glyphs.
     fn aliases_cover_every_declared_alias_and_render_expected_glyphs() {
         let cases: &[(&[&str], &str)] = &[
             (
@@ -3982,6 +4089,7 @@ mod tests {
     }
 
     #[test]
+    /// Verifies symbols cover every declared symbol and render expected glyphs.
     fn symbols_cover_every_declared_symbol_and_render_expected_glyphs() {
         let cases: &[(&[&str], &str)] = &[
             (

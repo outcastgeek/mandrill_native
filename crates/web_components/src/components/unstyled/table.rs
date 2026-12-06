@@ -1,9 +1,12 @@
+//! Table markup, configuration, and rendering helpers.
+
 #![allow(non_snake_case)]
 
 use crate::components::{ComponentInfo, shared};
 use maud::{Markup, html};
 use std::collections::BTreeMap;
 
+/// Registry entries identifying the renderers exported by this module.
 pub const COMPONENTS: &[ComponentInfo] = &[
     ComponentInfo {
         family: "unstyled",
@@ -63,18 +66,28 @@ pub const COMPONENTS: &[ComponentInfo] = &[
 ];
 
 #[derive(Clone, Debug, Eq, PartialEq)]
+/// Configuration for rendering table markup.
 pub struct TableProps {
+    /// Additional CSS classes merged into the rendered element's class list.
     pub class: String,
+    /// Additional named HTML attributes available to the renderer.
     pub attributes: BTreeMap<String, String>,
+    /// Stored alternating-row preference; the base table class builder currently does not read this flag.
     pub striped: bool,
+    /// Stored row-hover preference; row styling is controlled separately by `TableRowProps`.
     pub hoverable: bool,
+    /// Stored table size token; the base table class builder currently uses fixed typography.
     pub size: &'static str,
+    /// Stored sticky-header preference; the base table class builder currently does not read this flag.
     pub sticky_header: bool,
+    /// Accessible name supplied to assistive technology.
     pub aria_label: String,
+    /// IDs of elements that provide an accessible description.
     pub aria_described_by: String,
 }
 
 impl Default for TableProps {
+    /// Creates the initial property values with `striped = false`, `hoverable = false`, `size = shared::SIZE_MD`, `sticky_header = false`.
     fn default() -> Self {
         Self {
             class: String::new(),
@@ -89,22 +102,28 @@ impl Default for TableProps {
     }
 }
 
+/// Defines properties for a table section with fixed base classes and caller overrides.
 macro_rules! simple_props {
     ($name:ident, $base:expr) => {
         #[derive(Clone, Debug, Default, Eq, PartialEq)]
+        /// Class and named-attribute configuration for the generated component.
         pub struct $name {
+            /// Additional CSS classes merged into the rendered element's class list.
             pub class: String,
+            /// Additional named HTML attributes available to the renderer.
             pub attributes: BTreeMap<String, String>,
         }
 
         impl $name {
             #[must_use]
+            /// Sets `class` and returns the updated properties. Additional CSS classes merged into the rendered element's class list.
             pub fn with_class(mut self, value: impl Into<String>) -> Self {
                 self.class = value.into();
                 self
             }
 
             #[must_use]
+            /// Adds or replaces one named attribute and returns the updated properties.
             pub fn with_attribute(
                 mut self,
                 name: impl Into<String>,
@@ -115,6 +134,7 @@ macro_rules! simple_props {
             }
 
             #[must_use]
+            /// Computes classes from `class`.
             pub fn build_classes(&self) -> String {
                 shared::build_classes(&[$base, self.class.as_str()])
             }
@@ -130,24 +150,37 @@ simple_props!(
 );
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
+/// Configuration for rendering table row markup.
 pub struct TableRowProps {
+    /// Additional CSS classes merged into the rendered element's class list.
     pub class: String,
+    /// Additional named HTML attributes available to the renderer.
     pub attributes: BTreeMap<String, String>,
+    /// Whether this item is currently selected.
     pub selected: bool,
+    /// Whether to add pointer-cursor styling to the table row.
     pub clickable: bool,
+    /// Client-side expression run by the click handler.
     pub on_click: String,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
+/// Configuration for rendering table head markup.
 pub struct TableHeadProps {
+    /// Additional CSS classes merged into the rendered element's class list.
     pub class: String,
+    /// Additional named HTML attributes available to the renderer.
     pub attributes: BTreeMap<String, String>,
+    /// Whether the header cell emits sortable styling, `data-sortable`, and `aria-sort`.
     pub sortable: bool,
+    /// Sort direction token: `asc` maps to ascending, `desc` to descending, and other values to no declared order.
     pub sort_dir: String,
+    /// Alignment token for content within the available space.
     pub align: String,
 }
 
 impl Default for TableHeadProps {
+    /// Creates the initial property values with `sortable = false`.
     fn default() -> Self {
         Self {
             class: String::new(),
@@ -160,13 +193,18 @@ impl Default for TableHeadProps {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
+/// Configuration for rendering table cell markup.
 pub struct TableCellProps {
+    /// Additional CSS classes merged into the rendered element's class list.
     pub class: String,
+    /// Additional named HTML attributes available to the renderer.
     pub attributes: BTreeMap<String, String>,
+    /// Alignment token for content within the available space.
     pub align: String,
 }
 
 impl Default for TableCellProps {
+    /// Creates the initial property values used by this component.
     fn default() -> Self {
         Self {
             class: String::new(),
@@ -177,13 +215,18 @@ impl Default for TableCellProps {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
+/// Configuration for rendering table caption markup.
 pub struct TableCaptionProps {
+    /// Additional CSS classes merged into the rendered element's class list.
     pub class: String,
+    /// Additional named HTML attributes available to the renderer.
     pub attributes: BTreeMap<String, String>,
+    /// Placement token used to position the component.
     pub position: String,
 }
 
 impl Default for TableCaptionProps {
+    /// Creates the initial property values used by this component.
     fn default() -> Self {
         Self {
             class: String::new(),
@@ -195,59 +238,69 @@ impl Default for TableCaptionProps {
 
 impl TableProps {
     #[must_use]
+    /// Sets `class` and returns the updated properties. Additional CSS classes merged into the rendered element's class list.
     pub fn with_class(mut self, value: impl Into<String>) -> Self {
         self.class = value.into();
         self
     }
 
     #[must_use]
+    /// Adds or replaces one named attribute and returns the updated properties.
     pub fn with_attribute(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
         self.attributes.insert(name.into(), value.into());
         self
     }
 
     #[must_use]
+    /// Sets `striped` and returns the updated properties.
     pub const fn with_striped(mut self, value: bool) -> Self {
         self.striped = value;
         self
     }
 
     #[must_use]
+    /// Sets `hoverable` and returns the updated properties. Whether to include the component's hover styling.
     pub const fn with_hoverable(mut self, value: bool) -> Self {
         self.hoverable = value;
         self
     }
 
     #[must_use]
+    /// Sets `size` and returns the updated properties. Size token used to choose dimensions, spacing, or typography.
     pub const fn with_size(mut self, value: &'static str) -> Self {
         self.size = value;
         self
     }
 
     #[must_use]
+    /// Sets `sticky_header` and returns the updated properties.
     pub const fn with_sticky_header(mut self, value: bool) -> Self {
         self.sticky_header = value;
         self
     }
 
     #[must_use]
+    /// Sets `aria_label` and returns the updated properties. Accessible name supplied to assistive technology.
     pub fn with_aria_label(mut self, value: impl Into<String>) -> Self {
         self.aria_label = value.into();
         self
     }
 
     #[must_use]
+    /// Sets `aria_described_by` and returns the updated properties. IDs of elements that provide an accessible description.
     pub fn with_aria_described_by(mut self, value: impl Into<String>) -> Self {
         self.aria_described_by = value.into();
         self
     }
 
     #[must_use]
+    /// Computes classes from `class`.
     pub fn build_classes(&self) -> String {
         shared::build_classes(&["w-full caption-bottom text-sm", self.class.as_str()])
     }
 
     #[must_use]
+    /// Builds attributes from component configuration and supplied attribute values.
     pub fn build_attributes(&self) -> BTreeMap<String, String> {
         let mut attrs = self.attributes.clone();
         if !self.aria_label.is_empty() {
@@ -266,36 +319,42 @@ impl TableProps {
 
 impl TableRowProps {
     #[must_use]
+    /// Sets `class` and returns the updated properties. Additional CSS classes merged into the rendered element's class list.
     pub fn with_class(mut self, value: impl Into<String>) -> Self {
         self.class = value.into();
         self
     }
 
     #[must_use]
+    /// Adds or replaces one named attribute and returns the updated properties.
     pub fn with_attribute(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
         self.attributes.insert(name.into(), value.into());
         self
     }
 
     #[must_use]
+    /// Sets `selected` and returns the updated properties. Whether this item is currently selected.
     pub const fn with_selected(mut self, value: bool) -> Self {
         self.selected = value;
         self
     }
 
     #[must_use]
+    /// Sets `clickable` and returns the updated properties.
     pub const fn with_clickable(mut self, value: bool) -> Self {
         self.clickable = value;
         self
     }
 
     #[must_use]
+    /// Sets `on_click` and returns the updated properties. Client-side expression run by the click handler.
     pub fn with_on_click(mut self, value: impl Into<String>) -> Self {
         self.on_click = value.into();
         self
     }
 
     #[must_use]
+    /// Computes classes from `clickable`, `selected`, `class`.
     pub fn build_classes(&self) -> String {
         shared::build_classes(&[
             "border-b transition-colors duration-150",
@@ -310,6 +369,7 @@ impl TableRowProps {
     }
 
     #[must_use]
+    /// Builds attributes from component configuration and supplied attribute values.
     pub fn build_attributes(&self) -> BTreeMap<String, String> {
         let mut attrs = self.attributes.clone();
         if !self.on_click.is_empty() {
@@ -326,36 +386,42 @@ impl TableRowProps {
 
 impl TableHeadProps {
     #[must_use]
+    /// Sets `class` and returns the updated properties. Additional CSS classes merged into the rendered element's class list.
     pub fn with_class(mut self, value: impl Into<String>) -> Self {
         self.class = value.into();
         self
     }
 
     #[must_use]
+    /// Adds or replaces one named attribute and returns the updated properties.
     pub fn with_attribute(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
         self.attributes.insert(name.into(), value.into());
         self
     }
 
     #[must_use]
+    /// Sets `sortable` and returns the updated properties.
     pub const fn with_sortable(mut self, value: bool) -> Self {
         self.sortable = value;
         self
     }
 
     #[must_use]
+    /// Sets `sort_dir` and returns the updated properties.
     pub fn with_sort_dir(mut self, value: impl Into<String>) -> Self {
         self.sort_dir = value.into();
         self
     }
 
     #[must_use]
+    /// Sets `align` and returns the updated properties. Alignment token for content within the available space.
     pub fn with_align(mut self, value: impl Into<String>) -> Self {
         self.align = value.into();
         self
     }
 
     #[must_use]
+    /// Computes classes from `align`, `sortable`, `class`.
     pub fn build_classes(&self) -> String {
         let align = match self.align.as_str() {
             "center" => "text-center",
@@ -376,6 +442,7 @@ impl TableHeadProps {
     }
 
     #[must_use]
+    /// Builds attributes from component configuration and supplied attribute values.
     pub fn build_attributes(&self) -> BTreeMap<String, String> {
         let mut attrs = self.attributes.clone();
         if self.sortable {
@@ -396,24 +463,28 @@ impl TableHeadProps {
 
 impl TableCellProps {
     #[must_use]
+    /// Sets `class` and returns the updated properties. Additional CSS classes merged into the rendered element's class list.
     pub fn with_class(mut self, value: impl Into<String>) -> Self {
         self.class = value.into();
         self
     }
 
     #[must_use]
+    /// Adds or replaces one named attribute and returns the updated properties.
     pub fn with_attribute(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
         self.attributes.insert(name.into(), value.into());
         self
     }
 
     #[must_use]
+    /// Sets `align` and returns the updated properties. Alignment token for content within the available space.
     pub fn with_align(mut self, value: impl Into<String>) -> Self {
         self.align = value.into();
         self
     }
 
     #[must_use]
+    /// Computes classes from `align`, `class`.
     pub fn build_classes(&self) -> String {
         let align = match self.align.as_str() {
             "center" => "text-center",
@@ -426,24 +497,28 @@ impl TableCellProps {
 
 impl TableCaptionProps {
     #[must_use]
+    /// Sets `class` and returns the updated properties. Additional CSS classes merged into the rendered element's class list.
     pub fn with_class(mut self, value: impl Into<String>) -> Self {
         self.class = value.into();
         self
     }
 
     #[must_use]
+    /// Adds or replaces one named attribute and returns the updated properties.
     pub fn with_attribute(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
         self.attributes.insert(name.into(), value.into());
         self
     }
 
     #[must_use]
+    /// Sets `position` and returns the updated properties. Placement token used to position the component.
     pub fn with_position(mut self, value: impl Into<String>) -> Self {
         self.position = value.into();
         self
     }
 
     #[must_use]
+    /// Computes classes from `position`, `class`.
     pub fn build_classes(&self) -> String {
         let position = if self.position == "top" {
             "caption-top"
@@ -459,7 +534,9 @@ impl TableCaptionProps {
 }
 
 #[must_use]
-pub fn Table(props: &TableProps, children: Markup) -> Markup {
+/// Renders a semantic table inside a horizontally scrollable wrapper, forwarding accessible labels, IDs, and test attributes. Children provide the table sections and cells.
+pub fn Table(props: &TableProps, children: impl std::borrow::Borrow<Markup>) -> Markup {
+    let children: &Markup = children.borrow();
     let attrs = props.build_attributes();
     html! {
         div class="relative w-full overflow-auto" {
@@ -477,9 +554,11 @@ pub fn Table(props: &TableProps, children: Markup) -> Markup {
     }
 }
 
+/// Defines a table section renderer using its corresponding semantic HTML tag.
 macro_rules! section_component {
     ($fn_name:ident, $tag:ident, $props_ty:ty) => {
         #[must_use]
+        /// Renders the generated semantic table section with its configured classes and named attributes.
         pub fn $fn_name(props: &$props_ty, children: Markup) -> Markup {
             let attrs = props.attributes.clone();
             html! {
@@ -500,7 +579,9 @@ section_component!(TableBody, tbody, TableBodyProps);
 section_component!(TableFooter, tfoot, TableFooterProps);
 
 #[must_use]
-pub fn TableRow(props: &TableRowProps, children: Markup) -> Markup {
+/// Renders table row markup.
+pub fn TableRow(props: &TableRowProps, children: impl std::borrow::Borrow<Markup>) -> Markup {
+    let children: &Markup = children.borrow();
     let attrs = props.build_attributes();
     html! {
         tr
@@ -516,7 +597,9 @@ pub fn TableRow(props: &TableRowProps, children: Markup) -> Markup {
 }
 
 #[must_use]
-pub fn TableHead(props: &TableHeadProps, children: Markup) -> Markup {
+/// Renders a header cell with alignment and optional sort indicators; sorting behavior is supplied by the application's event bindings.
+pub fn TableHead(props: &TableHeadProps, children: impl std::borrow::Borrow<Markup>) -> Markup {
+    let children: &Markup = children.borrow();
     let attrs = props.build_attributes();
     html! {
         th
@@ -548,7 +631,9 @@ pub fn TableHead(props: &TableHeadProps, children: Markup) -> Markup {
 }
 
 #[must_use]
-pub fn TableCell(props: &TableCellProps, children: Markup) -> Markup {
+/// Renders a semantic data cell containing the supplied markup.
+pub fn TableCell(props: &TableCellProps, children: impl std::borrow::Borrow<Markup>) -> Markup {
+    let children: &Markup = children.borrow();
     let attrs = props.attributes.clone();
     html! {
         td
@@ -562,7 +647,12 @@ pub fn TableCell(props: &TableCellProps, children: Markup) -> Markup {
 }
 
 #[must_use]
-pub fn TableCaption(props: &TableCaptionProps, children: Markup) -> Markup {
+/// Renders table caption markup.
+pub fn TableCaption(
+    props: &TableCaptionProps,
+    children: impl std::borrow::Borrow<Markup>,
+) -> Markup {
+    let children: &Markup = children.borrow();
     let attrs = props.attributes.clone();
     html! {
         caption
@@ -576,31 +666,37 @@ pub fn TableCaption(props: &TableCaptionProps, children: Markup) -> Markup {
 }
 
 #[must_use]
+/// Renders simple table markup.
 pub fn SimpleTable(props: &TableProps, children: Markup) -> Markup {
     Table(props, children)
 }
 
 #[must_use]
-pub fn withStripedProps(mut props: TableProps) -> TableProps {
+/// Returns the supplied properties with the stored `striped` flag set to true.
+pub const fn withStripedProps(mut props: TableProps) -> TableProps {
     props.striped = true;
     props
 }
 
 #[must_use]
+/// Clones the properties, sets their stored `striped` flag, and delegates to `Table`.
 pub fn StripedTable(props: &TableProps, children: Markup) -> Markup {
     Table(&withStripedProps(props.clone()), children)
 }
 
 #[must_use]
+/// Delegates to `Table` with the supplied properties; sortable header state and client event bindings are supplied through the child markup.
 pub fn SortableTable(props: &TableProps, children: Markup) -> Markup {
     Table(props, children)
 }
 
 #[cfg(test)]
+/// Rendering and property contract checks for this module.
 mod tests {
     use super::*;
 
     #[test]
+    /// Verifies table helpers cover defaults classes and attributes.
     fn table_helpers_cover_defaults_classes_and_attributes() {
         let props = TableProps::default();
         assert_eq!(props.size, shared::SIZE_MD);
@@ -633,6 +729,7 @@ mod tests {
     }
 
     #[test]
+    /// Verifies section row head cell caption helpers cover variations.
     fn section_row_head_cell_caption_helpers_cover_variations() {
         assert_eq!(
             TableHeaderProps::default()
@@ -718,6 +815,7 @@ mod tests {
     }
 
     #[test]
+    /// Verifies table parts render real html and escape children.
     fn table_parts_render_real_html_and_escape_children() {
         let table = Table(
             &TableProps::default()
@@ -764,6 +862,7 @@ mod tests {
     }
 
     #[test]
+    /// Verifies convenience tables render expected wrappers.
     fn convenience_tables_render_expected_wrappers() {
         let props = TableProps::default().with_attribute("id", "simple");
         let simple = SimpleTable(&props, html! { tbody {} }).into_string();
@@ -778,6 +877,7 @@ mod tests {
     }
 
     #[test]
+    /// Verifies builder methods cover every table prop variation and rendered attrs.
     fn builder_methods_cover_every_table_prop_variation_and_rendered_attrs() {
         let configured = TableProps::default()
             .with_striped(true)

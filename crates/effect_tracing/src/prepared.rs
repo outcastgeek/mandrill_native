@@ -2,16 +2,16 @@
 
 use super::LiveSpan;
 use effect::memory::{
-    Buffer, Bytes, FixedVector, MemoryError, PreparedMemory, RegionId, SharedSlot, SlotLease,
-    SlotPool,
+    Buffer, Bytes, FixedVector, MemoryError, MetadataLock, PreparedMemory, RegionId, SharedSlot,
+    SlotLease, SlotPool,
 };
 use effect::{Annotations, Defect, LibraryDefect, SpanId, SpanStart};
 use std::alloc::Layout;
 use std::fmt;
 use std::num::NonZeroUsize;
-use std::sync::Mutex;
 use std::time::Duration;
 
+/// Native-word byte width used for packed metadata length prefixes.
 const WORD: usize = std::mem::size_of::<usize>();
 
 /// Caller-selected live span and per-record metadata storage.
@@ -28,6 +28,7 @@ pub struct PreparedTracingCapacity {
 }
 
 impl PreparedTracingCapacity {
+    /// Calculate checked per-span storage for the name and packed annotation payload.
     fn record_bytes(self) -> Result<Bytes, MemoryError> {
         let bytes = self.name_bytes.checked_add(self.annotation_bytes)?;
         Layout::array::<u8>(bytes.get()).map_err(|_| MemoryError::InvalidLayout)?;
@@ -35,6 +36,10 @@ impl PreparedTracingCapacity {
     }
 
     /// Actual span records and metadata payload, excluding region allocator overhead.
+    ///
+    /// # Errors
+    ///
+    /// Returns a layout or arithmetic error if the selected capacities cannot be represented.
     pub fn storage_bytes(self) -> Result<Bytes, MemoryError> {
         let spans = self.spans.get();
         let index = Layout::array::<SpanOwner>(spans).map_err(|_| MemoryError::InvalidLayout)?;
@@ -44,15 +49,21 @@ impl PreparedTracingCapacity {
     }
 }
 
+/// Reusable packed metadata and optional live native span retained by shared span owners.
 struct SpanRecord {
+    /// Prepared metadata bytes or recipes retained for this operation.
     metadata: Buffer<'static>,
+    /// Effect span identifier associated with this native span record.
     id: Option<SpanId>,
+    /// Native provider object or runtime handle retained by the adapter.
     native: Option<LiveSpan>,
 }
 
-pub(super) struct SpanOwner(Option<SharedSlot<'static, SpanRecord>>);
+/// Shared lease keeping a prepared native span and its metadata alive until the last owner retires.
+pub struct SpanOwner(#[doc = "Native span record retained while this owner or poll loan remains live."] Option<SharedSlot<'static, SpanRecord>>);
 
 impl SpanOwner {
+    /// Retain another handle to the same backing, propagating refusal before publishing an alias.
     pub(super) fn try_clone(&self) -> Result<Self, MemoryError> {
         self.0
             .as_ref()
@@ -61,18 +72,21 @@ impl SpanOwner {
             .map(|slot| Self(Some(slot)))
     }
 
+    /// Native runtime boundary exposed by the example application.
     pub(super) fn native(&self) -> Option<&tracing::Span> {
         self.0
             .as_ref()
             .and_then(|slot| slot.native.as_ref().map(|span| &span.native))
     }
 
+    /// Borrow the Effect identifier retained in this prepared span record.
     fn id(&self) -> Option<&SpanId> {
         self.0.as_ref().and_then(|slot| slot.id.as_ref())
     }
 }
 
 impl Drop for SpanOwner {
+    /// Retire this owner’s resources, releasing retained payloads when their last owner leaves.
     fn drop(&mut self) {
         if let Some(mut record) = self.0.take().and_then(SharedSlot::into_last) {
             let native = record.native.take();
@@ -83,12 +97,16 @@ impl Drop for SpanOwner {
     }
 }
 
-pub(super) struct SpanVacancy {
+/// Exclusive prepared span checkout staged before native construction and shared publication.
+pub struct SpanVacancy {
+    /// Exclusive prepared record being staged before shared publication.
     record: SlotLease<'static, SpanRecord>,
+    /// Explicit capacity envelope controlling this record’s storage admission.
     capacity: PreparedTracingCapacity,
 }
 
 impl SpanVacancy {
+    /// Write the retained payload to the selected output without discarding I/O or capacity failures.
     pub(super) fn write<T>(
         &mut self,
         info: &SpanStart,
@@ -115,6 +133,7 @@ impl SpanVacancy {
             .map_or(Ok(result), |error| Err(capacity_defect(error)))
     }
 
+    /// Borrow the staged redacted metadata together with the source parent and start time.
     pub(super) fn info<'a>(&'a self, info: &'a SpanStart) -> PreparedSpanStart<'a> {
         let (name, annotations) = self.record.metadata.as_slice().split_at(info.name.len());
         PreparedSpanStart {
@@ -125,6 +144,7 @@ impl SpanVacancy {
         }
     }
 
+    /// Initialize the reserved record and transfer it to its retained shared owner.
     pub(super) fn publish(mut self, id: SpanId, native: LiveSpan) -> SpanOwner {
         self.record.id = Some(id);
         self.record.native = Some(native);
@@ -132,13 +152,18 @@ impl SpanVacancy {
     }
 }
 
-pub(super) struct PreparedSpans {
+/// Prepared span-record pool and bounded identifier index used by the tracing backend.
+pub struct PreparedSpans {
+    /// Prepared record pool or retained ordered lifecycle report.
     records: SlotPool<'static, SpanRecord>,
-    index: Mutex<FixedVector<'static, SpanOwner>>,
+    /// Bounded index retaining admitted native records by identity.
+    index: MetadataLock<FixedVector<'static, SpanOwner>>,
+    /// Explicit capacity envelope controlling this record’s storage admission.
     capacity: PreparedTracingCapacity,
 }
 
 impl PreparedSpans {
+    /// Provision the selected typed backing and control storage before publishing the adapter.
     pub(super) fn prepare(
         memory: &PreparedMemory<'static>,
         region: RegionId,
@@ -154,7 +179,7 @@ impl PreparedSpans {
                     native: None,
                 })
             })?,
-            index: Mutex::new(FixedVector::prepare(
+            index: MetadataLock::new(FixedVector::prepare(
                 memory.allocator(region)?,
                 capacity.spans.get(),
             )?),
@@ -162,6 +187,7 @@ impl PreparedSpans {
         })
     }
 
+    /// Admit one operation’s backing before constructing or publishing its payload.
     pub(super) fn reserve(&self) -> Result<SpanVacancy, Defect> {
         let record = self.records.try_checkout().map_err(capacity_defect)?;
         Ok(SpanVacancy {
@@ -170,44 +196,41 @@ impl PreparedSpans {
         })
     }
 
+    /// Count currently admitted records retained by the adapter’s live index.
     pub(super) fn active(&self) -> usize {
-        self.index
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .len()
+        self.index.with(|index| index.len())
     }
 
-    pub(super) fn lookup(&self, id: &str) -> Option<SpanOwner> {
-        self.index
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .as_slice()
-            .iter()
-            .find(|entry| entry.id().is_some_and(|candidate| candidate.as_str() == id))
-            .and_then(|entry| entry.try_clone().ok())
+    /// Find a live span by identifier and retain a shared lease before releasing the index lock.
+    pub(super) fn lookup(&self, id: &str) -> Result<Option<SpanOwner>, MemoryError> {
+        self.index.with(|index| {
+            index
+                .as_slice()
+                .iter()
+                .find(|entry| entry.id().is_some_and(|candidate| candidate.as_str() == id))
+                .map(SpanOwner::try_clone)
+                .transpose()
+        })
     }
 
+    /// Publish a retained span in the bounded identifier index or report capacity refusal.
     pub(super) fn insert(&self, id: &SpanId, entry: SpanOwner) -> Result<(), Defect> {
-        let mut index = self
-            .index
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let previous = remove(&mut index, id);
-        let inserted = index.push(entry);
-        drop(index);
+        let (previous, inserted) = self.index.with(|index| {
+            let previous = remove(index, id);
+            let inserted = index.push(entry);
+            (previous, inserted)
+        });
         drop(previous);
         inserted.map_err(|_| capacity_defect(MemoryError::NoSlot))
     }
 
+    /// Remove the indexed span owner for this identifier, allowing existing poll loans to finish.
     pub(super) fn remove(&self, id: &SpanId) -> Option<SpanOwner> {
-        let mut index = self
-            .index
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        remove(&mut index, id)
+        self.index.with(|index| remove(index, id))
     }
 }
 
+/// Remove the indexed span owner for this identifier, allowing existing poll loans to finish.
 fn remove(index: &mut FixedVector<'static, SpanOwner>, id: &SpanId) -> Option<SpanOwner> {
     let position = index
         .as_slice()
@@ -217,6 +240,7 @@ fn remove(index: &mut FixedVector<'static, SpanOwner>, id: &SpanId) -> Option<Sp
     index.pop()
 }
 
+/// Reject source span metadata exceeding configured name, annotation-count, or byte bounds.
 fn validate_source(info: &SpanStart, capacity: PreparedTracingCapacity) -> Result<(), MemoryError> {
     let requested = Bytes::new(info.name.len());
     if requested > capacity.name_bytes {
@@ -243,29 +267,41 @@ fn validate_source(info: &SpanStart, capacity: PreparedTracingCapacity) -> Resul
     Ok(())
 }
 
+/// Compute the packed annotation pair demand, including both length prefixes.
 fn pair_bytes(key: &str, value: &str) -> Result<Bytes, MemoryError> {
     Bytes::new(2 * WORD)
         .checked_add(Bytes::new(key.len()))?
         .checked_add(Bytes::new(value.len()))
 }
 
-pub(super) fn capacity_defect(_: MemoryError) -> Defect {
+/// Map prepared tracing storage refusal to the instrumentation-capacity defect.
+pub fn capacity_defect(_: MemoryError) -> Defect {
     Defect::from(LibraryDefect::ProviderCapacityFull)
 }
 
 /// Checked destination for a redactor to write metadata before native span entry.
 pub struct PreparedSpanAnnotations<'a> {
+    /// Bounded backing receiving encoded or redacted metadata.
     buffer: &'a mut Buffer<'static>,
+    /// Retained or borrowed native signal or metric name.
     name: usize,
+    /// Maximum encoded bytes permitted in the current bounded record.
     limit: usize,
+    /// Maximum entry count permitted by the selected record capacity.
     maximum: usize,
+    /// Number of successfully staged entries in the bounded record.
     count: usize,
+    /// First retained staging failure, preventing later partial publication.
     failure: Option<MemoryError>,
 }
 
 impl PreparedSpanAnnotations<'_> {
     /// Write one pair in the selected annotation storage. A refused write
     /// prevents publication even if the callback does not propagate its error.
+    ///
+    /// # Errors
+    ///
+    /// Returns the previously recorded refusal, or an arithmetic, pair count or byte capacity error when this annotation does not fit the selected storage.
     pub fn push(&mut self, key: &str, value: &str) -> Result<(), MemoryError> {
         if let Some(error) = self.failure {
             return Err(error);
@@ -277,6 +313,7 @@ impl PreparedSpanAnnotations<'_> {
         result
     }
 
+    /// Check attribute limits and encode one key and value into the bounded record.
     fn push_checked(&mut self, key: &str, value: &str) -> Result<(), MemoryError> {
         if self.count == self.maximum {
             return Err(MemoryError::CollectionReservationFailed);
@@ -301,9 +338,13 @@ impl PreparedSpanAnnotations<'_> {
 
 /// Borrowed, validated and redacted metadata for one admitted native span.
 pub struct PreparedSpanStart<'a> {
+    /// Redacted span name borrowed from its retained prepared metadata.
     pub name: &'a str,
+    /// Optional parent span identifier selected by the source span start.
     pub parent: Option<&'a SpanId>,
+    /// Start time recorded for this span.
     pub time: Duration,
+    /// Packed redacted span annotations borrowed from retained metadata.
     annotations: &'a [u8],
 }
 
@@ -316,6 +357,7 @@ impl PreparedSpanStart<'_> {
 }
 
 impl fmt::Debug for PreparedSpanStart<'_> {
+    /// Format this adapter value while preserving its retained diagnostic and ownership state.
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         // As with ordinary SharedAnnotations, do not expose annotated values.
         formatter
@@ -325,6 +367,7 @@ impl fmt::Debug for PreparedSpanStart<'_> {
     }
 }
 
+/// Consume one packed UTF-8 annotation string, returning none for malformed backing.
 fn take_text<'a>(bytes: &mut &'a [u8]) -> Option<&'a str> {
     let (length, rest) = bytes.split_first_chunk::<WORD>()?;
     let (text, tail) = rest.split_at_checked(usize::from_ne_bytes(*length))?;

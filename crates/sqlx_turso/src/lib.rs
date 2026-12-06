@@ -1,6 +1,6 @@
-//! SQLx adapter for the Rust Turso database engine
+//! `SQLx` adapter for the Rust Turso database engine
 //!
-//! `sqlx-turso` exposes a distinct SQLx [`Database`](sqlx::Database) implementation backed by
+//! `sqlx-turso` exposes a distinct `SQLx` [`Database`](sqlx::Database) implementation backed by
 //! the Rust `turso` crate. The facade re-exports the runtime types from `sqlx-turso-core` and,
 //! with the `macros` feature, first-party checked query macros such as [`query!`].
 //!
@@ -14,11 +14,11 @@
 //!
 //! # async fn example() -> sqlx_turso::sqlx::Result<()> {
 //! let mut conn = TursoConnection::connect("turso::memory:").await?;
-//! conn.execute("CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT NOT NULL)").await?;
+//! conn.execute("CREATE TABLE users (id `INTEGER` PRIMARY KEY, name `TEXT` NOT `NULL`)").await?;
 //! conn.execute("INSERT INTO users (id, name) VALUES (1, 'alice')").await?;
 //!
 //! let row = conn.fetch_one("SELECT name FROM users WHERE id = 1").await?;
-//! assert_eq!(row.try_get::<String, _>("name")?, "alice");
+//! assert_eq!(row.try_get::<`String`, _>("name")?, "alice");
 //! # Ok(())
 //! # }
 //! ```
@@ -27,10 +27,10 @@
 //!
 //! - `runtime-tokio` is enabled by default and is the supported production runtime
 //! - `macros` enables `sqlx_turso::query!` and related checked query macros
-//! - `migrate` enables SQLx migration traits and local database lifecycle helpers
-//! - `any` enables SQLx `Any` driver registration for Turso
+//! - `migrate` enables `SQLx` migration traits and local database lifecycle helpers
+//! - `any` enables `SQLx` `Any` driver registration for Turso
 //! - `offline` enables serializable query metadata
-//! - SQLx's optional value features are forwarded with Turso codecs
+//! - `SQLx`'s optional value features are forwarded with Turso codecs
 //! - all native Turso Cargo features have matching forwarding features
 //! - `sync` enables local sync-backed connections and checkpoint/stat APIs
 

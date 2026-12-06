@@ -17,9 +17,15 @@ use super::execution::RelationMutationReadiness;
 #[derive(Debug)]
 pub enum RelationMutationCause<E> {
     /// The consumer's expected failure value.
-    Consumer(E),
+    Consumer(
+        /// Typed failure supplied by the consumer.
+        E,
+    ),
     /// An owner contract violation, with its message text.
-    Message(String),
+    Message(
+        /// Human-readable owner contract diagnostic.
+        String,
+    ),
     /// The request's cancellation source was requested.
     ///
     /// The token is boolean: it does not establish whether the caller cancelled or a
@@ -28,6 +34,7 @@ pub enum RelationMutationCause<E> {
 }
 
 impl<E: fmt::Display> fmt::Display for RelationMutationCause<E> {
+    /// Display the consumer error, contract message, or cancellation diagnostic.
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Consumer(error) => fmt::Display::fmt(error, formatter),
@@ -40,6 +47,7 @@ impl<E: fmt::Display> fmt::Display for RelationMutationCause<E> {
 impl<E: fmt::Debug + fmt::Display + std::error::Error + 'static> std::error::Error
     for RelationMutationCause<E>
 {
+    /// Expose the original error only when the consumer supplied one.
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Consumer(error) => Some(error),
@@ -51,10 +59,12 @@ impl<E: fmt::Debug + fmt::Display + std::error::Error + 'static> std::error::Err
 /// A relation-mutation constructor refusal.
 #[derive(Debug)]
 pub struct RelationMutationContractError {
+    /// Owned diagnostic returned when the contract refuses construction.
     message: String,
 }
 
 impl RelationMutationContractError {
+    /// Retain the diagnostic explaining how a constructor was refused.
     pub(crate) fn new(message: impl Into<String>) -> Self {
         Self {
             message: message.into(),
@@ -63,12 +73,13 @@ impl RelationMutationContractError {
 
     /// The refusal message.
     #[must_use]
-    pub fn message(&self) -> &str {
+    pub const fn message(&self) -> &str {
         self.message.as_str()
     }
 }
 
 impl fmt::Display for RelationMutationContractError {
+    /// Write the constructor refusal diagnostic verbatim.
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter.write_str(self.message.as_str())
     }
@@ -78,33 +89,44 @@ impl std::error::Error for RelationMutationContractError {}
 
 /// One before-hook observation.
 pub struct RelationBeforeObservation<E> {
+    /// Hook outcome when an observation was recorded for a valid draft.
     value: Option<RelationBeforeObservationValue<E>>,
 }
 
 /// One before-hook observation payload.
 pub(super) enum RelationBeforeObservationValue<E> {
     /// The hook accepted the draft.
-    Accepted { draft: RelationRowsDraft },
+    Accepted {
+        /// Draft retained with the hook's acceptance.
+        draft: RelationRowsDraft
+    },
     /// The hook rejected the draft with ordered issues.
     Rejected {
+        /// Draft rejected by the before hook.
         draft: RelationRowsDraft,
+        /// Validation issues in the order the hook supplied them.
         issues: Vec<RelationRowIssue>,
+        /// Optional diagnostic supplied with the rejection.
         cause: Option<RelationMutationCause<E>>,
     },
     /// The hook failed.
     Failed {
+        /// Draft observed when the before hook failed.
         draft: RelationRowsDraft,
+        /// Diagnostic explaining the before-hook failure.
         cause: RelationMutationCause<E>,
     },
 }
 
 impl<E> Default for RelationBeforeObservation<E> {
+    /// Create an observation without a recorded hook outcome.
     fn default() -> Self {
         Self { value: None }
     }
 }
 
 impl<E> RelationBeforeObservation<E> {
+    /// Take the recorded hook result, if present.
     pub(super) fn into_value(self) -> Option<RelationBeforeObservationValue<E>> {
         self.value
     }
@@ -112,11 +134,15 @@ impl<E> RelationBeforeObservation<E> {
     /// Whether this observation belongs to exactly the supplied draft.
     pub(super) fn is_matching(&self, draft: &RelationRowsDraft) -> bool {
         match self.value.as_ref() {
-            Some(RelationBeforeObservationValue::Accepted { draft: observed })
-            | Some(RelationBeforeObservationValue::Rejected { draft: observed, .. })
-            | Some(RelationBeforeObservationValue::Failed { draft: observed, .. }) => {
-                observed == draft
-            }
+            Some(
+                RelationBeforeObservationValue::Accepted { draft: observed }
+                | RelationBeforeObservationValue::Rejected {
+                    draft: observed, ..
+                }
+                | RelationBeforeObservationValue::Failed {
+                    draft: observed, ..
+                },
+            ) => observed == draft,
             None => false,
         }
     }
@@ -164,12 +190,10 @@ pub fn observe_relation_before_failed<E>(
     if !draft.is_valid() {
         return RelationBeforeObservation::default();
     }
-    let cause = match cause {
-        Some(cause) => RelationMutationCause::Consumer(cause),
-        None => RelationMutationCause::Message(
-            "relation before hook stopped without cause".to_owned(),
-        ),
-    };
+    let cause = cause.map_or_else(
+        || RelationMutationCause::Message("relation before hook stopped without cause".to_owned()),
+        RelationMutationCause::Consumer,
+    );
     RelationBeforeObservation {
         value: Some(RelationBeforeObservationValue::Failed { draft, cause }),
     }
@@ -181,20 +205,24 @@ pub fn observe_relation_before_failed<E>(
 /// current facts in its own transaction.
 #[derive(Clone, Default)]
 pub struct RelationMutationRequest {
+    /// Shared claim and execution state for validating this request.
     readiness: Option<Arc<RelationMutationReadiness>>,
 }
 
 impl RelationMutationRequest {
-    pub(super) fn from_readiness(readiness: Arc<RelationMutationReadiness>) -> Self {
+    /// Bind a request to the supplied readiness claim and execution state.
+    pub(super) const fn from_readiness(readiness: Arc<RelationMutationReadiness>) -> Self {
         Self {
             readiness: Some(readiness),
         }
     }
 
-    pub(super) fn readiness(&self) -> Option<&Arc<RelationMutationReadiness>> {
+    /// Borrow the retained readiness state without performing validation.
+    pub(super) const fn readiness(&self) -> Option<&Arc<RelationMutationReadiness>> {
         self.readiness.as_ref()
     }
 
+    /// Return readiness only when the claim is valid and the before phase started.
     pub(super) fn valid_readiness(&self) -> Option<&Arc<RelationMutationReadiness>> {
         if self.is_valid() {
             self.readiness.as_ref()
@@ -209,9 +237,11 @@ impl RelationMutationRequest {
         let Some(readiness) = self.readiness.as_ref() else {
             return false;
         };
-        readiness.claim.is_valid() && readiness.execution.before_started.load(
-            std::sync::atomic::Ordering::SeqCst,
-        )
+        readiness.claim.is_valid()
+            && readiness
+                .execution
+                .before_started
+                .load(std::sync::atomic::Ordering::SeqCst)
     }
 
     /// The detached draft for this request.
@@ -225,6 +255,7 @@ impl RelationMutationRequest {
 }
 
 impl fmt::Debug for RelationMutationRequest {
+    /// Report whether the request is valid without exposing readiness internals.
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter
             .debug_struct("RelationMutationRequest")
@@ -235,6 +266,7 @@ impl fmt::Debug for RelationMutationRequest {
 
 /// One executor observation.
 pub struct RelationMutationObservation<E> {
+    /// Executor outcome when a valid request was observed.
     value: Option<RelationMutationObservationValue<E>>,
 }
 
@@ -242,34 +274,45 @@ pub struct RelationMutationObservation<E> {
 pub(super) enum RelationMutationObservationValue<E> {
     /// The executor applied the mutation and established its resulting revision.
     Applied {
+        /// Readiness state identifying the applied request.
         readiness: Arc<RelationMutationReadiness>,
+        /// Revision the executor established after applying the mutation.
         revision: String,
     },
     /// The executor rejected the rows with ordered issues.
     Rejected {
+        /// Readiness state identifying the rejected request.
         readiness: Arc<RelationMutationReadiness>,
+        /// Ordered issues reported by the executor.
         issues: Vec<RelationRowIssue>,
+        /// Optional consumer diagnostic provided with rejection.
         cause: Option<RelationMutationCause<E>>,
     },
     /// The executor failed.
     Failed {
+        /// Readiness state identifying the failed request.
         readiness: Arc<RelationMutationReadiness>,
+        /// Diagnostic explaining executor failure.
         cause: RelationMutationCause<E>,
     },
     /// The executor could not resolve the mutation outcome.
     Unresolved {
+        /// Readiness state identifying the request with unknown outcome.
         readiness: Arc<RelationMutationReadiness>,
+        /// Diagnostic explaining why the outcome could not be established.
         cause: RelationMutationCause<E>,
     },
 }
 
 impl<E> Default for RelationMutationObservation<E> {
+    /// Create an observation with no recorded executor outcome.
     fn default() -> Self {
         Self { value: None }
     }
 }
 
 impl<E> RelationMutationObservation<E> {
+    /// Take the recorded executor result, if present.
     pub(super) fn into_value(self) -> Option<RelationMutationObservationValue<E>> {
         self.value
     }
@@ -329,6 +372,7 @@ pub fn observe_relation_mutation_unresolved<E>(
     relation_mutation_stop(request, cause, true)
 }
 
+/// Record failure or uncertainty for a valid request, using a contract message when no cause was supplied.
 fn relation_mutation_stop<E>(
     request: &RelationMutationRequest,
     cause: Option<E>,
@@ -337,12 +381,14 @@ fn relation_mutation_stop<E>(
     let Some(readiness) = request.valid_readiness() else {
         return RelationMutationObservation::default();
     };
-    let cause = match cause {
-        Some(cause) => RelationMutationCause::Consumer(cause),
-        None => RelationMutationCause::Message(
-            "relation mutation stopped without a diagnostic cause".to_owned(),
-        ),
-    };
+    let cause = cause.map_or_else(
+        || {
+            RelationMutationCause::Message(
+                "relation mutation stopped without a diagnostic cause".to_owned(),
+            )
+        },
+        RelationMutationCause::Consumer,
+    );
     let value = if unresolved {
         RelationMutationObservationValue::Unresolved {
             readiness: Arc::clone(readiness),
@@ -360,16 +406,21 @@ fn relation_mutation_stop<E>(
 /// An applied relation mutation.
 #[derive(Clone, Default)]
 pub struct RelationMutationApplied {
+    /// Shared publication data for the applied request and its revision.
     publication: Option<Arc<RelationMutationPublication>>,
 }
 
 #[derive(Clone)]
+/// Retains the mutation request and the executor's resulting revision.
 struct RelationMutationPublication {
+    /// Request used to validate publication and recover the original draft.
     request: RelationMutationRequest,
+    /// Revision established by the executor.
     revision: String,
 }
 
 impl RelationMutationApplied {
+    /// Retain the applied request and its revision as a publication result.
     pub(super) fn new(request: RelationMutationRequest, revision: String) -> Self {
         Self {
             publication: Some(Arc::new(RelationMutationPublication { request, revision })),
@@ -385,15 +436,12 @@ impl RelationMutationApplied {
         if !publication.request.is_valid() {
             return false;
         }
-        publication
-            .request
-            .readiness()
-            .is_some_and(|readiness| {
-                readiness
-                    .execution
-                    .execute_started
-                    .load(std::sync::atomic::Ordering::SeqCst)
-            })
+        publication.request.readiness().is_some_and(|readiness| {
+            readiness
+                .execution
+                .execute_started
+                .load(std::sync::atomic::Ordering::SeqCst)
+        })
     }
 
     /// The applied request's detached draft.
@@ -416,6 +464,7 @@ impl RelationMutationApplied {
 }
 
 impl fmt::Debug for RelationMutationApplied {
+    /// Report validity and the visible revision without exposing the retained request.
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter
             .debug_struct("RelationMutationApplied")
@@ -427,13 +476,17 @@ impl fmt::Debug for RelationMutationApplied {
 
 /// A rejected relation mutation.
 pub struct RelationMutationRejected<E> {
+    /// Detached draft rejected by the executor.
     draft: RelationRowsDraft,
+    /// Rejection issues in their original order.
     issues: Vec<RelationRowIssue>,
+    /// Optional diagnostic associated with the rejection.
     cause: Option<RelationMutationCause<E>>,
 }
 
 impl<E> RelationMutationRejected<E> {
-    pub(super) fn new(
+    /// Record the detached draft, ordered issues, and optional rejection cause.
+    pub(super) const fn new(
         draft: RelationRowsDraft,
         issues: Vec<RelationRowIssue>,
         cause: Option<RelationMutationCause<E>>,
@@ -459,19 +512,22 @@ impl<E> RelationMutationRejected<E> {
 
     /// The rejection cause, when one was recorded.
     #[must_use]
-    pub fn cause(&self) -> Option<&RelationMutationCause<E>> {
+    pub const fn cause(&self) -> Option<&RelationMutationCause<E>> {
         self.cause.as_ref()
     }
 }
 
 /// A failed relation mutation.
 pub struct RelationMutationFailed<E> {
+    /// Detached draft observed at executor failure.
     draft: RelationRowsDraft,
+    /// Diagnostic explaining the failure.
     cause: RelationMutationCause<E>,
 }
 
 impl<E> RelationMutationFailed<E> {
-    pub(super) fn new(draft: RelationRowsDraft, cause: RelationMutationCause<E>) -> Self {
+    /// Record the detached draft and its failure cause.
+    pub(super) const fn new(draft: RelationRowsDraft, cause: RelationMutationCause<E>) -> Self {
         Self { draft, cause }
     }
 
@@ -483,19 +539,22 @@ impl<E> RelationMutationFailed<E> {
 
     /// The failure cause.
     #[must_use]
-    pub fn cause(&self) -> &RelationMutationCause<E> {
+    pub const fn cause(&self) -> &RelationMutationCause<E> {
         &self.cause
     }
 }
 
 /// An unresolved relation mutation.
 pub struct RelationMutationUnresolved<E> {
+    /// Detached draft whose mutation outcome could not be established.
     draft: RelationRowsDraft,
+    /// Diagnostic explaining why the outcome remains unresolved.
     cause: RelationMutationCause<E>,
 }
 
 impl<E> RelationMutationUnresolved<E> {
-    pub(super) fn new(draft: RelationRowsDraft, cause: RelationMutationCause<E>) -> Self {
+    /// Record the detached draft and the cause of the unresolved outcome.
+    pub(super) const fn new(draft: RelationRowsDraft, cause: RelationMutationCause<E>) -> Self {
         Self { draft, cause }
     }
 
@@ -507,7 +566,7 @@ impl<E> RelationMutationUnresolved<E> {
 
     /// The unresolved cause.
     #[must_use]
-    pub fn cause(&self) -> &RelationMutationCause<E> {
+    pub const fn cause(&self) -> &RelationMutationCause<E> {
         &self.cause
     }
 }
@@ -515,13 +574,25 @@ impl<E> RelationMutationUnresolved<E> {
 /// The closed relation-mutation outcome.
 pub enum RelationMutationOutcome<E> {
     /// The mutation was applied.
-    Applied(RelationMutationApplied),
+    Applied(
+        /// Observation retained for an applied mutation.
+        RelationMutationApplied,
+    ),
     /// The mutation was rejected.
-    Rejected(RelationMutationRejected<E>),
+    Rejected(
+        /// Validation details retained for a rejected mutation.
+        RelationMutationRejected<E>,
+    ),
     /// The mutation failed.
-    Failed(RelationMutationFailed<E>),
+    Failed(
+        /// Typed cause and context for a failed mutation.
+        RelationMutationFailed<E>,
+    ),
     /// The mutation outcome could not be resolved.
-    Unresolved(RelationMutationUnresolved<E>),
+    Unresolved(
+        /// Diagnostic context for an indeterminate mutation.
+        RelationMutationUnresolved<E>,
+    ),
 }
 
 impl<E> RelationMutationOutcome<E> {
@@ -538,7 +609,7 @@ impl<E> RelationMutationOutcome<E> {
 
     /// The failure/rejection cause, absent for an applied outcome.
     #[must_use]
-    pub fn cause(&self) -> Option<&RelationMutationCause<E>> {
+    pub const fn cause(&self) -> Option<&RelationMutationCause<E>> {
         match self {
             Self::Applied(_) => None,
             Self::Rejected(rejected) => rejected.cause(),

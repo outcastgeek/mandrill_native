@@ -1,3 +1,5 @@
+//! Environment-gated local replica and remote synchronization integration contracts.
+
 #![cfg(feature = "sync")]
 
 use std::{
@@ -19,9 +21,11 @@ use sqlx_turso::{
     turso,
 };
 
+/// Temporary replica directory removed after the test's server and database handles retire.
 struct TestDirectory(PathBuf);
 
 impl TestDirectory {
+    /// Create a process/time-scoped directory for isolated replica files.
     fn new() -> io::Result<Self> {
         let unique = SystemTime::now()
             .duration_since(SystemTime::UNIX_EPOCH)
@@ -42,12 +46,16 @@ impl Drop for TestDirectory {
     }
 }
 
+/// Owned native sync server child and its local readiness/listening port.
 struct TursoDevServer {
+    /// Native sync server process terminated and reaped by the fixture.
     child: Child,
+    /// Loopback TCP port used for readiness checks and replica sync URLs.
     port: u16,
 }
 
 impl TursoDevServer {
+    /// Start a native sync server for the selected database and wait until its TCP endpoint is ready.
     fn start(database: &Path, port: u16) -> io::Result<Self> {
         let mut command = database_cli_command();
         let working_directory = database.parent().ok_or_else(|| {
@@ -68,10 +76,12 @@ impl TursoDevServer {
         Ok(server)
     }
 
+    /// Render the local sync endpoint passed to replica options.
     fn url(&self) -> String {
         format!("http://127.0.0.1:{}", self.port)
     }
 
+    /// Poll TCP readiness while detecting early child exit and enforcing a bounded startup wait.
     fn wait_until_ready(&mut self) -> io::Result<()> {
         let address = ("127.0.0.1", self.port);
         for _ in 0..200 {
@@ -134,6 +144,7 @@ fn available_port() -> io::Result<u16> {
 }
 
 #[tokio::test]
+/// Verify that the SQL adapter and native replicas can exchange data through a local Turso CLI server.
 async fn sqlx_and_native_replicas_round_trip_through_turso_cli() -> sqlx::Result<()> {
     tokio::time::timeout(Duration::from_secs(120), run_replica_round_trip())
         .await

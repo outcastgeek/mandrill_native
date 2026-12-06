@@ -57,42 +57,53 @@
 //! `detail_service` and `composition` hold the owner's contracts and mechanics;
 //! this module is the deliberate public surface.
 
+/// Rendering composition: the aggregate service and its callback binding.
 mod composition;
+/// Shared Datastar framing; all element payloads are serialized Maud components.
 pub(crate) mod datastar;
+/// List, detail and dashboard capabilities retained through full composition.
 mod full_service;
 pub use full_service::*;
+/// The rendering owner's page-builder and service option contracts.
 mod contracts;
+/// Detail page state and the source detail-section builders.
 mod detail_builders;
+/// Detail page state, frame resolution and page assembly.
 mod detail_pages;
+/// The W4 detail page service and its prepared stages.
 mod detail_service;
+/// The detail page view models.
 mod detail_vms;
+/// The rendering owner's typed failure set.
 mod error;
+/// Resource freshness classification.
 mod list_freshness;
+/// List item/section state and the source item and section builders.
 mod list_items;
+/// List page state, frame resolution, page assembly and pagination.
 mod list_pages;
+/// The W3 list page service and its prepared stages.
 mod list_service;
+/// The list page view models.
 mod list_vms;
 
 pub use self::composition::{Service, new_service};
 pub use self::contracts::{
-    DefinitionResourcePageBuilderOptions, DetailPageOptions, DetailPageSource,
-    DetailPageValidator, FrameBuilderOptions, HreflangPathResolver, HreflangsForPathResolver,
-    ListPageOptions, ListPageSource, ListPageValidator, PageBuilderOptions, RenderingCallbacks,
-    RenderingService, ResourceRouteSetResolver, ResourceSEOPropsResolver, SEOView,
+    DefinitionResourcePageBuilderOptions, DetailPageOptions, DetailPageSource, DetailPageValidator,
+    FrameBuilderOptions, HreflangPathResolver, HreflangsForPathResolver, ListPageOptions,
+    ListPageSource, ListPageValidator, PageBuilderOptions, RenderingCallbacks, RenderingService,
+    ResourceRouteSetResolver, ResourceSEOPropsResolver, SEOView,
 };
 pub use self::detail_builders::{
     ResourceDetailSectionState, ResourceDetailState, build_resource_detail_sections,
     build_resource_detail_sections_for_kind, resource_detail_field_state_key,
-    resource_detail_identity_state, resource_detail_set_body_section,
-    resource_has_detail_content,
+    resource_detail_identity_state, resource_detail_set_body_section, resource_has_detail_content,
 };
 pub use self::detail_pages::{
     ResourceDetailFrame, ResourceDetailPageState, build_definition_detail_page,
     build_resource_detail_frame, build_resource_detail_page,
 };
-pub use self::detail_service::{
-    DetailService, new_detail_service,
-};
+pub use self::detail_service::{DetailService, new_detail_service};
 pub use self::detail_vms::{ExtrasVM, FieldVM, LinkVM, PageVM, SectionVM};
 pub use self::error::RenderingError;
 pub use self::list_freshness::{resource_freshness_kind, resource_freshness_kind_at};
@@ -103,7 +114,7 @@ pub use self::list_items::{
     resource_meta_state_value, resource_split_list_sections,
 };
 pub use self::list_pages::{
-    ResourceListFrame, ResourceListPageState, build_definition_list_page,
+    ResourceListFrame, ResourceListPageContext, ResourceListPageState, build_definition_list_page,
     build_definition_list_page_with_items, build_resource_list_frame, build_resource_list_page,
     build_resource_list_pagination, resource_list_current_page, resource_list_page_href,
 };
@@ -134,25 +145,26 @@ pub use crate::routing::RoutePathBuilder;
 
 /// Compile-time witness that the services keep their declared lazy effect shapes.
 const _: fn() = || {
+    type ListPageCall<E, R> = fn(
+        &Service<E>,
+        &effect_server::Request,
+        &ResourceKind,
+        crate::queries::ResourceListQuery,
+    ) -> effect::Effect<ResourceListPageVM, RenderingError<E>, R>;
+    type DetailPageCall<E, R> = fn(
+        &Service<E>,
+        &effect_server::Request,
+        &ResourceKind,
+        crate::queries::ResourceDetailQuery,
+    ) -> effect::Effect<PageVM, RenderingError<E>, R>;
+
     fn witness<E, R>()
     where
         E: Send + 'static,
         R: Send + Sync + 'static,
     {
-        let _: fn(
-            &Service<E>,
-            &effect_server::Request,
-            &ResourceKind,
-            crate::queries::ResourceListQuery,
-        ) -> effect::Effect<ResourceListPageVM, RenderingError<E>, R> =
-            Service::list_page::<R>;
-        let _: fn(
-            &Service<E>,
-            &effect_server::Request,
-            &ResourceKind,
-            crate::queries::ResourceDetailQuery,
-        ) -> effect::Effect<PageVM, RenderingError<E>, R> = Service::detail_page::<R>;
+        let _: ListPageCall<E, R> = Service::list_page::<R>;
+        let _: DetailPageCall<E, R> = Service::detail_page::<R>;
     }
     witness::<(), ()>();
 };
-

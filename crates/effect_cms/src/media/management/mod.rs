@@ -7,10 +7,15 @@
 //! database, SQL, schema, migration, pool or HTTP host exists here; the consumer
 //! supplies the router, stores, validators, executors and template renderers.
 
+/// Media command and validation bindings.
 mod bindings;
+/// Media asset form pages.
 mod form_page;
+/// Store-backed media list pages.
 mod list_page;
+/// Media forms: media asset form inputs, defaults and the media form page/frame.
 mod media_form;
+/// Media management routes and names.
 mod routes;
 
 pub use self::bindings::{
@@ -26,6 +31,12 @@ pub use self::form_page::{
     MediaFormRenderPage, build_media_asset_form_page, media_asset_form_mode,
     new_media_asset_form_page_builder,
 };
+pub use self::list_page::{
+    BuildMediaAssetListPageOptions, MediaAssetDetailHref, MediaAssetListPageBuilder,
+    MediaAssetListPageBuilderOptions, MediaAssetListPageOptions, MediaAssetListRenderPage,
+    build_media_asset_list_page, load_media_asset_list, media_asset_list_item_states,
+    new_media_asset_list_page_builder,
+};
 pub use self::media_form::{
     MediaFormSource, ResourceMediaAttachmentLoader, ResourceMediaFormFrame,
     ResourceMediaFormFrameOptions, ResourceMediaFormPageOptions, build_resource_media_form_frame,
@@ -33,11 +44,6 @@ pub use self::media_form::{
     media_asset_form_input_from_form, media_asset_form_input_from_record,
     media_asset_form_input_from_request, media_asset_resource_form_state,
     requested_resource_content_id,
-};
-pub use self::list_page::{
-    BuildMediaAssetListPageOptions, MediaAssetDetailHref, MediaAssetListPageBuilder, MediaAssetListRenderPage,
-    MediaAssetListPageBuilderOptions, MediaAssetListPageOptions, build_media_asset_list_page,
-    load_media_asset_list, media_asset_list_item_states, new_media_asset_list_page_builder,
 };
 pub use self::routes::{
     MEDIA_ATTACHMENT_MUTATE_ROUTE_NAME, MEDIA_DASHBOARD_ROUTE_NAME, MEDIA_DELETE_ROUTE_NAME,
@@ -53,8 +59,10 @@ pub use self::routes::{
     register_media_management_routes,
 };
 
+/// Protected media management endpoints and mutation recovery.
 mod controller;
 pub use controller::*;
 
+/// Concrete media management composition over native forms, rendering and stores.
 mod experience;
 pub use experience::*;

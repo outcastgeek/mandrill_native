@@ -7,7 +7,7 @@ use effect::cluster::{
     ClusterActivationStore, ClusterAddress, ClusterEntityId, ClusterEntityType,
     ClusterMessageStore, ClusterOwner, ClusterRequestId, ClusterShardId, ClusterStoreError,
     CompletedReply, MemoryClusterMessageStore, MessageAcceptance, MessageDisposition,
-    MessageStoreCapacity, PayloadConflictPolicy, ReplyKind, SavedMessageState, SavedReply,
+    PayloadConflictPolicy, PreparedClusterStoreError, ReplyKind, SavedMessageState, SavedReply,
     StoreCompletion,
 };
 use effect::{Effect, Exit, JsonValue, KeyDomain, KeyNamespace, KeySegment, StableKey, UtcMillis};
@@ -22,6 +22,7 @@ impl KeyDomain for CampaignDomain {
     const TAG: &'static str = "cluster-delivery-campaign";
 }
 
+/// Builds a stable delivery identifier from one segment in the campaign namespace.
 fn key(
     namespace: &KeyNamespace<CampaignDomain>,
     value: KeySegment,
@@ -30,6 +31,7 @@ fn key(
         .map_err(|error| format!("stable campaign identity: {error:?}"))
 }
 
+/// Advances the seeded xorshift generator used to choose delivery operations.
 fn next(state: &mut u64) -> u64 {
     *state ^= *state << 13;
     *state ^= *state >> 7;
@@ -37,10 +39,12 @@ fn next(state: &mut u64) -> u64 {
     *state
 }
 
+/// Drives a delivery effect with the unit environment and retains its complete exit.
 fn run<A: Send + 'static, E: Send + 'static>(program: Effect<A, E>) -> Exit<A, E> {
     block_on(program.run(Arc::new(())))
 }
 
+/// Runs the operation and extracts its value, reporting unexpected outcome channels to the test.
 fn success<A: Send + 'static, E: std::fmt::Debug + Send + 'static>(
     program: Effect<A, E>,
 ) -> Result<A, String> {
@@ -53,6 +57,7 @@ fn success<A: Send + 'static, E: std::fmt::Debug + Send + 'static>(
     }
 }
 
+/// Follows a configuration path to a numeric delivery campaign setting.
 fn number(config: &JsonValue, path: &[&str]) -> Result<u64, String> {
     path.iter()
         .try_fold(config, |value, field| {
@@ -89,6 +94,7 @@ struct Model {
     phase: Phase,
 }
 
+/// Compares the stored message, attempts, timestamps, and disposition with the model.
 fn inspect(
     store: &MemoryClusterMessageStore,
     address: &ClusterAddress,
@@ -130,6 +136,7 @@ fn inspect(
 }
 
 #[test]
+/// Replays configured delivery histories against a reference model for acceptance and ownership fencing.
 fn configured_delivery_histories_match_acceptance_and_fencing_model() -> Result<(), String> {
     let configured = std::env::var_os("EFFECT_CAMPAIGN_CONFIG")
         .map(std::fs::read_to_string)
@@ -177,7 +184,40 @@ fn configured_delivery_histories_match_acceptance_and_fencing_model() -> Result<
     let mut operations = [0_u64; 7];
 
     for seed in 0..seeds {
-        let store = MemoryClusterMessageStore::new(MessageStoreCapacity::Unbounded);
+        let store = (|| -> Result<_, effect::memory::MemoryError> {
+            use effect::memory::{Bytes, MemoryPlan, Partition, RegionId};
+            let records = NonZeroUsize::MIN;
+            let capacity = effect::cluster::PreparedClusterStoreCapacity {
+                activation: effect::cluster::PreparedClusterActivationCapacity {
+                    addresses: records,
+                    identity_bytes_per_address: Bytes::new(1024),
+                },
+                records,
+                chunks_per_record: NonZeroUsize::MIN,
+                observers_per_record: NonZeroUsize::MIN,
+                identity_bytes_per_record: Bytes::new(1024),
+                identity_bytes_per_observer: Bytes::new(256),
+                payloads: records.saturating_mul(NonZeroUsize::MIN.saturating_add(7)),
+                bytes_per_payload: Bytes::new(4096),
+                snapshots: NonZeroUsize::MIN.saturating_add(3),
+                records_per_page: records,
+            };
+            let region = RegionId::named("cluster-store");
+            let bytes = capacity
+                .storage_bytes()?
+                .checked_add(Bytes::new(64 * 1024))?;
+            let memory = MemoryPlan::new(
+                bytes,
+                &[Partition {
+                    id: region,
+                    capacity: bytes,
+                }],
+            )?
+            .metadata(region)?
+            .prepare()?;
+            effect::cluster! { memory: &memory, region: region, store_capacity: capacity, }
+        })()
+        .map_err(|error| format!("cluster store preparation: {error:?}"))?;
         let mut generator = number(&config, &["seed"])?.wrapping_add(seed).max(1);
         let mut owner_serial = 0_u64;
         let initial_activation =
@@ -254,8 +294,9 @@ fn configured_delivery_histories_match_acceptance_and_fencing_model() -> Result<
                                     .disposition()
                             );
                         }
-                        Exit::Fail(ClusterStoreError::PayloadConflict)
-                            if choice == 1 && !replace => {}
+                        Exit::Fail(PreparedClusterStoreError::Store(
+                            ClusterStoreError::PayloadConflict,
+                        )) if choice == 1 && !replace => {}
                         outcome @ (Exit::Success(_)
                         | Exit::Fail(_)
                         | Exit::Die(_)
@@ -284,18 +325,18 @@ fn configured_delivery_histories_match_acceptance_and_fencing_model() -> Result<
                     if eligible {
                         let entry = model.as_mut().ok_or("missing eligible record")?;
                         if entry.attempts >= max_attempts.get() {
-                            assert!(claims.is_empty());
+                            assert!(claims.as_slice().is_empty());
                             entry.phase = Phase::DeadLetter;
                         } else {
-                            assert_eq!(claims.len(), 1);
-                            let claim = claims.pop().ok_or("missing bounded claim")?;
+                            assert_eq!(claims.as_slice().len(), 1);
+                            let claim = claims.pop_front().ok_or("missing bounded claim")?;
                             entry.attempts += 1;
                             assert_eq!(claim.token.attempt.get(), entry.attempts);
                             assert_eq!(claim.token.owner, owner);
                             entry.phase = Phase::Claimed(claim.token);
                         }
                     } else {
-                        assert!(claims.is_empty());
+                        assert!(claims.as_slice().is_empty());
                     }
                 }
                 3 => {
@@ -331,7 +372,10 @@ fn configured_delivery_histories_match_acceptance_and_fencing_model() -> Result<
                                             })?,
                                     };
                             }
-                            (Exit::Fail(actual), Err(expected)) if actual == expected => {}
+                            (
+                                Exit::Fail(PreparedClusterStoreError::Store(actual)),
+                                Err(expected),
+                            ) if actual == expected => {}
                             _ => {
                                 return Err(
                                     "cluster completion differs from independent model".into()

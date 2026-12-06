@@ -83,7 +83,7 @@ pub struct ItemListEntry {
 }
 
 /// Describes one schema object document.
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct SchemaObjectJSONLDInput {
     /// The schema.org type.
     pub schema_type: String,
@@ -95,6 +95,8 @@ pub struct SchemaObjectJSONLDInput {
     pub trim_string: bool,
 }
 
+type ItemListEntryBuilder<'a, Row> = dyn Fn(usize, &Row) -> (ItemListEntry, bool) + 'a;
+
 /// Build item-list entries, preserving each row's original one-based position.
 ///
 /// Absent rows or an absent build callback produce no entries. A refused row is
@@ -102,7 +104,7 @@ pub struct SchemaObjectJSONLDInput {
 #[must_use]
 pub fn build_item_list_entries<Row>(
     rows: &[Row],
-    build: Option<&dyn Fn(usize, &Row) -> (ItemListEntry, bool)>,
+    build: Option<&ItemListEntryBuilder<'_, Row>>,
 ) -> Vec<ItemListEntry> {
     let Some(build) = build else {
         return Vec::new();
@@ -139,22 +141,22 @@ pub fn schema_object_json_ld(input: SchemaObjectJSONLDInput) -> String {
         "@type".to_owned(),
         Value::String(input.schema_type.trim().to_owned()),
     );
-    for (key, value) in &input.props {
+    for (key, value) in input.props {
         let key = key.trim();
         if key.is_empty() || value.is_null() {
             continue;
         }
-        if input.trim_string {
-            if let Value::String(raw) = value {
-                let trimmed = raw.trim();
-                if trimmed.is_empty() {
-                    continue;
-                }
-                data.insert(key.to_owned(), Value::String(trimmed.to_owned()));
+        if input.trim_string
+            && let Value::String(raw) = &value
+        {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
                 continue;
             }
+            data.insert(key.to_owned(), Value::String(trimmed.to_owned()));
+            continue;
         }
-        data.insert(key.to_owned(), value.clone());
+        data.insert(key.to_owned(), value);
     }
     schema_object_json_ld_from_map(&mut data, input.video.as_ref())
 }
@@ -423,9 +425,18 @@ pub struct JsonLdLimits {
 /// Failure to write a complete JSON-LD document.
 #[derive(Debug)]
 pub enum JsonLdWriteError {
-    Memory(MemoryError),
+    /// The selected prepared storage could not hold the document.
+    Memory(
+        /// Memory refusal while writing the structured data.
+        MemoryError,
+    ),
+    /// A structural bound was exceeded during traversal.
     StructureLimit,
-    Encoding(serde_json::Error),
+    /// The serializer could not encode the structured data.
+    Encoding(
+        /// Original JSON serializer error.
+        serde_json::Error,
+    ),
 }
 
 impl std::fmt::Display for JsonLdWriteError {
@@ -441,6 +452,9 @@ impl std::fmt::Display for JsonLdWriteError {
 impl std::error::Error for JsonLdWriteError {}
 
 /// Write a borrowed JSON-LD object with the existing HTML-safe escapes.
+///
+/// # Errors
+/// Returns a structure-limit, encoding or output-capacity error. A write failure restores the original output prefix.
 pub fn write_json_ld(
     data: &Map<String, Value>,
     limits: JsonLdLimits,
@@ -498,6 +512,9 @@ fn write_json_document(
 }
 
 /// Write item-list JSON-LD in the established key order without collecting an item array.
+///
+/// # Errors
+/// Returns a structure-limit, encoding or output-capacity error. A write failure restores the original output prefix.
 pub fn write_item_list_json_ld(
     name: &str,
     url: &str,

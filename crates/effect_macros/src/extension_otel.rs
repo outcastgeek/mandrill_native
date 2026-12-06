@@ -8,7 +8,7 @@ use quote::quote;
 /// Configuration expressions evaluate once in written order. `body { ... }`
 /// and `effect: helper()` are mutually exclusive; attributes/links remain typed
 /// native vectors and are emitted only when the lazy span executes.
-pub(crate) fn expand(name: &str, input: TokenStream) -> syn::Result<TokenStream> {
+pub fn expand(name: &str, input: TokenStream) -> syn::Result<TokenStream> {
     if name != "otel" {
         return Err(syn::Error::new(
             Span::call_site(),
@@ -17,7 +17,23 @@ pub(crate) fn expand(name: &str, input: TokenStream) -> syn::Result<TokenStream>
     }
     let path = crate::extension_support::crate_path("effect-otel")?;
     let input: crate::callback_expand::Input = syn::parse2(input)?;
-    let mode = input.mode(&["acquire", "tag", "attribute", "event", "log", "current_context", "envelope", "close", "install_request_hooks", "start", "start_prepared", "instrumented_span"], "span")?;
+    let mode = input.mode(
+        &[
+            "acquire",
+            "tag",
+            "attribute",
+            "event",
+            "log",
+            "current_context",
+            "envelope",
+            "close",
+            "install_request_hooks",
+            "start",
+            "start_prepared",
+            "instrumented_span",
+        ],
+        "span",
+    )?;
     let mut fields = input.fields;
     if mode == "current_context" {
         return fields.finish(quote!(#path::Otel::current_context()));
@@ -89,12 +105,21 @@ pub(crate) fn expand(name: &str, input: TokenStream) -> syn::Result<TokenStream>
         };
         return fields.finish(output);
     }
+    span(fields, &name, &path)
+}
+
+/// Construct an instrumented span from the selected name, options and body callback.
+fn span(
+    mut fields: crate::domain_expand::Fields,
+    name: &TokenStream,
+    path: &TokenStream,
+) -> syn::Result<TokenStream> {
     let body = match (fields.contains("body"), fields.contains("effect")) {
         (true, false) => fields.transform("body", |expr, _| {
             let syn::Expr::Block(block) = expr else {
                 return Err(syn::Error::new_spanned(expr, "otel body must be braced"));
             };
-            crate::extension_support::effect_body(block.block.stmts, &path)
+            crate::extension_support::effect_body(&block.block.stmts, path)
         })?,
         (false, true) => fields.take("effect")?,
         _ => {

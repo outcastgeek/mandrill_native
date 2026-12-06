@@ -33,13 +33,13 @@ use crate::attachments::{
     RoleNormalizerRef, collect_media_attachment_inputs, dedupe_media_attachment_inputs,
     media_attachment_inputs_from_items,
 };
-use crate::definitions::ResourceKind;
 use crate::commands::InputBytes;
-
+use crate::definitions::ResourceKind;
 
 /// Loads assets by identity for presented attachment rows.
-pub type MediaAttachmentAssetLoader<Asset, E, R> =
-    Arc<dyn Fn(Vec<InputBytes>) -> Effect<BTreeMap<InputBytes, Asset>, E, R> + Send + Sync + 'static>;
+pub type MediaAttachmentAssetLoader<Asset, E, R> = Arc<
+    dyn Fn(Vec<InputBytes>) -> Effect<BTreeMap<InputBytes, Asset>, E, R> + Send + Sync + 'static,
+>;
 
 /// Builds one presented item from an asset and an attachment row.
 ///
@@ -92,18 +92,24 @@ pub struct MediaAttachmentPreviewOptions<
     pub build_item: Option<MediaAttachmentItemBuilder<Asset>>,
 }
 
-impl<Asset: Send + 'static, E: Send + 'static, R: Send + Sync + 'static> Clone
-    for MediaAttachmentPreviewOptions<Asset, E, R>
+impl<Asset: Send + 'static, E: Send + 'static, R: Send + Sync + 'static>
+    MediaAttachmentPreviewOptions<Asset, E, R>
 {
-    fn clone(&self) -> Self {
-        Self {
-            request: self.request.clone(),
+    /// # Errors
+    /// Returns a memory error if retaining the optional request fails. The original options remain intact.
+    pub fn try_clone(&self) -> Result<Self, effect::memory::MemoryError> {
+        Ok(Self {
+            request: self
+                .request
+                .as_ref()
+                .map(effect_server::Request::try_clone)
+                .transpose()?,
             form: self.form.clone(),
             inputs: self.inputs.clone(),
             normalize_role: self.normalize_role.clone(),
             load_assets_by_id: self.load_assets_by_id.clone(),
             build_item: self.build_item.clone(),
-        }
+        })
     }
 }
 
@@ -141,12 +147,8 @@ pub struct MediaAttachmentListOptions<
     pub build_item: Option<MediaAttachmentItemBuilder<Asset>>,
 }
 
-impl<
-    Asset: Send + 'static,
-    Row: Send + 'static,
-    E: Send + 'static,
-    R: Send + Sync + 'static,
-> Clone for MediaAttachmentListOptions<Asset, Row, E, R>
+impl<Asset: Send + 'static, Row: Send + 'static, E: Send + 'static, R: Send + Sync + 'static> Clone
+    for MediaAttachmentListOptions<Asset, Row, E, R>
 {
     fn clone(&self) -> Self {
         Self {
@@ -159,12 +161,8 @@ impl<
     }
 }
 
-impl<
-    Asset: Send + 'static,
-    Row: Send + 'static,
-    E: Send + 'static,
-    R: Send + Sync + 'static,
-> Default for MediaAttachmentListOptions<Asset, Row, E, R>
+impl<Asset: Send + 'static, Row: Send + 'static, E: Send + 'static, R: Send + Sync + 'static>
+    Default for MediaAttachmentListOptions<Asset, Row, E, R>
 {
     fn default() -> Self {
         Self {
@@ -189,16 +187,20 @@ pub struct CurrentMediaAttachmentInputOptions<E: Send + 'static, R: Send + Sync 
     pub load_current_items: Option<MediaAttachmentItemLoader<E, R>>,
 }
 
-impl<E: Send + 'static, R: Send + Sync + 'static> Clone
-    for CurrentMediaAttachmentInputOptions<E, R>
-{
-    fn clone(&self) -> Self {
-        Self {
-            request: self.request.clone(),
+impl<E: Send + 'static, R: Send + Sync + 'static> CurrentMediaAttachmentInputOptions<E, R> {
+    /// # Errors
+    /// Returns a memory error if retaining the optional request fails. The original options remain intact.
+    pub fn try_clone(&self) -> Result<Self, effect::memory::MemoryError> {
+        Ok(Self {
+            request: self
+                .request
+                .as_ref()
+                .map(effect_server::Request::try_clone)
+                .transpose()?,
             form: self.form.clone(),
             normalize_role: self.normalize_role.clone(),
             load_current_items: self.load_current_items.clone(),
-        }
+        })
     }
 }
 
@@ -235,18 +237,24 @@ pub struct MediaAttachmentReplaceOptions<
     pub load_replaced_items: Option<MediaAttachmentItemLoader<E, R>>,
 }
 
-impl<Row: Send + 'static, E: Send + 'static, R: Send + Sync + 'static> Clone
-    for MediaAttachmentReplaceOptions<Row, E, R>
+impl<Row: Send + 'static, E: Send + 'static, R: Send + Sync + 'static>
+    MediaAttachmentReplaceOptions<Row, E, R>
 {
-    fn clone(&self) -> Self {
-        Self {
-            request: self.request.clone(),
+    /// # Errors
+    /// Returns a memory error if retaining the optional request fails. The original options remain intact.
+    pub fn try_clone(&self) -> Result<Self, effect::memory::MemoryError> {
+        Ok(Self {
+            request: self
+                .request
+                .as_ref()
+                .map(effect_server::Request::try_clone)
+                .transpose()?,
             form: self.form.clone(),
             normalize_role: self.normalize_role.clone(),
             build_row: self.build_row.clone(),
             replace_rows: self.replace_rows.clone(),
             load_replaced_items: self.load_replaced_items.clone(),
-        }
+        })
     }
 }
 
@@ -315,14 +323,9 @@ where
         ..
     } = options;
     let (Some(load_assets_by_id), Some(build_item)) = (load_assets_by_id, build_item) else {
-        return effect_sync! { body: || Vec::new() };
+        return effect_sync! { body: Vec::new };
     };
-    preview_form_items_from_inputs(
-        inputs,
-        normalize_role,
-        load_assets_by_id,
-        build_item,
-    )
+    preview_form_items_from_inputs(inputs, normalize_role, load_assets_by_id, build_item)
 }
 
 /// Preview the request form selection.
@@ -348,11 +351,12 @@ where
         ..
     } = options;
     effect! {
-        let request = request.clone();
+        let request_capture = request.as_ref().map(Request::try_clone).transpose();
         let form = form.clone();
         let normalize_role = normalize_role.clone();
         let load_assets_by_id = load_assets_by_id.clone();
         let build_item = build_item.clone();
+        let request = crate::media::assets::checked_media_capture(request_capture)?;
         let inputs = collect_media_attachment_inputs(request.as_ref().and(form.as_deref()), normalize_role.as_deref());
         match (load_assets_by_id, build_item) {
             (Some(load_assets_by_id), Some(build_item)) => {
@@ -392,12 +396,12 @@ where
         build_item,
     } = options;
     if owner_content_id.trim().is_empty() {
-        return effect_sync! { body: || Vec::new() };
+        return effect_sync! { body: Vec::new };
     }
     let (Some(list_rows), Some(row_record), Some(load_assets_by_id), Some(build_item)) =
         (list_rows, row_record, load_assets_by_id, build_item)
     else {
-        return effect_sync! { body: || Vec::new() };
+        return effect_sync! { body: Vec::new };
     };
     effect! {
         let list_rows = list_rows.clone();
@@ -405,35 +409,12 @@ where
         let load_assets_by_id = load_assets_by_id.clone();
         let build_item = build_item.clone();
         let rows = list_rows()?;
-        let mut records = Vec::with_capacity(rows.len());
-        let mut asset_ids = Vec::with_capacity(rows.len());
-        for row in rows {
-            let Some(record) = row_record(row) else {
-                continue;
-            };
-            let media_asset_id = record.media_asset_id.trim().to_owned();
-            if media_asset_id.is_empty() {
-                continue;
-            }
-            let mut record = record;
-            record.media_asset_id = media_asset_id.clone();
-            records.push(record);
-            asset_ids.push(media_asset_id);
-        }
+        let (records, asset_ids) = attachment_records_and_ids(rows, &row_record);
         if records.is_empty() {
             Vec::new()
         } else {
             let assets = load_assets_by_id(asset_ids)?;
-            let mut items = Vec::with_capacity(records.len());
-            for (index, record) in records.iter().enumerate() {
-                let Some(asset) = assets.get(&record.media_asset_id) else {
-                    continue;
-                };
-                if let Some(item) = build_item(index, asset.clone(), record.clone()) {
-                    items.push(item);
-                }
-            }
-            items
+            items_from_attachment_records(&records, &assets, &build_item)
         }
     }
 }
@@ -458,10 +439,11 @@ where
         load_current_items,
     } = options;
     effect! {
-        let request = request.clone();
+        let request_capture = request.as_ref().map(Request::try_clone).transpose();
         let form = form.clone();
         let normalize_role = normalize_role.clone();
         let load_current_items = load_current_items.clone();
+        let request = crate::media::assets::checked_media_capture(request_capture)?;
         let requested = dedupe_media_attachment_inputs(
             &collect_media_attachment_inputs(request.as_ref().and(form.as_deref()), normalize_role.as_deref()),
             normalize_role.as_deref(),
@@ -506,15 +488,16 @@ where
         load_replaced_items,
     } = options;
     let (Some(build_row), Some(replace_rows)) = (build_row, replace_rows) else {
-        return effect_sync! { body: || Vec::new() };
+        return effect_sync! { body: Vec::new };
     };
     effect! {
-        let request = request.clone();
+        let request_capture = request.as_ref().map(Request::try_clone).transpose();
         let form = form.clone();
         let normalize_role = normalize_role.clone();
         let build_row = build_row.clone();
         let replace_rows = replace_rows.clone();
         let load_replaced_items = load_replaced_items.clone();
+        let request = crate::media::assets::checked_media_capture(request_capture)?;
         let inputs = collect_media_attachment_inputs(request.as_ref().and(form.as_deref()), normalize_role.as_deref());
         let admitted = AdmittedAttachmentRows::build(inputs, build_row.as_ref());
         let rows = admitted.into_rows();
@@ -548,9 +531,10 @@ where
     let owner_content_id = owner_content_id.to_owned();
     effect! {
         let runtime = runtime.clone();
-        let request = request.clone();
+        let request_capture = request.as_ref().map(Request::try_clone).transpose();
         let owner_type = owner_type.clone();
         let owner_content_id = owner_content_id.clone();
+        let request = crate::media::assets::checked_media_capture(request_capture)?;
         let _items = runtime.replace_attachments_from_request(
             request,
             owner_type,
@@ -609,31 +593,7 @@ where
             Vec::new()
         } else {
             let assets = load_assets_by_id(asset_ids)?;
-            let mut items = Vec::with_capacity(inputs.len());
-            for (index, input) in inputs.iter().enumerate() {
-                let asset_id = input.asset_id.trim();
-                if asset_id.is_empty() {
-                    continue;
-                }
-                let Some(asset) = assets.get(&asset_id) else {
-                    continue;
-                };
-                let record = MediaAttachmentStoreRecord {
-                    id: InputBytes::from([format!("preview-{index}-").as_bytes(), asset_id.as_bytes()].concat()),
-                    media_asset_id: asset_id.to_owned(),
-                    role: normalize_media_attachment_role_with(
-                        &input.role,
-                        normalize_role.as_deref(),
-                    ),
-                    title_override: input.title_override.trim().to_owned(),
-                    caption: input.caption.trim().to_owned(),
-                    alt_override: input.alt_override.trim().to_owned(),
-                };
-                if let Some(item) = build_item(index, asset.clone(), record) {
-                    items.push(item);
-                }
-            }
-            items
+            items_from_preview_inputs(&inputs, normalize_role.as_ref(), &assets, &build_item)
         }
     }
 }
@@ -644,7 +604,7 @@ fn attachment_asset_ids(inputs: &[MediaAttachmentInput]) -> Vec<InputBytes> {
     for input in inputs {
         let asset_id = input.asset_id.trim();
         if !asset_id.is_empty() {
-            asset_ids.push(asset_id.to_owned());
+            asset_ids.push(asset_id);
         }
     }
     asset_ids
@@ -655,8 +615,82 @@ fn normalize_media_attachment_role_with(
     raw: &InputBytes,
     normalize_role: Option<RoleNormalizerRef<'_>>,
 ) -> InputBytes {
-    match normalize_role {
-        Some(normalize_role) => normalize_role(raw.as_bytes()).trim().to_owned(),
-        None => raw.trim().to_owned(),
+    normalize_role.map_or_else(
+        || raw.trim(),
+        |normalize_role| normalize_role(raw.as_bytes()).trim(),
+    )
+}
+
+fn attachment_records_and_ids<Row>(
+    rows: Vec<Row>,
+    row_record: &MediaAttachmentRowRecord<Row>,
+) -> (Vec<MediaAttachmentStoreRecord>, Vec<InputBytes>) {
+    let mut records = Vec::with_capacity(rows.len());
+    let mut asset_ids = Vec::with_capacity(rows.len());
+    for row in rows {
+        let Some(record) = row_record(row) else {
+            continue;
+        };
+        let media_asset_id = record.media_asset_id.trim();
+        if media_asset_id.is_empty() {
+            continue;
+        }
+        let mut record = record;
+        record.media_asset_id = media_asset_id.clone();
+        records.push(record);
+        asset_ids.push(media_asset_id);
     }
+    (records, asset_ids)
+}
+
+fn items_from_attachment_records<Asset: Clone>(
+    records: &[MediaAttachmentStoreRecord],
+    assets: &BTreeMap<InputBytes, Asset>,
+    build_item: &MediaAttachmentItemBuilder<Asset>,
+) -> Vec<MediaAttachmentFormItem> {
+    let mut items = Vec::with_capacity(records.len());
+    for (index, record) in records.iter().enumerate() {
+        let Some(asset) = assets.get(&record.media_asset_id) else {
+            continue;
+        };
+        if let Some(item) = build_item(index, asset.clone(), record.clone()) {
+            items.push(item);
+        }
+    }
+    items
+}
+
+fn items_from_preview_inputs<Asset: Clone>(
+    inputs: &[MediaAttachmentInput],
+    normalize_role: Option<&RoleNormalizer>,
+    assets: &BTreeMap<InputBytes, Asset>,
+    build_item: &MediaAttachmentItemBuilder<Asset>,
+) -> Vec<MediaAttachmentFormItem> {
+    let mut items = Vec::with_capacity(inputs.len());
+    for (index, input) in inputs.iter().enumerate() {
+        let asset_id = input.asset_id.trim();
+        if asset_id.is_empty() {
+            continue;
+        }
+        let Some(asset) = assets.get(&asset_id) else {
+            continue;
+        };
+        let record = MediaAttachmentStoreRecord {
+            id: InputBytes::from(
+                [format!("preview-{index}-").as_bytes(), asset_id.as_bytes()].concat(),
+            ),
+            media_asset_id: asset_id.clone(),
+            role: normalize_media_attachment_role_with(
+                &input.role,
+                normalize_role.map(AsRef::as_ref),
+            ),
+            title_override: input.title_override.trim(),
+            caption: input.caption.trim(),
+            alt_override: input.alt_override.trim(),
+        };
+        if let Some(item) = build_item(index, asset.clone(), record) {
+            items.push(item);
+        }
+    }
+    items
 }

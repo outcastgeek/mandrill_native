@@ -1,10 +1,10 @@
 //! Completed reply descriptions, lazy representation selection and finite witnesses.
 
-use crate::{
-    BodyPolicy, BodyProgram, BodyStatus, ConditionalOutcome, Request,
-    ResourceValidators, ServerError,
-};
 use crate::body::{BodyAdmission, BodySignal, BodySignalWait};
+use crate::{
+    BodyPolicy, BodyProgram, BodyStatus, ConditionalOutcome, Request, ResourceValidators,
+    ServerError,
+};
 use crate::{
     effect_blocking, effect_die, effect_from_result, effect_future, effect_map, effect_resource,
     effect_sync, effect_try_blocking, effect_try_future, stream,
@@ -12,7 +12,7 @@ use crate::{
 use axum::body::Body;
 use bytes::Bytes;
 use effect::effect;
-use effect::{Effect, Exit, Scope};
+use effect::{Effect, Exit, Scope, memory::MetadataLock};
 use headers::HeaderMapExt;
 use http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode};
 
@@ -21,8 +21,426 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use tokio::io::{AsyncReadExt, AsyncSeekExt};
 
+/// Negotiates a response representation, staging its metadata before selecting its body.
+fn choose_response_body<E: Send + 'static, R: Send + Sync + 'static>(
+    select: Box<RepresentationChooser<E, R>>,
+    request: &Request,
+    status: &mut StatusCode,
+    headers: &mut HeaderMap,
+    map_error: &Arc<dyn Fn(ServerError) -> E + Send + Sync>,
+) -> Result<ReplyBody<E, R>, E> {
+    append_response_header(
+        headers,
+        http::header::VARY,
+        HeaderValue::from_static("Accept, Accept-Language"),
+    )
+    .map_err(|error| map_error(error))?;
+    match select(request) {
+        Ok(Some(selected)) => {
+            insert_response_header(headers, http::header::CONTENT_TYPE, selected.media)
+                .map_err(|error| map_error(error))?;
+            if let Some(language) = selected.language {
+                insert_response_header(headers, http::header::CONTENT_LANGUAGE, language)
+                    .map_err(|error| map_error(error))?;
+            }
+            Ok(if request.method() == Method::HEAD {
+                ReplyBody::Native(Body::empty())
+            } else {
+                ReplyBody::Render(selected.render)
+            })
+        }
+        Ok(None) => {
+            *status = StatusCode::NOT_ACCEPTABLE;
+            Ok(ReplyBody::Finite(Bytes::new()))
+        }
+        Err(error) => Err(map_error(error)),
+    }
+}
+
+/// Prepares a native body and converts admission failure to the endpoint's typed error.
+fn prepare_native_response<E: Send + 'static, R: Send + Sync + 'static>(
+    body: Body,
+    status: StatusCode,
+    headers: HeaderMap,
+    request: Request,
+    map_error: Arc<dyn Fn(ServerError) -> E + Send + Sync>,
+    admission: Option<BodyAdmission<E>>,
+    on_error: &Arc<dyn Fn(ServerError) -> E + Send + Sync>,
+) -> Exit<PreparedReply<E, R>, E> {
+    match native_prepared(body, status, headers, request, map_error, admission) {
+        Ok(prepared) => Exit::Success(prepared),
+        Err(error) => Exit::Fail(on_error(ServerError::Memory(error))),
+    }
+}
+
+/// Registers optional upgrade publication and appends retained native work to body finalization.
+async fn finish_native_work<E: Send + 'static, R: Send + Sync + 'static>(
+    work: Effect<(), E, R>,
+    publication: Option<NativePublication<E, R>>,
+    mut prepared: PreparedReply<E, R>,
+    scope: &Scope<E>,
+    env: &Arc<R>,
+    context: effect::NativeContext,
+) -> Exit<PreparedReply<E, R>, E> {
+    #[cfg(not(feature = "websocket"))]
+    let _ = (scope, env, &context);
+    #[cfg(feature = "websocket")]
+    let pending = if let Some(publication) = publication {
+        let (pending, registration) = publication.register(scope);
+        match effect::effect! { run_in_context; context: context, program: registration, environment: env.clone(), }.await {
+                                           Exit::Success(()) => Some(pending),
+                                           Exit::Fail(error) => return Exit::Fail(error),
+                                           Exit::Die(defect) => return Exit::Die(defect),
+                                           Exit::Interrupted => return Exit::Interrupted,
+                                           Exit::FinalizationFailed(failed) => return Exit::FinalizationFailed(failed),
+                                       }
+    } else {
+        None
+    };
+    #[cfg(not(feature = "websocket"))]
+    let _ = publication;
+    #[cfg(feature = "websocket")]
+    if let Some(pending) = pending {
+        prepared
+            .response
+            .extensions_mut()
+            .insert(crate::host::PendingUpgradeExtension(Ok(pending)));
+    }
+    prepared.finish = effect! {
+    bind;
+    program: prepared.finish,
+    body: move |()| work.clone(),
+    };
+    Exit::Success(prepared)
+}
+
+/// Borrowed reply state used when preparing a response body producer.
+struct ProgramReplyPreparation<'a, E: Send + 'static> {
+    /// Request whose method and cancellation determine body behavior.
+    request: &'a Request,
+    /// Scope that owns the body producer until delivery settles.
+    scope: &'a Scope<E>,
+    /// Selected limits and scheduling policy for delivering this body.
+    policy: BodyPolicy,
+    /// Mapping from transport and admission errors to the endpoint's error.
+    map_error: &'a Arc<dyn Fn(ServerError) -> E + Send + Sync>,
+    /// Optional body reservation available to take during producer preparation.
+    admission: &'a mut Option<BodyAdmission<E>>,
+    /// Trailers staged for the producer's terminal delivery.
+    trailers: &'a mut HeaderMap,
+    /// Status selected for the final native response.
+    status: StatusCode,
+    /// Native header map being prepared for publication.
+    headers: &'a mut HeaderMap,
+}
+
+/// Chooses a body producer path based on whether channel capacity was admitted.
+fn prepare_body_program<E: Send + 'static, R: Send + Sync + 'static>(
+    program: &BodyProgram<E, R>,
+    setup: &mut ProgramReplyPreparation<'_, E>,
+) -> Exit<PreparedReply<E, R>, E> {
+    if setup
+        .admission
+        .as_ref()
+        .is_some_and(|admission| admission.channel.is_some())
+    {
+        prepare_admitted_body_program(program, setup)
+    } else {
+        prepare_ordinary_body_program(program, setup)
+    }
+}
+
+/// Builds a producer using its preadmitted channel and typed cleanup controls.
+fn prepare_admitted_body_program<E: Send + 'static, R: Send + Sync + 'static>(
+    program: &BodyProgram<E, R>,
+    setup: &mut ProgramReplyPreparation<'_, E>,
+) -> Exit<PreparedReply<E, R>, E> {
+    let Some(BodyAdmission {
+        completion,
+        wait,
+        channel: Some(channel),
+        resources: Some(resources),
+    }) = setup.admission.take()
+    else {
+        return Exit::Die(effect::LibraryDefect::PreparedConstructionUnbound.into());
+    };
+    let completion = BodySignal::Prepared(completion);
+    let delivery = match delivery_reservations(&completion) {
+        Ok(delivery) => delivery,
+        Err(error) => return Exit::Fail((setup.map_error)(ServerError::Memory(error))),
+    };
+    let channel_completion = match completion.try_clone() {
+        Ok(completion) => completion,
+        Err(error) => return Exit::Fail((setup.map_error)(ServerError::Memory(error))),
+    };
+    let finish_completion = match completion.try_clone() {
+        Ok(completion) => completion,
+        Err(error) => return Exit::Fail((setup.map_error)(ServerError::Memory(error))),
+    };
+    let program_scope = match setup.scope.try_clone() {
+        Ok(scope) => scope,
+        Err(error) => return Exit::Fail((setup.map_error)(ServerError::Memory(error))),
+    };
+    let (body, writer, raw_writer, settlement) = crate::body::prepared_channel(
+        setup.policy,
+        setup.map_error.clone(),
+        channel_completion,
+        channel,
+        resources.config.clone(),
+    );
+    let trailers = std::mem::take(setup.trailers);
+    let trailer_writer = writer.clone();
+    let production = effect! { bind; program: program.execute(writer, program_scope), body: move |()| trailer_writer.trailers(trailers.clone()), };
+    let finish_map = setup.map_error.clone();
+    let close = std::mem::DropGuard::new(raw_writer.clone(), |writer| writer.finish());
+    let finish = crate::endpoint::native_once(move |environment, context| async move {
+        let produced = effect::effect! {
+            run_in_context;
+            context: context,
+            program: production,
+            environment: environment,
+        }
+        .await;
+        if !matches!(produced, Exit::Success(())) {
+            finish_completion.fail();
+        }
+        drop(close);
+        let body_outcome = BodySignalWait::Prepared(wait).wait().await;
+        settlement.await;
+        finish_prepared_channel(produced, body_outcome, raw_writer, resources, &finish_map)
+    });
+    let mut response = http::Response::new(body);
+    *response.status_mut() = setup.status;
+    *response.headers_mut() = std::mem::take(setup.headers);
+    Exit::Success(PreparedReply {
+        response,
+        finish,
+        completion,
+        delivery,
+    })
+}
+
+/// Builds the ordinary native producer and completion gate.
+fn prepare_ordinary_body_program<E: Send + 'static, R: Send + Sync + 'static>(
+    program: &BodyProgram<E, R>,
+    setup: &mut ProgramReplyPreparation<'_, E>,
+) -> Exit<PreparedReply<E, R>, E> {
+    let (completion, wait) = crate::body::admitted_signal(
+        match setup.request.cancellation().try_clone() {
+            Ok(token) => token,
+            Err(error) => return Exit::Fail((setup.map_error)(ServerError::Memory(error))),
+        },
+        setup.admission.take(),
+    );
+    let delivery = match delivery_reservations(&completion) {
+        Ok(delivery) => delivery,
+        Err(error) => return Exit::Fail((setup.map_error)(ServerError::Memory(error))),
+    };
+    let close_completion = match completion.try_clone() {
+        Ok(completion) => completion,
+        Err(error) => return Exit::Fail((setup.map_error)(ServerError::Memory(error))),
+    };
+    let (body, writer, completion) =
+        match crate::body::channel(setup.policy, setup.map_error.clone(), completion) {
+            Ok(channel) => channel,
+            Err(error) => return Exit::Fail((setup.map_error)(ServerError::Memory(error))),
+        };
+    let trailers = std::mem::take(setup.trailers);
+    let trailer_writer = writer.clone();
+    let production = effect! {
+    bind;
+    program: program
+                                   .execute(writer.clone(), match setup.scope.try_clone() { Ok(scope) => scope, Err(error) => return Exit::Fail((setup.map_error)(ServerError::Memory(error))) }),
+    body: move |()| trailer_writer.trailers(trailers.clone()),
+    };
+    let close_writer = writer;
+    let finish = effect_resource! {
+        ensuring;
+        program: production,
+        release: move |outcome| {
+        if !matches!(outcome, effect::PrimaryOutcomeRef::Succeeded) {
+            close_completion.fail();
+        }
+        let writer = close_writer.clone();
+            effect_sync! {
+                body: move || writer.finish(),
+            }
+        },
+    };
+    let wait = completion_wait_effect(wait, setup.map_error.clone());
+    let finish = effect! {
+        bind; program: finish,
+        body: move |()| wait.clone(),
+    };
+    let mut response = http::Response::new(body);
+    *response.status_mut() = setup.status;
+    *response.headers_mut() = std::mem::take(setup.headers);
+    Exit::Success(PreparedReply {
+        response,
+        finish,
+        completion,
+        delivery,
+    })
+}
+
+/// File reply selection that keeps the opened file through the chosen response path.
+enum FileReplyBody<E: Send + 'static, R: Send + Sync + 'static> {
+    /// Incremental reader for the selected file span.
+    Stream(
+        /// Scoped producer that owns the open file.
+        BodyProgram<E, R>,
+    ),
+    /// No emitted body, while keeping the open file for orderly release.
+    Empty(
+        /// File checked while selecting headers and response status.
+        tokio::fs::File,
+    ),
+}
+
+/// Mutable response metadata needed to negotiate a file range.
+struct FileReplyFields<'a> {
+    /// Status updated for an unsatisfiable or partial selection.
+    status: &'a mut StatusCode,
+    /// Headers receiving file range and length metadata.
+    headers: &'a mut HeaderMap,
+}
+
+/// Opens the file and prepares the selected range without running a body for a head request.
+async fn prepare_file<E: Send + 'static, R: Send + Sync + 'static>(
+    path: PathBuf,
+    request: &Request,
+    policy: BodyPolicy,
+    map_error: &Arc<dyn Fn(ServerError) -> E + Send + Sync>,
+    fields: &mut FileReplyFields<'_>,
+) -> std::ops::ControlFlow<Exit<PreparedReply<E, R>, E>, FileReplyBody<E, R>> {
+    use std::ops::ControlFlow::{Break, Continue};
+    let file = match tokio::fs::File::open(path).await {
+        Ok(file) => file,
+        Err(error) => return Break(Exit::Fail(map_error(ServerError::Io(error)))),
+    };
+    let length = match file.metadata().await {
+        Ok(metadata) => metadata.len(),
+        Err(error) => return Break(Exit::Fail(map_error(ServerError::Io(error)))),
+    };
+    let (start, end, partial) = match file_range(request, fields.headers, length) {
+        Ok(Some(range)) => range,
+        Ok(None) => {
+            *fields.status = StatusCode::RANGE_NOT_SATISFIABLE;
+            if let Ok(value) = HeaderValue::try_from(format!("bytes */{length}"))
+                && let Err(error) =
+                    insert_response_header(fields.headers, http::header::CONTENT_RANGE, value)
+            {
+                return Break(Exit::Fail(map_error(error)));
+            }
+            return Continue(FileReplyBody::Empty(file));
+        }
+        Err(error) => return Break(Exit::Fail(map_error(error))),
+    };
+    let remaining = match Reply::<E, R>::apply_file_range_fields(
+        fields.status,
+        fields.headers,
+        start,
+        end,
+        partial,
+        length,
+    ) {
+        Ok(remaining) => remaining,
+        Err(error) => return Break(Exit::Fail(map_error(error))),
+    };
+    if request.method() == Method::HEAD {
+        return Continue(FileReplyBody::Empty(file));
+    }
+    Continue(FileReplyBody::Stream(file_body(
+        file, start, remaining, policy, map_error,
+    )))
+}
+
+/// Creates the incremental producer that reads the negotiated byte span from the open file.
+fn file_body<E: Send + 'static, R: Send + Sync + 'static>(
+    file: tokio::fs::File,
+    start: u64,
+    remaining: u64,
+    policy: BodyPolicy,
+    map_error: &Arc<dyn Fn(ServerError) -> E + Send + Sync>,
+) -> BodyProgram<E, R> {
+    let file = Arc::new(std::sync::Mutex::new(Some(file)));
+    let map = map_error.clone();
+    stream! {
+        body: move |writer| {
+        let file = file.clone();
+        let map = map.clone();
+        effect_future! {
+            exit_with_context; body: move |env: Arc<R>, context| {
+                let file = file.clone();
+                let writer = writer.clone();
+                let map = map.clone();
+                async move {
+                    let Some(mut file) = file
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .take()
+                    else {
+                        return Exit::Die(effect::Defect::static_message(
+                            "file reply already consumed",
+                        ));
+                    };
+                    if let Err(error) =
+                        file.seek(std::io::SeekFrom::Start(start)).await
+                    {
+                        return Exit::Fail(map(ServerError::Io(error)));
+                    }
+                    let mut remaining = remaining;
+                    while remaining > 0 {
+                        let size = usize::try_from(remaining)
+                            .unwrap_or(usize::MAX)
+                            .min(policy.chunk_bytes.get());
+                        let mut bytes = Vec::new();
+                        if bytes.try_reserve_exact(size).is_err() {
+                            return Exit::Fail(map(ServerError::Memory(
+                                effect::memory::MemoryError::CollectionReservationFailed,
+                            )));
+                        }
+                        bytes.resize(size, 0);
+                        let read =
+                            match file.read(&mut bytes).await {
+                                Ok(0) => return Exit::Fail(map(
+                                    ServerError::Invalid(
+                                        "file truncated during delivery"
+                                            .into(),
+                                    ),
+                                )),
+                                Ok(read) => read,
+                                Err(error) => {
+                                    return Exit::Fail(map(
+                                        ServerError::Io(error),
+                                    ));
+                                }
+                            };
+                        bytes.truncate(read);
+                        remaining = remaining.saturating_sub(read as u64);
+                        let result = effect::effect! {
+                            run_in_context;
+                            context: context,
+                            program: crate::stream! { write; writer: writer, bytes: Bytes::from(bytes), },
+                            environment: env.clone(),
+                        }
+                            .await;
+                        if !matches!(result, Exit::Success(())) {
+                            return result;
+                        }
+                    }
+                    Exit::Success(())
+                }
+            }, }
+        },
+    }
+}
+
 /// Explicit trusted markup; dynamic strings use `HtmlContent::text` escaping.
-pub struct HtmlContent(String);
+pub struct HtmlContent(
+    /// Markup escaped on input or explicitly attested as trusted.
+    String,
+);
 impl HtmlContent {
     /// Escape untrusted text for HTML text/attribute contexts.
     pub fn text(text: impl AsRef<str>) -> Self {
@@ -37,20 +455,36 @@ impl HtmlContent {
     }
     /// Mark caller-owned already trusted HTML. This is an explicit trust boundary.
     #[must_use]
-    pub fn trusted(html: String) -> Self {
+    pub const fn trusted(html: String) -> Self {
         Self(html)
     }
 }
 /// A validated serialized Set-Cookie field, preserving one field per cookie.
-pub struct ReplyCookie(HeaderValue);
+pub struct ReplyCookie(
+    /// Validated native header value for exactly one cookie.
+    HeaderValue,
+);
 impl ReplyCookie {
     /// Validate the native cookie serialization before staging response metadata.
-    pub fn new(cookie: cookie::Cookie<'static>) -> Result<Self, ServerError> {
-        HeaderValue::from_str(&cookie.to_string())
+    ///
+    /// # Errors
+    ///
+    /// Returns `Invalid` if the cookie serialization cannot be represented as a
+    /// native Set-Cookie header.
+    pub fn new(
+        cookie: impl std::borrow::Borrow<cookie::Cookie<'static>>,
+    ) -> Result<Self, ServerError> {
+        let cookie: &cookie::Cookie<'static> = std::borrow::Borrow::borrow(&cookie);
+        HeaderValue::try_from(cookie.to_string())
             .map(Self)
             .map_err(|_| ServerError::Invalid("Set-Cookie".into()))
     }
     /// Construct a removal cookie using native expiry/max-age semantics and caller-selected scope.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Invalid` if the removal cookie serialization cannot be represented
+    /// as a native Set-Cookie header.
     pub fn deletion(mut cookie: cookie::Cookie<'static>) -> Result<Self, ServerError> {
         cookie.make_removal();
         Self::new(cookie)
@@ -69,44 +503,175 @@ pub struct FiniteReply {
 /// Ordered metadata operations apply to the final selected native response fields.
 enum HeaderOperation {
     /// Replace every existing value, including terminal-generated metadata.
-    Set(HeaderName, HeaderValue),
+    Set(
+        /// Target header name whose prior occurrences are replaced.
+        HeaderName,
+        /// Replacement field value.
+        HeaderValue,
+    ),
     /// Retain repeated fields in source order.
-    Append(HeaderName, HeaderValue),
+    Append(
+        /// Target header name retaining its prior occurrences.
+        HeaderName,
+        /// Additional field value appended in source order.
+        HeaderValue,
+    ),
     /// Remove every existing terminal or previously staged field value.
-    Remove(HeaderName),
+    Remove(
+        /// Header name whose staged occurrences are all deleted.
+        HeaderName,
+    ),
 }
+/// Maps native header map capacity refusal to the reply head-field limit.
+const fn response_header_limit(_: http::header::MaxSizeReached) -> ServerError {
+    ServerError::OutputLimit(crate::OutputLimit::HeadFields)
+}
+
+/// Replaces the named header and reports native header capacity refusal.
+fn insert_response_header(
+    headers: &mut HeaderMap,
+    name: HeaderName,
+    value: HeaderValue,
+) -> Result<(), ServerError> {
+    headers
+        .try_insert(name, value)
+        .map(|_| ())
+        .map_err(response_header_limit)
+}
+
+/// Appends a header value while retaining any previously staged occurrences.
+fn append_response_header(
+    headers: &mut HeaderMap,
+    name: HeaderName,
+    value: HeaderValue,
+) -> Result<(), ServerError> {
+    headers
+        .try_append(name, value)
+        .map(|_| ())
+        .map_err(response_header_limit)
+}
+
 /// Apply staged operations once to the actual selected response without reordering them.
-fn apply_fields(fields: Vec<HeaderOperation>, headers: &mut HeaderMap) {
+fn apply_fields(fields: Vec<HeaderOperation>, headers: &mut HeaderMap) -> Result<(), ServerError> {
     for field in fields {
         match field {
-            HeaderOperation::Set(name, value) => {
-                headers.insert(name, value);
-            }
-            HeaderOperation::Append(name, value) => {
-                headers.append(name, value);
-            }
+            HeaderOperation::Set(name, value) => insert_response_header(headers, name, value)?,
+            HeaderOperation::Append(name, value) => append_response_header(headers, name, value)?,
             HeaderOperation::Remove(name) => {
                 headers.remove(name);
             }
         }
     }
+    Ok(())
 }
+
+/// Sink for a typed header's encoded values, retaining the first capacity failure.
+struct ResponseHeaderEncoder<'a> {
+    /// Native map receiving the typed header values.
+    headers: &'a mut HeaderMap,
+    /// Name repeated for every encoded field value.
+    name: HeaderName,
+    /// Whether the next value replaces existing fields for this name.
+    first: bool,
+    /// Whether native capacity refused a field value.
+    failed: bool,
+}
+impl Extend<HeaderValue> for ResponseHeaderEncoder<'_> {
+    /// Stages typed values in order and stops on the first native capacity failure.
+    fn extend<T: IntoIterator<Item = HeaderValue>>(&mut self, values: T) {
+        for value in values {
+            if self.failed {
+                break;
+            }
+            self.failed = if self.first {
+                self.headers.try_insert(self.name.clone(), value).is_err()
+            } else {
+                self.headers.try_append(self.name.clone(), value).is_err()
+            };
+            self.first = false;
+        }
+    }
+}
+/// Encodes a typed header into the destination without collecting intermediate values.
+fn encode_response_header<H: headers::Header>(
+    headers: &mut HeaderMap,
+    value: &H,
+) -> Result<(), ServerError> {
+    let mut encoder = ResponseHeaderEncoder {
+        headers,
+        name: H::name().clone(),
+        first: true,
+        failed: false,
+    };
+    value.encode(&mut encoder);
+    if encoder.failed {
+        Err(ServerError::OutputLimit(crate::OutputLimit::HeadFields))
+    } else {
+        Ok(())
+    }
+}
+
+/// Publishes any entity tag and last-modified validators as typed response headers.
+fn write_response_validators(
+    validators: &ResourceValidators,
+    headers: &mut HeaderMap,
+) -> Result<(), ServerError> {
+    if let Some(etag) = &validators.etag {
+        encode_response_header(headers, &etag.clone())?;
+    }
+    if let Some(modified) = validators.last_modified {
+        encode_response_header(headers, &headers::LastModified::from(modified))?;
+    }
+    Ok(())
+}
+
+/// Upgrade publication awaiting registration in the request scope.
+#[cfg(feature = "websocket")]
+type NativePublication<E, R> = crate::websocket::UpgradeReply<E, R>;
+/// Type marker for a build without WebSocket publication.
+#[cfg(not(feature = "websocket"))]
+type NativePublication<E, R> = std::marker::PhantomData<(E, R)>;
 /// Response body ownership category; lazy renderers run only after selection/preconditions.
 enum ReplyBody<E: Send + 'static, R: Send + Sync + 'static> {
     /// A finite, already encoded value.
-    Finite(Bytes),
+    Finite(
+        /// Shared byte contents already encoded for delivery.
+        Bytes,
+    ),
     /// Native opaque body retains its resource owner through terminal polling.
-    Native(Body),
+    Native(
+        /// Opaque body polled by the native transport.
+        Body,
+    ),
     /// Native handshake/body plus a core-owned continuation retained through session completion.
-    NativeOwned(Body, Effect<(), E, R>),
+    NativeOwned(
+        /// Native response body accompanying the owner.
+        Body,
+        /// Work registered in the request scope through session completion.
+        Effect<(), E, R>,
+        /// Optional publication awaiting native upgrade commitment.
+        Option<NativePublication<E, R>>,
+    ),
     /// Incremental Effect producer connected to a bounded native sink.
-    Program(BodyProgram<E, R>),
+    Program(
+        /// Body producer and its delivery instructions.
+        BodyProgram<E, R>,
+    ),
     /// Negotiated renderer selection retains A until a single request chooses an alternative.
-    Choose(Box<RepresentationChooser<E, R>>),
+    Choose(
+        /// One-shot callback retaining the value used for negotiation.
+        Box<RepresentationChooser<E, R>>,
+    ),
     /// Selected renderer, constructed only when the request's negotiation permits it.
-    Render(Effect<Reply<E, R>, E, R>),
+    Render(
+        /// Effect producing the chosen typed reply.
+        Effect<Reply<E, R>, E, R>,
+    ),
     /// Native file range reader retaining its file until body completion.
-    File(PathBuf),
+    File(
+        /// Path opened when request metadata selects the file reply.
+        PathBuf,
+    ),
 }
 /// A completed response description. Values move into one request; descriptions are not reusable bodies.
 pub struct Reply<E: Send + 'static, R: Send + Sync + 'static> {
@@ -124,6 +689,8 @@ pub struct Reply<E: Send + 'static, R: Send + Sync + 'static> {
     validators: Option<ResourceValidators>,
     /// Trailers are emitted after producer completion under the same scope.
     trailers: HeaderMap,
+    /// Whether native header capacity refused a staged trailer.
+    trailers_exhausted: bool,
 }
 /// Draft metadata has no terminal body. Macro syntax enforces exactly one terminal operation.
 pub struct ReplyDraft {
@@ -137,6 +704,8 @@ pub struct ReplyDraft {
     validators: Option<ResourceValidators>,
     /// Trailers retained for the terminal body stream.
     trailers: HeaderMap,
+    /// Whether trailer staging exhausted native header capacity.
+    trailers_exhausted: bool,
 }
 impl Default for ReplyDraft {
     /// The named HTTP OK protocol status is the reply grammar's success status.
@@ -154,45 +723,55 @@ impl ReplyDraft {
             fields: Vec::new(),
             validators: None,
             trailers: HeaderMap::new(),
+            trailers_exhausted: false,
         }
     }
     /// Stage a validated body-bearing status.
-    pub fn status(mut self, status: BodyStatus) -> Self {
+    #[must_use]
+    pub const fn status(mut self, status: BodyStatus) -> Self {
         self.status = status;
         self.explicit_status = true;
         self
     }
     /// Replace a native validated field.
+    #[must_use]
     pub fn header(mut self, name: HeaderName, value: HeaderValue) -> Self {
         self.fields.push(HeaderOperation::Set(name, value));
         self
     }
     /// Append a native field, retaining repeated values such as Set-Cookie.
+    #[must_use]
     pub fn append_header(mut self, name: HeaderName, value: HeaderValue) -> Self {
         self.fields.push(HeaderOperation::Append(name, value));
         self
     }
     /// Remove every existing value for this native field.
+    #[must_use]
     pub fn remove_header(mut self, name: HeaderName) -> Self {
         self.fields.push(HeaderOperation::Remove(name));
         self
     }
     /// Stage a validated redirect/resource location.
+    #[must_use]
     pub fn location(self, value: HeaderValue) -> Self {
         self.header(http::header::LOCATION, value)
     }
     /// Stage created-resource status and location.
+    #[must_use]
     pub fn created(self, value: HeaderValue) -> Self {
         self.status(BodyStatus::Created).location(value)
     }
     /// Stage content language selected by the caller or negotiation engine.
+    #[must_use]
     pub fn content_language(self, value: HeaderValue) -> Self {
         self.header(http::header::CONTENT_LANGUAGE, value)
     }
     /// Preserve native structured Cache-Control semantics.
-    pub fn cache_control(mut self, value: headers::CacheControl) -> Self {
+    #[must_use]
+    pub fn cache_control(mut self, value: impl std::borrow::Borrow<headers::CacheControl>) -> Self {
+        let value: &headers::CacheControl = std::borrow::Borrow::borrow(&value);
         let mut values = Vec::new();
-        <headers::CacheControl as headers::Header>::encode(&value, &mut values);
+        <headers::CacheControl as headers::Header>::encode(value, &mut values);
         for value in values {
             self.fields
                 .push(HeaderOperation::Set(http::header::CACHE_CONTROL, value));
@@ -200,28 +779,36 @@ impl ReplyDraft {
         self
     }
     /// Stage a native validated Vary field; repeated fields remain protocol-compatible.
+    #[must_use]
     pub fn vary(self, value: HeaderValue) -> Self {
         self.append_header(http::header::VARY, value)
     }
     /// Stage response validators and evaluate request preconditions before body generation.
+    #[must_use]
     pub fn validators(mut self, validators: ResourceValidators) -> Self {
         self.validators = Some(validators);
         self
     }
     /// Conditional GET uses the same protocol-order preconditions before rendering.
+    #[must_use]
     pub fn conditional_get(self, validators: ResourceValidators) -> Self {
         self.validators(validators)
     }
     /// Stage a native trailer, emitted under the request's body scope.
+    #[must_use]
     pub fn trailer(mut self, name: HeaderName, value: HeaderValue) -> Self {
-        self.trailers.append(name, value);
+        if self.trailers.try_append(name, value).is_err() {
+            self.trailers_exhausted = true;
+        }
         self
     }
     /// Append one validated native cookie without coalescing Set-Cookie values.
+    #[must_use]
     pub fn set_cookie(self, cookie: ReplyCookie) -> Self {
         self.append_header(http::header::SET_COOKIE, cookie.0)
     }
     /// Append a validated deletion cookie with the caller's original path/domain scope.
+    #[must_use]
     pub fn delete_cookie(self, cookie: ReplyCookie) -> Self {
         self.set_cookie(cookie)
     }
@@ -233,6 +820,7 @@ impl ReplyDraft {
         reply.fields.extend(self.fields);
         reply.validators = self.validators.or(reply.validators);
         reply.trailers = self.trailers;
+        reply.trailers_exhausted |= self.trailers_exhausted;
         reply
     }
     /// Merge this draft into exactly one completed terminal reply.
@@ -247,6 +835,7 @@ impl ReplyDraft {
         reply.fields.extend(self.fields);
         reply.validators = self.validators.or(reply.validators);
         reply.trailers = self.trailers;
+        reply.trailers_exhausted |= self.trailers_exhausted;
         reply
     }
 }
@@ -319,6 +908,7 @@ impl<E: Send + 'static, R: Send + Sync + 'static> Reply<E, R> {
             body: ReplyBody::Native(body),
             validators: None,
             trailers: HeaderMap::new(),
+            trailers_exhausted: false,
         }
     }
     /// Transfer a native response and its Effect-owned continuation into one request scope.
@@ -331,10 +921,24 @@ impl<E: Send + 'static, R: Send + Sync + 'static> Reply<E, R> {
             status_override: false,
             headers: parts.headers,
             fields: Vec::new(),
-            body: ReplyBody::NativeOwned(body, work),
+            body: ReplyBody::NativeOwned(body, work, None),
             validators: None,
             trailers: HeaderMap::new(),
+            trailers_exhausted: false,
         }
+    }
+    #[cfg(feature = "websocket")]
+    /// Stages a native upgrade reply and its pending publication for host registration.
+    pub(crate) fn native_upgrade(
+        response: http::Response<Body>,
+        work: Effect<(), E, R>,
+        publication: crate::websocket::UpgradeReply<E, R>,
+    ) -> Self {
+        let mut reply = crate::reply! { native_owned(response, work), };
+        if let ReplyBody::NativeOwned(_, _, slot) = &mut reply.body {
+            *slot = Some(publication);
+        }
+        reply
     }
     /// Complete an explicit empty OK response.
     #[must_use]
@@ -347,6 +951,7 @@ impl<E: Send + 'static, R: Send + Sync + 'static> Reply<E, R> {
             body: ReplyBody::Finite(Bytes::new()),
             validators: None,
             trailers: HeaderMap::new(),
+            trailers_exhausted: false,
         }
     }
     /// Complete a body-forbidden 204 reply; the DSL rejects additional body/status operations.
@@ -371,8 +976,16 @@ impl<E: Send + 'static, R: Send + Sync + 'static> Reply<E, R> {
         reply
     }
     /// Obtain a finite witness under the caller's encoded-byte limit; no streaming collection occurs.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Limit` if a finite body exceeds the selected limit or carries
+    /// trailers, or `Invalid` if this reply is not a finite-body reply.
     pub fn into_finite(mut self, bytes: NonZeroUsize) -> Result<FiniteReply, ServerError> {
-        apply_fields(std::mem::take(&mut self.fields), &mut self.headers);
+        if self.trailers_exhausted {
+            return Err(ServerError::OutputLimit(crate::OutputLimit::TrailerFields));
+        }
+        apply_fields(std::mem::take(&mut self.fields), &mut self.headers)?;
         match self.body {
             ReplyBody::Finite(body) if body.len() <= bytes.get() && self.trailers.is_empty() => {
                 Ok(FiniteReply {
@@ -383,7 +996,7 @@ impl<E: Send + 'static, R: Send + Sync + 'static> Reply<E, R> {
             }
             ReplyBody::Finite(_) => Err(ServerError::Limit("finite response".into())),
             ReplyBody::Native(_)
-            | ReplyBody::NativeOwned(_, _)
+            | ReplyBody::NativeOwned(_, _, _)
             | ReplyBody::Program(_)
             | ReplyBody::Render(_)
             | ReplyBody::Choose(_)
@@ -402,6 +1015,7 @@ impl<E: Send + 'static, R: Send + Sync + 'static> Reply<E, R> {
             body: ReplyBody::Finite(finite.bytes),
             validators: None,
             trailers: HeaderMap::new(),
+            trailers_exhausted: false,
         }
     }
     /// Select the renderer lazily using media/language quality and exclusions.
@@ -411,26 +1025,19 @@ impl<E: Send + 'static, R: Send + Sync + 'static> Reply<E, R> {
     {
         let mut reply = Self::empty();
         reply.body = ReplyBody::Choose(Box::new(move |request| match choices.select(request)? {
-            Some(index) => match choices.items.get(index) {
+            Some(index) => match choices.items.into_iter().nth(index) {
                 Some(item) => Ok(Some(ChosenReply {
-                    media: item.media.clone(),
-                    language: item.language.clone(),
+                    media: item.media,
+                    language: item.language,
                     render: {
-                        let render = item.render.clone();
-                        let value = Arc::new(std::sync::Mutex::new(Some(value)));
+                        let render = item.render;
+                        let value = MetadataLock::new(Some(value));
                         effect! {
                             defer; body: move || {
-                                let render = render.clone();
-                                let value = value
-                                    .lock()
-                                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                                    .take();
-                                match value {
-                                    Some(value) => render(value),
-                                    None => effect_die! {
-                                        defect: effect::Defect::new("selected renderer value consumed"),
-                                    },
-                                }
+                                let value = value.with(Option::take);
+                                value.map_or_else(|| effect_die! {
+                                    defect: effect::Defect::static_message("selected renderer value consumed"),
+                                }, |value| render(value))
                             },
                         }
                     },
@@ -440,6 +1047,158 @@ impl<E: Send + 'static, R: Send + Sync + 'static> Reply<E, R> {
             None => Ok(None),
         }));
         reply
+    }
+
+    /// Overlays rendered header values and appends trailers to the selected response.
+    fn merge_rendered_fields(
+        &mut self,
+        headers: &HeaderMap,
+        trailers: &HeaderMap,
+    ) -> Result<(), ServerError> {
+        if self.trailers_exhausted {
+            return Err(ServerError::OutputLimit(crate::OutputLimit::TrailerFields));
+        }
+        for name in headers.keys() {
+            self.headers.remove(name);
+            for value in headers.get_all(name) {
+                append_response_header(&mut self.headers, name.clone(), value.clone())?;
+            }
+        }
+        for (name, value) in trailers {
+            self.trailers
+                .try_append(name.clone(), value.clone())
+                .map_err(|_| ServerError::OutputLimit(crate::OutputLimit::TrailerFields))?;
+        }
+        Ok(())
+    }
+
+    /// Updates response length and partial-range fields for the selected file span.
+    fn apply_file_range_fields(
+        status: &mut StatusCode,
+        headers: &mut HeaderMap,
+        start: u64,
+        end: u64,
+        partial: bool,
+        length: u64,
+    ) -> Result<u64, ServerError> {
+        let remaining = end.saturating_sub(start);
+        if partial {
+            *status = StatusCode::PARTIAL_CONTENT;
+            if let Ok(range) =
+                HeaderValue::try_from(format!("bytes {start}-{}/{length}", end.saturating_sub(1)))
+            {
+                insert_response_header(headers, http::header::CONTENT_RANGE, range)?;
+            }
+        }
+        insert_response_header(
+            headers,
+            http::header::ACCEPT_RANGES,
+            HeaderValue::from_static("bytes"),
+        )?;
+        insert_response_header(
+            headers,
+            http::header::CONTENT_LENGTH,
+            HeaderValue::from(remaining),
+        )?;
+        Ok(remaining)
+    }
+
+    /// Applies request preconditions before starting a response producer.
+    fn apply_response_conditions(&mut self, request: &Request) -> Result<bool, ServerError> {
+        if self.trailers_exhausted {
+            return Err(ServerError::OutputLimit(crate::OutputLimit::TrailerFields));
+        }
+        if !matches!(&self.body, ReplyBody::Render(_) | ReplyBody::Choose(_)) {
+            apply_fields(std::mem::take(&mut self.fields), &mut self.headers)?;
+        }
+        if let Some(validators) = &self.validators {
+            write_response_validators(validators, &mut self.headers)?;
+            match validators.evaluate(request) {
+                Ok(ConditionalOutcome::Proceed) => {}
+                Ok(ConditionalOutcome::NotModified) => {
+                    self.status = StatusCode::NOT_MODIFIED;
+                    self.body = ReplyBody::Finite(Bytes::new());
+                }
+                Ok(ConditionalOutcome::PreconditionFailed) => {
+                    self.status = StatusCode::PRECONDITION_FAILED;
+                    self.body = ReplyBody::Finite(Bytes::new());
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        let upgrade = self.status == StatusCode::SWITCHING_PROTOCOLS
+            && matches!(&self.body, ReplyBody::NativeOwned(_, _, _));
+        if self.status.is_informational() && !upgrade {
+            return Err(ServerError::Invalid(
+                "informational status is not a terminal reply".into(),
+            ));
+        }
+        Ok(upgrade
+            || matches!(
+                self.status,
+                StatusCode::NO_CONTENT | StatusCode::RESET_CONTENT | StatusCode::NOT_MODIFIED
+            ))
+    }
+
+    /// Applies the draft overlay to the selected response without restarting selection.
+    fn apply_rendered_overlay(
+        &mut self,
+        headers: &HeaderMap,
+        trailers: &HeaderMap,
+        fields: &mut Vec<HeaderOperation>,
+        status: StatusCode,
+        status_override: bool,
+    ) -> Result<(), ServerError> {
+        self.merge_rendered_fields(headers, trailers)?;
+        self.fields.try_reserve_exact(fields.len()).map_err(|_| {
+            ServerError::Memory(effect::memory::MemoryError::CollectionReservationFailed)
+        })?;
+        self.fields.extend(std::mem::take(fields));
+        if status_override {
+            self.status = status;
+            self.status_override = true;
+        }
+        Ok(())
+    }
+
+    /// Prepares and validates the native response headers before publication.
+    fn prepare_response_headers(&mut self, request: &Request) -> Result<(), ServerError> {
+        let body_forbidden = self.apply_response_conditions(request)?;
+        if body_forbidden {
+            self.body = match std::mem::replace(&mut self.body, ReplyBody::Finite(Bytes::new())) {
+                ReplyBody::NativeOwned(_, work, publication) => {
+                    ReplyBody::NativeOwned(Body::empty(), work, publication)
+                }
+                ReplyBody::Finite(_)
+                | ReplyBody::Native(_)
+                | ReplyBody::Program(_)
+                | ReplyBody::Choose(_)
+                | ReplyBody::Render(_)
+                | ReplyBody::File(_) => ReplyBody::Finite(Bytes::new()),
+            };
+            self.trailers.clear();
+            self.headers.remove(http::header::TRANSFER_ENCODING);
+            if self.status == StatusCode::NO_CONTENT {
+                self.headers.remove(http::header::CONTENT_LENGTH);
+            }
+        }
+        if !body_forbidden
+            && request.method() == Method::HEAD
+            && !matches!(&self.body, ReplyBody::Choose(_) | ReplyBody::File(_))
+        {
+            if let ReplyBody::Finite(bytes) = &self.body {
+                insert_response_header(
+                    &mut self.headers,
+                    http::header::CONTENT_LENGTH,
+                    HeaderValue::from(bytes.len()),
+                )?;
+            }
+            self.body = ReplyBody::Finite(Bytes::new());
+        }
+        if !matches!(&self.body, ReplyBody::Render(_) | ReplyBody::Choose(_)) {
+            apply_fields(std::mem::take(&mut self.fields), &mut self.headers)?;
+        }
+        Ok(())
     }
 
     /// Prepare one reply under its existing owner. The returned producer still waits for delivery.
@@ -453,387 +1212,118 @@ impl<E: Send + 'static, R: Send + Sync + 'static> Reply<E, R> {
     ) -> Effect<PreparedReply<E, R>, E, R> {
         let owned = Arc::new(std::sync::Mutex::new(Some((self, body_admission))));
         effect_future! {
-                   exit_with_context; body: move |env: Arc<R>, context| {
-                   let reply = owned
-                       .lock()
-                       .unwrap_or_else(std::sync::PoisonError::into_inner)
-                       .take();
-                   let request = request.clone();
-                   let scope = scope.clone();
-                   let map_error = map_error.clone();
-                   async move {
-                       let Some((mut reply, mut body_admission)) = reply else {
-                           return Exit::Die(effect::Defect::new("reply already consumed"));
-                       };
-                       loop {
-                           if !matches!(&reply.body, ReplyBody::Render(_) | ReplyBody::Choose(_)) {
-                               apply_fields(std::mem::take(&mut reply.fields), &mut reply.headers);
-                           }
-                           if let Some(validators) = &reply.validators {
-                               validators.write(&mut reply.headers);
-                               match validators.evaluate(&request) {
-                                   Ok(ConditionalOutcome::Proceed) => {}
-                                   Ok(ConditionalOutcome::NotModified) => {
-                                       reply.status = StatusCode::NOT_MODIFIED;
-                                       reply.body = ReplyBody::Finite(Bytes::new());
-                                   }
-                                   Ok(ConditionalOutcome::PreconditionFailed) => {
-                                       reply.status = StatusCode::PRECONDITION_FAILED;
-                                       reply.body = ReplyBody::Finite(Bytes::new());
-                                   }
-                                   Err(error) => return Exit::Fail(map_error(error)),
-                               }
-                           }
-                           let upgrade = reply.status == StatusCode::SWITCHING_PROTOCOLS
-                               && matches!(&reply.body, ReplyBody::NativeOwned(_, _));
-                           if reply.status.is_informational() && !upgrade {
-                               return Exit::Fail(map_error(ServerError::Invalid(
-                                   "informational status is not a terminal reply".into(),
-                               )));
-                           }
-                           let body_forbidden = upgrade
-                               || matches!(
-                                   reply.status,
-                                   StatusCode::NO_CONTENT
-                                       | StatusCode::RESET_CONTENT
-                                       | StatusCode::NOT_MODIFIED
-                               );
-                           if body_forbidden {
-                               reply.body = match reply.body {
-                                   ReplyBody::NativeOwned(_, work) => {
-                                       ReplyBody::NativeOwned(Body::empty(), work)
-                                   }
-                                   ReplyBody::Finite(_)
-                                   | ReplyBody::Native(_)
-                                   | ReplyBody::Program(_)
-                                   | ReplyBody::Choose(_)
-                                   | ReplyBody::Render(_)
-                                   | ReplyBody::File(_) => ReplyBody::Finite(Bytes::new()),
-                               };
-                               reply.trailers.clear();
-                               reply.headers.remove(http::header::TRANSFER_ENCODING);
-                               if reply.status == StatusCode::NO_CONTENT {
-                                   reply.headers.remove(http::header::CONTENT_LENGTH);
-                               }
-                           }
-                           if !body_forbidden
-                               && request.method() == Method::HEAD
-                               && !matches!(&reply.body, ReplyBody::Choose(_) | ReplyBody::File(_))
-                           {
-                               if let ReplyBody::Finite(bytes) = &reply.body
-                                   && let Ok(length) = HeaderValue::from_str(&bytes.len().to_string())
-                               {
-                                   reply.headers.insert(http::header::CONTENT_LENGTH, length);
-                               }
-                               reply.body = ReplyBody::Finite(Bytes::new());
-                           }
-                           if !matches!(&reply.body, ReplyBody::Render(_) | ReplyBody::Choose(_)) {
-                               apply_fields(std::mem::take(&mut reply.fields), &mut reply.headers);
-                           }
-                           match reply.body {
-                               ReplyBody::Render(render) => match effect::effect! {
-                                   run_in_context;
-                                   context: context,
-                                   program: render,
-                                   environment: env.clone(),
-                               }.await {
-                                   Exit::Success(mut selected) => {
-                                       for name in reply.headers.keys() {
-                                           selected.headers.remove(name);
-                                           for value in reply.headers.get_all(name) {
-                                               selected.headers.append(name.clone(), value.clone());
-                                           }
-                                       }
-                                       for (name, value) in &reply.trailers {
-                                           selected.trailers.append(name.clone(), value.clone());
-                                       }
-                                       selected.fields.extend(reply.fields);
-                                       if reply.status_override {
-                                           selected.status = reply.status;
-                                           selected.status_override = true;
-                                       }
-                                       reply = selected;
-                                   }
-                                   Exit::Fail(error) => return Exit::Fail(error),
-                                   Exit::Die(defect) => return Exit::Die(defect),
-                                   Exit::Interrupted => return Exit::Interrupted,
-                                   Exit::FinalizationFailed(failure) => {
-                                       return Exit::FinalizationFailed(failure);
-                                   }
-                               },
-                               ReplyBody::Choose(select) => {
-                                   reply.headers.append(
-                                       http::header::VARY,
-                                       HeaderValue::from_static("Accept, Accept-Language"),
-                                   );
-                                   match select(&request) {
-                                       Ok(Some(selected)) => {
-                                           reply
-                                               .headers
-                                               .insert(http::header::CONTENT_TYPE, selected.media);
-                                           if let Some(language) = selected.language {
-                                               reply
-                                                   .headers
-                                                   .insert(http::header::CONTENT_LANGUAGE, language);
-                                           }
-                                           reply.body = if request.method() == Method::HEAD {
-                                               ReplyBody::Native(Body::empty())
-                                           } else {
-                                               ReplyBody::Render(selected.render)
-                                           };
-                                       }
-                                       Ok(None) => {
-                                           reply.status = StatusCode::NOT_ACCEPTABLE;
-                                           reply.body = ReplyBody::Finite(Bytes::new());
-                                       }
-                                       Err(error) => return Exit::Fail(map_error(error)),
-                                   }
-                               }
-                               ReplyBody::Program(program) => {
-                                   if body_admission.as_ref().is_some_and(|admission| admission.channel.is_some()) {
-                                       let Some(BodyAdmission { completion, wait, channel: Some(channel), resources: Some(resources) }) = body_admission.take() else {
-                                           return Exit::Die(effect::LibraryDefect::PreparedConstructionUnbound.into());
-                                       };
-                                       let completion = BodySignal::Prepared(completion);
-                                       let (body, writer, raw_writer, settlement) = crate::body::prepared_channel(policy, map_error.clone(), completion.clone(), channel, resources.config.clone());
-                                       let trailers = reply.trailers;
-                                       let trailer_writer = writer.clone();
-                                       let production = effect! { bind; program: program.execute(writer, scope.clone()), body: move |()| trailer_writer.trailers(trailers.clone()), };
-                                       let finish_completion = completion.clone();
-                                       let finish_map = map_error.clone();
-                                       let close = std::mem::DropGuard::new(raw_writer.clone(), |writer| writer.finish());
-                                       let finish = crate::endpoint::native_once(move |environment, context| async move {
-                                           let produced = effect::effect! {
-                                               run_in_context;
-                                               context: context,
-                                               program: production,
-                                               environment: environment,
-                                           }.await;
-                                           if !matches!(produced, Exit::Success(())) { finish_completion.fail(); }
-                                           drop(close);
-                                           let body_outcome = BodySignalWait::Prepared(wait).wait().await;
-                                           settlement.await;
-                                           finish_prepared_channel(produced, body_outcome, raw_writer, resources, &finish_map)
-                                       });
-                                       let mut response = http::Response::new(body);
-                                       *response.status_mut() = reply.status;
-                                       *response.headers_mut() = reply.headers;
-                                       return Exit::Success(PreparedReply { response, finish, completion });
-                                   }
-                                   let (completion, wait) = crate::body::admitted_signal(request.cancellation().clone(), body_admission.take());
-                                   let (body, writer, completion) =
-                                       crate::body::channel(policy, map_error.clone(), completion);
-                                   let trailers = reply.trailers;
-                                   let trailer_writer = writer.clone();
-                                   let production = effect! {
-        bind;
-        program: program
-                                       .execute(writer.clone(), scope.clone()),
-        body: move |()| trailer_writer.trailers(trailers.clone()),
-        };
-                                   let close_writer = writer.clone();
-                                   let close_completion = completion.clone();
-                                   let finish = effect_resource! {
-                                       ensuring;
-                                       program: production,
-                                       release: move |outcome| {
-                                       if !matches!(outcome, effect::PrimaryOutcomeRef::Succeeded) {
-                                           close_completion.fail();
-                                       }
-                                       let writer = close_writer.clone();
-                                           effect_sync! {
-                                               body: move || writer.finish(),
-                                           }
-                                       },
-                                   };
-                                   let wait = completion_wait_effect(wait, map_error.clone());
-                                   let finish = effect! {
-                                       bind; program: finish,
-                                       body: move |()| wait.clone(),
-                                   };
-                                   let mut response = http::Response::new(body);
-                                   *response.status_mut() = reply.status;
-                                   *response.headers_mut() = reply.headers;
-                                   return Exit::Success(PreparedReply {
-                                       response,
-                                       finish,
-                                       completion,
-                                   });
-                               }
-                               ReplyBody::File(path) => {
-                                   let file = match tokio::fs::File::open(path).await {
-                                       Ok(file) => file,
-                                       Err(error) => return Exit::Fail(map_error(ServerError::Io(error))),
-                                   };
-                                   let length = match file.metadata().await {
-                                       Ok(metadata) => metadata.len(),
-                                       Err(error) => return Exit::Fail(map_error(ServerError::Io(error))),
-                                   };
-                                   let (start, end, partial) =
-                                       match file_range(&request, &reply.headers, length) {
-                                           Ok(Some(range)) => range,
-                                           Ok(None) => {
-                                               reply.status = StatusCode::RANGE_NOT_SATISFIABLE;
-                                               if let Ok(value) =
-                                                   HeaderValue::from_str(&format!("bytes */{length}"))
-                                               {
-                                                   reply
-                                                       .headers
-                                                       .insert(http::header::CONTENT_RANGE, value);
-                                               }
-                                               return Exit::Success(native_prepared(
-                                                   Body::empty(),
-                                                   reply.status,
-                                                   reply.headers,
-                                                   request,
-                                                   map_error,
-                                           body_admission.take(),
-                                               ));
-                                           }
-                                           Err(error) => return Exit::Fail(map_error(error)),
-                                       };
-                                   let remaining = end.saturating_sub(start);
-                                   if partial {
-                                       reply.status = StatusCode::PARTIAL_CONTENT;
-                                       if let Ok(range) = HeaderValue::from_str(&format!(
-                                           "bytes {start}-{}/{length}",
-                                           end.saturating_sub(1)
-                                       )) {
-                                           reply.headers.insert(http::header::CONTENT_RANGE, range);
-                                       }
-                                   }
-                                   reply.headers.insert(
-                                       http::header::ACCEPT_RANGES,
-                                       HeaderValue::from_static("bytes"),
-                                   );
-                                   if let Ok(length) = HeaderValue::from_str(&remaining.to_string()) {
-                                       reply.headers.insert(http::header::CONTENT_LENGTH, length);
-                                   }
-                                   if request.method() == Method::HEAD {
-                                       return Exit::Success(native_prepared(
-                                           Body::empty(),
-                                           reply.status,
-                                           reply.headers,
-                                           request,
-                                           map_error,
-                                           body_admission.take(),
-                                       ));
-                                   }
-                                   let file = Arc::new(std::sync::Mutex::new(Some(file)));
-                                   let map = map_error.clone();
-                                   reply.body = ReplyBody::Program(stream! {
-                                       body: move |writer| {
-                                       let file = file.clone();
-                                       let map = map.clone();
-                                       effect_future! {
-                                           exit_with_context; body: move |env: Arc<R>, context| {
-                                               let file = file.clone();
-                                               let writer = writer.clone();
-                                               let map = map.clone();
-                                               async move {
-                                                   let Some(mut file) = file
-                                                       .lock()
-                                                       .unwrap_or_else(std::sync::PoisonError::into_inner)
-                                                       .take()
-                                                   else {
-                                                       return Exit::Die(effect::Defect::new(
-                                                           "file reply already consumed",
-                                                       ));
-                                                   };
-                                                   if let Err(error) =
-                                                       file.seek(std::io::SeekFrom::Start(start)).await
-                                                   {
-                                                       return Exit::Fail(map(ServerError::Io(error)));
-                                                   }
-                                                   let mut remaining = remaining;
-                                                   while remaining > 0 {
-                                                       let size = usize::try_from(remaining)
-                                                           .unwrap_or(usize::MAX)
-                                                           .min(policy.chunk_bytes.get());
-                                                       let mut bytes = vec![0; size];
-                                                       let read =
-                                                           match file.read(&mut bytes).await {
-                                                               Ok(0) => return Exit::Fail(map(
-                                                                   ServerError::Invalid(
-                                                                       "file truncated during delivery"
-                                                                           .into(),
-                                                                   ),
-                                                               )),
-                                                               Ok(read) => read,
-                                                               Err(error) => {
-                                                                   return Exit::Fail(map(
-                                                                       ServerError::Io(error),
-                                                                   ));
-                                                               }
-                                                           };
-                                                       bytes.truncate(read);
-                                                       remaining = remaining.saturating_sub(read as u64);
-                                                       let result = effect::effect! {
-                                                           run_in_context;
-                                                           context: context,
-                                                           program: crate::stream! { write; writer: writer, bytes: Bytes::from(bytes), },
-                                                           environment: env.clone(),
-                                                       }
-                                                           .await;
-                                                       if !matches!(result, Exit::Success(())) {
-                                                           return result;
-                                                       }
-                                                   }
-                                                   Exit::Success(())
-                                               }
-                                           }, }
-                                       },
-                                   });
-                               }
-                               ReplyBody::Finite(bytes) => {
-                                   let body =
-                                       crate::body::with_trailers(Body::from(bytes), reply.trailers);
-                                   return Exit::Success(native_prepared(
-                                       body,
-                                       reply.status,
-                                       reply.headers,
-                                       request,
-                                       map_error,
-                                           body_admission.take(),
-                                   ));
-                               }
-                               ReplyBody::Native(body) => {
-                                   return Exit::Success(native_prepared(
-                                       crate::body::with_trailers(body, reply.trailers),
-                                       reply.status,
-                                       reply.headers,
-                                       request,
-                                       map_error,
-                                           body_admission.take(),
-                                   ));
-                               }
-                               ReplyBody::NativeOwned(body, work) => {
-                                   let mut prepared = native_prepared(
-                                       crate::body::with_trailers(body, reply.trailers),
-                                       reply.status,
-                                       reply.headers,
-                                       request,
-                                       map_error,
-                                           body_admission.take(),
-                                   );
-                                   prepared.finish = effect! {
-        bind;
-        program: prepared.finish,
-        body: move |()| work.clone(),
-        };
-                                   return Exit::Success(prepared);
-                               }
-                           }
-                       }
-                   }
-               }, }
+            exit_with_context; body: move |env: Arc<R>, context| {
+            let retained = scope.try_clone().and_then(|scope| Ok((scope, request.try_clone()?)));
+            let reply = retained.as_ref().ok().and_then(|_| owned
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .take());
+            let map_error = map_error.clone();
+            async move {
+                let (scope, request) = match retained { Ok(retained) => retained, Err(error) => return Exit::Fail(map_error(ServerError::Memory(error))) };
+                let Some((mut reply, mut body_admission)) = reply else {
+                    return Exit::Die(effect::Defect::static_message("reply already consumed"));
+                };
+                loop {
+                    if let Err(error) = reply.prepare_response_headers(&request) {
+                        return Exit::Fail(map_error(error));
+                    }
+                    match reply.body {
+                        ReplyBody::Render(render) => match effect::effect! {
+                            run_in_context;
+                            context: context,
+                            program: render,
+                            environment: env.clone(),
+                        }.await.into_failure() {
+                            Ok(mut selected) => {
+                                if let Err(error) = selected.apply_rendered_overlay(&reply.headers, &reply.trailers, &mut reply.fields, reply.status, reply.status_override) {
+                                    return Exit::Fail(map_error(error));
+                                }
+                                reply = selected;
+                            }
+                            Err(failure) => return failure,
+                        },
+                        ReplyBody::Choose(select) => {
+                            reply.body = match choose_response_body(select, &request, &mut reply.status, &mut reply.headers, &map_error) {
+                                Ok(body) => body,
+                                Err(error) => return Exit::Fail(error),
+                            };
+                        }
+                        ReplyBody::Program(program) => {
+                            return prepare_body_program(&program, &mut ProgramReplyPreparation {
+                                request: &request,
+                                scope: &scope,
+                                policy,
+                                map_error: &map_error,
+                                admission: &mut body_admission,
+                                trailers: &mut reply.trailers,
+                                status: reply.status,
+                                headers: &mut reply.headers,
+                            });
+                        }
+                        ReplyBody::File(path) => {
+                            match prepare_file(path, &request, policy, &map_error, &mut FileReplyFields {
+                                status: &mut reply.status,
+                                headers: &mut reply.headers,
+                            }).await {
+                                std::ops::ControlFlow::Break(exit) => return exit,
+                                std::ops::ControlFlow::Continue(FileReplyBody::Stream(program)) => {
+                                    reply.body = ReplyBody::Program(program);
+                                }
+                                std::ops::ControlFlow::Continue(FileReplyBody::Empty(_file)) => {
+                                    return prepare_native_response(Body::empty(), reply.status, reply.headers, request, map_error.clone(), body_admission.take(), &map_error);
+                                }
+                            }
+                        }
+                        ReplyBody::Finite(bytes) => {
+                            let body =
+                                crate::body::with_trailers(Body::from(bytes), reply.trailers);
+                            return prepare_native_response(
+                                body,
+                                reply.status,
+                                reply.headers,
+                                request,
+                                map_error.clone(),
+                                    body_admission.take(), &map_error);
+                        }
+                        ReplyBody::Native(body) => {
+                            return prepare_native_response(
+                                crate::body::with_trailers(body, reply.trailers),
+                                reply.status,
+                                reply.headers,
+                                request,
+                                map_error.clone(),
+                                    body_admission.take(), &map_error);
+                        }
+                        ReplyBody::NativeOwned(body, work, publication) => {
+                            let prepared = match native_prepared(
+                                crate::body::with_trailers(body, reply.trailers),
+                                reply.status,
+                                reply.headers,
+                                request,
+                                map_error.clone(),
+                                    body_admission.take(),
+                            ) { Ok(prepared) => prepared, Err(error) => return Exit::Fail(map_error(ServerError::Memory(error))) };
+                            return finish_native_work(work, publication, prepared, &scope, &env, context).await;
+                        }
+                    }
+                }
+            }
+        }, }
     }
 }
 /// Redirect codes are selected explicitly and validated separately from body statuses.
 #[derive(Clone, Copy)]
-pub struct RedirectStatus(StatusCode);
+pub struct RedirectStatus(
+    /// Status validated against the supported HTTP redirect codes.
+    StatusCode,
+);
 impl RedirectStatus {
     /// Validate a native 301/302/303/307/308 redirect status.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Invalid` unless status is one of the supported redirect statuses.
     pub fn new(status: StatusCode) -> Result<Self, ServerError> {
         if matches!(
             status,
@@ -859,13 +1349,15 @@ struct ChosenReply<E: Send + 'static, R: Send + Sync + 'static> {
     render: Effect<Reply<E, R>, E, R>,
 }
 /// An interpreted response plus remaining owned producer/delivery work.
-pub(crate) struct PreparedReply<E: Send + 'static, R: Send + Sync + 'static> {
+pub struct PreparedReply<E: Send + 'static, R: Send + Sync + 'static> {
     /// Response transfers into axum once; constructing it is not completion.
     pub(crate) response: http::Response<Body>,
     /// Managed body program and delivery gate run before request scope closure.
     pub(crate) finish: Effect<(), E, R>,
     /// Native boundary state for completion observers.
     pub(crate) completion: BodySignal,
+    /// Separate completion owners reserved for delivery tracking.
+    pub(crate) delivery: [BodySignal; 2],
 }
 /// A concrete media/language representation with a lazy typed renderer.
 pub struct Representation<A, E: Send + 'static, R: Send + Sync + 'static> {
@@ -878,6 +1370,11 @@ pub struct Representation<A, E: Send + 'static, R: Send + Sync + 'static> {
 }
 impl<A, E: Send + 'static, R: Send + Sync + 'static> Representation<A, E, R> {
     /// Validate concrete media/language metadata before serving; no renderer is invoked.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Invalid` for non-text or malformed/wildcard media metadata, or
+    /// invalid language metadata, before any renderer is invoked.
     pub fn new(
         media: HeaderValue,
         language: Option<HeaderValue>,
@@ -918,35 +1415,50 @@ impl<A, E: Send + 'static, R: Send + Sync + 'static> Representation<A, E, R> {
 /// Ordered nonempty representation alternatives checked once at registration time.
 pub struct Representations<A, E: Send + 'static, R: Send + Sync + 'static> {
     /// Declaration order breaks otherwise equal preferences.
-    items: Arc<[Representation<A, E, R>]>,
+    items: Vec<Representation<A, E, R>>,
 }
 impl<A, E: Send + 'static, R: Send + Sync + 'static> Representations<A, E, R> {
     /// Reject empty/duplicate alternatives without evaluating renderers.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Configuration` for an empty or duplicate representation set, or
+    /// propagates invalid media metadata or a memory refusal while reserving duplicate
+    /// tracking. No renderer runs during construction.
     pub fn new(items: Vec<Representation<A, E, R>>) -> Result<Self, ServerError> {
         if items.is_empty() {
             return Err(ServerError::Configuration("empty representations".into()));
         }
-        let mut seen = std::collections::BTreeSet::new();
+        let mut seen: Vec<(MediaParts<'_>, Option<&str>)> = Vec::new();
+        seen.try_reserve_exact(items.len()).map_err(|_| {
+            ServerError::Memory(effect::memory::MemoryError::CollectionReservationFailed)
+        })?;
         for item in &items {
-            if !seen.insert((
-                media_parts(
-                    item.media
-                        .to_str()
-                        .map_err(|_| ServerError::Invalid("media type".into()))?,
-                )?,
-                item.language
-                    .as_ref()
-                    .and_then(|language| language.to_str().ok())
-                    .map(str::to_ascii_lowercase),
-            )) {
+            let media = media_parts(
+                item.media
+                    .to_str()
+                    .map_err(|_| ServerError::Invalid("media type".into()))?,
+            )?;
+            let language = item
+                .language
+                .as_ref()
+                .and_then(|language| language.to_str().ok());
+            if seen.iter().any(|(previous, previous_language)| {
+                previous.equivalent(&media)
+                    && match (previous_language, language) {
+                        (Some(previous), Some(language)) => previous.eq_ignore_ascii_case(language),
+                        (None, None) => true,
+                        _ => false,
+                    }
+            }) {
                 return Err(ServerError::Configuration(
                     "duplicate representation".into(),
                 ));
             }
+            seen.push((media, language));
         }
-        Ok(Self {
-            items: items.into(),
-        })
+        drop(seen);
+        Ok(Self { items })
     }
     /// Select by most-specific range, then quality; exclusions override less-specific wildcards.
     fn select(&self, request: &Request) -> Result<Option<usize>, ServerError> {
@@ -955,19 +1467,23 @@ impl<A, E: Send + 'static, R: Send + Sync + 'static> Representations<A, E, R> {
         let mut winner = None;
         let mut best = None;
         for (index, item) in self.items.iter().enumerate() {
-            let (concrete, parameters) = media_parts(
+            let concrete = media_parts(
                 item.media
                     .to_str()
                     .map_err(|_| ServerError::Invalid("media type".into()))?,
             )?;
             let media_match = choose_preference(&media, |preference| {
-                let range = &preference.range;
+                let range = preference.range;
                 let specificity = if range == "*/*" {
                     0
-                } else if range.ends_with("/*") && concrete.starts_with(range.trim_end_matches('*'))
+                } else if range.ends_with("/*")
+                    && concrete
+                        .base
+                        .get(..range.len().saturating_sub(1))
+                        .is_some_and(|base| base.eq_ignore_ascii_case(range.trim_end_matches('*')))
                 {
                     1
-                } else if range.eq_ignore_ascii_case(&concrete) {
+                } else if range.eq_ignore_ascii_case(concrete.base) {
                     2
                 } else {
                     return None;
@@ -975,7 +1491,7 @@ impl<A, E: Send + 'static, R: Send + Sync + 'static> Representations<A, E, R> {
                 if !preference
                     .parameters
                     .iter()
-                    .all(|(name, value)| parameters.get(name) == Some(value))
+                    .all(|parameter| concrete.matches_parameter(parameter))
                 {
                     return None;
                 }
@@ -985,16 +1501,18 @@ impl<A, E: Send + 'static, R: Send + Sync + 'static> Representations<A, E, R> {
                 .language
                 .as_ref()
                 .and_then(|value| value.to_str().ok())
-                .unwrap_or("")
-                .to_ascii_lowercase();
+                .unwrap_or("");
             let language_match = choose_preference(&languages, |preference| {
-                let range = &preference.range;
+                let range = preference.range;
                 if range == "*" {
                     Some((0, 0))
-                } else if language == *range
-                    || language
-                        .strip_prefix(range.as_str())
-                        .is_some_and(|tail| tail.starts_with('-'))
+                } else if language.eq_ignore_ascii_case(range)
+                    || (language
+                        .get(..range.len())
+                        .is_some_and(|head| head.eq_ignore_ascii_case(range))
+                        && language
+                            .get(range.len()..)
+                            .is_some_and(|tail| tail.starts_with('-')))
                 {
                     Some((range.len(), 0))
                 } else {
@@ -1016,16 +1534,16 @@ impl<A, E: Send + 'static, R: Send + Sync + 'static> Representations<A, E, R> {
     }
 }
 /// Native Accept family range and integer thousandths quality, avoiding float ordering ambiguity.
-struct Preference {
-    /// Normalized media/language range.
-    range: String,
+struct Preference<'a> {
+    /// Media/language range borrowed from the request, matched without case.
+    range: &'a str,
     /// RFC quality in thousandths, inclusive 0..1000.
     quality: u16,
     /// Media parameters before q contribute to both matching and specificity.
-    parameters: std::collections::BTreeMap<String, String>,
+    parameters: Vec<MediaParameter<'a>>,
 }
 /// Parse repeated Accept-family fields with protocol quality bounds and exclusion preservation.
-fn preferences(headers: &HeaderMap, name: HeaderName) -> Result<Vec<Preference>, ServerError> {
+fn preferences(headers: &HeaderMap, name: HeaderName) -> Result<Vec<Preference<'_>>, ServerError> {
     let is_media = name == http::header::ACCEPT;
     let mut output = Vec::new();
     for value in headers.get_all(name) {
@@ -1033,8 +1551,8 @@ fn preferences(headers: &HeaderMap, name: HeaderName) -> Result<Vec<Preference>,
             .to_str()
             .map_err(|_| ServerError::Invalid("negotiation header".into()))?;
         for entry in split_quoted(value, ',')? {
-            let mut parts = split_quoted(entry, ';')?.into_iter();
-            let range = parts.next().unwrap_or("").trim().to_ascii_lowercase();
+            let mut parts = QuotedParts::new(entry, ';');
+            let range = parts.next().transpose()?.unwrap_or("").trim();
             if is_media {
                 range
                     .parse::<headers::ContentType>()
@@ -1052,8 +1570,9 @@ fn preferences(headers: &HeaderMap, name: HeaderName) -> Result<Vec<Preference>,
             }
             let mut quality = 1000;
             let mut seen_quality = false;
-            let mut parameters = std::collections::BTreeMap::new();
+            let mut parameters = Vec::<MediaParameter<'_>>::new();
             for parameter in parts {
+                let parameter = parameter?;
                 let (name, value) = parameter
                     .trim()
                     .split_once('=')
@@ -1065,10 +1584,14 @@ fn preferences(headers: &HeaderMap, name: HeaderName) -> Result<Vec<Preference>,
                     seen_quality = true;
                     quality = parse_quality(value.trim())?;
                 } else if !seen_quality && is_media {
-                    let (name, value) = media_parameter(name, value)?;
-                    if parameters.insert(name, value).is_some() {
+                    let parameter = MediaParameter::parse(parameter)?;
+                    if parameters
+                        .iter()
+                        .any(|previous| previous.name.eq_ignore_ascii_case(parameter.name))
+                    {
                         return Err(ServerError::Duplicate("media parameter".into()));
                     }
+                    parameters.push(parameter);
                 } else if !is_media {
                     return Err(ServerError::Invalid("language parameter".into()));
                 }
@@ -1110,65 +1633,182 @@ fn split_quoted(text: &str, separator: char) -> Result<Vec<&str>, ServerError> {
     output.push(text.get(start..).unwrap_or(""));
     Ok(output)
 }
-/// Normalize parameter names and charset values; other MIME values retain their case.
-fn media_parameter(name: &str, value: &str) -> Result<(String, String), ServerError> {
-    let name = name.trim().to_ascii_lowercase();
-    let value = value.trim();
-    if name.is_empty() || value.is_empty() {
-        return Err(ServerError::Invalid("media parameter".into()));
+/// A borrowed view of native-validated MIME metadata. Parameter order is irrelevant;
+/// duplicate names are refused before any lookup, including on the actual media type.
+pub struct MediaParts<'a> {
+    /// Original validated media metadata from which parameter slices are borrowed.
+    text: &'a str,
+    /// Borrowed media type and subtype before any parameters.
+    base: &'a str,
+}
+
+/// The same quoted delimiter grammar used by negotiation, without a collected Vec.
+struct QuotedParts<'a> {
+    /// Wire text yet to be traversed.
+    remaining: Option<&'a str>,
+    /// Delimiter recognized outside quoted text.
+    separator: char,
+}
+impl<'a> QuotedParts<'a> {
+    /// Starts a borrowed iterator over quote-aware fields separated by the selected delimiter.
+    const fn new(text: &'a str, separator: char) -> Self {
+        Self {
+            remaining: Some(text),
+            separator,
+        }
     }
-    let mut decoded = String::new();
-    let mut escaped = false;
-    let value = if let Some(value) = value
-        .strip_prefix('"')
-        .and_then(|value| value.strip_suffix('"'))
-    {
-        for character in value.chars() {
+}
+impl<'a> Iterator for QuotedParts<'a> {
+    /// Borrowed field or malformed quoting error.
+    type Item = Result<&'a str, ServerError>;
+    /// Yields the next field, ignoring escaped and quoted delimiters.
+    fn next(&mut self) -> Option<Self::Item> {
+        let text = self.remaining.take()?;
+        let mut quoted = false;
+        let mut escaped = false;
+        for (index, character) in text.char_indices() {
             if escaped {
-                decoded.push(character);
                 escaped = false;
-            } else if character == '\\' {
+            } else if quoted && character == '\\' {
                 escaped = true;
-            } else {
-                decoded.push(character);
+            } else if character == '"' {
+                quoted.toggle();
+            } else if character == self.separator && !quoted {
+                self.remaining = text.get(index + character.len_utf8()..);
+                return Some(Ok(text.get(..index).unwrap_or("")));
             }
         }
-        if escaped {
-            return Err(ServerError::Invalid("media parameter".into()));
-        }
-        decoded
-    } else {
-        value.to_owned()
-    };
-    let value = if name == "charset" {
-        value.to_ascii_lowercase()
-    } else {
-        value
-    };
-    Ok((name, value))
+        Some(if quoted || escaped {
+            Err(ServerError::Invalid("quoted media parameter".into()))
+        } else {
+            Ok(text)
+        })
+    }
 }
-/// Parse concrete media metadata through the native MIME parser before matching parameters.
-pub(crate) fn media_parts(
-    text: &str,
-) -> Result<(String, std::collections::BTreeMap<String, String>), ServerError> {
-    let checked = text
-        .parse::<headers::ContentType>()
-        .map_err(|_| ServerError::Invalid("media type".into()))?
-        .to_string();
-    let mut parts = split_quoted(&checked, ';')?.into_iter();
-    let base = parts.next().unwrap_or("").trim().to_ascii_lowercase();
-    let mut parameters = std::collections::BTreeMap::new();
-    for parameter in parts {
-        let (name, value) = parameter
+
+/// Borrowed media parameter with its wire quoting state.
+struct MediaParameter<'a> {
+    /// Trimmed parameter name used for case-insensitive comparison.
+    name: &'a str,
+    /// Borrowed parameter value with any matching outer quotes removed.
+    value: &'a str,
+    /// Whether quoted escapes must be decoded when comparing the value.
+    quoted: bool,
+}
+impl<'a> MediaParameter<'a> {
+    /// Splits, trims, and checks a nonempty name and value from wire text.
+    fn parse(text: &'a str) -> Result<Self, ServerError> {
+        let (name, value) = text
             .trim()
             .split_once('=')
             .ok_or_else(|| ServerError::Invalid("media parameter".into()))?;
-        let (name, value) = media_parameter(name, value)?;
-        if parameters.insert(name, value).is_some() {
-            return Err(ServerError::Duplicate("media parameter".into()));
+        let (name, value) = (name.trim(), value.trim());
+        if name.is_empty() || value.is_empty() {
+            return Err(ServerError::Invalid("media parameter".into()));
+        }
+        let quoted = value
+            .strip_prefix('"')
+            .and_then(|value| value.strip_suffix('"'));
+        Ok(Self {
+            name,
+            value: quoted.unwrap_or(value),
+            quoted: quoted.is_some(),
+        })
+    }
+    /// Iterates over value bytes with quoted escapes consumed.
+    fn decoded(&self) -> impl Iterator<Item = u8> + '_ {
+        let mut bytes = self.value.bytes();
+        std::iter::from_fn(move || match bytes.next() {
+            Some(b'\\') if self.quoted => bytes.next(),
+            byte => byte,
+        })
+    }
+    /// Compares parameter names and decoded values using the parameter's case rules.
+    fn equivalent(&self, other: &Self) -> bool {
+        let insensitive = self.name.eq_ignore_ascii_case("charset");
+        self.name.eq_ignore_ascii_case(other.name)
+            && self
+                .decoded()
+                .map(|byte| {
+                    if insensitive {
+                        byte.to_ascii_lowercase()
+                    } else {
+                        byte
+                    }
+                })
+                .eq(other.decoded().map(|byte| {
+                    if insensitive {
+                        byte.to_ascii_lowercase()
+                    } else {
+                        byte
+                    }
+                }))
+    }
+}
+impl MediaParts<'_> {
+    /// Iterates over parsed parameters following the media type.
+    fn parameters(&self) -> impl Iterator<Item = Result<MediaParameter<'_>, ServerError>> {
+        QuotedParts::new(self.text, ';')
+            .skip(1)
+            .map(|part| part.and_then(MediaParameter::parse))
+    }
+    /// Finds a wire parameter equivalent to the selected expected parameter.
+    fn matches_parameter(&self, expected: &MediaParameter<'_>) -> bool {
+        self.parameters()
+            .filter_map(Result::ok)
+            .any(|parameter| parameter.equivalent(expected))
+    }
+    /// Verifies that every expected parameter occurs in this borrowed media type.
+    fn contains_parameters(&self, expected: &Self) -> bool {
+        expected
+            .parameters()
+            .all(|parameter| parameter.is_ok_and(|expected| self.matches_parameter(&expected)))
+    }
+    /// Compares base type and complete parameter sets independently of parameter order.
+    fn equivalent(&self, other: &Self) -> bool {
+        self.base.eq_ignore_ascii_case(other.base)
+            && self.parameters().count() == other.parameters().count()
+            && self.contains_parameters(other)
+    }
+    /// Checks that actual metadata matches the expected base type and required parameters.
+    pub(crate) fn accepts(&self, actual: &Self) -> bool {
+        self.base.eq_ignore_ascii_case(actual.base) && actual.contains_parameters(self)
+    }
+}
+
+/// Keep native MIME validation, then compare borrowed wire fields. There is no
+/// formatted MIME String, split Vec, parameter `BTreeMap`, or copied name/value.
+///
+/// # Errors
+///
+/// Propagates native media or quoted-parameter syntax errors, or returns
+/// `Duplicate` for repeated media parameter names.
+pub fn media_parts(text: &str) -> Result<MediaParts<'_>, ServerError> {
+    text.parse::<headers::ContentType>()
+        .map_err(|_| ServerError::Invalid("media type".into()))?;
+    let base = QuotedParts::new(text, ';')
+        .next()
+        .transpose()?
+        .unwrap_or("")
+        .trim();
+    // Native MIME normalization removes an entirely empty parameter list.
+    // Preserve that rule without formatting its owned representation. A trailing
+    // empty part AFTER a real parameter remains visible, matching the previous
+    // parser's validation; native validation above still rejects interior gaps.
+    let text = match text.split_once(';') {
+        Some((_, parameters)) if parameters.trim().is_empty() => base,
+        _ => text,
+    };
+    let media = MediaParts { text, base };
+    for (index, parameter) in media.parameters().enumerate() {
+        let parameter = parameter?;
+        for previous in media.parameters().take(index) {
+            if previous?.name.eq_ignore_ascii_case(parameter.name) {
+                return Err(ServerError::Duplicate("media parameter".into()));
+            }
         }
     }
-    Ok((base, parameters))
+    Ok(media)
 }
 /// RFC 9110 qvalue precision is at most three decimal digits and never exceeds one.
 fn parse_quality(text: &str) -> Result<u16, ServerError> {
@@ -1183,15 +1823,20 @@ fn parse_quality(text: &str) -> Result<u16, ServerError> {
     if whole == "1" {
         return Ok(1000);
     }
-    let padded = format!("{fraction:0<3}");
-    padded
-        .parse::<u16>()
-        .map_err(|_| ServerError::Invalid("quality".into()))
+    let value = fraction
+        .bytes()
+        .fold(0u16, |value, digit| value * 10 + u16::from(digit - b'0'));
+    Ok(match fraction.len() {
+        0 => 0,
+        1 => value * 100,
+        2 => value * 10,
+        _ => value,
+    })
 }
 /// Match specificity before quality, so a specific q=0 excludes a wildcard q=1.
 fn choose_preference(
-    preferences: &[Preference],
-    matches: impl Fn(&Preference) -> Option<(usize, usize)>,
+    preferences: &[Preference<'_>],
+    matches: impl Fn(&Preference<'_>) -> Option<(usize, usize)>,
 ) -> Option<(u16, (usize, usize))> {
     if preferences.is_empty() {
         return Some((1000, (0, 0)));
@@ -1204,19 +1849,32 @@ fn choose_preference(
         .max_by_key(|(quality, specificity)| (*specificity, *quality))
 }
 
+// Both aliases remain local until all retains succeed. Refusal on the second
+// retain drops the first alias and leaves the original completion owner intact.
+/// Reserves both delivery owners before any of them can escape the preparation path.
+fn delivery_reservations(
+    completion: &BodySignal,
+) -> Result<[BodySignal; 2], effect::memory::MemoryError> {
+    Ok([completion.try_clone()?, completion.try_clone()?])
+}
+
 /// Wrap a native finite/opaque body and await actual body delivery under its request owner.
 fn native_prepared<E: Send + 'static, R: Send + Sync + 'static>(
     body: Body,
     status: StatusCode,
     headers: HeaderMap,
-    request: Request,
+    request: impl std::borrow::Borrow<Request>,
     map: Arc<dyn Fn(ServerError) -> E + Send + Sync>,
     body_admission: Option<BodyAdmission<E>>,
-) -> PreparedReply<E, R> {
-    let (completion, wait) = crate::body::admitted_signal(request.cancellation().clone(), body_admission);
+) -> Result<PreparedReply<E, R>, effect::memory::MemoryError> {
+    let request: &Request = request.borrow();
+    let (completion, wait) =
+        crate::body::admitted_signal(request.cancellation().try_clone()?, body_admission);
+    let delivery = delivery_reservations(&completion)?;
+    let observed_completion = completion.try_clone()?;
     let observed = crate::body::ObservedBody {
         body,
-        completion: completion.clone(),
+        completion: observed_completion,
         limits: None,
         failed: false,
     };
@@ -1224,33 +1882,61 @@ fn native_prepared<E: Send + 'static, R: Send + Sync + 'static>(
     *response.status_mut() = status;
     *response.headers_mut() = headers;
     let finish = completion_wait_effect(wait, map);
-    PreparedReply {
+    Ok(PreparedReply {
         response,
         finish,
         completion,
-    }
+        delivery,
+    })
 }
 // Aggregate the physically retained channel outcomes in publication order.
+/// Aggregates retained producer and delivery failures in publication order.
 fn finish_prepared_channel<E: Send + 'static>(
-    produced: Exit<(), E>, body: crate::BodyOutcome,
+    produced: Exit<(), E>,
+    body: crate::BodyOutcome,
     writer: crate::prepared_streaming_channel::Writer,
     resources: crate::prepared_body_completion::PreparedBodyExitResources<E>,
     map: &Arc<dyn Fn(ServerError) -> E + Send + Sync>,
 ) -> Exit<(), E> {
     use crate::prepared_streaming_channel::{BodyChannelFailure as Failure, FailurePhase};
-    let mut failures = [writer.take_failure(), writer.take_failure(), writer.take_failure()];
+    let mut failures = [
+        writer.take_failure(),
+        writer.take_failure(),
+        writer.take_failure(),
+    ];
     let mut promoted = false;
     let mut primary = produced;
     if matches!(primary, Exit::Success(())) {
-        if let Some(slot) = failures.iter_mut().find(|item| matches!(item, Some((FailurePhase::Native, _))))
-            && let Some((_, failure)) = slot.take() {
+        if let Some(slot) = failures
+            .iter_mut()
+            .find(|item| matches!(item, Some((FailurePhase::Native, _))))
+            && let Some((_, failure)) = slot.take()
+        {
             let (next_primary, remaining) = match failure {
                 Failure::Memory(error) => (Exit::Fail(map(ServerError::Memory(error))), None),
-                Failure::MemoryWithCleanup { primary, cleanup } => (Exit::Fail(map(ServerError::Memory(primary))), Some(Failure::Queue(cleanup))),
+                Failure::MemoryWithCleanup { primary, cleanup } => (
+                    Exit::Fail(map(ServerError::Memory(primary))),
+                    Some(Failure::Queue(cleanup)),
+                ),
                 Failure::Queue(Exit::FinalizationFailed(details)) => {
-                    let effect::Finalization { primary, first, rest } = details;
-                    let primary = match primary { effect::PrimaryOutcome::Succeeded => Exit::Success(()), effect::PrimaryOutcome::Failed(_) => Exit::Fail(map(ServerError::Disconnected)), effect::PrimaryOutcome::Defected(defect) => Exit::Die(defect), effect::PrimaryOutcome::WasInterrupted => Exit::Interrupted };
-                    let cleanup = Exit::FinalizationFailed(effect::Finalization { primary: effect::PrimaryOutcome::Succeeded, first, rest });
+                    let effect::Finalization {
+                        primary,
+                        first,
+                        rest,
+                    } = details;
+                    let primary = match primary {
+                        effect::PrimaryOutcome::Succeeded => Exit::Success(()),
+                        effect::PrimaryOutcome::Failed(_) => {
+                            Exit::Fail(map(ServerError::Disconnected))
+                        }
+                        effect::PrimaryOutcome::Defected(defect) => Exit::Die(defect),
+                        effect::PrimaryOutcome::WasInterrupted => Exit::Interrupted,
+                    };
+                    let cleanup = Exit::FinalizationFailed(effect::Finalization {
+                        primary: effect::PrimaryOutcome::Succeeded,
+                        first,
+                        rest,
+                    });
                     (primary, Some(Failure::Queue(cleanup)))
                 }
                 Failure::Queue(Exit::Success(())) => (Exit::Success(()), None),
@@ -1266,21 +1952,34 @@ fn finish_prepared_channel<E: Send + 'static>(
             primary = Exit::Fail(map(ServerError::Disconnected));
         }
     }
-    let mut accumulator = effect::PreparedCleanupAccumulator::from_reserved(primary, resources.cleanup);
+    let mut accumulator =
+        effect::PreparedCleanupAccumulator::from_reserved(primary, resources.cleanup);
     for (failure, mapper) in failures.into_iter().zip(resources.mappers) {
         if let Some((_, failure)) = failure {
             match failure {
-                Failure::Queue(exit) => accumulator.append_cleanup(mapper.map(exit, |_| map(ServerError::Disconnected))),
-                Failure::Memory(error) => accumulator.append_cleanup(Exit::Fail(map(ServerError::Memory(error)))),
+                Failure::Queue(exit) => {
+                    accumulator
+                        .append_cleanup(mapper.map(exit, |_| map(ServerError::Disconnected)));
+                }
+                Failure::Memory(error) => {
+                    accumulator.append_cleanup(Exit::Fail(map(ServerError::Memory(error))));
+                }
                 Failure::MemoryWithCleanup { primary, cleanup } => {
                     accumulator.append_cleanup(Exit::Fail(map(ServerError::Memory(primary))));
-                    accumulator.append_cleanup(mapper.map(cleanup, |_| map(ServerError::Disconnected)));
+                    accumulator
+                        .append_cleanup(mapper.map(cleanup, |_| map(ServerError::Disconnected)));
                 }
             }
         }
     }
-    accumulator.finish()
+    let outcome = accumulator.finish();
+    // Retain the channel owner through complete outcome aggregation, then
+    // release config before writer at the original parameter drop boundary.
+    drop(resources.config);
+    drop(writer);
+    outcome
 }
+/// Turns completion into a managed wait that maps incomplete delivery to a typed error.
 fn completion_wait_effect<E: Send + 'static, R: Send + Sync + 'static>(
     wait: BodySignalWait,
     map: Arc<dyn Fn(ServerError) -> E + Send + Sync>,
@@ -1388,6 +2087,11 @@ impl<A: Send + 'static> Clone for JsonWriterCodec<A> {
 }
 impl<A: Send + 'static> JsonWriterCodec<A> {
     /// Check direct native-writer support at setup; no JSON DOM/serialization fallback is installed.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Configuration` if the codec does not provide the required direct
+    /// JSON writer witness.
     pub fn require(codec: effect::PureCodec<A, effect::JsonValue>) -> Result<Self, ServerError> {
         if codec.has_writer() {
             Ok(Self { codec })
@@ -1493,6 +2197,11 @@ pub trait HasServerError {
 
 impl<A: Send + 'static, E: Send + 'static, R: Send + Sync + 'static> Representation<A, E, R> {
     /// Add a checked language tag to an existing lazy alternative.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Invalid` if the language header is not valid text or is empty
+    /// or contains an empty/non-alphanumeric hyphen-separated component.
     pub fn language(mut self, language: HeaderValue) -> Result<Self, ServerError> {
         let text = language
             .to_str()
@@ -1515,7 +2224,9 @@ impl<A: Send + 'static, E: Send + 'static, R: Send + Sync + 'static> Representat
         Self {
             media: HeaderValue::from_static("text/plain; charset=utf-8"),
             language: None,
-            render: Arc::new(move |value| effect_map! { program: render(value), map: Reply::text, }),
+            render: Arc::new(
+                move |value| effect_map! { program: render(value), map: Reply::text, },
+            ),
         }
     }
     /// Lazy escaped/trusted HTML alternative with an extracted application renderer.
@@ -1523,10 +2234,17 @@ impl<A: Send + 'static, E: Send + 'static, R: Send + Sync + 'static> Representat
         Self {
             media: HeaderValue::from_static("text/html; charset=utf-8"),
             language: None,
-            render: Arc::new(move |value| effect_map! { program: render(value), map: Reply::html, }),
+            render: Arc::new(
+                move |value| effect_map! { program: render(value), map: Reply::html, },
+            ),
         }
     }
     /// Incremental representation with an explicit concrete native media type.
+    ///
+    /// # Errors
+    ///
+    /// Propagates concrete media metadata validation failure before the
+    /// stream renderer is invoked.
     pub fn stream(
         media: HeaderValue,
         render: impl Fn(A) -> Effect<BodyProgram<E, R>, E, R> + Send + Sync + 'static,
@@ -1571,9 +2289,17 @@ pub struct HttpProblem {
 }
 /// Validated HTTP 4xx/5xx status for RFC 9457 problem responses.
 #[derive(Clone, Copy)]
-pub struct ProblemStatus(StatusCode);
+pub struct ProblemStatus(
+    /// Native status validated as an HTTP client or server error.
+    StatusCode,
+);
 impl ProblemStatus {
     /// Reject successful/informational statuses for error problem responses.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Invalid` unless the selected problem status is a client or
+    /// server error status.
     pub fn new(status: StatusCode) -> Result<Self, ServerError> {
         if status.is_client_error() || status.is_server_error() {
             Ok(Self(status))
@@ -1610,7 +2336,7 @@ where
                         .unwrap_or_else(std::sync::PoisonError::into_inner)
                         .take()
                     else {
-                        return Exit::Die(effect::Defect::new("problem body already consumed"));
+                        return Exit::Die(effect::Defect::static_message("problem body already consumed"));
                     };
                     let fields = [
                         ("type", Some(problem.type_uri)),
@@ -1633,13 +2359,10 @@ where
                         if let Some(value) = value {
                             let prefix = if first { "" } else { "," };
                             first = false;
-                            let value = match serde_json::to_string(&value) {
-                                Ok(value) => value,
-                                Err(_) => {
-                                    return Exit::Fail(env.server_error(ServerError::Invalid(
-                                        "problem string encoding".into(),
-                                    )));
-                                }
+                            let Ok(value) = serde_json::to_string(&value) else {
+                                return Exit::Fail(env.server_error(ServerError::Invalid(
+                                    "problem string encoding".into(),
+                                )));
                             };
                             let chunk = Bytes::from(format!("{prefix}\"{name}\":{value}"));
                             let result = effect::effect! {
@@ -1688,15 +2411,12 @@ where
                         .unwrap_or_else(std::sync::PoisonError::into_inner)
                         .take()
                     else {
-                        return Exit::Die(effect::Defect::new("validation body consumed"));
+                        return Exit::Die(effect::Defect::static_message("validation body consumed"));
                     };
-                    let title = match serde_json::to_string(&problem.title) {
-                        Ok(value) => value,
-                        Err(_) => {
-                            return Exit::Fail(
-                                env.server_error(ServerError::Invalid("validation encoding".into())),
-                            );
-                        }
+                    let Ok(title) = serde_json::to_string(&problem.title) else {
+                        return Exit::Fail(
+                            env.server_error(ServerError::Invalid("validation encoding".into())),
+                        );
                     };
                     let result = effect::effect! {
                         run_in_context;
@@ -1717,13 +2437,10 @@ where
                     }
                     let mut first_field = true;
                     for (name, errors) in problem.errors {
-                        let name = match serde_json::to_string(&name) {
-                            Ok(value) => value,
-                            Err(_) => {
-                                return Exit::Fail(
-                                    env.server_error(ServerError::Invalid("validation field".into())),
-                                );
-                            }
+                        let Ok(name) = serde_json::to_string(&name) else {
+                            return Exit::Fail(
+                                env.server_error(ServerError::Invalid("validation field".into())),
+                            );
                         };
                         let prefix = if first_field { "" } else { "," };
                         first_field = false;
@@ -1739,13 +2456,10 @@ where
                         }
                         let mut first = true;
                         for error in errors {
-                            let error = match serde_json::to_string(&error) {
-                                Ok(value) => value,
-                                Err(_) => {
-                                    return Exit::Fail(env.server_error(ServerError::Invalid(
-                                        "validation message".into(),
-                                    )));
-                                }
+                            let Ok(error) = serde_json::to_string(&error) else {
+                                return Exit::Fail(env.server_error(ServerError::Invalid(
+                                    "validation message".into(),
+                                )));
                             };
                             let prefix = if first { "" } else { "," };
                             first = false;
@@ -1793,3 +2507,7 @@ type RepresentationChooser<E, R> =
 
 /// Lazy representation renderer consuming its application value.
 type RepresentationRenderer<A, E, R> = dyn Fn(A) -> Effect<Reply<E, R>, E, R> + Send + Sync;
+
+/// Checks prepared response output ownership, limits, and completion.
+#[cfg(test)]
+mod prepared_output_tests;

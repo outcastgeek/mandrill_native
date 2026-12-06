@@ -4,7 +4,8 @@ use proc_macro2::TokenStream;
 use quote::quote;
 use syn::{Data, DeriveInput, Fields, LitStr};
 
-pub(crate) fn expand(input: DeriveInput) -> syn::Result<TokenStream> {
+/// Generate Display for enum variants using constant labels and ignoring payload data.
+pub fn expand(input: &DeriveInput) -> syn::Result<TokenStream> {
     let Data::Enum(definition) = &input.data else {
         return Err(syn::Error::new_spanned(
             &input.ident,

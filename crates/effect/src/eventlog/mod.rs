@@ -7,22 +7,39 @@
 //! history. Reactive invalidation is a downstream notification, not evidence
 //! of an append. In-memory journals do not promise recovery after process loss.
 
+/// Typed event definitions and stable event identities.
 mod event;
+/// Checked construction of event definitions.
 mod event_builder;
+/// Registration of distinct event tags and versions.
 mod event_group;
+/// Journal append, read, and change-stream contracts.
 mod event_journal;
+/// Event handling and acknowledged journal publication.
 mod event_log;
+/// Typed messages for replica transfer.
 mod event_log_message;
+/// Transport-neutral replica exchange.
 mod event_log_remote;
+/// Committed-event integration with reactive observation.
 mod event_observation;
+/// Volatile journal storage and ordered replay.
 mod memory_event_journal;
+/// In-memory projection checkpoints and state.
 mod memory_projection_store;
+/// Typed `EventLog` execution with preadmitted event and outcome backing.
 mod prepared_event_log;
+/// Projection replay over leased journal pages and encoded snapshots.
 mod prepared_projection;
+/// Projection folding, checkpointing, and reconstruction.
 mod projection;
+/// Replica sequence cursors and resume positions.
 mod replica_cursor;
+/// Replica session and payload-protection boundaries.
 mod replica_protection;
+/// Replica import, deduplication, and gap handling.
 mod replica_transfer;
+/// Compaction permissions and history-retention policies.
 mod retention;
 
 pub use event::{

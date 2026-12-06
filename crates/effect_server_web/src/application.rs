@@ -3,12 +3,12 @@
 //! Startup acquires capabilities in a caller-owned scope before accepting traffic.
 //! Native route/authentication/culture selection precedes request projection;
 //! authorization/CSRF/admission/output-cache gates run inside the same selected R.
-//! Completion uses ServerPolicy::on_exit after actual body delivery and cleanup.
+//! Completion uses `ServerPolicy::on_exit` after actual body delivery and cleanup.
 
 use crate::{
     WebError,
     availability::Availability,
-    localization::{IntoLocalization, PinnedCatalog},
+    localization::{IntoLocalization, LocalizationRuntimeMemory, PinnedCatalog},
     security::Security,
 };
 use crate::{
@@ -20,8 +20,8 @@ use effect::memory::Admission;
 use effect::{Effect, Exit, HasCancellation, HasClock, HasTaskSpawner, Scope, effect_scope};
 use effect_server::{
     HasRequest, HasTokio, HttpProtocols, Pipeline, PreparedEndpointBytePools, PreparedHostResult,
-    PreparedServer, Request, RequestCompletion, RequestHook, Router, Server,
-    ServerError, ServerHost, ServerPolicy, StaticOverloadReply,
+    PreparedServer, Request, RequestCompletion, RequestHook, Router, Server, ServerError,
+    ServerHost, ServerPolicy, StaticOverloadReply,
 };
 use effect_server::{pipeline, router, server};
 use std::net::SocketAddr;
@@ -44,8 +44,28 @@ type Observer<E, R> =
 /// Selected request projection retaining startup capabilities and the sole Effect environment.
 type RequestEnvironment<C, E, R> =
     Arc<dyn Fn(Arc<C>, Request) -> Effect<Arc<R>, E, R> + Send + Sync>;
+/// Startup transformer preparing concrete host resources from an inert Server description.
 type PreparedServerFactory<E, R> =
     Arc<dyn Fn(Server<E, R>) -> Result<PreparedServer<E, R>, ServerError> + Send + Sync>;
+
+/// Caller-funded scope authority retained across startup continuations.
+struct HostScopes<E: Send + 'static, R: Send + Sync + 'static> {
+    /// Caller-funded Effect construction authority retained through startup.
+    storage: effect::EffectConstruction<R, E>,
+    /// Caller-selected scoped execution authority retained through host completion.
+    execution: effect::PreparedScopedExecution<E>,
+}
+/// Retain caller construction and execution authority in one captured startup frame.
+/// Any clone or capture refusal releases earlier retained handles.
+fn host_scopes<E: Send + 'static, R: Send + Sync + 'static>(
+    storage: &effect::EffectConstruction<R, E>,
+    execution: &effect::PreparedScopedExecution<E>,
+) -> Result<effect::memory::SharedFrameValue<HostScopes<E, R>>, effect::memory::MemoryError> {
+    storage.capture(HostScopes {
+        storage: storage.try_clone()?,
+        execution: execution.try_clone()?,
+    })
+}
 
 /// Reusable complete Web definition. C is immutable startup capability data; R
 /// remains the sole environment/provider selection in every application Effect.
@@ -90,13 +110,21 @@ pub struct Web<C: Send + Sync + 'static, E: Send + 'static, R: Send + Sync + 'st
 /// A Web description that prepares the host's physical owners before traffic.
 #[must_use]
 pub struct PreparedWeb<C: Send + Sync + 'static, E: Send + 'static, R: Send + Sync + 'static> {
+    /// Complete inert Web description whose startup and request policies are preserved.
     definition: Web<C, E, R>,
+    /// Selected transformer preparing the concrete Server before accepting traffic.
     prepare_server: PreparedServerFactory<E, R>,
+    /// Optional shared slot-denominated request admission authority.
     admission: Option<Arc<Admission<'static, 1>>>,
+    /// Optional request byte destinations admitted before endpoint work.
     byte_pools: Option<Arc<PreparedEndpointBytePools>>,
+    /// Optional static response selected for early host capacity refusal.
     overload: Option<StaticOverloadReply>,
 }
-impl<C: Send + Sync + 'static, E: Send + 'static, R: Send + Sync + 'static> Clone for PreparedWeb<C, E, R> {
+impl<C: Send + Sync + 'static, E: Send + 'static, R: Send + Sync + 'static> Clone
+    for PreparedWeb<C, E, R>
+{
+    /// Share the same Web definition, host preparer and immutable admission selections.
     fn clone(&self) -> Self {
         Self {
             definition: self.definition.clone(),
@@ -121,7 +149,7 @@ impl<C: Send + Sync + 'static, E: Send + 'static, R: Send + Sync + 'static> Prep
     }
 
     /// Select the static response for prepared capacity refusal.
-    pub fn with_overload(mut self, reply: StaticOverloadReply) -> Self {
+    pub const fn with_overload(mut self, reply: StaticOverloadReply) -> Self {
         self.overload = Some(reply);
         self
     }
@@ -130,11 +158,25 @@ impl<C: Send + Sync + 'static, E: Send + 'static, R: Send + Sync + 'static> Prep
     /// The returned guard retains the host's terminal owners and complete Exit.
     pub fn with_host<A: Send + 'static>(
         &self,
+        storage: &effect::EffectConstruction<R, E>,
+        execution: &effect::PreparedScopedExecution<E>,
         use_host: impl Fn(ServerHost) -> Effect<A, E, R> + Send + Sync + 'static,
     ) -> Effect<PreparedHostResult<A, E, R>, E, R>
     where
         R: HasRequest + HasClock + HasTaskSpawner + HasCancellation + HasTokio,
     {
+        let host_scopes = match host_scopes(storage, execution) {
+            Ok(scopes) => scopes,
+            Err(error) => {
+                return effect_from_result! { once; storage: storage, result: Err((self.definition.errors)(WebError::Memory(error))), };
+            }
+        };
+        let body_storage = match storage.try_clone() {
+            Ok(storage) => storage,
+            Err(error) => {
+                return effect_from_result! { once; storage: storage, result: Err((self.definition.errors)(WebError::Memory(error))), };
+            }
+        };
         let definition = self.definition.clone();
         let prepare_server = self.prepare_server.clone();
         let admission = self.admission.clone();
@@ -142,64 +184,90 @@ impl<C: Send + Sync + 'static, E: Send + 'static, R: Send + Sync + 'static> Prep
         let overload = self.overload;
         let use_host = Arc::new(use_host);
         effect_scope! {
-            body |scope: Scope<E>| {
+            storage: storage, execution: execution,
+            body: move |scope: Scope<E>| {
                 let definition = definition.clone();
                 let prepare_server = prepare_server.clone();
                 let admission = admission.clone();
                 let byte_pools = byte_pools.clone();
                 let use_host = use_host.clone();
-                let errors = definition.errors.clone();
-                let server = crate::web! { prepare; source: definition, scope: scope, }?;
-                let host = effect_try_sync! {
-                    once;
-                    body: move || {
-                        let server = match overload {
-                            Some(reply) => server! { source: server, overload(reply) },
-                            None => server,
-                        };
-                        let mut prepared = prepare_server(server).map_err(web_server_error)?;
-                        if !prepared.has_prepared_request_storage() {
-                            return Err(WebError::Configuration("prepared request storage required".into()));
-                        }
-                        if let Some(admission) = admission {
-                            let admission = admission.try_clone().map_err(WebError::Memory)?;
-                            prepared = server! {
-                                prepared_configure;
-                                source: prepared,
-                                request_control_admission(admission),
-                            }.map_err(WebError::Memory)?;
-                        }
-                        if let Some(pools) = byte_pools {
-                            prepared = server! {
-                                prepared_configure;
-                                source: prepared,
-                                request_byte_pools(pools),
-                            }.map_err(WebError::Memory)?;
-                        }
-                        server! { with_host; source: prepared, body: move |host| use_host(host), }
-                            .map_err(WebError::Memory)
-                    },
-                    on_error: move |error| errors(error),
-                }?;
-                effect_map_error! { program: host, map: |never| match never {}, }?
+                let host_scopes = host_scopes.try_clone();
+                effect! {
+                    storage: &body_storage;
+                    let scope = scope.try_clone();
+                    let definition = definition.clone();
+                    let prepare_server = prepare_server.clone();
+                    let admission = admission.clone();
+                    let byte_pools = byte_pools.clone();
+                    let use_host = use_host.clone();
+                    let errors = definition.errors.clone();
+                    let retained_scopes = host_scopes.as_ref().map_err(|error| *error)
+                        .and_then(effect::memory::SharedFrameValue::try_clone);
+                    let scope = effect_from_result! { once; result: scope.map_err({
+                        let errors = errors.clone(); move |error| errors(WebError::Memory(error))
+                    }), }?;
+                    let host_scopes = effect_from_result! { once; result: retained_scopes.map_err({
+                        let errors = errors.clone(); move |error| errors(WebError::Memory(error))
+                    }), }?;
+                    let server = crate::web! { prepare; source: definition, scope: scope, }?;
+                    let host = effect_try_sync! {
+                        once;
+                        body: move || {
+                            let server = match overload {
+                                Some(reply) => server! { source: server, overload(reply) },
+                                None => server,
+                            };
+                            let mut prepared = prepare_server(server).map_err(web_server_error)?;
+                            if !prepared.has_prepared_request_storage() {
+                                return Err(WebError::Configuration("prepared request storage required".into()));
+                            }
+                            if let Some(admission) = admission {
+                                let admission = admission.try_clone().map_err(WebError::Memory)?;
+                                prepared = server! {
+                                    prepared_configure;
+                                    source: prepared,
+                                    request_control_admission(admission),
+                                }.map_err(WebError::Memory)?;
+                            }
+                            if let Some(pools) = byte_pools {
+                                prepared = server! {
+                                    prepared_configure;
+                                    source: prepared,
+                                    request_byte_pools(pools),
+                                }.map_err(WebError::Memory)?;
+                            }
+                            server! { with_host; source: prepared, storage: &host_scopes.value().storage, execution: &host_scopes.value().execution, body: move |host| use_host(host), }
+                                .map_err(WebError::Memory)
+                        },
+                        on_error: move |error| errors(error),
+                    }?;
+                    effect_map_error! { program: host, map: |never| match never {}, }?
+                }
             },
         }
     }
 
     /// Serve until root cancellation, retaining the complete guarded outcome.
-    pub fn run(&self) -> Effect<PreparedHostResult<(), E, R>, E, R>
+    pub fn run(
+        &self,
+        storage: &effect::EffectConstruction<R, E>,
+        execution: &effect::PreparedScopedExecution<E>,
+    ) -> Effect<PreparedHostResult<(), E, R>, E, R>
     where
         R: HasRequest + HasClock + HasTaskSpawner + HasCancellation + HasTokio,
     {
-        crate::web! { with_host; source: self, body: wait_for_cancellation, }
+        crate::web! { with_host; source: self, storage: storage, execution: execution, body: wait_for_cancellation, }
     }
 }
 
+/// Preserve server memory failures directly and map other server errors to Web configuration.
 pub(crate) fn web_server_error(error: ServerError) -> WebError {
     if let ServerError::Memory(error) = error {
         WebError::Memory(error)
     } else {
-        WebError::Configuration(error.to_string())
+        let message = error.to_string();
+        drop(error);
+        WebError::Configuration(message)
     }
 }
 impl<C: Send + Sync + 'static, E: Send + 'static, R: Send + Sync + 'static> Clone for Web<C, E, R> {
@@ -235,7 +303,7 @@ impl<C: Send + Sync + 'static, E: Send + 'static, R: Send + Sync + 'static> Into
     for Router<E, R>
 {
     /// Share static registration metadata across fresh hosts, without running endpoints.
-    fn into_routes(self) -> Arc<dyn Fn(Arc<C>) -> Router<E, R> + Send + Sync> {
+    fn into_routes(self) -> Arc<dyn Fn(Arc<C>) -> Self + Send + Sync> {
         Arc::new(move |_| self.clone())
     }
 }
@@ -254,11 +322,14 @@ where
 /// Prepared/checked nested security descriptions accepted by root assembly.
 pub trait IntoWebSecurity<E: Send + 'static, R: Send + Sync + 'static> {
     /// Preserve the dynamic configuration error until scoped startup validation.
+    ///
+    /// # Errors
+    /// Returns the selected security definition or validation failure before host startup.
     fn into_security(self) -> Result<Arc<Security<E, R>>, WebError>;
 }
 impl<E: Send + 'static, R: Send + Sync + 'static> IntoWebSecurity<E, R> for Security<E, R> {
     /// Revalidate nonce capability selection without invoking callbacks.
-    fn into_security(self) -> Result<Arc<Security<E, R>>, WebError> {
+    fn into_security(self) -> Result<Arc<Self>, WebError> {
         self.validate().map(Arc::new)
     }
 }
@@ -365,13 +436,13 @@ impl<C: Send + Sync + 'static, E: Send + 'static, R: Send + Sync + 'static> Web<
     ) -> Self {
         match selection.into_output_cache() {
             crate::output_cache::OutputCacheSelection::Definition(Ok(definition)) => {
-                self.output_definition = Some(definition)
+                self.output_definition = Some(definition);
             }
             crate::output_cache::OutputCacheSelection::Definition(Err(error)) => {
-                self.configuration.push(error)
+                self.configuration.push(error);
             }
             crate::output_cache::OutputCacheSelection::Pipeline(pipeline) => {
-                self.middleware = self.middleware.append(pipeline)
+                self.middleware = self.middleware.append(pipeline);
             }
         }
         self
@@ -390,6 +461,8 @@ impl<C: Send + Sync + 'static, E: Send + 'static, R: Send + Sync + 'static> Web<
     pub fn localization<L: Send + Sync + 'static>(
         mut self,
         definition: impl IntoLocalization<L, R>,
+        memory: &LocalizationRuntimeMemory<L>,
+        startup: &effect::EffectConstruction<R, E>,
     ) -> Self
     where
         R: HasClock + HasTaskSpawner,
@@ -401,16 +474,37 @@ impl<C: Send + Sync + 'static, E: Send + 'static, R: Send + Sync + 'static> Web<
                 return self;
             }
         };
+        let memory = match memory.try_clone() {
+            Ok(memory) => memory,
+            Err(error) => {
+                self.configuration.push(WebError::Localization(
+                    crate::localization::LocalizationError::Memory(error),
+                ));
+                return self;
+            }
+        };
+        let startup = match startup.try_clone() {
+            Ok(storage) => storage,
+            Err(error) => {
+                self.configuration.push(WebError::Localization(
+                    crate::localization::LocalizationError::Memory(error),
+                ));
+                return self;
+            }
+        };
         let errors = self.errors.clone();
         let localization_error = move |error| errors(WebError::Localization(error));
         self.features.push(Arc::new(move |_, scope| {
             let selected_error = localization_error.clone();
             effect_map! {
-                program: definition.scoped(scope, localization_error.clone()),
+                program: definition.scoped(scope, localization_error.clone(), &memory, &startup),
                 map: move |runtime| {
                     let errors = selected_error.clone();
                     let hook: RequestHook<E, R> = Arc::new(move |request| {
-                        let response_request = request.clone();
+                        let response_request = match request.try_clone() {
+                            Ok(request) => request,
+                            Err(error) => return effect_from_result! { once; result: Err(errors(crate::localization::LocalizationError::Memory(error))), },
+                        };
                         let select_error = errors.clone();
                         let headers_error = errors.clone();
                         effect! {
@@ -419,7 +513,10 @@ impl<C: Send + Sync + 'static, E: Send + 'static, R: Send + Sync + 'static> Web<
                                 program: runtime.for_request(request), map: select_error,
                             },
                             body: move |catalog| {
-                                let request = response_request.clone();
+                                let request = match response_request.try_clone() {
+                                    Ok(request) => request,
+                                    Err(error) => return effect_from_result! { once; result: Err(headers_error(crate::localization::LocalizationError::Memory(error))), },
+                                };
                                 effect_try_sync! {
                                     once;
                                     body {
@@ -469,64 +566,41 @@ impl<C: Send + Sync + 'static, E: Send + 'static, R: Send + Sync + 'static> Web<
     {
         let definition = self.clone();
         let startup = self.startup.clone();
-        let startup_scope = scope.clone();
+        let startup_scope = match scope.try_clone() {
+            Ok(scope) => scope,
+            Err(error) => {
+                return effect_from_result! { once; result: Err((definition.errors)(WebError::Memory(error))), };
+            }
+        };
         effect! {
         bind;
-        program: effect! { defer; body: move || startup(startup_scope.clone()), },
+        program: effect! { defer; body: move || match startup_scope.try_clone() {
+            Ok(scope) => startup(scope),
+            Err(error) => effect_die! { defect: effect::Defect::from(error), },
+        }, },
         body: move |capabilities| {
                    let capabilities = Arc::new(capabilities);
                    let definition = definition.clone();
-                   let scope = scope.clone();
+                   let scope = match scope.try_clone() {
+                       Ok(scope) => scope,
+                       Err(error) => return effect_from_result! { once; result: Err((definition.errors)(WebError::Memory(error))), },
+                   };
                    effect_future! {
                        exit_with_context; body: move |env: Arc<R>, context| {
                        let capabilities = capabilities.clone();
                        let definition = definition.clone();
-                       let scope = scope.clone();
+                       let scope = scope.try_clone();
                        async move {
+                           let scope = match scope {
+                               Ok(scope) => scope,
+                               Err(error) => return Exit::Fail((definition.errors)(WebError::Memory(error))),
+                           };
                            if let Some(error) = definition.configuration.first() {
                                return Exit::Fail((definition.errors)(error.clone()));
                            }
-                           let mut policy = definition.policy.clone();
-                           if let Some(observe) = &definition.observer {
-                               let observe = observe.clone();
-                               policy = server! {
-                                   policy;
-                                   source: policy,
-                                   on_exit(move |env, request, completion| observe(env, request, completion)),
-                               };
-                           }
-                           let mut routes = (definition.routes)(capabilities.clone());
-                           if let Some(availability) = &definition.availability {
-                               let operational = match availability.routes() {
-                                   Ok(routes) => routes,
-                                   Err(error) => {
-                                       return Exit::Fail((definition.errors)(WebError::Configuration(
-                                           error.to_string(),
-                                       )));
-                                   }
-                               };
-                               routes = match router! {
-                                   source: routes,
-                                   include(operational),
-                               } {
-                                   Ok(routes) => routes,
-                                   Err(error) => return Exit::Fail((definition.errors)(WebError::Configuration(error.to_string()))),
-                               };
-                           }
-                           let resolve = definition.environment.clone();
-                           let request_capabilities = capabilities.clone();
-                           let mut server = match server! {
-                               policy: policy,
-                               environment: server! {
-                                   request_binding;
-                                   body: move |request| resolve(request_capabilities.clone(), request),
-                               },
-                               listen: definition.listen,
-                               protocols: definition.protocols,
-                               routes: routes,
-                           } {
+                           let mut server = match definition.base_server(&capabilities) {
                                Ok(server) => server,
-                               Err(error) => return Exit::Fail((definition.errors)(WebError::Configuration(error.to_string()))),
+                               Err(error) => return Exit::Fail(error),
                            };
                            // First transport/security metadata, then native auth/culture hooks;
                            // selected environment precedes scoped authorization/CSRF/cache.
@@ -535,16 +609,20 @@ impl<C: Send + Sync + 'static, E: Send + 'static, R: Send + Sync + 'static> Web<
                                    Ok(security) => security.clone(),
                                    Err(error) => return Exit::Fail((definition.errors)(error.clone())),
                                };
-                               server = match install_security(server, security, definition.errors.clone()) {
+                               server = match install_security(server, &security, &definition.errors) {
                                    Ok(server) => server,
                                    Err(error) => return Exit::Fail((definition.errors)(error)),
                                };
                            }
                            for feature in &definition.features {
+                               let feature_scope = match scope.try_clone() {
+                                   Ok(scope) => scope,
+                                   Err(error) => return Exit::Fail((definition.errors)(WebError::Memory(error))),
+                               };
                                let hooks = match effect::effect! {
                                    run_in_context;
                                    context: context,
-                                   program: feature(capabilities.clone(), scope.clone()),
+                                   program: feature(capabilities.clone(), feature_scope),
                                    environment: env.clone(),
                                }
                                    .await
@@ -560,88 +638,186 @@ impl<C: Send + Sync + 'static, E: Send + 'static, R: Send + Sync + 'static> Web<
                                    };
                                }
                            }
-                           if let Some(output) = &definition.output_definition {
-                               let definition = output.clone();
-                               server = server! {
-                                   source: server,
-                                   before_environment(move |request| {
-                                   let definition = definition.clone();
-                                   effect_sync! {
-                                       body: move || {
-                                       request.insert_extension(crate::output_cache::RootOutputCache {
-                                           definition: definition.clone(),
-                                       })
-                                   }, }
-                                   }),
-                               };
+                           match definition.finish_server(server, &capabilities) {
+                               Ok(server) => Exit::Success(server),
+                               Err(error) => Exit::Fail(error),
                            }
-                           server = server! {
-                               source: server,
-                               middleware(definition.middleware.clone()),
-                           };
-                           for configure in &definition.builders {
-                               let configure = configure.clone();
-                               let cap = capabilities.clone();
-                               server = server! {
-                                   source: server,
-                                   configure_builder(move |router| configure(cap.clone(), router)),
-                               };
-                           }
-                           for configure in &definition.apps {
-                               let configure = configure.clone();
-                               let cap = capabilities.clone();
-                               server = server! {
-                                   source: server,
-                                   configure_app(move |router| configure(cap.clone(), router)),
-                               };
-                           }
-                           for install in &definition.installers {
-                               server = match install(capabilities.clone(), server) {
-                                   Ok(server) => server,
-                                   Err(error) => return Exit::Fail(error),
-                               };
-                           }
-                           Exit::Success(server)
                        }
                    }, }
                },
         }
     }
+    /// Assemble capability-derived routes, operational routes and root observation
+    /// before applying the remaining application integrations.
+    fn base_server(&self, capabilities: &Arc<C>) -> Result<Server<E, R>, E>
+    where
+        R: HasRequest + HasClock + HasTaskSpawner,
+    {
+        let mut policy = self.policy.clone();
+        if let Some(observe) = &self.observer {
+            let observe = observe.clone();
+            policy = server! {
+                policy;
+                source: policy,
+                on_exit(move |env, request, completion| observe(env, request, completion)),
+            };
+        }
+        let mut routes = (self.routes)(capabilities.clone());
+        if let Some(availability) = &self.availability {
+            let operational = match availability.routes() {
+                Ok(routes) => routes,
+                Err(error) => {
+                    return Err((self.errors)(WebError::Configuration(error.to_string())));
+                }
+            };
+            routes = match router! {
+                source: routes,
+                include(operational),
+            } {
+                Ok(routes) => routes,
+                Err(error) => {
+                    return Err((self.errors)(WebError::Configuration(error.to_string())));
+                }
+            };
+        }
+        let resolve = self.environment.clone();
+        let request_capabilities = capabilities.clone();
+        let server = match server! {
+            policy: policy,
+            environment: server! {
+                request_binding;
+                body: move |request| resolve(request_capabilities.clone(), request),
+            },
+            listen: self.listen,
+            protocols: self.protocols,
+            routes: routes,
+        } {
+            Ok(server) => server,
+            Err(error) => return Err((self.errors)(WebError::Configuration(error.to_string()))),
+        };
+        Ok(server)
+    }
+
+    /// Install root output-cache selection, feature integrations and configured
+    /// native hooks on the assembled server before hosting begins.
+    fn finish_server(
+        &self,
+        mut server: Server<E, R>,
+        capabilities: &Arc<C>,
+    ) -> Result<Server<E, R>, E>
+    where
+        R: HasRequest + HasClock + HasTaskSpawner,
+    {
+        if let Some(output) = &self.output_definition {
+            let definition = output.clone();
+            server = server! {
+                source: server,
+                before_environment(move |request| {
+                let definition = definition.clone();
+                effect_sync! {
+                    body: move || {
+                    request.insert_extension(crate::output_cache::RootOutputCache {
+                        definition: definition.clone(),
+                    });
+                }, }
+                }),
+            };
+        }
+        server = server! {
+            source: server,
+            middleware(self.middleware.clone()),
+        };
+        for configure in &self.builders {
+            let configure = configure.clone();
+            let cap = capabilities.clone();
+            server = server! {
+                source: server,
+                configure_builder(move |router| configure(cap.clone(), router)),
+            };
+        }
+        for configure in &self.apps {
+            let configure = configure.clone();
+            let cap = capabilities.clone();
+            server = server! {
+                source: server,
+                configure_app(move |router| configure(cap.clone(), router)),
+            };
+        }
+        for install in &self.installers {
+            server = install(capabilities.clone(), server)?;
+        }
+        Ok(server)
+    }
+
     /// Acquire/start/use/drain through the existing Server host; the outer scope
     /// retains startup caches/catalogue workers until native requests finish cleanup.
     pub fn with_host<A: Send + 'static>(
         &self,
+        storage: &effect::EffectConstruction<R, E>,
+        execution: &effect::PreparedScopedExecution<E>,
         use_host: impl Fn(ServerHost) -> Effect<A, E, R> + Send + Sync + 'static,
     ) -> Effect<A, E, R>
     where
         R: HasRequest + HasClock + HasTaskSpawner + HasCancellation + HasTokio,
     {
+        let host_scopes = match host_scopes(storage, execution) {
+            Ok(scopes) => scopes,
+            Err(error) => {
+                return effect_from_result! { once; storage: storage, result: Err((self.errors)(WebError::Memory(error))), };
+            }
+        };
+        let body_storage = match storage.try_clone() {
+            Ok(storage) => storage,
+            Err(error) => {
+                return effect_from_result! { once; storage: storage, result: Err((self.errors)(WebError::Memory(error))), };
+            }
+        };
         let definition = self.clone();
         let use_host = Arc::new(use_host);
         effect_scope! {
-            body |scope: Scope<E>| {
+            storage: storage, execution: execution,
+            body: move |scope: Scope<E>| {
                 let definition = definition.clone();
                 let use_host = use_host.clone();
-                let server = crate::web! { prepare; source: definition, scope: scope, }?;
-                server! { with_host; source: server, body: move |host| use_host(host), }?
+                let host_scopes = host_scopes.try_clone();
+                effect! {
+                    storage: &body_storage;
+                    let scope = scope.try_clone();
+                    let definition = definition.clone();
+                    let use_host = use_host.clone();
+                    let errors = definition.errors.clone();
+                    let retained_scopes = host_scopes.as_ref().map_err(|error| *error)
+                        .and_then(effect::memory::SharedFrameValue::try_clone);
+                    let scope = effect_from_result! { once; result: scope.map_err({
+                        let errors = errors.clone(); move |error| errors(WebError::Memory(error))
+                    }), }?;
+                    let host_scopes = effect_from_result! { once; result: retained_scopes.map_err(move |error| errors(WebError::Memory(error))), }?;
+                    let server = crate::web! { prepare; source: definition, scope: scope, }?;
+                    server! { with_host; source: server, storage: &host_scopes.value().storage, execution: &host_scopes.value().execution, body: move |host| use_host(host), }?
+                }
             },
         }
     }
     /// Serve until the selected root cancellation capability requests shutdown,
     /// then drain and join request/startup cleanup under the same interpreter.
-    pub fn run(&self) -> Effect<(), E, R>
+    pub fn run(
+        &self,
+        storage: &effect::EffectConstruction<R, E>,
+        execution: &effect::PreparedScopedExecution<E>,
+    ) -> Effect<(), E, R>
     where
         R: HasRequest + HasClock + HasTaskSpawner + HasCancellation + HasTokio,
     {
-        crate::web! { with_host; source: self, body: wait_for_cancellation, }
+        crate::web! { with_host; source: self, storage: storage, execution: execution, body: wait_for_cancellation, }
     }
 }
+/// Describe waiting for the selected environment's cancellation signal.
 fn wait_for_cancellation<E: Send + 'static, R: HasCancellation + Send + Sync + 'static>(
     _: ServerHost,
 ) -> Effect<(), E, R> {
     effect_future! {
         with_env; body: |environment: Arc<R>, _| async move {
-            environment.cancellation().cancelled().await
+            environment.cancellation().cancelled().await;
         },
     }
 }
@@ -649,21 +825,29 @@ fn wait_for_cancellation<E: Send + 'static, R: HasCancellation + Send + Sync + '
 /// before downstream guards so typed short circuits retain the same outer fields.
 fn install_security<E: Send + 'static, R: HasRequest + Send + Sync + 'static>(
     mut server: Server<E, R>,
-    security: Arc<Security<E, R>>,
-    errors: Arc<dyn Fn(WebError) -> E + Send + Sync>,
+    security: &Arc<Security<E, R>>,
+    errors: &Arc<dyn Fn(WebError) -> E + Send + Sync>,
 ) -> Result<Server<E, R>, WebError> {
-    let static_csp = security.csp.as_ref()
+    let static_csp = security
+        .csp
+        .as_ref()
         .filter(|csp| !csp.needs_nonce())
         .map(|csp| csp.header(None))
         .transpose()?;
-    let static_hsts = security.hsts.map(crate::security::HstsPolicy::header).transpose()?;
+    let static_hsts = security
+        .hsts
+        .map(crate::security::HstsPolicy::header)
+        .transpose()?;
     let static_headers = Arc::new((static_csp, static_hsts));
     let native_security = security.clone();
     server = server! {
         source: server,
         configure_builder(move |mut router| {
         if let Some(assets) = &native_security.static_files {
-            router = router.nest_service(&assets.prefix, assets.native());
+            router = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                router.nest_service(&assets.prefix, assets.native())
+            }))
+            .map_err(|_| ServerError::Configuration("native static asset registration conflict".into()))?;
         }
         if let Some(compression) = &native_security.compression {
             router = router.layer(compression.clone());
@@ -677,94 +861,119 @@ fn install_security<E: Send + 'static, R: HasRequest + Send + Sync + 'static>(
         Ok(router)
         }),
     };
+    server = install_routing_security(server, security, errors);
+    server = install_response_security(server, security, errors, static_headers);
+    Ok(install_security_guards(server, security, errors))
+}
+
+/// Install checked forwarding and method override before routing. Native head
+/// and encoded body ownership move once through the original request context.
+fn install_routing_security<E: Send + 'static, R: HasRequest + Send + Sync + 'static>(
+    mut server: Server<E, R>,
+    security: &Arc<Security<E, R>>,
+    errors: &Arc<dyn Fn(WebError) -> E + Send + Sync>,
+) -> Server<E, R> {
     let routing_security = security.clone();
     let routing_errors = errors.clone();
-    let needs_updated_head = security.method_override.is_some() && security.forwarded_from.is_some();
-    server = server.before_routing_checked(needs_updated_head, move |routing, request, updated, _| {
-        // Mutable head and encoded body move once into the native stage. The Server
-        // supplies the original interpreter, socket peer, cancellation and reactor.
-        let inputs = std::sync::Mutex::new(Some((routing, request, updated)));
-        let security = routing_security.clone();
-        let errors = routing_errors.clone();
-        effect_future! {
-            exit_with_context; body: move |env, context| {
-            let inputs = inputs
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .take();
-            let security = security.clone();
-            let errors = errors.clone();
-            async move {
-                let Some((mut routing, request, updated)) = inputs else {
-                    return Exit::Die(effect::Defect::new("web routing stage already consumed"));
-                };
-                if let Some(forwarding) = &security.forwarded_from {
-                    let peer = request
-                        .with_extensions(|extensions| extensions.get::<SocketAddr>().copied());
-                    let Some(peer) = peer else {
-                        return Exit::Fail(errors(WebError::Metadata(
-                            "native transport peer".into(),
-                        )));
+    let needs_updated_head =
+        security.method_override.is_some() && security.forwarded_from.is_some();
+    server =
+        server.before_routing_checked(needs_updated_head, move |routing, request, updated, _| {
+            // Mutable head and encoded body move once into the native stage. The Server
+            // supplies the original interpreter, socket peer, cancellation and reactor.
+            let inputs = std::sync::Mutex::new(Some((routing, request, updated)));
+            let security = routing_security.clone();
+            let errors = routing_errors.clone();
+            effect_future! {
+                exit_with_context; body: move |env, context| {
+                let inputs = inputs
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .take();
+                let security = security.clone();
+                let errors = errors.clone();
+                async move {
+                    let Some((mut routing, request, updated)) = inputs else {
+                        return Exit::Die(effect::Defect::new("web routing stage already consumed"));
                     };
-                    let transport = match forwarding.resolve(peer, request.headers()) {
-                        Ok(transport) => transport,
-                        Err(error) => return Exit::Fail(errors(error)),
-                    };
-                    if let Err(error) = forwarded_head(&mut routing, &transport) {
-                        return Exit::Fail(errors(error));
-                    }
-                    request.insert_extension(transport);
-                }
-                if let Some(nonce) = &security.nonce {
-                    let nonce = match effect::effect! {
-                        run_in_context;
-                        context: context,
-                        program: nonce(),
-                        environment: env,
-                    }.await {
-                        Exit::Success(nonce) => nonce,
-                        Exit::Fail(error) => return Exit::Fail(error),
-                        Exit::Die(defect) => return Exit::Die(defect),
-                        Exit::Interrupted => return Exit::Interrupted,
-                        Exit::FinalizationFailed(failure) => {
-                            return Exit::FinalizationFailed(failure);
-                        }
-                    };
-                    request.insert_extension(nonce);
-                }
-                if let Some(override_policy) = &security.method_override {
-                    let request = match updated {
-                        Some(updated) => match updated.publish(&routing) {
-                            Ok(request) => request,
-                            Err(error) => return Exit::Success(Err(error)),
-                        },
-                        None => request,
-                    };
-                    match override_policy.resolve(&request).await {
-                        Ok(Some(method)) => routing.parts_mut().method = method,
-                        Ok(None) => {}
-                        Err(error) => {
-                            let reported = if let ServerError::SharedInput(shared) = &error {
-                                shared.as_ref()
-                            } else {
-                                &error
-                            };
-                            if let ServerError::Memory(reason) = reported {
-                                return Exit::Success(Err(*reason));
-                            }
+                    if let Some(forwarding) = &security.forwarded_from {
+                        let peer = request
+                            .with_extensions(|extensions| extensions.get::<SocketAddr>().copied());
+                        let Some(peer) = peer else {
                             return Exit::Fail(errors(WebError::Metadata(
-                                "method override input".into(),
+                                "native transport peer".into(),
                             )));
+                        };
+                        let transport = match forwarding.resolve(peer, request.headers()) {
+                            Ok(transport) => transport,
+                            Err(error) => return Exit::Fail(errors(error)),
+                        };
+                        if let Err(error) = forwarded_head(&mut routing, &transport) {
+                            return Exit::Fail(errors(error));
+                        }
+                        request.insert_extension(transport);
+                    }
+                    if let Some(nonce) = &security.nonce {
+                        let nonce = match effect::effect! {
+                            run_in_context;
+                            context: context,
+                            program: nonce(),
+                            environment: env,
+                        }.await {
+                            Exit::Success(nonce) => nonce,
+                            Exit::Fail(error) => return Exit::Fail(error),
+                            Exit::Die(defect) => return Exit::Die(defect),
+                            Exit::Interrupted => return Exit::Interrupted,
+                            Exit::FinalizationFailed(failure) => {
+                                return Exit::FinalizationFailed(failure);
+                            }
+                        };
+                        request.insert_extension(nonce);
+                    }
+                    if let Some(override_policy) = &security.method_override {
+                        let request = match updated {
+                            Some(updated) => match updated.publish(&routing) {
+                                Ok(request) => request,
+                                Err(error) => return Exit::Success(Err(error)),
+                            },
+                            None => request,
+                        };
+                        match override_policy.resolve(&request).await {
+                            Ok(Some(method)) => routing.parts_mut().method = method,
+                            Ok(None) => {}
+                            Err(error) => {
+                                let reported = if let ServerError::SharedInput(shared) = &error {
+                                    shared.as_ref()
+                                } else {
+                                    &error
+                                };
+                                if let ServerError::Memory(reason) = reported {
+                                    return Exit::Success(Err(*reason));
+                                }
+                                return Exit::Fail(errors(WebError::Metadata(
+                                    "method override input".into(),
+                                )));
+                            }
                         }
                     }
+                    Exit::Success(Ok(routing))
                 }
-                Exit::Success(Ok(routing))
-            }
-        }, }
-    });
+            }, }
+        });
+    server
+}
+
+/// Apply outer security fields to every response, selecting a request nonce
+/// when required and preserving prepared header ownership.
+fn install_response_security<E: Send + 'static, R: HasRequest + Send + Sync + 'static>(
+    server: Server<E, R>,
+    security: &Arc<Security<E, R>>,
+    errors: &Arc<dyn Fn(WebError) -> E + Send + Sync>,
+    static_headers: Arc<(Option<http::HeaderValue>, Option<http::HeaderValue>)>,
+) -> Server<E, R> {
     let response_security = security.clone();
     let response_errors = errors.clone();
-    server = server! {
+    server! {
            source: server,
            after_response(move |request, response| {
            let security = response_security.clone();
@@ -772,13 +981,13 @@ fn install_security<E: Send + 'static, R: HasRequest + Send + Sync + 'static>(
            let static_headers = static_headers.clone();
            let present = request
                .with_extensions(|extensions| extensions.get::<crate::csp::ResponseNonce>().cloned());
-           let nonce = match present {
-               Some(nonce) => effect_from_result! { once; result: Ok(Some(nonce)), },
-               None => match &security.nonce {
-                   Some(generate) => effect_map! { program: generate(), map: Some, },
-                   None => effect_sync! { body { None }, },
-               },
-           };
+           let nonce = present.map_or_else(
+               || security.nonce.as_ref().map_or_else(
+                   || effect_sync! { body { None }, },
+                   |generate| effect_map! { program: generate(), map: Some, },
+               ),
+               |nonce| effect_from_result! { once; result: Ok(Some(nonce)), },
+           );
            let response = std::sync::Mutex::new(Some(response));
            effect! {
     bind;
@@ -790,7 +999,7 @@ fn install_security<E: Send + 'static, R: HasRequest + Send + Sync + 'static>(
                let secure = request.with_extensions(|extensions| {
                    extensions
                        .get::<crate::security::ForwardedTransport>()
-                       .is_some_and(|transport| transport.scheme.as_deref() == Some("https"))
+                       .is_some_and(|transport| transport.scheme.as_ref() == Some(&http::uri::Scheme::HTTPS))
                }) || request.uri().scheme_str() == Some("https");
                let response = response
                    .lock()
@@ -803,10 +1012,10 @@ fn install_security<E: Send + 'static, R: HasRequest + Send + Sync + 'static>(
                    if let Some(header) = &static_headers.0 {
                        return Ok(header.clone());
                    }
-                   match request.take_prepared_response_header_buffer().map_err(web_server_error)? {
-                       Some(buffer) => csp.header_prepared(nonce.as_ref(), buffer),
-                       None => csp.header(nonce.as_ref()),
-                   }
+                   request.take_prepared_response_header_buffer().map_err(web_server_error)?.map_or_else(
+                       || csp.header(nonce.as_ref()),
+                       |buffer| csp.header_prepared(nonce.as_ref(), buffer),
+                   )
                }, || Ok(static_headers.1.clone()));
                effect_from_result! {
                    once;
@@ -815,7 +1024,16 @@ fn install_security<E: Send + 'static, R: HasRequest + Send + Sync + 'static>(
            },
     }
            }),
-       };
+       }
+}
+
+/// Install selected authentication, authorization and antiforgery stages
+/// at their existing request boundaries; native short circuits retain native policy.
+fn install_security_guards<E: Send + 'static, R: HasRequest + Send + Sync + 'static>(
+    mut server: Server<E, R>,
+    security: &Arc<Security<E, R>>,
+    errors: &Arc<dyn Fn(WebError) -> E + Send + Sync>,
+) -> Server<E, R> {
     if let Some(authenticate) = &security.authentication {
         let authenticate = authenticate.clone();
         let errors = errors.clone();
@@ -861,10 +1079,10 @@ fn install_security<E: Send + 'static, R: HasRequest + Send + Sync + 'static>(
             };
         }
     }
-    Ok(server! {
+    server! {
         source: server,
         middleware(guards),
-    })
+    }
 }
 
 /// Apply only verified forwarding to the actual native routing head. Header/URI
@@ -887,11 +1105,7 @@ fn forwarded_head(
             .insert(http::header::HOST, value);
     }
     if let Some(scheme) = &transport.scheme {
-        parts.scheme = Some(
-            scheme
-                .parse()
-                .map_err(|_| WebError::Metadata("forwarded scheme".into()))?,
-        );
+        parts.scheme = Some(scheme.clone());
     }
     if parts.scheme.is_some() && parts.authority.is_none() {
         let hosts = routing.parts().headers.get_all(http::header::HOST);
@@ -922,6 +1136,6 @@ impl<C: Send + Sync + 'static, E: Send + 'static, R: effect_otel::HasOtel + Send
     /// Compose the actual optional OTel Server bridge at the pre-listen stage.
     /// Existing provider ownership and final-body observation remain with OTel/Server.
     pub fn otel(self, observability: crate::observability::Observability<E, R>) -> Self {
-        self.install_server(move |_, server| Ok(observability.install(server)))
+        self.install_server(move |_, server| observability.install(server))
     }
 }

@@ -13,7 +13,7 @@ pub(super) struct DefinitionDemand {
 }
 
 impl DefinitionDemand {
-    pub(super) fn new(maximum: usize) -> Self {
+    pub(super) const fn new(maximum: usize) -> Self {
         Self { used: 0, maximum }
     }
 
@@ -50,51 +50,7 @@ impl DefinitionDemand {
             self.add(normalized.len())?;
         }
 
-        value.filters.with(|items| {
-            self.list(items, |meter, filter| {
-                meter.text([
-                    filter.key.as_str(),
-                    filter.param.as_str(),
-                    filter.mode.as_str(),
-                    filter.label_key.as_str(),
-                    filter.add_label_key.as_str(),
-                    filter.remove_label_key.as_str(),
-                    filter.default_value.as_str(),
-                ])?;
-                filter.allowed.with(|values| {
-                    meter.list(values, |meter, value| meter.add(value.as_str().len()))
-                })?;
-                filter.options.with(|options| {
-                    meter.list(options, |meter, option| {
-                        meter.text([option.value.as_str(), option.label_key.as_str()])
-                    })
-                })
-            })
-        })?;
-        value
-            .actions
-            .with(|items| self.list(items, |meter, action| meter.add(action.as_str().len())))?;
-        value.widgets.with(|items| {
-            self.list(items, |meter, widget| {
-                meter.text([widget.widget_key.as_str(), widget.scope.as_str()])
-            })
-        })?;
-        value.dashboard_actions.with(|items| {
-            self.list(items, |meter, action| {
-                meter.text([
-                    action.location.as_str(),
-                    action.label_key.as_str(),
-                    action.icon.as_str(),
-                    action.route_slot.as_str(),
-                    action.route_name.as_str(),
-                ])?;
-                action.filters.with(|filters| {
-                    meter.list(filters, |meter, filter| {
-                        meter.text([filter.key.as_str(), filter.value.as_str()])
-                    })
-                })
-            })
-        })?;
+        self.action_and_filter_metadata(value)?;
 
         value.list.sections.with(|items| {
             self.list(items, |meter, section| {
@@ -163,6 +119,59 @@ impl DefinitionDemand {
             })
         })?;
         self.list(&value.relations, Self::relation)
+    }
+
+    fn action_and_filter_metadata(
+        &mut self,
+        value: &ResourceDefinition,
+    ) -> Result<(), MemoryError> {
+        value.filters.with(|items| {
+            self.list(items, |meter, filter| {
+                meter.text([
+                    filter.key.as_str(),
+                    filter.param.as_str(),
+                    filter.mode.as_str(),
+                    filter.label_key.as_str(),
+                    filter.add_label_key.as_str(),
+                    filter.remove_label_key.as_str(),
+                    filter.default_value.as_str(),
+                ])?;
+                filter.allowed.with(|values| {
+                    meter.list(values, |meter, value| meter.add(value.as_str().len()))
+                })?;
+                filter.options.with(|options| {
+                    meter.list(options, |meter, option| {
+                        meter.text([option.value.as_str(), option.label_key.as_str()])
+                    })
+                })
+            })
+        })?;
+        value
+            .actions
+            .with(|items| self.list(items, |meter, action| meter.add(action.as_str().len())))?;
+        value.widgets.with(|items| {
+            self.list(items, |meter, widget| {
+                meter.text([widget.widget_key.as_str(), widget.scope.as_str()])
+            })
+        })?;
+        value.dashboard_actions.with(|items| {
+            self.list(items, |meter, action| {
+                meter.text([
+                    action.location.as_str(),
+                    action.label_key.as_str(),
+                    action.icon.as_str(),
+                    action.route_slot.as_str(),
+                    action.route_name.as_str(),
+                ])?;
+                action.filters.with(|filters| {
+                    meter.list(filters, |meter, filter| {
+                        meter.text([filter.key.as_str(), filter.value.as_str()])
+                    })
+                })
+            })
+        })?;
+
+        Ok(())
     }
 
     fn routes(&mut self, routes: &ResourceRouteSet) -> Result<(), MemoryError> {

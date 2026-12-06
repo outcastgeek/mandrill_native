@@ -1,13 +1,12 @@
 //! Media asset normalization and form/record preparation.
 
-use std::collections::HashSet;
 use crate::commands::InputBytes;
 use crate::validation::trim_unicode_whitespace;
+use std::collections::HashSet;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use uuid::Uuid;
 use effect::{Effect, effect_sync};
-
+use uuid::Uuid;
 
 use crate::attachments::{MediaAttachmentStoreRecord, normalize_media_attachment_role};
 
@@ -21,8 +20,8 @@ use super::model::{
 };
 
 const NON_IMAGE_EXTENSIONS: &[&str] = &[
-    ".pdf", ".doc", ".docx", ".ppt", ".pptx", ".xls", ".xlsx", ".csv", ".txt", ".mp4",
-    ".webm", ".mov", ".m4v", ".avi", ".mkv", ".m3u8",
+    ".pdf", ".doc", ".docx", ".ppt", ".pptx", ".xls", ".xlsx", ".csv", ".txt", ".mp4", ".webm",
+    ".mov", ".m4v", ".avi", ".mkv", ".m3u8",
 ];
 
 /// Normalize a provider name.
@@ -64,7 +63,8 @@ pub fn normalize_media_status(raw: impl AsRef<[u8]>) -> String {
 /// Parse an optional positive integer.
 #[must_use]
 pub fn parse_optional_positive_int(raw: impl AsRef<[u8]>) -> Option<i64> {
-    std::str::from_utf8(trim_unicode_whitespace(raw.as_ref())).ok()?
+    std::str::from_utf8(trim_unicode_whitespace(raw.as_ref()))
+        .ok()?
         .parse::<i64>()
         .ok()
         .filter(|value| *value > 0)
@@ -94,9 +94,9 @@ pub fn normalize_media_asset_ids(ids: &[String]) -> Vec<String> {
 /// Normalize a media query.
 #[must_use]
 pub fn normalize_media_query(mut query: MediaQuery) -> MediaQuery {
-    query.kind = query.kind.trim().to_owned();
-    query.status = query.status.trim().to_owned();
-    query.search = query.search.trim().to_owned();
+    query.kind = query.kind.trim();
+    query.status = query.status.trim();
+    query.search = query.search.trim();
     query.sort = crate::byte_text::lowercase(query.sort.trim().as_bytes()).into();
     if query.sort != MEDIA_SORT_OLDEST && query.sort != MEDIA_SORT_ALPHA {
         query.sort = MEDIA_SORT_NEWEST.into();
@@ -113,12 +113,7 @@ pub fn normalize_media_query(mut query: MediaQuery) -> MediaQuery {
 /// Resolve the provider for one form input.
 #[must_use]
 pub fn resolve_media_asset_form_provider(input: &MediaAssetFormInput) -> InputBytes {
-    resolve_media_provider(
-        &input.provider,
-        &input.url,
-        &input.source_kind,
-        &input.kind,
-    )
+    resolve_media_provider(&input.provider, &input.url, &input.source_kind, &input.kind)
 }
 
 /// Resolve a provider from an explicit provider value and source URL.
@@ -131,14 +126,13 @@ pub fn resolve_media_provider(
 ) -> InputBytes {
     let provider = provider.trim();
     if !provider.is_empty() {
-        return provider.to_owned().into();
+        return provider;
     }
     if raw_url.trim().is_empty() {
         return InputBytes::default();
     }
-    let parsed = match super::url::parse(raw_url.trim().as_bytes()) {
-        Some(parsed) => parsed,
-        None => return InputBytes::default(),
+    let Some(parsed) = super::url::parse(raw_url.trim().as_bytes()) else {
+        return InputBytes::default();
     };
     let host = crate::byte_text::lowercase(trim_unicode_whitespace(&parsed.host));
     let host = host.trim_prefix("www.");
@@ -151,8 +145,12 @@ pub fn resolve_media_provider(
     if host.contains("cloudflarestream.com") || host.contains("videodelivery.net") {
         return "Cloudflare Stream".to_owned().into();
     }
-    if host.is_empty() { return InputBytes::default(); }
-    if source_kind.trim().eq_ignore_ascii_case(MEDIA_SOURCE_KIND_EMBED)
+    if host.is_empty() {
+        return InputBytes::default();
+    }
+    if source_kind
+        .trim()
+        .eq_ignore_ascii_case(MEDIA_SOURCE_KIND_EMBED)
         || kind.trim().eq_ignore_ascii_case(MEDIA_KIND_VIDEO)
     {
         return capitalize_first_host_label(host);
@@ -162,11 +160,15 @@ pub fn resolve_media_provider(
 
 fn capitalize_first_host_label(host: &str) -> InputBytes {
     let label = host.split('.').next().unwrap_or("").as_bytes();
-    if label.is_empty() { return InputBytes::default(); }
-    let mut capitalized = crate::byte_text::encoding_text(&label[..1])
-        .chars().map(|character| character.to_uppercase().next().unwrap_or(character))
-        .collect::<String>().into_bytes();
-    capitalized.extend_from_slice(&label[1..]);
+    let Some((first, rest)) = label.split_first() else {
+        return InputBytes::default();
+    };
+    let mut capitalized = crate::byte_text::encoding_text(std::slice::from_ref(first))
+        .chars()
+        .map(|character| character.to_uppercase().next().unwrap_or(character))
+        .collect::<String>()
+        .into_bytes();
+    capitalized.extend_from_slice(rest);
     capitalized.into()
 }
 
@@ -181,24 +183,28 @@ fn capitalize_first_host_label(host: &str) -> InputBytes {
 #[must_use]
 pub fn media_looks_renderable_as_image(raw: impl AsRef<[u8]>) -> bool {
     let raw = trim_unicode_whitespace(raw.as_ref());
-    if raw.is_empty() { return false; }
-    if raw.get(..11).is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"data:image/")) {
+    if raw.is_empty() {
+        return false;
+    }
+    if raw
+        .get(..11)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"data:image/"))
+    {
         return true;
     }
-    let Some(parsed) = super::url::parse(raw) else { return true; };
+    let Some(parsed) = super::url::parse(raw) else {
+        return true;
+    };
     let extension = path_extension(&parsed.path);
     !has_extension(&extension, NON_IMAGE_EXTENSIONS)
 }
 
 fn path_extension(path: &[u8]) -> Vec<u8> {
-    let name = path
-        .iter()
-        .rposition(|byte| *byte == b'/')
-        .map_or(path, |index| &path[index + 1..]);
+    let name = path.rsplit(|byte| *byte == b'/').next().unwrap_or_default();
     let Some(index) = name.iter().rposition(|byte| *byte == b'.') else {
         return Vec::new();
     };
-    name[index..].to_vec()
+    name.iter().skip(index).copied().collect()
 }
 
 fn has_extension(extension: &[u8], candidates: &[&str]) -> bool {
@@ -235,13 +241,13 @@ pub fn apply_media_asset_form_record(
     record.kind = normalize_media_kind(&input.kind);
     record.source_kind = normalize_media_source_kind(&input.source_kind);
     record.status = normalize_media_status(&input.status);
-    record.url = input.url.trim().to_owned();
+    record.url = input.url.trim();
     record.provider = resolve_media_asset_form_provider(input);
-    record.title = input.title.trim().to_owned();
-    record.description = input.description.trim().to_owned();
-    record.thumbnail_url = input.thumbnail_url.trim().to_owned();
-    record.alt = input.alt.trim().to_owned();
-    record.duration = input.duration.clone();
+    record.title = input.title.trim();
+    record.description = input.description.trim();
+    record.thumbnail_url = input.thumbnail_url.trim();
+    record.alt = input.alt.trim();
+    record.duration.clone_from(&input.duration);
     record
 }
 
@@ -249,7 +255,6 @@ pub fn apply_media_asset_form_record(
 ///
 /// The identity generator runs only when the normalized identity is blank, and the
 /// Unix-time source runs once after normalization.
-#[must_use]
 pub fn prepare_record_for_create<E: Send + 'static, R: Send + Sync + 'static>(
     record: MediaAssetRecord,
     new_id: Option<&MediaAssetIdGenerator>,
@@ -267,7 +272,7 @@ fn prepare_record_for_create_inner(
 ) -> MediaAssetRecord {
     let mut record = normalize_media_asset_store_record(record);
     if record.id.is_empty() {
-        record.id = media_store_new_id(new_id).into();
+        record.id = media_store_new_id(new_id);
     }
     let now = media_store_now(now_unix);
     if record.created_at <= 0 {
@@ -280,7 +285,6 @@ fn prepare_record_for_create_inner(
 }
 
 /// Prepare a record for update.
-#[must_use]
 pub fn prepare_record_for_update<E: Send + 'static, R: Send + Sync + 'static>(
     record: MediaAssetRecord,
     now_unix: Option<&MediaAssetNowUnix>,
@@ -305,13 +309,13 @@ pub fn normalize_media_asset_store_record(mut record: MediaAssetRecord) -> Media
     record.kind = normalize_media_kind(&record.kind);
     record.source_kind = normalize_media_source_kind(&record.source_kind);
     record.status = normalize_media_status(&record.status);
-    record.url = record.url.trim().to_owned();
-    record.cdn_url = record.cdn_url.trim().to_owned();
-    record.provider = record.provider.trim().to_owned();
-    record.title = record.title.trim().to_owned();
-    record.description = record.description.trim().to_owned();
-    record.thumbnail_url = record.thumbnail_url.trim().to_owned();
-    record.alt = record.alt.trim().to_owned();
+    record.url = record.url.trim();
+    record.cdn_url = record.cdn_url.trim();
+    record.provider = record.provider.trim();
+    record.title = record.title.trim();
+    record.description = record.description.trim();
+    record.thumbnail_url = record.thumbnail_url.trim();
+    record.alt = record.alt.trim();
     record.created_by = record.created_by.trim().to_owned();
     record
 }
@@ -321,8 +325,10 @@ pub fn normalize_media_asset_store_record(mut record: MediaAssetRecord) -> Media
 /// Rows without an asset identity are skipped. Each kept row gets a trimmed
 /// identity, a normalized role, trimmed overrides, its original index as position,
 /// and the same creation/update time.
-#[must_use]
-pub fn prepare_media_attachment_store_records_for_replace<E: Send + 'static, R: Send + Sync + 'static>(
+pub fn prepare_media_attachment_store_records_for_replace<
+    E: Send + 'static,
+    R: Send + Sync + 'static,
+>(
     items: &[MediaAttachmentStoreRecord],
     new_id: Option<&MediaAssetIdGenerator>,
     now_unix: Option<&MediaAssetNowUnix>,
@@ -345,18 +351,18 @@ fn prepare_attachment_records_inner(
     let mut prepared = Vec::with_capacity(items.len());
     for (index, item) in items.iter().enumerate() {
         let mut item = item.clone();
-        item.media_asset_id = item.media_asset_id.trim().to_owned();
+        item.media_asset_id = item.media_asset_id.trim();
         if item.media_asset_id.is_empty() {
             continue;
         }
-        item.id = item.id.trim().to_owned();
+        item.id = item.id.trim();
         if item.id.is_empty() {
             item.id = media_store_new_id(new_id).into();
         }
         item.role = normalize_media_attachment_role(&item.role).into();
-        item.title_override = item.title_override.trim().to_owned();
-        item.caption = item.caption.trim().to_owned();
-        item.alt_override = item.alt_override.trim().to_owned();
+        item.title_override = item.title_override.trim();
+        item.caption = item.caption.trim();
+        item.alt_override = item.alt_override.trim();
         prepared.push(PreparedMediaAttachmentStoreRecord {
             record: item,
             position: i64::try_from(index).unwrap_or(i64::MAX),
@@ -368,15 +374,22 @@ fn prepare_attachment_records_inner(
 }
 
 fn media_store_new_id(new_id: Option<&MediaAssetIdGenerator>) -> String {
-    let id = new_id.map(|generate| generate().trim().to_owned()).unwrap_or_default();
-    if id.is_empty() { Uuid::new_v4().to_string() } else { id }
+    let id = new_id.map_or_default(|generate| generate().trim().to_owned());
+    if id.is_empty() {
+        Uuid::new_v4().to_string()
+    } else {
+        id
+    }
 }
 
 fn media_store_now(now_unix: Option<&MediaAssetNowUnix>) -> i64 {
-    let now = now_unix.map(|clock| clock()).unwrap_or_default();
-    if now > 0 { now } else {
-        SystemTime::now().duration_since(UNIX_EPOCH)
-            .map(|duration| duration.as_secs() as i64)
-            .unwrap_or_else(|error| -(error.duration().as_secs() as i64))
+    let now = now_unix.map_or_default(|clock| clock());
+    if now > 0 {
+        now
+    } else {
+        SystemTime::now().duration_since(UNIX_EPOCH).map_or_else(
+            |error| i64::try_from(-i128::from(error.duration().as_secs())).unwrap_or(i64::MIN),
+            |duration| i64::try_from(duration.as_secs()).unwrap_or(i64::MAX),
+        )
     }
 }

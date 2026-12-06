@@ -42,7 +42,7 @@ impl ValidationCode {
 
     /// The value exactly as written.
     #[must_use]
-    pub fn as_str(&self) -> &str {
+    pub const fn as_str(&self) -> &str {
         self.0.as_str()
     }
 }
@@ -148,10 +148,8 @@ pub fn invalid_validation_result_from_error(
     code: ValidationCode,
     error: Option<&(dyn Error + 'static)>,
 ) -> ValidationResult {
-    let message = error
-        .map(|error| error.to_string().trim().to_owned())
-        .unwrap_or_default();
-    let mut source = error.map(validation_issues_from_error).unwrap_or_default();
+    let message = error.map_or_default(|error| error.to_string().trim().to_owned());
+    let mut source = error.map_or_default(validation_issues_from_error);
     if source.is_empty() && !message.is_empty() {
         source = vec![ValidationIssue {
             code: ValidationIssueCode::from(VALIDATION_ISSUE_UNKNOWN),

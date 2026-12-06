@@ -1,9 +1,12 @@
+//! Minimalfeaturelink markup, configuration, and rendering helpers.
+
 #![allow(non_snake_case)]
 
 use crate::components::{ComponentInfo, shared};
 use maud::{Markup, html};
 use std::collections::BTreeMap;
 
+/// Registry entries identifying the renderers exported by this module.
 pub const COMPONENTS: &[ComponentInfo] = &[
     ComponentInfo {
         family: "unstyled",
@@ -18,53 +21,67 @@ pub const COMPONENTS: &[ComponentInfo] = &[
 ];
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
+/// Configuration for rendering minimal feature link markup.
 pub struct MinimalFeatureLinkProps {
+    /// Title used when rendering this component.
     pub title: String,
+    /// Description used when rendering this component.
     pub description: String,
+    /// Navigation destination emitted on the rendered link.
     pub href: String,
+    /// Icon used when rendering this component.
     pub icon: String,
+    /// Additional CSS classes merged into the rendered element's class list.
     pub class: String,
+    /// Additional named HTML attributes available to the renderer.
     pub attributes: BTreeMap<String, String>,
 }
 
 impl MinimalFeatureLinkProps {
     #[must_use]
+    /// Sets `title` and returns the updated properties.
     pub fn with_title(mut self, title: impl Into<String>) -> Self {
         self.title = title.into();
         self
     }
 
     #[must_use]
+    /// Sets `description` and returns the updated properties.
     pub fn with_description(mut self, description: impl Into<String>) -> Self {
         self.description = description.into();
         self
     }
 
     #[must_use]
+    /// Sets `href` and returns the updated properties. Navigation destination emitted on the rendered link.
     pub fn with_href(mut self, href: impl Into<String>) -> Self {
         self.href = href.into();
         self
     }
 
     #[must_use]
+    /// Sets `icon` and returns the updated properties.
     pub fn with_icon(mut self, icon: impl Into<String>) -> Self {
         self.icon = icon.into();
         self
     }
 
     #[must_use]
+    /// Sets `class` and returns the updated properties. Additional CSS classes merged into the rendered element's class list.
     pub fn with_class(mut self, class: impl Into<String>) -> Self {
         self.class = class.into();
         self
     }
 
     #[must_use]
+    /// Adds or replaces one named attribute and returns the updated properties.
     pub fn with_attribute(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
         self.attributes.insert(name.into(), value.into());
         self
     }
 
     #[must_use]
+    /// Computes classes from `class`.
     pub fn build_classes(&self) -> String {
         shared::build_classes(&[
             "group flex items-start gap-3 py-4 px-3 -mx-2 rounded-md transition-colors duration-150",
@@ -73,12 +90,14 @@ impl MinimalFeatureLinkProps {
     }
 
     #[must_use]
+    /// Builds attributes from component configuration and supplied attribute values.
     pub fn build_attributes(&self) -> BTreeMap<String, String> {
         self.attributes.clone()
     }
 }
 
 #[must_use]
+/// Renders minimal feature link markup.
 pub fn MinimalFeatureLink(props: &MinimalFeatureLinkProps) -> Markup {
     let attrs = props.build_attributes();
     html! {
@@ -101,6 +120,7 @@ pub fn MinimalFeatureLink(props: &MinimalFeatureLinkProps) -> Markup {
 }
 
 #[must_use]
+/// Renders simple minimal feature link markup.
 pub fn SimpleMinimalFeatureLink(
     title: impl Into<String>,
     description: impl Into<String>,
@@ -117,10 +137,12 @@ pub fn SimpleMinimalFeatureLink(
 }
 
 #[cfg(test)]
+/// Rendering and property contract checks for this module.
 mod tests {
     use super::*;
 
     #[test]
+    /// Verifies default props are empty like go defaults.
     fn default_props_are_empty_like_go_defaults() {
         let props = MinimalFeatureLinkProps::default();
         assert!(props.title.is_empty());
@@ -130,6 +152,7 @@ mod tests {
     }
 
     #[test]
+    /// Verifies helpers build classes and attrs.
     fn helpers_build_classes_and_attrs() {
         let props = MinimalFeatureLinkProps::default()
             .with_title("Title")
@@ -150,6 +173,7 @@ mod tests {
     }
 
     #[test]
+    /// Verifies minimal feature link renders exact structure and escapes values.
     fn minimal_feature_link_renders_exact_structure_and_escapes_values() {
         let html = MinimalFeatureLink(
             &MinimalFeatureLinkProps::default()

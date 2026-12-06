@@ -1,9 +1,12 @@
+//! Radio markup, configuration, and rendering helpers.
+
 #![allow(non_snake_case)]
 
 use crate::components::{ComponentInfo, shared};
 use maud::{Markup, Render, html};
 use std::collections::BTreeMap;
 
+/// Registry entries identifying the renderers exported by this module.
 pub const COMPONENTS: &[ComponentInfo] = &[
     ComponentInfo {
         family: "unstyled",
@@ -38,72 +41,109 @@ pub const COMPONENTS: &[ComponentInfo] = &[
 ];
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
+/// Value describing radio option in component rendering.
 pub struct RadioOption {
+    /// Current value used to render the component.
     pub value: String,
+    /// Visible label displayed alongside the component's value or control.
     pub label: String,
+    /// Label html used when rendering this component.
     pub label_html: String,
+    /// Initial checked state for the rendered control.
     pub checked: bool,
+    /// Whether the control is rendered in its disabled state.
     pub disabled: bool,
+    /// Displayed help text.
     pub help_text: String,
+    /// Additional named HTML attributes available to the renderer.
     pub attributes: BTreeMap<String, String>,
 }
 
 impl RadioOption {
     #[must_use]
+    /// Sets `value` and returns the updated properties. Current value used to render the component.
     pub fn with_value(mut self, value: impl Into<String>) -> Self {
         self.value = value.into();
         self
     }
     #[must_use]
+    /// Sets `label` and returns the updated properties. Visible label displayed alongside the component's value or control.
     pub fn with_label(mut self, label: impl Into<String>) -> Self {
         self.label = label.into();
         self
     }
     #[must_use]
+    /// Sets `label_html` and returns the updated properties.
     pub fn with_label_html(mut self, html: impl Into<String>) -> Self {
         self.label_html = html.into();
         self
     }
     #[must_use]
+    /// Sets `checked` and returns the updated properties. Initial checked state for the rendered control.
     pub const fn with_checked(mut self, checked: bool) -> Self {
         self.checked = checked;
         self
     }
     #[must_use]
+    /// Sets `disabled` and returns the updated properties. Whether the control is rendered in its disabled state.
     pub const fn with_disabled(mut self, disabled: bool) -> Self {
         self.disabled = disabled;
         self
     }
     #[must_use]
+    /// Sets `help_text` and returns the updated properties.
     pub fn with_help_text(mut self, text: impl Into<String>) -> Self {
         self.help_text = text.into();
         self
     }
     #[must_use]
+    /// Adds or replaces one named attribute and returns the updated properties.
     pub fn with_attribute(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
         self.attributes.insert(name.into(), value.into());
         self
     }
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct RadioProps {
-    pub name: String,
-    pub id: String,
-    pub value: String,
-    pub checked: bool,
-    pub disabled: bool,
-    pub required: bool,
-    pub size: &'static str,
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+/// Value describing radio validation in component rendering.
+pub struct RadioValidation {
+    /// Error content or state displayed by the component.
     pub error: bool,
-    pub class: String,
-    pub attributes: BTreeMap<String, String>,
-    pub aria_label: String,
-    pub aria_described_by: String,
+    /// Whether assistive technology should treat the field value as invalid.
     pub aria_invalid: bool,
 }
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+/// Configuration for rendering radio markup.
+pub struct RadioProps {
+    /// Name used to identify this value in forms or component state.
+    pub name: String,
+    /// DOM identifier used to associate this element with labels and controls.
+    pub id: String,
+    /// Current value used to render the component.
+    pub value: String,
+    /// Initial checked state for the rendered control.
+    pub checked: bool,
+    /// Whether the control is rendered in its disabled state.
+    pub disabled: bool,
+    /// Whether the form control requires a value for submission.
+    pub required: bool,
+    /// Size token used to choose dimensions, spacing, or typography.
+    pub size: &'static str,
+    /// Validation configuration used by the form or field.
+    pub validation: RadioValidation,
+    /// Additional CSS classes merged into the rendered element's class list.
+    pub class: String,
+    /// Additional named HTML attributes available to the renderer.
+    pub attributes: BTreeMap<String, String>,
+    /// Accessible name supplied to assistive technology.
+    pub aria_label: String,
+    /// IDs of elements that provide an accessible description.
+    pub aria_described_by: String,
+}
+
 impl Default for RadioProps {
+    /// Creates the initial property values with `checked = false`, `disabled = false`, `required = false`, `size = shared::SIZE_MD`.
     fn default() -> Self {
         Self {
             name: String::new(),
@@ -113,28 +153,36 @@ impl Default for RadioProps {
             disabled: false,
             required: false,
             size: shared::SIZE_MD,
-            error: false,
+            validation: RadioValidation::default(),
             class: String::new(),
             attributes: BTreeMap::new(),
             aria_label: String::new(),
             aria_described_by: String::new(),
-            aria_invalid: false,
         }
     }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
+/// Configuration for rendering radio group markup.
 pub struct RadioGroupProps {
+    /// Name used to identify this value in forms or component state.
     pub name: String,
+    /// Whether the form control requires a value for submission.
     pub required: bool,
+    /// Error content or state displayed by the component.
     pub error: bool,
+    /// Validation message displayed for an invalid value.
     pub error_message: String,
+    /// Axis along which the component lays out its content.
     pub orientation: &'static str,
+    /// Size token used to choose dimensions, spacing, or typography.
     pub size: &'static str,
+    /// Additional CSS classes merged into the rendered element's class list.
     pub class: String,
 }
 
 impl Default for RadioGroupProps {
+    /// Creates the initial property values with `required = false`, `error = false`, `size = shared::SIZE_MD`.
     fn default() -> Self {
         Self {
             name: String::new(),
@@ -150,73 +198,86 @@ impl Default for RadioGroupProps {
 
 impl RadioProps {
     #[must_use]
+    /// Sets `name` and returns the updated properties. Name used to identify this value in forms or component state.
     pub fn with_name(mut self, value: impl Into<String>) -> Self {
         self.name = value.into();
         self
     }
     #[must_use]
+    /// Sets `id` and returns the updated properties. DOM identifier used to associate this element with labels and controls.
     pub fn with_id(mut self, value: impl Into<String>) -> Self {
         self.id = value.into();
         self
     }
     #[must_use]
+    /// Sets `value` and returns the updated properties. Current value used to render the component.
     pub fn with_value(mut self, value: impl Into<String>) -> Self {
         self.value = value.into();
         self
     }
     #[must_use]
+    /// Sets `checked` and returns the updated properties. Initial checked state for the rendered control.
     pub const fn with_checked(mut self, checked: bool) -> Self {
         self.checked = checked;
         self
     }
     #[must_use]
+    /// Sets `disabled` and returns the updated properties. Whether the control is rendered in its disabled state.
     pub const fn with_disabled(mut self, disabled: bool) -> Self {
         self.disabled = disabled;
         self
     }
     #[must_use]
+    /// Sets `required` and returns the updated properties. Whether the form control requires a value for submission.
     pub const fn with_required(mut self, required: bool) -> Self {
         self.required = required;
         self
     }
     #[must_use]
+    /// Sets `size` and returns the updated properties. Size token used to choose dimensions, spacing, or typography.
     pub const fn with_size(mut self, size: &'static str) -> Self {
         self.size = size;
         self
     }
     #[must_use]
+    /// Sets `validation.error` and returns the updated properties.
     pub const fn with_error(mut self, error: bool) -> Self {
-        self.error = error;
-        self.aria_invalid = error;
+        self.validation.error = error;
+        self.validation.aria_invalid = error;
         self
     }
     #[must_use]
+    /// Sets `class` and returns the updated properties. Additional CSS classes merged into the rendered element's class list.
     pub fn with_class(mut self, value: impl Into<String>) -> Self {
         self.class = value.into();
         self
     }
     #[must_use]
+    /// Adds or replaces one named attribute and returns the updated properties.
     pub fn with_attribute(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
         self.attributes.insert(name.into(), value.into());
         self
     }
     #[must_use]
+    /// Sets `aria_label` and returns the updated properties. Accessible name supplied to assistive technology.
     pub fn with_aria_label(mut self, value: impl Into<String>) -> Self {
         self.aria_label = value.into();
         self
     }
     #[must_use]
+    /// Sets `aria_described_by` and returns the updated properties. IDs of elements that provide an accessible description.
     pub fn with_aria_described_by(mut self, value: impl Into<String>) -> Self {
         self.aria_described_by = value.into();
         self
     }
 
     #[must_use]
+    /// Computes classes from `get_size_classes`, `validation`, `class`.
     pub fn build_classes(&self) -> String {
         shared::build_classes(&[
             "rounded-full border-2 border-border text-primary focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 disabled:cursor-not-allowed disabled:opacity-50 transition-all duration-150 cursor-pointer",
             self.get_size_classes(),
-            if self.error {
+            if self.validation.error {
                 "border-destructive focus-visible:ring-destructive"
             } else {
                 ""
@@ -226,6 +287,7 @@ impl RadioProps {
     }
 
     #[must_use]
+    /// Computes size classes from `size`.
     pub fn get_size_classes(&self) -> &'static str {
         match self.size {
             shared::SIZE_SM => "h-4 w-4",
@@ -235,6 +297,7 @@ impl RadioProps {
     }
 
     #[must_use]
+    /// Builds attributes from component configuration and supplied attribute values.
     pub fn build_attributes(&self) -> BTreeMap<String, String> {
         let mut attrs = self.attributes.clone();
         if !self.aria_label.is_empty() {
@@ -246,7 +309,7 @@ impl RadioProps {
                 self.aria_described_by.clone(),
             );
         }
-        if self.aria_invalid {
+        if self.validation.aria_invalid {
             attrs.insert("aria-invalid".to_string(), "true".to_string());
         }
         attrs
@@ -255,37 +318,44 @@ impl RadioProps {
 
 impl RadioGroupProps {
     #[must_use]
+    /// Sets `name` and returns the updated properties. Name used to identify this value in forms or component state.
     pub fn with_name(mut self, value: impl Into<String>) -> Self {
         self.name = value.into();
         self
     }
     #[must_use]
+    /// Sets `required` and returns the updated properties. Whether the form control requires a value for submission.
     pub const fn with_required(mut self, required: bool) -> Self {
         self.required = required;
         self
     }
     #[must_use]
+    /// Sets `error`, `error_message` and returns the updated properties.
     pub fn with_error(mut self, error: bool, message: impl Into<String>) -> Self {
         self.error = error;
         self.error_message = message.into();
         self
     }
     #[must_use]
+    /// Sets `orientation` and returns the updated properties. Axis along which the component lays out its content.
     pub const fn with_orientation(mut self, orientation: &'static str) -> Self {
         self.orientation = orientation;
         self
     }
     #[must_use]
+    /// Sets `size` and returns the updated properties. Size token used to choose dimensions, spacing, or typography.
     pub const fn with_size(mut self, size: &'static str) -> Self {
         self.size = size;
         self
     }
     #[must_use]
+    /// Sets `class` and returns the updated properties. Additional CSS classes merged into the rendered element's class list.
     pub fn with_class(mut self, class: impl Into<String>) -> Self {
         self.class = class.into();
         self
     }
     #[must_use]
+    /// Computes orientation classes from `orientation`.
     pub fn get_orientation_classes(&self) -> &'static str {
         if self.orientation == "horizontal" {
             "flex flex-wrap gap-4"
@@ -296,6 +366,7 @@ impl RadioGroupProps {
 }
 
 #[must_use]
+/// Renders radio markup. Emits client-side event bindings for its controls.
 pub fn Radio(props: &RadioProps) -> Markup {
     let attrs = props.build_attributes();
     html! {
@@ -318,6 +389,7 @@ pub fn Radio(props: &RadioProps) -> Markup {
 }
 
 #[must_use]
+/// Renders radio with label markup.
 pub fn RadioWithLabel(
     props: &RadioProps,
     label: impl Into<String>,
@@ -350,6 +422,7 @@ pub fn RadioWithLabel(
     }
 }
 
+/// Computes option props for the component's markup or client-side bindings.
 fn option_props(group: &RadioGroupProps, option: &RadioOption) -> RadioProps {
     RadioProps::default()
         .with_name(&group.name)
@@ -367,6 +440,7 @@ fn option_props(group: &RadioGroupProps, option: &RadioOption) -> RadioProps {
 }
 
 #[must_use]
+/// Renders radio group markup.
 pub fn RadioGroup(
     group: &RadioGroupProps,
     legend: impl Into<String>,
@@ -388,6 +462,7 @@ pub fn RadioGroup(
     }
 }
 
+/// Computes group heading for the component's markup or client-side bindings.
 fn group_heading(required: bool, legend: &str, helper_text: &str, has_error: bool) -> Markup {
     html! {
         @if !legend.is_empty() {
@@ -406,6 +481,7 @@ fn group_heading(required: bool, legend: &str, helper_text: &str, has_error: boo
     }
 }
 
+/// Computes group error for the component's markup or client-side bindings.
 fn group_error(group: &RadioGroupProps) -> Markup {
     html! {
         @if group.error && !group.error_message.is_empty() {
@@ -415,6 +491,7 @@ fn group_error(group: &RadioGroupProps) -> Markup {
 }
 
 #[must_use]
+/// Renders radio card markup.
 pub fn RadioCard(
     props: &RadioProps,
     title: impl Into<String>,
@@ -449,15 +526,18 @@ pub fn RadioCard(
     }
 }
 
-struct RawHtml<'a>(&'a str);
+/// Value describing raw html in component rendering.
+struct RawHtml<'a>(/** Borrowed properties rendered by this adapter. */ &'a str);
 
 impl Render for RawHtml<'_> {
+    /// Appends the component's HTML representation to the supplied output buffer.
     fn render_to(&self, output: &mut String) {
         output.push_str(self.0);
     }
 }
 
 #[must_use]
+/// Renders radio card rich markup.
 pub fn RadioCardRich(
     props: &RadioProps,
     label_html: impl Into<String>,
@@ -488,6 +568,7 @@ pub fn RadioCardRich(
 }
 
 #[must_use]
+/// Renders radio group cards markup.
 pub fn RadioGroupCards(
     group: &RadioGroupProps,
     legend: impl Into<String>,
@@ -514,10 +595,12 @@ pub fn RadioGroupCards(
 }
 
 #[cfg(test)]
+/// Rendering and property contract checks for this module.
 mod tests {
     use super::*;
 
     #[test]
+    /// Verifies defaults helpers and attrs match go behavior.
     fn defaults_helpers_and_attrs_match_go_behavior() {
         assert_eq!(RadioProps::default().size, shared::SIZE_MD);
         assert_eq!(RadioGroupProps::default().orientation, "vertical");
@@ -581,6 +664,7 @@ mod tests {
     }
 
     #[test]
+    /// Verifies radio renders input and label variations.
     fn radio_renders_input_and_label_variations() {
         let props = RadioProps::default()
             .with_name("plan")
@@ -611,6 +695,7 @@ mod tests {
     }
 
     #[test]
+    /// Verifies groups and cards render options errors raw html and datastar attrs.
     fn groups_and_cards_render_options_errors_raw_html_and_datastar_attrs() {
         let group = RadioGroupProps::default()
             .with_name("plan")

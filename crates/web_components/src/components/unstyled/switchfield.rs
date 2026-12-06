@@ -1,9 +1,12 @@
+//! Switchfield markup, configuration, and rendering helpers.
+
 #![allow(non_snake_case)]
 
 use crate::components::{ComponentInfo, shared};
 use maud::{Markup, Render, html};
 use std::collections::BTreeMap;
 
+/// Registry entries identifying the renderers exported by this module.
 pub const COMPONENTS: &[ComponentInfo] = &[
     ComponentInfo {
         family: "unstyled",
@@ -33,20 +36,32 @@ pub const COMPONENTS: &[ComponentInfo] = &[
 ];
 
 #[derive(Clone, Debug, Eq, PartialEq)]
+/// Configuration for rendering switch markup.
 pub struct SwitchProps {
+    /// Name used to identify this value in forms or component state.
     pub name: String,
+    /// DOM identifier used to associate this element with labels and controls.
     pub id: String,
+    /// Initial checked state for the rendered control.
     pub checked: bool,
+    /// Whether the control is rendered in its disabled state.
     pub disabled: bool,
+    /// Whether to render the component's loading state.
     pub loading: bool,
+    /// Size token used to choose dimensions, spacing, or typography.
     pub size: &'static str,
+    /// Additional CSS classes merged into the rendered element's class list.
     pub class: String,
+    /// Additional named HTML attributes available to the renderer.
     pub attributes: BTreeMap<String, String>,
+    /// Accessible name supplied to assistive technology.
     pub aria_label: String,
+    /// IDs of elements that provide an accessible description.
     pub aria_described_by: String,
 }
 
 impl Default for SwitchProps {
+    /// Creates the initial property values with `checked = false`, `disabled = false`, `loading = false`, `size = shared::SIZE_MD`.
     fn default() -> Self {
         Self {
             name: String::new(),
@@ -65,57 +80,68 @@ impl Default for SwitchProps {
 
 impl SwitchProps {
     #[must_use]
+    /// Sets `name` and returns the updated properties. Name used to identify this value in forms or component state.
     pub fn with_name(mut self, value: impl Into<String>) -> Self {
         self.name = value.into();
         self
     }
     #[must_use]
+    /// Sets `id` and returns the updated properties. DOM identifier used to associate this element with labels and controls.
     pub fn with_id(mut self, value: impl Into<String>) -> Self {
         self.id = value.into();
         self
     }
     #[must_use]
+    /// Sets `checked` and returns the updated properties. Initial checked state for the rendered control.
     pub const fn with_checked(mut self, checked: bool) -> Self {
         self.checked = checked;
         self
     }
     #[must_use]
+    /// Sets `disabled` and returns the updated properties. Whether the control is rendered in its disabled state.
     pub const fn with_disabled(mut self, disabled: bool) -> Self {
         self.disabled = disabled;
         self
     }
     #[must_use]
+    /// Sets `loading` and returns the updated properties. Whether to render the component's loading state.
     pub const fn with_loading(mut self, loading: bool) -> Self {
         self.loading = loading;
         self
     }
     #[must_use]
+    /// Sets `size` and returns the updated properties. Size token used to choose dimensions, spacing, or typography.
     pub const fn with_size(mut self, size: &'static str) -> Self {
         self.size = size;
         self
     }
     #[must_use]
+    /// Sets `class` and returns the updated properties. Additional CSS classes merged into the rendered element's class list.
     pub fn with_class(mut self, value: impl Into<String>) -> Self {
         self.class = value.into();
         self
     }
     #[must_use]
+    /// Adds or replaces one named attribute and returns the updated properties.
     pub fn with_attribute(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
         self.attributes.insert(name.into(), value.into());
         self
     }
     #[must_use]
+    /// Sets `aria_label` and returns the updated properties. Accessible name supplied to assistive technology.
     pub fn with_aria_label(mut self, value: impl Into<String>) -> Self {
         self.aria_label = value.into();
         self
     }
     #[must_use]
+    /// Sets `aria_described_by` and returns the updated properties. IDs of elements that provide an accessible description.
     pub fn with_aria_described_by(mut self, value: impl Into<String>) -> Self {
         self.aria_described_by = value.into();
         self
     }
 
     #[must_use]
+    /// Computes container classes from `disabled`, `get_container_size_classes`, `class`.
     pub fn build_container_classes(&self) -> String {
         let disabled_class = if self.disabled {
             "opacity-50 cursor-not-allowed"
@@ -131,6 +157,7 @@ impl SwitchProps {
     }
 
     #[must_use]
+    /// Computes track classes from `get_track_size_classes`, `checked`.
     pub fn build_track_classes(&self) -> String {
         shared::build_classes(&[
             "flex items-center rounded-full transition-all duration-200 ease-in-out ring-1 ring-inset ring-border",
@@ -144,6 +171,7 @@ impl SwitchProps {
     }
 
     #[must_use]
+    /// Computes thumb classes from `get_thumb_size_classes`, `checked`, `get_thumb_checked_position`.
     pub fn build_thumb_classes(&self) -> String {
         shared::build_classes(&[
             "bg-[var(--switch-thumb)] rounded-full shadow-lg ring-1 ring-border/20 transition-all duration-200 ease-in-out",
@@ -157,6 +185,7 @@ impl SwitchProps {
     }
 
     #[must_use]
+    /// Computes container size classes from `size`.
     pub fn get_container_size_classes(&self) -> &'static str {
         match self.size {
             shared::SIZE_XS => "h-4",
@@ -167,6 +196,7 @@ impl SwitchProps {
         }
     }
     #[must_use]
+    /// Computes track size classes from `size`.
     pub fn get_track_size_classes(&self) -> &'static str {
         match self.size {
             shared::SIZE_XS => "w-7 h-4",
@@ -177,6 +207,7 @@ impl SwitchProps {
         }
     }
     #[must_use]
+    /// Computes thumb size classes from `size`.
     pub fn get_thumb_size_classes(&self) -> &'static str {
         match self.size {
             shared::SIZE_XS => "h-3 w-3",
@@ -186,6 +217,7 @@ impl SwitchProps {
         }
     }
     #[must_use]
+    /// Returns thumb checked position for the current component configuration.
     pub fn get_thumb_checked_position(&self) -> &'static str {
         match self.size {
             shared::SIZE_XS => "translate-x-3",
@@ -197,6 +229,7 @@ impl SwitchProps {
     }
 
     #[must_use]
+    /// Builds attributes from component configuration and supplied attribute values.
     pub fn build_attributes(&self) -> BTreeMap<String, String> {
         let mut attrs = self.attributes.clone();
         if !self.aria_label.is_empty() {
@@ -221,6 +254,7 @@ impl SwitchProps {
     }
 
     #[must_use]
+    /// Returns signal name used to connect this instance's client-side bindings.
     pub fn get_signal_name(&self) -> String {
         if self.name.is_empty() {
             "switchChecked".to_string()
@@ -230,17 +264,20 @@ impl SwitchProps {
     }
 
     #[must_use]
+    /// Returns data signals used to connect this instance's client-side bindings.
     pub fn get_data_signals(&self) -> String {
         format!("{{ {}: {} }}", self.get_signal_name(), self.checked)
     }
 
     #[must_use]
+    /// Computes track data class from `get_signal_name`.
     pub fn get_track_data_class(&self) -> String {
         let signal = self.get_signal_name();
         format!("{{ 'bg-success': ${signal}, 'bg-[var(--switch-track)]': !${signal} }}")
     }
 
     #[must_use]
+    /// Computes thumb data class from `get_signal_name`, `get_thumb_checked_position`.
     pub fn get_thumb_data_class(&self) -> String {
         let signal = self.get_signal_name();
         format!(
@@ -250,6 +287,7 @@ impl SwitchProps {
     }
 
     #[must_use]
+    /// Computes track base classes from `get_track_size_classes`.
     pub fn build_track_base_classes(&self) -> String {
         shared::build_classes(&[
             "flex items-center rounded-full transition-all duration-200 ease-in-out ring-1 ring-inset ring-border",
@@ -258,6 +296,7 @@ impl SwitchProps {
     }
 
     #[must_use]
+    /// Computes thumb base classes from `get_thumb_size_classes`.
     pub fn build_thumb_base_classes(&self) -> String {
         shared::build_classes(&[
             "bg-[var(--switch-thumb)] rounded-full shadow-lg ring-1 ring-border/20 transition-all duration-200 ease-in-out",
@@ -266,17 +305,20 @@ impl SwitchProps {
     }
 
     #[must_use]
+    /// Returns checkbox bind attribute name for the current component configuration.
     pub const fn get_checkbox_bind_attribute_name(&self) -> &'static str {
         "data-bind"
     }
 
     #[must_use]
+    /// Returns checkbox bind value for the current component configuration.
     pub fn get_checkbox_bind_value(&self) -> String {
         self.get_signal_name()
     }
 }
 
 #[must_use]
+/// Computes camel to kebab for the component's markup or client-side bindings.
 pub fn camel_to_kebab(s: &str) -> String {
     let mut result = String::new();
     for (i, ch) in s.chars().enumerate() {
@@ -292,6 +334,7 @@ pub fn camel_to_kebab(s: &str) -> String {
     result
 }
 
+/// Escape attr for the component's rendered output.
 fn escape_attr(value: &str) -> String {
     value
         .replace('&', "&amp;")
@@ -300,9 +343,11 @@ fn escape_attr(value: &str) -> String {
         .replace('>', "&gt;")
 }
 
-struct BoundCheckbox<'a>(&'a SwitchProps);
+/// Value describing bound checkbox in component rendering.
+struct BoundCheckbox<'a>(/** Borrowed properties rendered by this adapter. */ &'a SwitchProps);
 
 impl Render for BoundCheckbox<'_> {
+    /// Appends the component's HTML representation to the supplied output buffer.
     fn render_to(&self, output: &mut String) {
         let props = self.0;
         output.push_str("<input type=\"checkbox\"");
@@ -312,7 +357,7 @@ impl Render for BoundCheckbox<'_> {
             output.push('"');
         }
         output.push_str(" value=\"on\" class=\"sr-only\" tabindex=\"-1\" aria-hidden=\"true\" ");
-        output.push_str(&props.get_checkbox_bind_attribute_name());
+        output.push_str(props.get_checkbox_bind_attribute_name());
         output.push_str("=\"");
         output.push_str(&escape_attr(&props.get_checkbox_bind_value()));
         output.push_str("\">");
@@ -320,6 +365,7 @@ impl Render for BoundCheckbox<'_> {
 }
 
 #[must_use]
+/// Renders switch markup. Initializes the client-side signals used by its bindings. Emits client-side event bindings for its controls.
 pub fn Switch(props: &SwitchProps) -> Markup {
     let attrs = props.build_attributes();
     html! {
@@ -353,6 +399,7 @@ pub fn Switch(props: &SwitchProps) -> Markup {
 }
 
 #[must_use]
+/// Renders switch with label markup.
 pub fn SwitchWithLabel(
     props: &SwitchProps,
     label: impl Into<String>,
@@ -380,6 +427,7 @@ pub fn SwitchWithLabel(
 }
 
 #[must_use]
+/// Renders switch with inline label markup.
 pub fn SwitchWithInlineLabel(props: &SwitchProps, label: impl Into<String>) -> Markup {
     let label = label.into();
     let switch_props = props.clone().with_aria_label(&label);
@@ -394,6 +442,7 @@ pub fn SwitchWithInlineLabel(props: &SwitchProps, label: impl Into<String>) -> M
 }
 
 #[must_use]
+/// Renders switch card markup.
 pub fn SwitchCard(
     props: &SwitchProps,
     title: impl Into<String>,
@@ -425,11 +474,13 @@ pub fn SwitchCard(
 }
 
 #[must_use]
+/// Renders switch group markup.
 pub fn SwitchGroup(
     legend: impl Into<String>,
     helper_text: impl Into<String>,
-    children: Markup,
+    children: impl std::borrow::Borrow<Markup>,
 ) -> Markup {
+    let children: &Markup = children.borrow();
     let legend = legend.into();
     let helper_text = helper_text.into();
     html! {
@@ -446,10 +497,12 @@ pub fn SwitchGroup(
 }
 
 #[cfg(test)]
+/// Rendering and property contract checks for this module.
 mod tests {
     use super::*;
 
     #[test]
+    /// Verifies defaults helpers datastar and size variations match go behavior.
     fn defaults_helpers_datastar_and_size_variations_match_go_behavior() {
         let props = SwitchProps::default();
         assert_eq!(props.size, shared::SIZE_MD);
@@ -554,6 +607,7 @@ mod tests {
     }
 
     #[test]
+    /// Verifies switch renders datastar colon attributes bound input track thumb and loading.
     fn switch_renders_datastar_colon_attributes_bound_input_track_thumb_and_loading() {
         let html = Switch(
             &SwitchProps::default()
@@ -579,6 +633,7 @@ mod tests {
     }
 
     #[test]
+    /// Verifies switch label inline card and group render expected html.
     fn switch_label_inline_card_and_group_render_expected_html() {
         let props = SwitchProps::default().with_name("notify").with_id("notify");
         let labeled = SwitchWithLabel(&props, "<Notify>", "Help").into_string();

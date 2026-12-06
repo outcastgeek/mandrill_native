@@ -61,3 +61,29 @@ fn route_collections_keep_reusable_methods_and_native_reply_sources() -> Result<
     assert_eq!(visits.load(Ordering::SeqCst), 2);
     Ok(())
 }
+
+#[test]
+fn native_literal_validation_matches_route_construction() {
+    use effect_server::{Route, route};
+
+    for path in ["/", "/metrics", "/metrics%20internal"] {
+        assert!(Route::validate_literal(path).is_ok());
+        assert!(route! { literal: path }.is_ok());
+    }
+    for path in [
+        "",
+        "metrics",
+        "/{name}",
+        "/metrics?text",
+        "/metrics#fragment",
+    ] {
+        assert!(matches!(
+            Route::validate_literal(path),
+            Err(ServerError::Configuration(message)) if message == "literal route path"
+        ));
+        assert!(matches!(
+            route! { literal: path },
+            Err(ServerError::Configuration(message)) if message == "literal route path"
+        ));
+    }
+}

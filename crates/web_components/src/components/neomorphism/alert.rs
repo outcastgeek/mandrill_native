@@ -1,3 +1,5 @@
+//! Neomorphic alert markup built on the unstyled component contracts.
+
 #![allow(non_snake_case)]
 #![allow(clippy::needless_pass_by_value)]
 
@@ -11,6 +13,7 @@ pub use base::{
     SimpleAlert, SuccessAlert, WarningAlert,
 };
 
+/// Registry entries identifying the renderers exported by this module.
 pub const COMPONENTS: &[ComponentInfo] = &[
     ComponentInfo {
         family: "neomorphism",
@@ -70,6 +73,7 @@ pub const COMPONENTS: &[ComponentInfo] = &[
 ];
 
 #[must_use]
+/// Clones the base properties and merges component classes with the caller's classes.
 fn addNeomorphClasses(props: &AlertProps) -> AlertProps {
     let mut props = props.clone();
     props.class = shared::build_classes(&[
@@ -81,16 +85,19 @@ fn addNeomorphClasses(props: &AlertProps) -> AlertProps {
 }
 
 #[must_use]
+/// Renders `Alert` using the base markup with this family's styling applied.
 pub fn Alert(props: &AlertProps, children: Markup) -> Markup {
     let neo_props = addNeomorphClasses(props);
     base::Alert(&neo_props, children)
 }
 
 #[cfg(test)]
+/// Rendering and property contract checks for this module.
 mod tests {
     use super::*;
     use maud::html;
     #[test]
+    /// Verifies registry matches neomorphism source components.
     fn registry_matches_neomorphism_source_components() {
         assert_eq!(COMPONENTS.len(), 11);
         assert!(
@@ -152,6 +159,7 @@ mod tests {
     }
 
     #[test]
+    /// Verifies alert helper adds neomorph classes and rendered html.
     fn alert_helper_adds_neomorph_classes_and_rendered_html() {
         let props = addNeomorphClasses(
             &AlertProps::default()

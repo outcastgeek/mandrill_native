@@ -1,19 +1,45 @@
+//! Offline `SQLx` metadata preparation with isolated staging and exact-content verification.
+//!
+//! The CLI forces macro recompilation, directs metadata into a sibling staging
+//! directory, and replaces the destination only after Cargo succeeds.
+
 use std::{
-    collections::BTreeMap,
-    env,
-    ffi::OsString,
-    fs,
-    io::{self, Write},
+    borrow::Cow,
+    env, fmt, fs,
+    io::{self, Read, Write},
     path::{Path, PathBuf},
-    process::{Command, ExitCode},
+    process::{Command, ExitCode, ExitStatus},
 };
 
 use clap::{Args, CommandFactory, Parser, Subcommand};
+use effect::memory::{Bytes, ProgramAllocator, StaticBootstrap};
 use serde::Deserialize;
 
+/// Static allocator capacity used before the process memory root is active.
+const BOOTSTRAP_BYTES: usize = 256 * 1024;
+/// Explicit process memory budget retained for the full CLI invocation.
+const PROGRAM_MEMORY_BYTES: Bytes = Bytes::new(64 * 1024 * 1024);
+/// Bootstrap backing available before command parsing and process-root activation.
+static BOOTSTRAP: StaticBootstrap<BOOTSTRAP_BYTES> = StaticBootstrap::new();
+
+#[global_allocator]
+/// Allocator routing CLI allocations through bootstrap and then the active process root.
+static GLOBAL: ProgramAllocator = ProgramAllocator::with_bootstrap(&BOOTSTRAP);
+
+/// Activate process memory before parsing and map help, parse errors, and execution to exit codes.
 fn main() -> ExitCode {
+    let _memory = match GLOBAL.activate_process_root(PROGRAM_MEMORY_BYTES) {
+        Ok(memory) => memory,
+        Err(error) => {
+            let _ = writeln!(
+                io::stderr(),
+                "error: failed to prepare program memory: {error}"
+            );
+            return ExitCode::FAILURE;
+        }
+    };
     match CommandLine::try_parse() {
-        Ok(command) => match run(command) {
+        Ok(command) => match run(&command) {
             Ok(()) => ExitCode::SUCCESS,
             Err(error) => {
                 let _ = writeln!(io::stderr(), "error: {error}");
@@ -33,17 +59,67 @@ fn main() -> ExitCode {
     }
 }
 
-fn run(command: CommandLine) -> Result<(), String> {
-    match command.command {
+#[derive(Debug)]
+/// CLI failures that borrow caller paths where possible and retain underlying IO/metadata causes.
+enum CliError<'a> {
+    Text(&'static str),
+    Io(&'static str, io::Error),
+    IoPath(&'static str, Cow<'a, Path>, io::Error),
+    NotDirectory(&'a Path),
+    OutOfDate(&'a Path),
+    ReplaceMetadata(&'a Path, io::Error),
+    CompareMetadata(&'a Path, CompareError),
+    ChildStatus(&'static str, ExitStatus),
+    MetadataUtf8(std::str::Utf8Error),
+    MetadataJson(serde_json::Error),
+}
+
+impl fmt::Display for CliError<'_> {
+    /// Format the failing operation, relevant path, and available causal diagnostic.
+    fn fmt(&self, output: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Text(text) => output.write_str(text),
+            Self::Io(action, error) => write!(output, "{action}: {error}"),
+            Self::IoPath(action, path, error) => {
+                write!(output, "{action} {}: {error}", path.display())
+            }
+            Self::NotDirectory(path) => write!(output, "{} is not a directory", path.display()),
+            Self::OutOfDate(path) => write!(
+                output,
+                "prepared metadata in {} is out of date; run prepare without --check",
+                path.display(),
+            ),
+            Self::ReplaceMetadata(path, error) => write!(
+                output,
+                "failed to replace {} with prepared metadata: {error}",
+                path.display(),
+            ),
+            Self::CompareMetadata(path, error) => write!(
+                output,
+                "failed to compare prepared metadata in {}: {error}",
+                path.display(),
+            ),
+            Self::ChildStatus(command, status) => write!(output, "{command} exited with {status}"),
+            Self::MetadataUtf8(error) => {
+                write!(output, "cargo metadata returned invalid UTF-8: {error}")
+            }
+            Self::MetadataJson(error) => write!(output, "failed to parse cargo metadata: {error}"),
+        }
+    }
+}
+
+/// Dispatch the selected command or print help when no subcommand was supplied.
+fn run(command: &CommandLine) -> Result<(), CliError<'_>> {
+    match &command.command {
         Some(CommandLineCommand::Prepare(prepare)) => prepare.run(),
         None => {
             let mut command = CommandLine::command();
             command
                 .print_help()
-                .map_err(|error| format!("failed to print help: {error}"))?;
+                .map_err(|error| CliError::Io("failed to print help", error))?;
             io::stdout()
                 .write_all(b"\n")
-                .map_err(|error| format!("failed to print trailing newline: {error}"))?;
+                .map_err(|error| CliError::Io("failed to print trailing newline", error))?;
             Ok(())
         }
     }
@@ -51,278 +127,329 @@ fn run(command: CommandLine) -> Result<(), String> {
 
 #[derive(Debug, Eq, Parser, PartialEq)]
 #[command(version, about)]
+/// Parsed top-level invocation retaining the optional preparation subcommand.
 struct CommandLine {
     #[command(subcommand)]
+    /// Selected subcommand, or absence when the invocation only prints help.
     command: Option<CommandLineCommand>,
 }
 
 #[derive(Debug, Eq, PartialEq, Subcommand)]
+/// Supported CLI operation parsed by Clap.
 enum CommandLineCommand {
     Prepare(Prepare),
 }
 
 #[derive(Args, Debug, Eq, PartialEq)]
+/// Preparation options controlling database discovery, offline destination, and Cargo arguments.
 struct Prepare {
     #[arg(short = 'D', long)]
+    /// Optional database URL passed to checked-query compilation through the child environment.
     database_url: Option<String>,
 
     #[arg(long, default_value = ".sqlx")]
+    /// Final offline metadata directory compared or replaced after successful compilation.
     offline_dir: PathBuf,
 
     #[arg(long)]
+    /// Compare regenerated metadata without replacing the destination.
     check: bool,
 
     #[arg(last = true, value_name = "CARGO CHECK ARGS")]
+    /// Arguments forwarded after the Cargo check subcommand.
     cargo_args: Vec<String>,
 }
 
 impl Prepare {
-    fn run(self) -> Result<(), String> {
-        let cargo = env::var("CARGO").unwrap_or_else(|_| "cargo".to_owned());
-        self.run_with_program(cargo)
+    /// Select Cargo from the environment and execute the preparation workflow.
+    fn run(&self) -> Result<(), CliError<'_>> {
+        let cargo = env::var("CARGO").map_or(Cow::Borrowed("cargo"), Cow::Owned);
+        self.run_with_program(&cargo)
     }
 
-    fn run_with_program(self, cargo: impl Into<String>) -> Result<(), String> {
-        let cargo = cargo.into();
+    /// Compile into isolated metadata staging, then compare or commit after a successful child process.
+    fn run_with_program(&self, cargo: &str) -> Result<(), CliError<'_>> {
         let workspace = PrepareWorkspace::create(&self.offline_dir)?;
-        self.force_macro_recompile(&cargo)?;
-        let mut command = self
-            .command_spec(cargo, workspace.staging_dir())
-            .into_command();
+        self.force_macro_recompile(cargo)?;
+        let mut command = self.check_command(cargo, workspace.staging_dir());
 
         let status = command
             .status()
-            .map_err(|error| format!("failed to run cargo check: {error}"))?;
+            .map_err(|error| CliError::Io("failed to run cargo check", error))?;
 
         if !status.success() {
             workspace.cleanup();
-            return Err(format!("cargo check exited with {status}"));
+            return Err(CliError::ChildStatus("cargo check", status));
         }
 
         if self.check {
-            let matches = workspace.matches_existing().map_err(|error| {
-                format!(
-                    "failed to compare prepared metadata in {}: {error}",
-                    self.offline_dir.display()
-                )
-            })?;
+            let matches = workspace
+                .matches_existing()
+                .map_err(|error| CliError::CompareMetadata(&self.offline_dir, error))?;
             workspace.cleanup();
 
             if matches {
                 Ok(())
             } else {
-                Err(format!(
-                    "prepared metadata in {} is out of date; run prepare without --check",
-                    self.offline_dir.display()
-                ))
+                Err(CliError::OutOfDate(&self.offline_dir))
             }
         } else {
-            workspace.commit().map_err(|error| {
-                format!(
-                    "failed to replace {} with prepared metadata: {error}",
-                    self.offline_dir.display()
-                )
-            })
+            workspace
+                .commit()
+                .map_err(|error| CliError::ReplaceMetadata(&self.offline_dir, error))
         }
     }
 
-    fn command_spec(&self, cargo: impl Into<String>, offline_dir: &Path) -> CommandSpec {
-        let mut args = vec!["check".to_owned()];
+    /// Build Cargo check with online macro metadata output directed to the supplied staging directory.
+    fn check_command(&self, cargo: &str, offline_dir: &Path) -> Command {
+        let mut command = Command::new(cargo);
+        command.arg("check");
         if self.cargo_args.is_empty() {
-            args.push("--all-targets".to_owned());
+            command.arg("--all-targets");
         } else {
-            args.extend(self.cargo_args.iter().cloned());
+            command.args(&self.cargo_args);
         }
-
-        let mut envs = vec![
-            (
-                "SQLX_OFFLINE_DIR".to_owned(),
-                offline_dir.as_os_str().to_owned(),
-            ),
-            ("SQLX_OFFLINE".to_owned(), OsString::from("false")),
-        ];
+        command
+            .env("SQLX_OFFLINE_DIR", offline_dir)
+            .env("SQLX_OFFLINE", "false");
         if let Some(database_url) = &self.database_url {
-            envs.push(("DATABASE_URL".to_owned(), OsString::from(database_url)));
+            command.env("DATABASE_URL", database_url);
         }
-
-        CommandSpec {
-            program: cargo.into(),
-            args,
-            envs,
-        }
+        command
     }
 
-    fn force_macro_recompile(&self, cargo: &str) -> Result<(), String> {
-        let mut packages = packages_to_clean(&self.cargo_args);
-        if packages.is_empty() {
-            packages = workspace_packages(cargo)?;
-        }
+    /// Clean selected packages, or workspace members, so checked-query macros regenerate metadata.
+    fn force_macro_recompile(&self, cargo: &str) -> Result<(), CliError<'static>> {
+        let mut packages = packages_to_clean(&self.cargo_args).peekable();
         let mut command = Command::new(cargo);
         command.arg("clean");
+        if packages.peek().is_none() {
+            append_workspace_packages(cargo, &mut command)?;
+        }
         for package in packages {
-            command.args(["-p", &package]);
+            command.args(["-p", package]);
         }
 
         let status = command
             .status()
-            .map_err(|error| format!("failed to prepare macro recompilation: {error}"))?;
+            .map_err(|error| CliError::Io("failed to prepare macro recompilation", error))?;
         if status.success() {
             Ok(())
         } else {
-            Err(format!("cargo clean exited with {status}"))
+            Err(CliError::ChildStatus("cargo clean", status))
         }
     }
 }
 
 #[derive(Deserialize)]
-struct CargoMetadata {
-    packages: Vec<CargoPackage>,
-    workspace_members: Vec<String>,
+/// Borrowed subset of Cargo metadata needed to identify workspace package names.
+struct CargoMetadata<'a> {
+    #[serde(borrow)]
+    /// Package records borrowed from the Cargo metadata response.
+    packages: Vec<CargoPackage<'a>>,
+    #[serde(borrow)]
+    /// Workspace member IDs used to exclude dependency packages.
+    workspace_members: Vec<CargoMember<'a>>,
 }
 
 #[derive(Deserialize)]
-struct CargoPackage {
-    id: String,
-    name: String,
+/// Package identity and name used to exclude dependency packages from macro recompilation.
+struct CargoPackage<'a> {
+    #[serde(borrow)]
+    /// Cargo package identity used for workspace membership matching.
+    id: Cow<'a, str>,
+    #[serde(borrow)]
+    /// Cargo package name selected for recompilation.
+    name: Cow<'a, str>,
 }
 
-fn workspace_packages(cargo: &str) -> Result<Vec<String>, String> {
+#[derive(Deserialize)]
+#[serde(transparent)]
+/// Transparent workspace-member package identifier borrowed from the metadata response.
+struct CargoMember<'a>(
+    /// The borrowed or owned identifier of a workspace member package.
+    #[serde(borrow)]
+    Cow<'a, str>,
+);
+
+/// Read Cargo workspace metadata and append member package selections to the clean command.
+fn append_workspace_packages(cargo: &str, command: &mut Command) -> Result<(), CliError<'static>> {
     let output = Command::new(cargo)
         .args(["metadata", "--format-version=1", "--no-deps"])
         .output()
-        .map_err(|error| format!("failed to inspect Cargo workspace packages: {error}"))?;
+        .map_err(|error| CliError::Io("failed to inspect Cargo workspace packages", error))?;
     if !output.status.success() {
-        return Err(format!("cargo metadata exited with {}", output.status));
+        return Err(CliError::ChildStatus("cargo metadata", output.status));
     }
 
-    let metadata = std::str::from_utf8(&output.stdout)
-        .map_err(|error| format!("cargo metadata returned invalid UTF-8: {error}"))?;
-    workspace_packages_from_metadata(metadata)
+    let metadata = std::str::from_utf8(&output.stdout).map_err(CliError::MetadataUtf8)?;
+    for package in workspace_packages_from_metadata(metadata)? {
+        command.args(["-p", package.as_ref()]);
+    }
+    Ok(())
 }
 
-fn workspace_packages_from_metadata(metadata: &str) -> Result<Vec<String>, String> {
-    let metadata: CargoMetadata = serde_json::from_str(metadata)
-        .map_err(|error| format!("failed to parse cargo metadata: {error}"))?;
-    let mut packages = metadata
-        .packages
-        .into_iter()
-        .filter(|package| metadata.workspace_members.contains(&package.id))
-        .map(|package| package.name)
-        .collect::<Vec<_>>();
-    packages.sort_unstable();
-    packages.dedup();
+/// Filter packages to workspace members and yield unique sorted names while borrowing JSON strings.
+fn workspace_packages_from_metadata(
+    metadata: &str,
+) -> Result<impl Iterator<Item = Cow<'_, str>>, CliError<'static>> {
+    let CargoMetadata {
+        mut packages,
+        workspace_members,
+    } = serde_json::from_str(metadata).map_err(CliError::MetadataJson)?;
+    packages.retain(|package| {
+        workspace_members
+            .iter()
+            .any(|member| member.0 == package.id)
+    });
+    packages.sort_unstable_by(|left, right| left.name.cmp(&right.name));
+    packages.dedup_by(|left, right| left.name == right.name);
     if packages.is_empty() {
-        return Err("cargo metadata returned no workspace packages".to_owned());
+        return Err(CliError::Text(
+            "cargo metadata returned no workspace packages",
+        ));
     }
-    Ok(packages)
+    Ok(packages.into_iter().map(|package| package.name))
 }
 
-fn packages_to_clean(cargo_args: &[String]) -> Vec<String> {
-    let mut packages = Vec::new();
+/// Extract supported package-selection arguments from the forwarded Cargo check arguments.
+fn packages_to_clean(cargo_args: &[String]) -> impl Iterator<Item = &str> {
     let mut arguments = cargo_args.iter();
-
-    while let Some(argument) = arguments.next() {
-        if argument == "-p" || argument == "--package" {
-            if let Some(package) = arguments.next() {
-                packages.push(package.clone());
+    std::iter::from_fn(move || {
+        while let Some(argument) = arguments.next() {
+            if argument == "-p" || argument == "--package" {
+                return arguments.next().map(String::as_str);
             }
-        } else if let Some(package) = argument.strip_prefix("--package=") {
-            packages.push(package.to_owned());
+            if let Some(package) = argument.strip_prefix("--package=") {
+                return Some(package);
+            }
         }
-    }
-
-    packages
-}
-
-#[derive(Debug, Eq, PartialEq)]
-struct CommandSpec {
-    program: String,
-    args: Vec<String>,
-    envs: Vec<(String, OsString)>,
-}
-
-impl CommandSpec {
-    fn into_command(self) -> Command {
-        let mut command = Command::new(self.program);
-        command.args(self.args);
-        for (key, value) in self.envs {
-            command.env(key, value);
-        }
-
-        command
-    }
+        None
+    })
 }
 
 #[derive(Debug)]
-struct PrepareWorkspace {
-    final_dir: PathBuf,
+/// Own temporary metadata staging while borrowing the requested final destination.
+struct PrepareWorkspace<'path> {
+    /// Borrowed final destination retained through comparison or commit.
+    final_dir: &'path Path,
+    /// Owned sibling directory containing regenerated metadata until commit or cleanup.
     staging_dir: PathBuf,
-    backup_dir: PathBuf,
 }
 
-impl PrepareWorkspace {
-    fn create(final_dir: &Path) -> Result<Self, String> {
+impl<'path> PrepareWorkspace<'path> {
+    /// Validate the destination and create a fresh sibling staging directory without replacing existing metadata.
+    fn create(final_dir: &'path Path) -> Result<Self, CliError<'path>> {
         validate_offline_dir(final_dir)?;
 
         if final_dir.exists() && !final_dir.is_dir() {
-            return Err(format!("{} is not a directory", final_dir.display()));
+            return Err(CliError::NotDirectory(final_dir));
         }
 
         let parent = final_dir.parent().unwrap_or_else(|| Path::new("."));
         fs::create_dir_all(parent).map_err(|error| {
-            format!(
-                "failed to create parent directory {}: {error}",
-                parent.display()
+            CliError::IoPath(
+                "failed to create parent directory",
+                Cow::Borrowed(parent),
+                error,
             )
         })?;
 
-        let staging_dir = unique_sibling(final_dir, "tmp");
-        fs::create_dir(&staging_dir).map_err(|error| {
-            format!(
-                "failed to create staging directory {}: {error}",
-                staging_dir.display()
-            )
-        })?;
+        let staging_dir = unique_sibling(final_dir, "tmp")
+            .map_err(|error| CliError::Io("failed to select staging directory", error))?;
+        if let Err(error) = fs::create_dir(&staging_dir) {
+            return Err(CliError::IoPath(
+                "failed to create staging directory",
+                Cow::Owned(staging_dir),
+                error,
+            ));
+        }
 
         Ok(Self {
-            final_dir: final_dir.to_path_buf(),
+            final_dir,
             staging_dir,
-            backup_dir: unique_sibling(final_dir, "old"),
         })
     }
 
+    /// Borrow the temporary destination passed to `SQLx` macro expansion.
     fn staging_dir(&self) -> &Path {
         &self.staging_dir
     }
 
-    fn matches_existing(&self) -> io::Result<bool> {
+    /// Compare file names and complete contents, draining every file so IO failures remain visible.
+    fn matches_existing(&self) -> Result<bool, CompareError> {
         if !self.final_dir.is_dir() {
             return Ok(false);
         }
 
-        Ok(read_directory_files(&self.final_dir)? == read_directory_files(&self.staging_dir)?)
+        let mut existing_names = Vec::new();
+        for entry in fs::read_dir(self.final_dir)? {
+            let entry = entry?;
+            validate_file_entry(&entry)?;
+            existing_names.push((entry.file_name(), false));
+        }
+        existing_names.sort_unstable_by(|left, right| left.0.cmp(&right.0));
+        existing_names.dedup_by(|left, right| left.0 == right.0);
+
+        let mut matches = true;
+        let mut existing_path = self.final_dir.to_path_buf();
+        let mut staged_path = self.staging_dir.clone();
+        for entry in fs::read_dir(&self.staging_dir)? {
+            let entry = entry?;
+            validate_file_entry(&entry)?;
+            let name = entry.file_name();
+            staged_path.push(&name);
+            let mut staged = fs::File::open(&staged_path)?;
+            staged_path.pop();
+            let unchecked = existing_names
+                .binary_search_by(|(existing, _)| existing.cmp(&name))
+                .ok()
+                .and_then(|index| existing_names.get_mut(index))
+                .filter(|(_, compared)| !*compared);
+            if let Some((_, compared)) = unchecked {
+                *compared = true;
+                existing_path.push(name);
+                let existing = fs::File::open(&existing_path)?;
+                matches &= compare_files(existing, staged)?;
+                existing_path.pop();
+            } else {
+                io::copy(&mut staged, &mut io::sink())?;
+                matches = false;
+            }
+        }
+
+        for (name, compared) in existing_names {
+            if compared {
+                continue;
+            }
+            matches = false;
+            existing_path.push(name);
+            io::copy(&mut fs::File::open(&existing_path)?, &mut io::sink())?;
+            existing_path.pop();
+        }
+        Ok(matches)
     }
 
+    /// Replace the destination by rename, restoring its backup if staging cannot be promoted.
     fn commit(self) -> io::Result<()> {
-        if self.backup_dir.exists() {
-            fs::remove_dir_all(&self.backup_dir)?;
-        }
+        let backup_dir = if self.final_dir.exists() {
+            let path = unique_sibling(self.final_dir, "old")?;
+            fs::rename(self.final_dir, &path)?;
+            Some(path)
+        } else {
+            None
+        };
 
-        let had_existing = self.final_dir.exists();
-        if had_existing {
-            fs::rename(&self.final_dir, &self.backup_dir)?;
-        }
-
-        match fs::rename(&self.staging_dir, &self.final_dir) {
+        match fs::rename(&self.staging_dir, self.final_dir) {
             Ok(()) => {
-                if had_existing {
-                    fs::remove_dir_all(&self.backup_dir)?;
+                if let Some(backup_dir) = backup_dir {
+                    fs::remove_dir_all(backup_dir)?;
                 }
                 Ok(())
             }
             Err(error) => {
-                if had_existing {
-                    let _ = fs::rename(&self.backup_dir, &self.final_dir);
+                if let Some(backup_dir) = backup_dir {
+                    let _ = fs::rename(backup_dir, self.final_dir);
                 }
 
                 Err(error)
@@ -330,46 +457,106 @@ impl PrepareWorkspace {
         }
     }
 
+    /// Best-effort removal of temporary staging without touching existing offline metadata.
     fn cleanup(&self) {
         let _ = fs::remove_dir_all(&self.staging_dir);
     }
 }
 
-fn read_directory_files(directory: &Path) -> io::Result<BTreeMap<OsString, Vec<u8>>> {
-    let mut files = BTreeMap::new();
-
-    for entry in fs::read_dir(directory)? {
-        let entry = entry?;
-        let file_type = entry.file_type()?;
-        if !file_type.is_file() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!("{} contains a non-file entry", entry.path().display()),
-            ));
-        }
-        files.insert(entry.file_name(), fs::read(entry.path())?);
-    }
-
-    Ok(files)
+#[derive(Debug)]
+/// Failure to read comparable metadata or discovery of an unsupported non-file entry.
+enum CompareError {
+    Io(io::Error),
+    NonFile(PathBuf),
 }
 
-fn validate_offline_dir(path: &Path) -> Result<(), String> {
+impl From<io::Error> for CompareError {
+    /// Preserve a comparison's underlying I/O error.
+    fn from(error: io::Error) -> Self {
+        Self::Io(error)
+    }
+}
+
+impl fmt::Display for CompareError {
+    /// Show the lower-level I/O diagnostic or identify the unsupported entry by path.
+    fn fmt(&self, output: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Io(error) => error.fmt(output),
+            Self::NonFile(path) => write!(output, "{} contains a non-file entry", path.display()),
+        }
+    }
+}
+
+/// Require ordinary files so metadata comparison never traverses nested directories or symlinks.
+fn validate_file_entry(entry: &fs::DirEntry) -> Result<(), CompareError> {
+    if !entry.file_type()?.is_file() {
+        return Err(CompareError::NonFile(entry.path()));
+    }
+    Ok(())
+}
+
+/// Compare complete file contents in fixed chunks, continuing reads after a mismatch to surface IO errors.
+fn compare_files(mut existing: fs::File, mut staged: fs::File) -> io::Result<bool> {
+    let mut left = [0; 8192];
+    let mut right = [0; 8192];
+    let mut matches = true;
+    loop {
+        let left_read = read_chunk(&mut existing, &mut left)?;
+        let right_read = read_chunk(&mut staged, &mut right)?;
+        if left_read == 0 && right_read == 0 {
+            return Ok(matches);
+        }
+        let left = left.get(..left_read).ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidData, "left read exceeded buffer")
+        })?;
+        let right = right.get(..right_read).ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidData, "right read exceeded buffer")
+        })?;
+        matches &= left == right;
+    }
+}
+
+/// Fill a comparison buffer up to EOF, retrying interrupted reads and reporting other failures.
+fn read_chunk(file: &mut fs::File, mut space: &mut [u8]) -> io::Result<usize> {
+    let capacity = space.len();
+    while !space.is_empty() {
+        match file.read(space) {
+            Ok(0) => break,
+            Ok(size) => {
+                space = space.get_mut(size..).ok_or_else(|| {
+                    io::Error::new(io::ErrorKind::InvalidData, "read exceeded buffer")
+                })?;
+            }
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(capacity - space.len())
+}
+
+/// Reject empty, current-directory, and filesystem-root destinations before staging can replace anything.
+fn validate_offline_dir(path: &Path) -> Result<(), CliError<'static>> {
     if path.as_os_str().is_empty() {
-        return Err("offline directory cannot be empty".to_owned());
+        return Err(CliError::Text("offline directory cannot be empty"));
     }
 
     if path == Path::new(".") {
-        return Err("offline directory cannot be the current directory".to_owned());
+        return Err(CliError::Text(
+            "offline directory cannot be the current directory",
+        ));
     }
 
     if path.parent().is_none() && path.has_root() {
-        return Err("offline directory cannot be the filesystem root".to_owned());
+        return Err(CliError::Text(
+            "offline directory cannot be the filesystem root",
+        ));
     }
 
     Ok(())
 }
 
-fn unique_sibling(path: &Path, suffix: &str) -> PathBuf {
+/// Select an unused sibling name with a process ID and checked attempt counter; does not create it.
+fn unique_sibling(path: &Path, suffix: &str) -> io::Result<PathBuf> {
     let parent = path.parent().unwrap_or_else(|| Path::new("."));
     let name = path
         .file_name()
@@ -378,26 +565,55 @@ fn unique_sibling(path: &Path, suffix: &str) -> PathBuf {
 
     let pid = std::process::id();
 
+    let mut candidate = PathBuf::new();
     let mut attempt = 0_u64;
     loop {
-        let candidate = parent.join(format!(".{name}.{suffix}-{pid}-{attempt}"));
+        // A u32 PID and u64 attempt need at most 10 and 20 digits, respectively.
+        let mut digits = [0; 1 + 10 + 1 + 20];
+        let capacity = digits.len();
+        let mut remaining = digits.as_mut_slice();
+        write!(&mut remaining, "-{pid}-{attempt}")?;
+        let used = capacity - remaining.len();
+        let digits = digits.get(..used).ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "formatted suffix exceeded buffer",
+            )
+        })?;
+        let digits = std::str::from_utf8(digits)
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+
+        candidate.push(parent);
+        candidate.push(".");
+        let filename = candidate.as_mut_os_string();
+        filename.push(name.as_ref());
+        filename.push(".");
+        filename.push(suffix);
+        filename.push(digits);
         if !candidate.exists() {
-            return candidate;
+            return Ok(candidate);
         }
-        attempt = attempt.saturating_add(1);
+        candidate.as_mut_os_string().clear();
+        attempt = attempt
+            .checked_add(1)
+            .ok_or_else(|| io::Error::other("temporary directory name space exhausted"))?;
     }
 }
 
 #[cfg(test)]
+/// Cargo command construction and isolated offline metadata staging/commit contracts.
 mod tests {
-    use std::{fs, process};
+    use std::{borrow::Cow, ffi::OsStr, fs, process};
 
     use super::{
-        CommandSpec, Prepare, PrepareWorkspace, packages_to_clean, workspace_packages_from_metadata,
+        CompareError, Prepare, PrepareWorkspace, packages_to_clean,
+        workspace_packages_from_metadata,
     };
 
     #[test]
-    fn command_spec_uses_default_check_args_and_staging_dir() {
+    /// Build Cargo check with online macro metadata output directed to the supplied staging directory.
+    /// Check generated Cargo arguments and environment direct macro output to staging.
+    fn check_command_uses_default_args_and_staging_dir() {
         let prepare = Prepare {
             database_url: Some("turso::memory:".to_owned()),
             offline_dir: ".sqlx".into(),
@@ -405,26 +621,27 @@ mod tests {
             cargo_args: Vec::new(),
         };
 
-        let spec = prepare.command_spec("cargo-test", "target/offline-staging".as_ref());
+        let command = prepare.check_command("cargo-test", "target/offline-staging".as_ref());
 
+        assert_eq!(command.get_program(), "cargo-test");
+        assert!(command.get_args().eq(["check", "--all-targets"]));
+        let envs = command
+            .get_envs()
+            .collect::<std::collections::BTreeMap<_, _>>();
+        assert_eq!(envs.len(), 3);
         assert_eq!(
-            spec,
-            CommandSpec {
-                program: "cargo-test".to_owned(),
-                args: vec!["check".to_owned(), "--all-targets".to_owned()],
-                envs: vec![
-                    (
-                        "SQLX_OFFLINE_DIR".to_owned(),
-                        "target/offline-staging".into()
-                    ),
-                    ("SQLX_OFFLINE".to_owned(), "false".into()),
-                    ("DATABASE_URL".to_owned(), "turso::memory:".into()),
-                ],
-            }
+            envs[OsStr::new("SQLX_OFFLINE_DIR")],
+            Some(OsStr::new("target/offline-staging"))
+        );
+        assert_eq!(envs[OsStr::new("SQLX_OFFLINE")], Some(OsStr::new("false")));
+        assert_eq!(
+            envs[OsStr::new("DATABASE_URL")],
+            Some(OsStr::new("turso::memory:"))
         );
     }
 
     #[test]
+    /// Check forwarded package selection determines which packages are cleaned.
     fn package_selection_matches_cargo_package_arguments() {
         let arguments = [
             "-p".to_owned(),
@@ -435,24 +652,36 @@ mod tests {
             "--all-targets".to_owned(),
         ];
 
-        assert_eq!(packages_to_clean(&arguments), ["first", "second", "third"]);
+        assert!(packages_to_clean(&arguments).eq(["first", "second", "third"]));
     }
 
     #[test]
+    /// Check metadata filtering excludes dependencies and deduplicates workspace names.
     fn workspace_package_selection_uses_only_workspace_members() -> Result<(), String> {
         let metadata = r#"{
             "packages": [
                 {"id": "path+file:///workspace#consumer@0.1.0", "name": "consumer"},
-                {"id": "registry+https://example.invalid#index@1.0.0", "name": "dependency"}
+                {"id": "registry+https://example.invalid#index@1.0.0", "name": "dependency"},
+                {"id": "path+file:///workspace/alpha#0.1.0", "name": "alpha"},
+                {"id": "path+file:///workspace/nested#consumer@0.2.0", "name": "consumer"}
             ],
-            "workspace_members": ["path+file:///workspace#consumer@0.1.0"]
+            "workspace_members": [
+                "path+file:///workspace#consumer@0.1.0",
+                "path+file:///workspace/\u0061lpha#0.1.0",
+                "path+file:///workspace/nested#consumer@0.2.0"
+            ]
         }"#;
 
-        assert_eq!(workspace_packages_from_metadata(metadata)?, ["consumer"]);
+        let mut packages =
+            workspace_packages_from_metadata(metadata).map_err(|error| error.to_string())?;
+        assert!(matches!(packages.next(), Some(Cow::Borrowed("alpha"))));
+        assert!(matches!(packages.next(), Some(Cow::Borrowed("consumer"))));
+        assert!(packages.next().is_none());
         Ok(())
     }
 
     #[test]
+    /// Check destination metadata survives preparation until staging is explicitly committed.
     fn workspace_keeps_existing_dir_until_commit() -> Result<(), String> {
         let root = std::env::temp_dir().join(format!(
             "sqlx-turso-cli-{}-{}",
@@ -467,7 +696,13 @@ mod tests {
         fs::create_dir_all(&final_dir).map_err(|error| error.to_string())?;
         fs::write(&old_file, b"old").map_err(|error| error.to_string())?;
 
-        let workspace = PrepareWorkspace::create(&final_dir)?;
+        let collision = root.join(format!("..sqlx.tmp-{}-0", process::id()));
+        fs::create_dir(&collision).map_err(|error| error.to_string())?;
+        let workspace = PrepareWorkspace::create(&final_dir).map_err(|error| error.to_string())?;
+        assert_eq!(
+            workspace.staging_dir(),
+            root.join(format!("..sqlx.tmp-{}-1", process::id())),
+        );
         fs::write(workspace.staging_dir().join(new_file), b"new")
             .map_err(|error| error.to_string())?;
 
@@ -477,11 +712,20 @@ mod tests {
         assert!(!old_file.exists());
         assert!(final_dir.join(new_file).exists());
 
+        let workspace = PrepareWorkspace::create(&final_dir).map_err(|error| error.to_string())?;
+        fs::remove_dir(workspace.staging_dir()).map_err(|error| error.to_string())?;
+        assert!(workspace.commit().is_err());
+        assert_eq!(
+            fs::read(final_dir.join(new_file)).map_err(|error| error.to_string())?,
+            b"new"
+        );
+
         let _ = fs::remove_dir_all(&root);
         Ok(())
     }
 
     #[test]
+    /// Check abandoning staging leaves the original offline metadata intact.
     fn workspace_cleanup_preserves_existing_dir() -> Result<(), String> {
         let root = std::env::temp_dir().join(format!(
             "sqlx-turso-cli-{}-{}",
@@ -495,7 +739,7 @@ mod tests {
         fs::create_dir_all(&final_dir).map_err(|error| error.to_string())?;
         fs::write(&old_file, b"old").map_err(|error| error.to_string())?;
 
-        let workspace = PrepareWorkspace::create(&final_dir)?;
+        let workspace = PrepareWorkspace::create(&final_dir).map_err(|error| error.to_string())?;
         let staging_dir = workspace.staging_dir().to_path_buf();
         workspace.cleanup();
 
@@ -507,6 +751,7 @@ mod tests {
     }
 
     #[test]
+    /// Check metadata comparison catches filename, content, and entry-kind differences.
     fn workspace_check_compares_exact_metadata_contents() -> Result<(), String> {
         let root = std::env::temp_dir().join(format!(
             "sqlx-turso-cli-{}-{}",
@@ -517,10 +762,17 @@ mod tests {
 
         let _ = fs::remove_dir_all(&root);
         fs::create_dir_all(&final_dir).map_err(|error| error.to_string())?;
-        fs::write(final_dir.join("query.json"), b"current").map_err(|error| error.to_string())?;
+        let mut metadata = [b'x'; 16_385];
+        fs::write(final_dir.join("query.json"), metadata).map_err(|error| error.to_string())?;
+        fs::write(final_dir.join("z.json"), b"last").map_err(|error| error.to_string())?;
+        fs::write(final_dir.join("a.json"), b"first").map_err(|error| error.to_string())?;
 
-        let workspace = PrepareWorkspace::create(&final_dir)?;
-        fs::write(workspace.staging_dir().join("query.json"), b"current")
+        let workspace = PrepareWorkspace::create(&final_dir).map_err(|error| error.to_string())?;
+        fs::write(workspace.staging_dir().join("a.json"), b"first")
+            .map_err(|error| error.to_string())?;
+        fs::write(workspace.staging_dir().join("query.json"), metadata)
+            .map_err(|error| error.to_string())?;
+        fs::write(workspace.staging_dir().join("z.json"), b"last")
             .map_err(|error| error.to_string())?;
         assert!(
             workspace
@@ -528,12 +780,30 @@ mod tests {
                 .map_err(|error| error.to_string())?
         );
 
-        fs::write(workspace.staging_dir().join("query.json"), b"stale")
+        metadata[16_384] = b'y';
+        fs::write(workspace.staging_dir().join("query.json"), metadata)
             .map_err(|error| error.to_string())?;
         assert!(
             !workspace
                 .matches_existing()
                 .map_err(|error| error.to_string())?
+        );
+
+        fs::remove_file(workspace.staging_dir().join("query.json"))
+            .map_err(|error| error.to_string())?;
+        fs::write(workspace.staging_dir().join("QUERY.json"), [b'x'; 16_385])
+            .map_err(|error| error.to_string())?;
+        assert!(
+            !workspace
+                .matches_existing()
+                .map_err(|error| error.to_string())?
+        );
+
+        fs::create_dir(workspace.staging_dir().join("invalid"))
+            .map_err(|error| error.to_string())?;
+        assert!(
+            matches!(workspace.matches_existing(), Err(CompareError::NonFile(path))
+                if path == workspace.staging_dir().join("invalid"))
         );
         workspace.cleanup();
 

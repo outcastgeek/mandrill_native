@@ -1,3 +1,5 @@
+//! Associate the Turso database marker with `SQLx` connection, row, value, and argument types.
+
 use sqlx_core::database::{Database, HasStatementCache};
 
 use crate::{
@@ -5,7 +7,7 @@ use crate::{
     TursoTransactionManager, TursoTypeInfo, TursoValue, TursoValueRef,
 };
 
-/// SQLx database marker for the Rust Turso engine
+/// `SQLx` database marker for the Rust Turso engine
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct Turso;
 

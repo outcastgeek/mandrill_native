@@ -11,7 +11,7 @@ use crate::{
 };
 use std::alloc::Layout;
 use std::num::{NonZeroU64, NonZeroUsize};
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Mutex, MutexGuard, PoisonError};
 
 /// Capacity and delivery policy for selected invalidation.
 /// Lagging subscribers must resnapshot their dependencies.
@@ -34,7 +34,7 @@ pub struct PreparedInvalidationCapacity {
 }
 
 impl PreparedInvalidationCapacity {
-    fn options(self) -> PubSubOptions {
+    const fn options(self) -> PubSubOptions {
         PubSubOptions {
             capacity: self.buffer,
             overflow: match self.overflow {
@@ -51,6 +51,11 @@ impl PreparedInvalidationCapacity {
 
     /// Region bytes for revision records, fanout and retained batches. Caller
     /// key pointees, panic storage and allocator overhead are separate.
+    ///
+    /// # Errors
+    ///
+    /// Returns layout/arithmetic, selected delivery-policy or pub/sub demand
+    /// errors when the configured physical storage cannot be represented.
     pub fn storage_bytes(self) -> Result<Bytes, PreparedInvalidationError> {
         let revisions = Layout::array::<KeyRevision>(self.keys.get())
             .map_err(|_| MemoryError::InvalidLayout)?;
@@ -130,6 +135,11 @@ pub struct PreparedInvalidationRegistry {
 
 impl PreparedInvalidationRegistry {
     /// Prepare physical revision, batch and delivery storage before sealing.
+    ///
+    /// # Errors
+    ///
+    /// Propagates selected-region layout, allocation, key/batch/delivery pool
+    /// and retained panic-storage preparation failures.
     pub fn prepare(
         memory: &PreparedMemory<'static>,
         region: RegionId,
@@ -167,6 +177,11 @@ impl PreparedInvalidationRegistry {
     }
 
     /// Fallibly retain the same revision and delivery authority.
+    ///
+    /// # Errors
+    ///
+    /// Returns a memory refusal if any retained ownership handle cannot be copied.
+    /// The original owner and its stored state remain unchanged.
     pub fn try_clone(&self) -> Result<Self, MemoryError> {
         Ok(Self {
             hub: self.hub.try_clone()?,
@@ -177,6 +192,11 @@ impl PreparedInvalidationRegistry {
     }
 
     /// Register for future changes and the configured replay.
+    ///
+    /// # Errors
+    ///
+    /// Returns the pub/sub subscription admission refusal, including a closed
+    /// hub or exhausted selected subscription storage.
     pub fn subscribe(
         &self,
     ) -> Result<PreparedSubscription<PreparedInvalidationBatch>, PreparedInvalidationError> {
@@ -197,6 +217,12 @@ impl PreparedInvalidationRegistry {
 
     /// Publish one batch and update all of its remembered revisions together.
     /// An empty slice is a no-op and consumes no revision.
+    ///
+    /// # Errors
+    ///
+    /// Returns revision exhaustion, key-size/capacity or publication/delivery
+    /// failure. Admission refusal precedes revision updates; a delivery failure
+    /// after commit does not roll back the committed revision or keys.
     pub fn invalidate(
         &self,
         keys: &[InvalidationKey],
@@ -205,6 +231,10 @@ impl PreparedInvalidationRegistry {
     }
 
     /// Stop accepting publications and settle existing deliveries.
+    ///
+    /// # Errors
+    /// Returns `ConstructionUnbound` if the open hub has lost its preheld shutdown scratch.
+    /// Concurrent or repeated shutdown returns `Ok(false)` once the hub is closed.
     pub fn shutdown_now(&self, mode: PubSubShutdown) -> Result<bool, MemoryError> {
         self.hub.shutdown_now(mode)
     }
@@ -240,46 +270,65 @@ impl PreparedInvalidationRegistry {
         batch.as_mut_slice().sort_unstable();
 
         let publication = self.hub.admit_publication_mode(false)?;
-        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        let revision = state
-            .next
-            .ok_or(PreparedInvalidationError::RevisionExhausted)?;
-        let missing = batch
-            .as_slice()
-            .iter()
-            .filter(|key| !state.keys.as_slice().iter().any(|entry| entry.key == **key))
-            .count();
-        if missing > state.keys.capacity() - state.keys.len() {
-            return Err(MemoryError::CollectionReservationFailed.into());
-        }
+        let (batch, commit) = revision_commit(
+            batch,
+            self.state.lock().unwrap_or_else(PoisonError::into_inner),
+            commit,
+        )?;
         let report = publication
-            .publish_committed(
-                PreparedInvalidationBatch {
-                    revision,
-                    keys: batch,
-                },
-                move |batch| {
-                    state.next = revision.get().checked_add(1).and_then(NonZeroU64::new);
-                    for key in batch.keys() {
-                        if let Some(entry) = state
-                            .keys
-                            .as_mut_slice()
-                            .iter_mut()
-                            .find(|entry| &entry.key == key)
-                        {
-                            entry.revision = revision;
-                        } else {
-                            state.keys.push_reserved(KeyRevision {
-                                key: key.clone(),
-                                revision,
-                            });
-                        }
-                    }
-                    commit();
-                    drop(state);
-                },
-            )
+            .publish_committed(batch, commit)
             .map_err(PreparedInvalidationError::Delivery)?;
         Ok(Some(report))
     }
+}
+
+// Own the revision gate through admission checks and the publication commit.
+// The returned commit releases it before subscriber notification.
+fn revision_commit<'a>(
+    keys: PreparedChunkValues<InvalidationKey>,
+    mut state: MutexGuard<'a, RevisionState>,
+    commit: impl FnOnce() + 'a,
+) -> Result<
+    (
+        PreparedInvalidationBatch,
+        impl FnOnce(&PreparedInvalidationBatch) + 'a,
+    ),
+    PreparedInvalidationError,
+> {
+    let Some(revision) = state.next else {
+        drop(state);
+        return Err(PreparedInvalidationError::RevisionExhausted);
+    };
+    let missing = keys
+        .as_slice()
+        .iter()
+        .filter(|key| !state.keys.as_slice().iter().any(|entry| entry.key == **key))
+        .count();
+    if missing > state.keys.capacity() - state.keys.len() {
+        drop(state);
+        return Err(MemoryError::CollectionReservationFailed.into());
+    }
+    Ok((
+        PreparedInvalidationBatch { revision, keys },
+        move |batch: &PreparedInvalidationBatch| {
+            state.next = revision.get().checked_add(1).and_then(NonZeroU64::new);
+            for key in batch.keys() {
+                if let Some(entry) = state
+                    .keys
+                    .as_mut_slice()
+                    .iter_mut()
+                    .find(|entry| &entry.key == key)
+                {
+                    entry.revision = revision;
+                } else {
+                    state.keys.push_reserved(KeyRevision {
+                        key: key.clone(),
+                        revision,
+                    });
+                }
+            }
+            commit();
+            drop(state);
+        },
+    ))
 }

@@ -1,3 +1,7 @@
+#[path = "support/scope_memory.rs"]
+mod scope_memory;
+#[path = "support/stream_memory.rs"]
+mod stream_memory;
 use crate::schedule;
 extern crate effect as fx;
 use effect::*;
@@ -15,6 +19,7 @@ use std::time::Duration;
 #[path = "support/drive.rs"]
 mod drive;
 #[path = "support/task_cases.rs"]
+/// Independent task provider used by service projection scenarios.
 pub mod tasks;
 
 struct PendingItems(Arc<AtomicUsize>);
@@ -29,8 +34,10 @@ impl futures_util::stream::Stream for PendingItems {
 }
 
 #[test]
-fn async_iterable_pull_settles_and_disposes_when_cancelled() {
-    let environment = Arc::new(Env::default());
+/// Checks that cancelling an iterable pull waits for disposition of its underlying resource.
+fn async_iterable_pull_settles_and_disposes_when_cancelled() -> Result<(), fx::memory::MemoryError>
+{
+    let environment = Arc::new(Env::try_default()?);
     let entered = Arc::new(AtomicUsize::new(0));
     let disposed = Arc::new(AtomicUsize::new(0));
     let stream: Stream<usize, (), Env> = stream! { async_iterable; async_iterable: {
@@ -46,18 +53,30 @@ fn async_iterable_pull_settles_and_disposes_when_cancelled() {
             }, }
         }
     }, };
-    let mut running = Box::pin(
-        stream
-            .run_collect(None)
-            .run_cancellable(Arc::clone(&environment)),
-    );
+    let memory = stream_memory::StreamMemory::prepare(
+        NonZeroUsize::MIN,
+        PreparedScopeLimits {
+            finalizers: 1,
+            segments: 0,
+        },
+    )
+    .unwrap();
+    let storage = memory.construction(|_| ()).unwrap();
+    let program = stream.run_collect(&storage, &memory.execution, &memory.output, None);
+    let mut running =
+        Box::pin(program.run_cancellable_with_frames(
+            Arc::clone(&environment),
+            memory.frames.try_clone().unwrap(),
+        ));
     drive::until(running.as_mut(), || entered.load(Ordering::SeqCst) > 0);
     assert!(environment.cancel.request());
     assert!(matches!(block_on(running), Exit::Interrupted));
     assert_eq!(disposed.load(Ordering::SeqCst), 1);
+    Ok(())
 }
 
 #[test]
+/// Checks that a subscriber snapshot and publication respect the same ordering boundary.
 fn subscription_snapshot_and_publication_share_one_boundary() -> Result<(), String> {
     const RACE_ROUNDS: usize = 1_000;
     let environment = Arc::new(());
@@ -108,12 +127,22 @@ fn subscription_snapshot_and_publication_share_one_boundary() -> Result<(), Stri
     Ok(())
 }
 
-#[derive(Default)]
 struct Env {
     clock: TestClock,
     cancel: Cancellation,
     tasks: tasks::Threads,
 }
+impl Env {
+    /// Create a fresh service fixture environment with its selected runtime capabilities.
+    pub fn try_default() -> Result<Self, fx::memory::MemoryError> {
+        Ok(Self {
+            clock: TestClock::default(),
+            cancel: Cancellation::try_new()?,
+            tasks: tasks::Threads::default(),
+        })
+    }
+}
+
 impl HasClock for Env {
     type Clock = TestClock;
     fn clock(&self) -> &TestClock {
@@ -139,17 +168,73 @@ impl HasCpuExecutor for Env {
 }
 
 #[test]
-fn virtual_advance_follows_new_deadlines_through_macro_loop_and_protection() {
-    let env = Arc::new(Env::default());
-    let program: Effect<Vec<Duration>, (), Env> = effect! {
+/// Checks that virtual advancement observes new deadlines installed by protected macro iterations.
+fn virtual_advance_follows_new_deadlines_through_macro_loop_and_protection()
+-> Result<(), effect::memory::MemoryError> {
+    struct TimerEnv {
+        clock: TestClock,
+        recipes: effect::memory::FramePool<'static>,
+    }
+    impl HasClock for TimerEnv {
+        type Clock = TestClock;
+        fn clock(&self) -> &TestClock {
+            &self.clock
+        }
+    }
+    use effect::memory::{Bytes, MemoryPlan, Partition, RegionId, RunFrames};
+    let region = RegionId::named("clock-now-migration");
+    let bytes = Bytes::new(1024 * 1024);
+    let memory = MemoryPlan::new(
+        bytes,
+        &[Partition {
+            id: region,
+            capacity: bytes,
+        }],
+    )?
+    .metadata(region)?
+    .alignment(64)?
+    .prepare()?;
+    let layout = std::alloc::Layout::from_size_align(4608, 64)
+        .map_err(|_| effect::memory::MemoryError::InvalidLayout)?;
+    let env = Arc::new(TimerEnv {
+        clock: TestClock::default(),
+        recipes: memory.frames(region, 16, layout)?,
+    });
+    let storage = effect! { construction; environment: &*env, select: |env: &TimerEnv| &env.recipes, on_capacity: std::convert::identity, }?;
+    let now: Effect<Duration, effect::memory::MemoryError, TimerEnv> =
+        effect! { clock_now; storage: &storage, };
+    let sleep = effect! { sleep; storage: &storage, duration: Duration::from_secs(2), };
+    let cleanup = PreparedCleanupConfig::new(
+        PreparedCleanupPool::prepare(&memory, region, 4, 0)?,
+        memory.frames(
+            region,
+            4,
+            PreparedCleanupPool::<effect::memory::MemoryError>::frame_layout(),
+        )?,
+    );
+    let callbacks = memory.frames(region, 4, layout)?;
+    let scopes = effect_scope! { prepare_pool; memory: &memory, metadata: region, scopes: 1,
+    limits: PreparedScopeLimits { finalizers: 0, segments: 1 }, callbacks: callbacks.try_clone()?, cleanup: cleanup, }?;
+    // Protected sleep uses the cleanup pool for its contextual future and
+    // physical clock wait controls, independently of ordinary work capacity.
+    let frames = RunFrames::new(
+        memory.frames(region, 64, layout)?,
+        memory.frames(region, 16, layout)?,
+    )?
+    .with_cancellation(&memory, region, 4, 8)?;
+    let program: Effect<Vec<Duration>, effect::memory::MemoryError, TimerEnv> = effect! {
+        storage: &storage; scopes: &scopes;
+        let now = now.clone();
+        let sleep = sleep.clone();
         let mut times = Vec::new();
         for _ in 0..3 {
-            effect_uninterruptible! { program: Effect::sleep(Duration::from_secs(2)), }?;
-            times.push(Effect::clock_now()?);
+            effect_uninterruptible! { program: sleep.clone(), }?;
+            let reading = now.clone()?;
+            times.push(reading);
         }
         times
     };
-    let mut run = Box::pin(program.run(Arc::clone(&env)));
+    let mut run = Box::pin(program.run_with_frames(Arc::clone(&env), frames.try_clone()?));
     drive::until(run.as_mut(), || env.clock.pending() == 1);
     let (outcome, advanced) = block_on(join(run, env.clock.advance(Duration::from_secs(6))));
     assert!(advanced.is_ok());
@@ -159,26 +244,71 @@ fn virtual_advance_follows_new_deadlines_through_macro_loop_and_protection() {
             Duration::from_secs(2),
             Duration::from_secs(4),
             Duration::from_secs(6)
-        ])
+        ]),
+        "recipes: {:?}; callbacks: {:?}; run: {:?}",
+        env.recipes.usage(),
+        callbacks.usage(),
+        frames.usage()
     );
     assert_eq!(env.clock.pending(), 0);
+    Ok(())
 }
 #[test]
+/// Checks FIFO admission for virtual advances and explicit sleep cancellation, drop, and overflow behavior.
 fn virtual_advance_is_fifo_at_invocation_and_sleep_cancel_drop_overflow_are_explicit() {
+    use effect::memory::{Bytes, MemoryError, MemoryPlan, Partition, RegionId};
+
+    let region = RegionId::named("clock-compatibility-fixture");
+    let capacity = Bytes::new(64 * 1024);
+    let memory = MemoryPlan::new(
+        capacity,
+        &[Partition {
+            id: region,
+            capacity,
+        }],
+    )
+    .unwrap()
+    .metadata(region)
+    .unwrap()
+    .alignment(64)
+    .unwrap()
+    .prepare()
+    .unwrap();
+    let frames = memory
+        .frames(
+            region,
+            3,
+            std::alloc::Layout::from_size_align(4096, 64).unwrap(),
+        )
+        .unwrap();
+    let cancellations = PreparedCancellationPool::prepare(&memory, region, 2, 1).unwrap();
+    let _memory = memory.seal();
     let clock = TestClock::default();
     let first = clock.advance(Duration::from_secs(2));
     let second = clock.advance(Duration::from_secs(3));
     let (second, first) = block_on(join(second, first));
     assert!(first.is_ok() && second.is_ok());
     assert_eq!(clock.now(), Duration::from_secs(5));
-    let cancelled = Cancellation::new();
-    let mut sleeper = clock.sleep(Duration::from_secs(1), cancelled.clone());
-    drive::until(sleeper.as_mut(), || clock.pending() == 1);
+    let cancelled = cancellations.reserve().unwrap();
+    assert!(matches!(
+        clock.sleep(Duration::from_secs(1), cancelled.clone(), None),
+        Err(MemoryError::MissingRuntimeStorage)
+    ));
+    let mut sleeper = clock
+        .sleep(Duration::from_secs(1), cancelled.clone(), Some(&frames))
+        .unwrap();
+    drive::until(std::pin::Pin::new(&mut sleeper), || clock.pending() == 1);
     assert!(cancelled.request());
     assert!(matches!(block_on(sleeper), Err(ClockError::Interrupted)));
     assert_eq!(clock.pending(), 0);
-    let mut sleeper = clock.sleep(Duration::from_secs(1), Cancellation::new());
-    drive::until(sleeper.as_mut(), || clock.pending() == 1);
+    let mut sleeper = clock
+        .sleep(
+            Duration::from_secs(1),
+            cancellations.reserve().unwrap(),
+            Some(&frames),
+        )
+        .unwrap();
+    drive::until(std::pin::Pin::new(&mut sleeper), || clock.pending() == 1);
     drop(sleeper);
     assert_eq!(clock.pending(), 0);
     assert!(matches!(
@@ -187,9 +317,10 @@ fn virtual_advance_is_fifo_at_invocation_and_sleep_cancel_drop_overflow_are_expl
     ));
 }
 #[test]
+/// Checks that retry and repeat use injected timing and apply only to their respective outcome channels.
 fn retry_repeat_and_jitter_follow_injected_time_and_select_only_their_channel() -> Result<(), String>
 {
-    let env = Arc::new(Env::default());
+    let env = Arc::new(Env::try_default().map_err(|error| error.to_string())?);
     let calls = Arc::new(AtomicUsize::new(0));
     let count = Arc::clone(&calls);
     let attempt: Effect<usize, usize, Env> = effect_try_sync! { body: move || {
@@ -197,8 +328,19 @@ fn retry_repeat_and_jitter_follow_injected_time_and_select_only_their_channel() 
         if index < 2 { Err(index) } else { Ok(index) }
     }, on_error: |error| error, };
     let policy = Schedule::recurs(2).intersect(Schedule::spaced(Duration::from_secs(2)));
-    let mut run =
-        Box::pin(effect_retry! { program: attempt, schedule: policy, }.run(Arc::clone(&env)));
+    let memory =
+        scope_memory::ScopeMemory::<usize>::prepare(1, 1).map_err(|error| error.to_string())?;
+    let storage = memory
+        .construction(|error| panic!("schedule fixture exhausted storage: {error}"))
+        .map_err(|error| error.to_string())?;
+    let frames = memory
+        .frames
+        .try_clone()
+        .map_err(|error| error.to_string())?;
+    let mut run = Box::pin(
+        effect_retry! { storage: &storage, program: attempt, schedule: policy, }
+            .run_with_frames(Arc::clone(&env), frames),
+    );
     drive::until(run.as_mut(), || env.clock.pending() == 1);
     let (outcome, advanced) = block_on(join(run, env.clock.advance(Duration::from_secs(4))));
     assert!(advanced.is_ok());
@@ -239,6 +381,7 @@ enum DecodeError {
     Domain,
 }
 #[test]
+/// Checks that schema effects are lazy and reusable and reject invalid input before downstream work starts.
 fn schemas_are_lazy_reusable_and_invalid_input_never_starts_downstream_work() {
     let calls = Arc::new(AtomicUsize::new(0));
     let decoded = Arc::clone(&calls);
@@ -266,6 +409,7 @@ fn schemas_are_lazy_reusable_and_invalid_input_never_starts_downstream_work() {
     assert_eq!(downstream.load(Ordering::SeqCst), 0);
 }
 #[test]
+/// Checks that layer scope retains dependencies while streams transfer owned values and await disposal.
 fn layers_keep_scoped_dependencies_alive_and_streams_move_nonclone_data_and_await_disposal() {
     let releases = Arc::new(AtomicUsize::new(0));
     let released = Arc::clone(&releases);
@@ -276,9 +420,11 @@ fn layers_keep_scoped_dependencies_alive_and_streams_move_nonclone_data_and_awai
             released.fetch_add(1, Ordering::SeqCst);
         }, }
     }, };
+    let layer_funding = scope_memory::ScopeMemory::<()>::prepare(8, 4).unwrap();
+    let layer_storage = layer_funding.construction(|_| ()).unwrap();
     let read = service! { env: |value: &ResourceValue<String>| value.with(String::len), };
     assert_eq!(
-        block_on(effect_with_layer! { layer: layer, program: read, }.run(Arc::new(()))),
+        block_on(effect_with_layer! { storage: &layer_storage, execution: &layer_funding.execution, layer: layer, program: read, }.run_with_frames(Arc::new(()), layer_funding.frames)),
         Exit::Success(Ok(5))
     );
     assert_eq!(releases.load(Ordering::SeqCst), 1);
@@ -289,12 +435,25 @@ fn layers_keep_scoped_dependencies_alive_and_streams_move_nonclone_data_and_awai
             released.fetch_add(1, Ordering::SeqCst);
         }, }
     }, };
-    let output = block_on(stream.run_collect(Some(2)).run(Arc::new(())));
+    let memory = stream_memory::StreamMemory::prepare(
+        NonZeroUsize::MIN.saturating_add(1),
+        PreparedScopeLimits {
+            finalizers: 1,
+            segments: 0,
+        },
+    )
+    .unwrap();
+    let storage = memory.construction(|_| ()).unwrap();
+    let output = block_on(
+        stream
+            .run_collect(&storage, &memory.execution, &memory.output, Some(2))
+            .run_with_frames(Arc::new(()), memory.frames.try_clone().unwrap()),
+    );
     assert!(
         matches!(output, Exit::Success(values) if values.iter().map(Cell::get).collect::<Vec<_>>() == vec![1,2])
     );
     assert!(
-        matches!(block_on(stream.run_collect(Some(1)).run(Arc::new(()))), Exit::Die(defect) if defect.kind() == DefectKind::Library(LibraryDefect::StreamCollectionLimitExceeded))
+        matches!(block_on(stream.run_collect(&storage, &memory.execution, &memory.output, Some(1)).run_with_frames(Arc::new(()), memory.frames.try_clone().unwrap())), Exit::Die(defect) if defect.kind() == DefectKind::Library(LibraryDefect::StreamCollectionLimitExceeded))
     );
 }
 
@@ -337,7 +496,9 @@ impl HasTracer for TraceEnv {
     }
 }
 #[test]
-fn tracing_context_crosses_children_and_cpu_jobs_restores_and_isolates_backend_failures() {
+/// Checks trace propagation into children and CPU tasks, restoration afterward, and isolation of backend failure.
+fn tracing_context_crosses_children_and_cpu_jobs_restores_and_isolates_backend_failures()
+-> Result<(), fx::memory::MemoryError> {
     let observed = Arc::new(Observed {
         starts: Mutex::new(Vec::new()),
         finishes: Mutex::new(Vec::new()),
@@ -390,14 +551,17 @@ fn tracing_context_crosses_children_and_cpu_jobs_restores_and_isolates_backend_f
         Ok(())
     });
     let env = Arc::new(TraceEnv {
-        base: Env::default(),
+        base: Env::try_default()?,
         logger,
         tracer,
     });
+    let funding = scope_memory::ScopeMemory::<()>::prepare_parallel(8, 4).unwrap();
+    let storage = funding.construction(|_| ()).unwrap();
     let program: Effect<Option<SpanId>, (), TraceEnv> = span! { annotations: Annotations::from([(Arc::from("secret"),Arc::from("value")), (Arc::from("public"),Arc::from("visible"))]), effect: span! { name: "parent", effect: effect_scope! {
+    storage: &storage, execution: &funding.execution,
     body: |scope| effect! {
-            let fiber = scope.fork(span! { name: "child", effect: effect_cpu! { with_context; body: |_, context| context.span, }, })?;
-            let child = fiber.join()?;
+            let fiber = effect_scope! { fork; scope: scope, program: span! { name: "child", effect: effect_cpu! { with_context; body: |_, context| context.span, }, }, }?;
+            let child = effect_scope! { join; fiber: fiber, }?;
             Effect::log(LogLevel::Info, "message")?;
             let current = Effect::trace_context()?;
             assert_ne!(child, current.span);
@@ -405,7 +569,7 @@ fn tracing_context_crosses_children_and_cpu_jobs_restores_and_isolates_backend_f
         },
     }, }, };
     assert_eq!(
-        block_on(program.run(Arc::clone(&env))),
+        block_on(program.run_with_frames(Arc::clone(&env), funding.frames)),
         Exit::Success(Some(SpanId::new("0")))
     );
     let restored: Effect<TraceContext, (), TraceEnv> = Effect::trace_context();
@@ -441,11 +605,18 @@ fn tracing_context_crosses_children_and_cpu_jobs_restores_and_isolates_backend_f
     assert_eq!(diagnostics.drain().len(), 1);
     assert_eq!(diagnostics.discarded(), 1);
     env.base.tasks.finish();
+    Ok(())
 }
 
 #[test]
-fn schedule_exhaustion_delay_cancellation_and_timeout_cleanup_keep_full_outcomes() {
-    let env = Arc::new(Env::default());
+/// Checks that exhausted schedules, cancelled delays, and timeout cleanup retain their complete exits.
+fn schedule_exhaustion_delay_cancellation_and_timeout_cleanup_keep_full_outcomes()
+-> Result<(), fx::memory::MemoryError> {
+    let memory = scope_memory::ScopeMemory::<usize>::prepare_parallel(2, 2).unwrap();
+    let env = Arc::new(Env {
+        cancel: memory.frames.reserve_cancellation().unwrap(),
+        ..Env::try_default()?
+    });
     let attempts = Arc::new(AtomicUsize::new(0));
     let count = Arc::clone(&attempts);
     let failing: Effect<(), usize, Env> = effect_try_sync! { body: { let __dsl_error = move || count.fetch_add(1, Ordering::SeqCst); move || Err(__dsl_error()) }, on_error: ::core::convert::identity, };
@@ -472,12 +643,15 @@ fn schedule_exhaustion_delay_cancellation_and_timeout_cleanup_keep_full_outcomes
         })
     );
     let retry: Effect<(), usize, Env> = effect_retry! { program: effect_try_sync! { body: { let __dsl_error = || 5; move || Err(__dsl_error()) }, on_error: ::core::convert::identity, }, schedule: Schedule::recurs(2).intersect(Schedule::spaced(Duration::from_secs(1))), };
-    let mut run = Box::pin(retry.run_cancellable(Arc::clone(&env)));
+    let mut run = Box::pin(futures_util::FutureExt::inspect(
+        retry.run_cancellable_with_frames(Arc::clone(&env), memory.frames.try_clone().unwrap()),
+        |exit| eprintln!("retry lifecycle exit: {exit:?}"),
+    ));
     drive::until(run.as_mut(), || env.clock.pending() == 1);
     assert!(env.cancel.request());
     assert_eq!(block_on(run), Exit::Interrupted);
     assert_eq!(env.clock.pending(), 0);
-    let env = Arc::new(Env::default());
+    let env = Arc::new(Env::try_default()?);
     let entered = Arc::new(AtomicUsize::new(0));
     let body_entered = Arc::clone(&entered);
     let pending: Effect<usize, usize, Env> = effect_resource! {
@@ -490,10 +664,17 @@ fn schedule_exhaustion_delay_cancellation_and_timeout_cleanup_keep_full_outcomes
             }
         }, }, release: { let __dsl_cleanup = effect_try_sync! { body: { let __dsl_error = || 7; move || Err(__dsl_error()) }, on_error: ::core::convert::identity, }; move |_| __dsl_cleanup.clone() },
     };
-    let mut run = Box::pin(
-        effect_timeout! { program: pending, duration: Duration::from_secs(1), on_timeout: || 99, }
-            .run(Arc::clone(&env)),
-    );
+    let storage = memory
+        .construction(|error| panic!("timeout fixture exhausted storage: {error:?}"))
+        .unwrap();
+    let mut run = Box::pin(futures_util::FutureExt::inspect(
+        effect_timeout! {
+            storage: &storage, execution: &memory.execution,
+            program: pending, duration: Duration::from_secs(1), on_timeout: || 99,
+        }
+        .run_with_frames(Arc::clone(&env), memory.frames.try_clone().unwrap()),
+        |exit| eprintln!("timeout lifecycle exit: {exit:?}"),
+    ));
     drive::until(run.as_mut(), || {
         env.clock.pending() == 1 && entered.load(Ordering::SeqCst) == 1
     });
@@ -508,12 +689,15 @@ fn schedule_exhaustion_delay_cancellation_and_timeout_cleanup_keep_full_outcomes
         })
     );
     env.tasks.finish();
+    Ok(())
 }
 
 #[test]
-fn failed_schedule_decision_preserves_nonclone_primary_and_nested_cleanup_order() {
+/// Checks that a failed schedule decision preserves a non-cloneable primary and ordered nested cleanup failures.
+fn failed_schedule_decision_preserves_nonclone_primary_and_nested_cleanup_order()
+-> Result<(), fx::memory::MemoryError> {
     struct Owned(String);
-    let env = Arc::new(Env::default());
+    let env = Arc::new(Env::try_default()?);
     let schedule = {
         let __dsl_program: Schedule<Owned, ()> = schedule! {
         state: (), step: |_, _, _, _| {
@@ -531,4 +715,5 @@ fn failed_schedule_decision_preserves_nonclone_primary_and_nested_cleanup_order(
     assert!(
         matches!(outcome,Exit::FinalizationFailed(ref details) if matches!(&details.primary,PrimaryOutcome::Failed(Owned(message)) if message=="primary")&&matches!(&details.first,CleanupFailure::ReleaseDefect(defect) if defect.kind()==DefectKind::Library(LibraryDefect::ProviderClosed))&&matches!(details.rest.as_slice(),[CleanupFailure::ReleaseFailure(Owned(outer)),CleanupFailure::ReleaseFailure(Owned(inner))] if outer=="outer"&&inner=="inner"))
     );
+    Ok(())
 }

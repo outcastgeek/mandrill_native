@@ -52,8 +52,8 @@ use crate::byte_text::encoding_text;
 use crate::validation::trim_unicode_whitespace;
 
 use super::drafts::LocalizedTextDraft;
-use crate::json_text::normalize_json_string_tokens;
 use super::normalizer::{NormalizerRef, normalized_language};
+use crate::json_text::normalize_json_string_tokens;
 
 /// Decode localized descriptions into one text draft per requested language.
 ///
@@ -204,7 +204,7 @@ struct DescriptionMember {
 
 impl DescriptionMember {
     /// The zero value written for a member that cannot decode into a string.
-    fn empty() -> Self {
+    const fn empty() -> Self {
         Self {
             value: String::new(),
         }
@@ -310,7 +310,10 @@ impl<'de> Visitor<'de> for MemberVisitor {
 /// a non-object document from being parsed member by member under a number
 /// representation that is not a JSON object.
 fn starts_object_document(raw: &[u8]) -> bool {
-    raw.iter().copied().find(|byte| !matches!(*byte, b' ' | b'\t' | b'\r' | b'\n')) == Some(b'{')
+    raw.iter()
+        .copied()
+        .find(|byte| !matches!(*byte, b' ' | b'\t' | b'\r' | b'\n'))
+        == Some(b'{')
 }
 
 /// Decode one complete JSON document into its string members.
@@ -321,7 +324,9 @@ fn decode_description_values(raw: &[u8]) -> BTreeMap<String, String> {
     if !starts_object_document(raw) || exceeds_nesting_limit(raw) {
         return BTreeMap::new();
     }
-    let Some(compatible) = normalize_json_string_tokens(raw) else { return BTreeMap::new(); };
+    let Some(compatible) = normalize_json_string_tokens(raw) else {
+        return BTreeMap::new();
+    };
     let mut deserializer = serde_json::Deserializer::from_slice(&compatible);
     let decoded = DescriptionDocument::deserialize(&mut deserializer)
         .and_then(|document| deserializer.end().map(|()| document));
@@ -331,6 +336,7 @@ fn decode_description_values(raw: &[u8]) -> BTreeMap<String, String> {
     }
 }
 
+/// Encode the sorted map as a compact JSON object using the HTML-safe string escaping below.
 fn encode_string_map(values: &BTreeMap<String, String>) -> String {
     let mut encoded = String::from("{");
     for (position, (key, value)) in values.iter().enumerate() {
@@ -345,6 +351,7 @@ fn encode_string_map(values: &BTreeMap<String, String>) -> String {
     encoded
 }
 
+/// Append one quoted JSON string, escaping control characters and HTML-sensitive scalars.
 fn push_json_string(encoded: &mut String, value: &str) {
     encoded.push('"');
     for character in value.chars() {
@@ -370,6 +377,7 @@ fn push_json_string(encoded: &mut String, value: &str) {
     encoded.push('"');
 }
 
+/// Append a lowercase hexadecimal Unicode escape for the supplied control-character code.
 fn push_unicode_escape(encoded: &mut String, code: u32) {
     // Writing into a `String` cannot fail; the result is discarded explicitly.
     let _ = write!(encoded, "\\u{code:04x}");

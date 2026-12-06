@@ -5,13 +5,15 @@
 //! reservation, stock 8 after cancellation, and stock 8 after compensation replay.
 //! The stock and workflow history are local to this process.
 
+#[path = "support/program_memory.rs"]
+mod program_memory;
+
 use effect::{effect_die, effect_from_result, effect_map_error, effect_provide_some};
 pub mod cafe_support;
 use cafe_support::{Cafe, key, limits, parse_policy};
 use effect::workflow::{
     CompensationRunError, WorkflowCodecError, WorkflowCompensation, WorkflowCompensationId,
-    WorkflowDefinitionId, WorkflowEngineError, WorkflowHandle, WorkflowRunId,
-    WorkflowVersion,
+    WorkflowDefinitionId, WorkflowEngineError, WorkflowHandle, WorkflowRunId, WorkflowVersion,
 };
 use effect::{
     AtomicRef, Effect, Exit, effect, effect_ref, json_i64, schema_enum, service, workflow,
@@ -21,8 +23,12 @@ use std::num::NonZeroUsize;
 use std::{num::NonZeroU32, sync::Arc};
 
 /// A recorded compensation reverses the actual reservation without a second return.
-fn cancel_reservation() -> Effect<(), ReservationError, Cafe<AtomicRef<i64>>> {
+fn cancel_reservation(
+    control: Arc<program_memory::ScopedExecution<Cafe<AtomicRef<i64>>, ReservationError>>,
+) -> Effect<(), ReservationError, Cafe<AtomicRef<i64>>> {
     effect! {
+        storage: &control.storage;
+        scopes: &control.scopes;
         let stock = service! { env |env: &Cafe<AtomicRef<i64>>| { env.services.as_ref().clone() }, }?;
         let reserved = effect_ref! {
             modify; reference: stock.clone(),
@@ -41,7 +47,8 @@ fn cancel_reservation() -> Effect<(), ReservationError, Cafe<AtomicRef<i64>>> {
             version: WorkflowVersion::new(NonZeroU32::MIN), input: json_i64(), success: json_i64(),
             error: reservation_errors, compatibility: Arc::from(&b"cup-reservation-v1"[..]), limits: limits(),
         };
-        let run = WorkflowRunId::from_stable(match key("cancel-ticket-107") { Ok(value) => value, Err(error) => effect_die! { defect: error, }?, });
+        let resolved_run_key = match key("cancel-ticket-107") { Ok(value) => value, Err(error) => effect_die! { defect: error, }?, };
+        let run = WorkflowRunId::from_stable(resolved_run_key);
         let engine = service! { env |env: &Cafe<AtomicRef<i64>>| { env.workflow.clone() }, }?;
         effect_map_error! { program: effect_provide_some! { program: workflow! { register; engine: engine, registration: definition.registration(), }, project: |_: &Cafe<AtomicRef<i64>>| (), }, map: ReservationError::Workflow, }?;
         let input = effect_from_result! {
@@ -49,8 +56,8 @@ fn cancel_reservation() -> Effect<(), ReservationError, Cafe<AtomicRef<i64>>> {
             result: definition.encode_input_bytes(&cups),
             on_error: ReservationError::Codec,
         }?;
-        effect_map_error! { 
-            program: effect_provide_some! { 
+        effect_map_error! {
+            program: effect_provide_some! {
             program: workflow! {
                 start; engine: engine,
                 handle: WorkflowHandle { run: run.clone(), definition: definition.id, version: definition.version },
@@ -66,10 +73,13 @@ fn cancel_reservation() -> Effect<(), ReservationError, Cafe<AtomicRef<i64>>> {
                 order: NonZeroU32::MIN, success: json_i64(), error: compensation_errors, limits: limits(),
             },
             run: run.clone(),
-            body |_identity| {
+            body: move |_: WorkflowCompensationId| -> Effect<Result<i64, StockError>, StockError, Cafe<AtomicRef<i64>>> {
                 let stock = returned_stock.clone();
-                effect_ref! { update; reference: stock, update |available: &i64| { available + cups }, }?;
-                Ok::<_, StockError>(cups)
+                effect! {
+                    let stock = stock.clone();
+                    effect_ref! { update; reference: stock, update move |available: &i64| { available + cups }, }?;
+                    Ok(cups)
+                }
             },
         };
         let first = effect_map_error! { program: compensation.clone(), map: ReservationError::Compensation, }?;
@@ -92,6 +102,8 @@ pub enum StockError {
 /// Domain and recording failures retain their respective boundaries.
 #[derive(Debug)]
 pub enum ReservationError {
+    /// Caller-owned execution storage could not admit a frame.
+    Memory(effect::memory::MemoryError),
     /// Stock admission rejected the request.
     Stock(StockError),
     /// Workflow registration/start/cancellation failed.
@@ -111,16 +123,42 @@ fn stock_errors() -> Result<effect::PureCodec<StockError, effect::JsonValue>, ef
 }
 /// Supply stock beside workflow authority, then run and join the provider boundary.
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let backing = program_memory::initialize(64 * 1024 * 1024)?;
+    let activation_region = effect::memory::RegionId::named("cafe-activation");
+    let activation_bytes = cafe_support::activation_capacity()
+        .storage_bytes()?
+        .checked_add(effect::memory::Bytes::new(32 * 1024))?;
+    let activation_memory = effect::memory::MemoryPlan::new(
+        activation_bytes,
+        &[effect::memory::Partition {
+            id: activation_region,
+            capacity: activation_bytes,
+        }],
+    )?
+    .metadata(activation_region)?
+    .alignment(64)?
+    .prepare_in(backing)?;
+    let activation = std::sync::Arc::new(effect::cluster! {
+        memory: &activation_memory,
+        region: activation_region,
+        store_capacity: cafe_support::activation_capacity(),
+    }?);
+    let _activation_memory = activation_memory.seal();
     let env = Cafe::open(
         AtomicRef::new(8),
         NonZeroUsize::MIN.saturating_add(15),
         NonZeroUsize::MIN.saturating_add(3),
+        activation,
+    )?;
+    let control = Arc::new(program_memory::scoped(
+        backing,
+        "cancel-reservation",
+        ReservationError::Memory,
+    )?);
+    let program = cancel_reservation(control.clone());
+    let result = futures_executor::block_on(
+        program.run_with_frames(env.clone(), control.frames.try_clone()?),
     );
-    let result = futures_executor::block_on(effect! {
-        run;
-        program: cancel_reservation(),
-        environment: env.clone(),
-    });
     env.base
         .finish()
         .map_err(|error| error.message().to_owned())?;

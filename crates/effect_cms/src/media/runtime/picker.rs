@@ -18,7 +18,6 @@ use crate::media::surface::{MediaQuery, MediaSurfaceRequest};
 use super::{MediaAssetStoreRuntime, PickerPageState};
 
 /// The listed-assets stage.
-#[derive(Clone)]
 struct PickerAssetsListed {
     request: Request,
     query: MediaQuery,
@@ -26,18 +25,33 @@ struct PickerAssetsListed {
     result: Option<MediaAssetListResult>,
 }
 /// The decoded-surface stage.
+impl PickerAssetsListed {
+    fn try_clone(&self) -> Result<Self, effect::memory::MemoryError> {
+        Ok(Self {
+            request: self.request.try_clone()?,
+            query: self.query.clone(),
+            error_msg: self.error_msg.clone(),
+            result: self.result.clone(),
+        })
+    }
+}
 struct PickerSurfaceDecoded {
     listed: PickerAssetsListed,
     surface: MediaSurfaceRequest,
     current_attachments: Vec<MediaAttachmentFormItem>,
 }
 
+/// The owned query and existing presentation error passed to the picker pipeline.
+pub(super) struct PickerInput {
+    pub(super) error_msg: String,
+    pub(super) query: MediaQuery,
+}
+
 /// Run the picker pipeline and publish the presentation page.
 pub(super) fn run_picker_pipeline<E, R, P>(
     runtime: MediaAssetStoreRuntime<E, R>,
     request: &Request,
-    query: MediaQuery,
-    error_msg: String,
+    input: PickerInput,
     form: Option<Arc<ByteFormData>>,
     policy: MediaFormPolicy,
     on_error: Arc<dyn Fn(ServerError) -> E + Send + Sync>,
@@ -51,21 +65,26 @@ where
     if runtime.assets.is_none() {
         return effect_sync! { body { P::default() } };
     }
-    let request = request.clone();
+    let request = match request.try_clone() {
+        Ok(request) => request,
+        Err(error) => return effect::effect_die! {defect:effect::Defect::from(error),},
+    };
+    let PickerInput { query, error_msg } = input;
     effect! {
         let runtime = runtime.clone();
-        let request = request.clone();
         let query = query.clone();
         let error_msg = error_msg.clone();
         let form = form.clone();
         let on_error = on_error.clone();
         let publish = Arc::clone(&publish);
-        let listed = list_picker_assets(&runtime, request.clone(), query, error_msg)?;
+        let listed_request_capture = request.try_clone();
+        let listed_request = crate::media::assets::checked_media_capture(listed_request_capture)?;
+        let listed = list_picker_assets(&runtime, listed_request, query, error_msg)?;
         let decoded = decode_picker_surface(&runtime, listed, form, policy, on_error)?;
         let surface = decoded.surface.clone();
-        let total = decoded.listed.result.as_ref().map(|result| result.total).unwrap_or(0);
+        let total = decoded.listed.result.as_ref().map_or(0, |result| result.total);
+        let resolve_url = crate::media::assets::checked_media_capture(runtime.request_asset_resolver(&decoded.listed.request))?;
         let state = PickerPageState {
-            request: decoded.listed.request.clone(),
             surface: surface.clone(),
             query: decoded.listed.query.clone(),
             error_msg: decoded.listed.error_msg.clone(),
@@ -98,8 +117,9 @@ where
             ),
             image_kind: runtime.image_kind_name(),
             hero_role: runtime.hero_role_name(),
-            resolve_url: runtime.request_asset_resolver(&decoded.listed.request),
+            resolve_url,
             total_pages: runtime.total_pages.clone(),
+            request: decoded.listed.request,
         };
         publish(state)
     }
@@ -118,9 +138,10 @@ where
     let assets = runtime.assets.clone();
     effect! {
         let assets = assets.clone();
-        let request = request.clone();
+        let request_capture = request.try_clone();
         let query = query.clone();
         let error_msg = error_msg.clone();
+        let request = crate::media::assets::checked_media_capture(request_capture)?;
         let result = match assets.as_ref() {
             Some(assets) => assets.list(query.clone())?,
             None => None,
@@ -148,9 +169,10 @@ where
     let runtime = runtime.clone();
     effect! {
         let runtime = runtime.clone();
-        let listed = listed.clone();
+        let listed_capture = listed.try_clone();
         let form = form.clone();
         let on_error = on_error.clone();
+        let listed = crate::media::assets::checked_media_capture(listed_capture)?;
         let (mut surface, _form) = runtime.surface_request_from_request(
             &listed.request, form, policy, move |error| on_error(error),
         )?;

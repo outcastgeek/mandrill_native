@@ -9,9 +9,11 @@ use effect::{Exit, KeyDomain, KeyNamespace, KeySegment, StableKey};
 use std::num::NonZeroUsize;
 use std::sync::Arc;
 
+/// Isolates stable keys for the transaction collection scenario.
 struct Domain;
 
 impl KeyDomain for Domain {
+    /// Domain tag used for heterogeneous collection keys in this fixture.
     const TAG: &'static str = "provider-transactional-collections";
 }
 
@@ -54,29 +56,25 @@ where
         max_conflicts: NonZeroUsize::MIN,
     };
 
-    let writers = Transaction::<(), ()>::for_each(
-        {
+    let writers: Transaction<(), ()> = {
+        let chunk = chunk.clone();
+        let map = map.clone();
+        let set = set.clone();
+        let queue = queue.clone();
+        let priority = priority.clone();
+        transaction! {
             let chunk = chunk.clone();
             let map = map.clone();
             let set = set.clone();
             let queue = queue.clone();
             let priority = priority.clone();
-            move || {
-                vec![
-                    chunk.append::<()>(Arc::new(41)),
-                    { let __dsl_transaction = map.insert::<()>(Arc::new(41), Arc::new(42)); transaction! {
-let _ = __dsl_transaction.clone()?; ()
-} },
-                    { let __dsl_transaction = set.insert::<()>(Arc::new(42)); transaction! {
-let _ = __dsl_transaction.clone()?; ()
-} },
-                    queue.offer::<()>(Arc::new(42)),
-                    priority.offer::<()>(Arc::new(1), Arc::new(42)),
-                ]
-            }
-        },
-        |step| step,
-    );
+            chunk.append::<()>(Arc::new(41))?;
+            let _ = map.insert::<()>(Arc::new(41), Arc::new(42))?;
+            let _ = set.insert::<()>(Arc::new(42))?;
+            queue.offer::<()>(Arc::new(42))?;
+            priority.offer::<()>(Arc::new(1), Arc::new(42))?;
+        }
+    };
     if !matches!(
         writers
             .atomically(policy)

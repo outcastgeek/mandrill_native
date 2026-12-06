@@ -14,12 +14,19 @@ Provider entry points:
 - `effect_tokio::TokioBlocking::prepare`: dedicated fixed blocking workers,
   entering the supplied runtime on those workers. No `spawn_blocking` call.
 - `effect_rayon::RayonCpu::prepare`: dedicated fixed CPU workers with concrete
-  `SynchronousJob<C>` callbacks. No Rayon HeapJob, global pool or fallback.
+  `SynchronousJob<C>` callbacks. No Rayon `HeapJob`, global pool or fallback.
 - `effect_native_runtime::PreparedNativeTasks::prepare`: compatible task
   scheduler with lazy, worker-thread native future creation, existing native
   parent/service admission and exact prepared settlement-owner frames. No
   allocating native runtime submission. The native runtime owner must remain
-  alive through native drain and prepared provider join.
+   alive through native drain and prepared provider join.
+
+`PreparedParker` is an optional synchronous drive boundary for one admitted
+future at a time, not a task provider. Its caller-region notification cell
+uses the same counted waker machinery as provider wake controls; an explicit
+`PreparedParkWake` retain can back a provider or retirement-wake lease.
+It polls the stack-pinned future before waiting on a sticky predicate and
+does not create a scheduler or a thread.
 
 ## Order and ownership
 
@@ -29,11 +36,18 @@ Provider entry points:
    headers/padding (visible in memory usage) and native/transitive storage.
    All queue cells, future cells, typed result/budget records, cancellation
    records, worker-handle and raw worker-failure arrays exist before submission.
-   One Arc wake control per capacity cell and fixed thread/startup controls are
-   created only at startup in the explicitly separate native envelope. Native
-   allocator/OS overhead and platform OOM/abort behavior are not region proofs.
-   Partial fallible thread/context startup stops and joins every created worker;
-   raw context/join failures remain owned in the returned error.
+   One wake control per physical entry and one startup handshake cell per
+   provider are provisioned from that same region and included in
+   `storage_bytes`. Workers start serially; the host consumes each startup
+   outcome before starting the next. The worker releases its startup owner
+   before entering the work loop. OS threads, stack requests, std thread and
+   synchronization internals, and context clone/entry/guard backing still
+   use the separate native envelope. Rust's raw panic payload is not
+   allocated by the handshake cell.
+   Partial fallible thread/context startup stops and joins every recorded worker;
+   raw context/join failures remain owned in the returned error. A startup-only
+   guard also joins the recorded workers on host unwind, including unwind from
+   dropping the original context before the provider is returned.
 2. Select `PreparedReuse` or `BoundedAllocation` in the supplied memory plan and
    seal it before execution. `memory_policy` exposes that choice. Under either
    policy the backend reuses its fixed typed records and never grows its queue
@@ -61,11 +75,16 @@ Provider entry points:
 5. Futures are placed once into stable region-owned cells. A worker owns the
    sole queue work record while polling; Pending returns that record to the
    fixed cooperative queue, not a worker blocked waiting on one future. Wakes
-   use startup controls. Old externally retained wake handles can cause only
-   spurious polls, not accesses to an old future/generation. Concrete futures
+   retain preallocated wake controls without allocating. A retained worker
+   waker can keep its control and the queue backing alive past entry or provider
+   retirement, but cannot pin a checkout or access an old future/generation.
+   Its wake can cause only a spurious poll. The wake-owner count does not wrap;
+   a waker clone has no `Result` channel and unwinds with
+   `MemoryError::OwnerLimit` at the hard limit. Worker setup and polling
+   use the same guarded panic settlement path. Concrete futures
    are never moved after pinning and are dropped in place outside queue/result
    locks before publication, including on unwind. Prepared execution-owner
-   frames use the existing FlatDrop lane. Native `create` runs on the worker,
+   frames use the existing `FlatDrop` lane. Native `create` runs on the worker,
    after worker-local runtime entry, and initializes its future in place.
 6. `PreparedReceipt` separates caller ownership from execution ownership. Its
    drop requests cooperative cancellation; it cannot free an accepted queued
@@ -88,7 +107,7 @@ Provider entry points:
    worker or while holding work that must settle. Provider drop requests stop
    but does not block/discard accepted work; workers retain their storage/context
    until settlement. `worker_panics` retains raw worker/context failures for
-   owner inspection rather than silently discarding JoinHandle errors.
+   owner inspection rather than silently discarding `JoinHandle` errors.
 
 ## Once-only escaped-output transfer
 
@@ -107,7 +126,7 @@ refuse recoverably. The settlement is not moved: the exclusive
 `transfer` requires a `PreparedOutputOwnerReservation` from the originating
 run's pre-business hook and returns `PreparedOutputOwnerView` of the actual
 installed provider lease. This view is an output consumer acquired during
-reservation, not a bare ProviderSettlement<T>. It permits only borrowed
+reservation, not a bare `ProviderSettlement`<T>. It permits only borrowed
 `result().settlement()` access. Concurrent original-output destruction cannot
 release its entry/D. No safe public extraction or owned callback strips T/D.
 
@@ -120,10 +139,10 @@ startup entry storage. The core [output-origin contract](../internal/runtime/OUT
 describes the postorder/FIFO traversal and counted handoff.
 
 For an unpublished projected/Layer environment, the [construction contract](../internal/runtime/CONSTRUCTION.md)
-provides actual pre-business authority: PreparedProviderConstruction owns the
+provides actual pre-business authority: `PreparedProviderConstruction` owns the
 real unpublished physical submission, D installed in that entry before the
 outer graph factory, a private non-observing retention guard and three diagnostic events;
-ConstructionProvider<K,KEY> claims that actual typed per-invocation site rather
+`ConstructionProvider`<K,KEY> claims that actual typed per-invocation site rather
 than invoking the not-yet-published R getter. Direct preparations likewise use
 an actual typed prepared indirection cell before native budget callbacks, never
 a heap Box or metadata fallback. Foreign construction is explicit and selected
@@ -149,12 +168,12 @@ exposing it through public extraction: `effect_prepare! { provider_result; ... }
 is a sealed result-only description, not scheduler wiring. It consumes the
 finally-settled unique view, pre-admits its actual entry/D origin and temporary
 consumer, installs D before taking A, then calls only the existing private
-Finish<A,E> of the same live invocation. PreparedInvocation owns its output
+Finish<A,E> of the same live invocation. `PreparedInvocation` owns its output
 consumer through the complete drive. The temporary consumer is released after
 that continuation call, never stored in its own root outcome/origin. Non-Clone A
 therefore reaches the ordinary typed graph continuation with D still attached;
 public transfer/views remain borrowed and consumer-coupled. Full authority and
-rollback details are in OUTPUT_OWNERS.md.
+rollback details are in `OUTPUT_OWNERS.md`.
 
 `try_take` is not an async final-settlement waiter or a new spin/timeout policy;
 its refusal preserves ownership for a later properly scheduled attempt. General

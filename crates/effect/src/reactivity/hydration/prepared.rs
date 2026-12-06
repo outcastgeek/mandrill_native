@@ -25,9 +25,19 @@ use std::sync::{Arc, Mutex, PoisonError};
 /// Typed codec at the prepared writer and borrowed JSON value boundary.
 pub trait PreparedHydrationCodec<A>: Send + Sync {
     /// Write exactly one value through the caller-admitted writer.
+    ///
+    /// # Errors
+    ///
+    /// Returns a schema issue if the value cannot be encoded or the selected
+    /// writer limits refuse the output.
     fn write(&self, value: &A, writer: &mut JsonWriter) -> Result<(), SchemaIssue>;
 
     /// Decode an admitted, borrowed value without a native JSON DOM.
+    ///
+    /// # Errors
+    ///
+    /// Returns the codec's schema issue if the admitted JSON value does not
+    /// satisfy the declared application schema.
     fn read(&self, value: PreparedJsonValue<'_>) -> Result<A, SchemaIssue>;
 }
 
@@ -144,6 +154,11 @@ impl<A> PreparedHydrationSchema<A> {
     }
 
     /// Encode the declared wire record into an independently retained writer slot.
+    ///
+    /// # Errors
+    ///
+    /// Returns selected writer/parser memory refusal or an encoding/validation
+    /// schema error. No incomplete prepared output is returned.
     pub fn encode(
         &self,
         memory: &PreparedSchemaMemory,
@@ -184,6 +199,11 @@ impl<A> PreparedHydrationSchema<A> {
     }
 
     /// Decode the declared record through a physical parser workspace.
+    ///
+    /// # Errors
+    ///
+    /// Returns selected parser memory refusal, malformed/oversized wire data,
+    /// wrong atom/version/revision, or the codec's schema decoding error.
     pub fn decode(
         &self,
         memory: &PreparedSchemaMemory,
@@ -255,31 +275,37 @@ impl<A: Send + Sync + 'static> AtomRef<A> {
         if schema.atom != self.id {
             return effect_try_sync! { body: || Err(HydrationError::WrongAtom.into()), on_error: std::convert::identity, };
         }
-        let source = self.clone();
+        let source = match self.try_clone() {
+            Ok(source) => source,
+            Err(error) => {
+                return crate::effect_fail! { error: PreparedHydrationError::Memory(error), };
+            }
+        };
         let acquire = effect_map_error! {
             program: self.hydrate_permit(),
             map: |error| PreparedHydrationError::from(HydrationError::Source(AtomRefError::Admission(error))),
         };
         effect! {
-            let source = source.clone();
             let schema = schema.clone();
             let memory = Arc::clone(&memory);
-            let permit = acquire.clone()?;
+            let acquire = acquire.clone();
+            let source = source.try_clone().map_err(PreparedHydrationError::Memory);
+            let source = crate::effect_from_result! { once; result: source, }?;
+            let permit = acquire?;
             {
                 let read = effect_map_error! {
                     program: source.value.read(),
                     map: |error| PreparedHydrationError::from(HydrationError::Source(AtomRefError::Publication(error))),
                 };
-                let source_for_snapshot = source.clone();
-                let schema = schema.clone();
-                let memory = Arc::clone(&memory);
                 let snapshot = effect! {
-                    let source_for_snapshot = source_for_snapshot.clone();
                     let schema = schema.clone();
                     let memory = Arc::clone(&memory);
-                    let value = read.clone()?;
+                    let read = read.clone();
+                    let source_for_snapshot = source.try_clone().map_err(PreparedHydrationError::Memory);
+                    let source_for_snapshot = crate::effect_from_result! { once; result: source_for_snapshot, }?;
+                    let value = read?;
                     {
-                        let revision = *source_for_snapshot.revision.lock().unwrap_or_else(PoisonError::into_inner);
+                        let revision = *source_for_snapshot.revision.lock();
                         effect_try_sync! {
                             once; body: {
                                 let result = schema.encode(&memory, &value, revision);
@@ -367,7 +393,7 @@ impl PreparedHydrationPage {
 
     /// Borrow the exclusive lower bound for the next page, if present.
     #[must_use]
-    pub fn next_cursor(&self) -> Option<&AtomId> {
+    pub const fn next_cursor(&self) -> Option<&AtomId> {
         self.next.as_ref()
     }
 
@@ -393,16 +419,17 @@ pub struct PreparedHydrationInputPage(PreparedChunkValues<PreparedInput>);
 
 impl PreparedHydrationInputPage {
     /// Add another retained record, returning it to the caller on saturation.
-    pub fn try_push(
-        &mut self,
-        bytes: PreparedHydrationBytes,
-    ) -> Result<(), PreparedHydrationBytes> {
+    ///
+    /// Returns Some with the original byte owner if the input page is full;
+    /// existing page entries remain unchanged. None means the page accepted it.
+    pub fn try_push(&mut self, bytes: PreparedHydrationBytes) -> Option<PreparedHydrationBytes> {
         self.0
             .try_push(PreparedInput {
                 bytes,
                 binding: None,
             })
-            .map_err(|input| input.bytes)
+            .err()
+            .map(|input| input.bytes)
     }
 }
 
@@ -459,6 +486,11 @@ impl<R: Send + Sync + 'static> PreparedHydrationSet<R> {
 
     /// Region demand for bindings, returned pages and nested effect bridges.
     /// Supply schema parser/writer backing and region overhead separately.
+    ///
+    /// # Errors
+    ///
+    /// Returns layout or arithmetic failure for unrepresentable binding, page
+    /// and input-record capacities.
     pub fn storage_bytes(capacity: PreparedHydrationSetCapacity) -> Result<Bytes, MemoryError> {
         let bindings = Layout::array::<PreparedBinding<R>>(capacity.bindings.get())
             .map_err(|_| MemoryError::InvalidLayout)?;
@@ -482,6 +514,11 @@ impl<R: Send + Sync + 'static> PreparedHydrationSet<R> {
     }
 
     /// Provision fixed binding and page storage before the supplied region seals.
+    ///
+    /// # Errors
+    ///
+    /// Propagates selected-region layout, allocation, workspace and input/output
+    /// page-pool preparation failures.
     pub fn prepare(
         memory: &PreparedMemory<'static>,
         region: RegionId,
@@ -521,6 +558,11 @@ impl<R: Send + Sync + 'static> PreparedHydrationSet<R> {
     }
 
     /// Register the existing source and its selected wire codec at startup.
+    ///
+    /// # Errors
+    ///
+    /// Returns foreign-registry, wrong-atom or duplicate binding errors, or
+    /// selected metadata/capacity refusal, before inserting the binding.
     pub fn register<A: Send + Sync + 'static>(
         &mut self,
         source: AtomRef<A>,
@@ -532,13 +574,12 @@ impl<R: Send + Sync + 'static> PreparedHydrationSet<R> {
         if source.id != schema.atom {
             return Err(HydrationError::WrongAtom.into());
         }
-        let position = match self
+        let Err(position) = self
             .bindings
             .as_slice()
             .binary_search_by(|binding| binding.atom.cmp(&source.id))
-        {
-            Ok(_) => return Err(HydrationError::DuplicateAtom.into()),
-            Err(position) => position,
+        else {
+            return Err(HydrationError::DuplicateAtom.into());
         };
         let requested = Bytes::new(source.id.as_bytes().len());
         if requested > self.capacity.bytes_per_atom {
@@ -583,7 +624,12 @@ impl<R: Send + Sync + 'static> PreparedHydrationSet<R> {
             exit_with_context; body: move |env: Arc<R>, context| {
                 let set = Arc::clone(&set);
                 let after = after.clone();
-                async move { set.run_page(after, limit, env, &context.context).await }
+                async move {
+                    let context = match context.into_admitted() {
+                        Ok(context) => context, Err(error) => return Exit::Fail(error.into()),
+                    };
+                    set.run_page(after, limit, env, &context).await
+                }
             },
         }
     }
@@ -615,11 +661,15 @@ impl<R: Send + Sync + 'static> PreparedHydrationSet<R> {
                 Ok(reservation) => reservation,
                 Err(error) => return Exit::Fail(error.into()),
             };
+            let entry_context = match context.try_capture() {
+                Ok(context) => context,
+                Err(error) => return Exit::Fail(error.into()),
+            };
             let outcome = runtime::evaluate_context_reserved(context, reservation, |finish| {
                 binding
                     .export
                     .clone()
-                    .execute(Arc::clone(&env), context.clone(), finish)
+                    .execute(Arc::clone(&env), entry_context, finish)
             })
             .await;
             let bytes = match outcome {
@@ -645,6 +695,11 @@ impl<R: Send + Sync + 'static> PreparedHydrationSet<R> {
 
 impl<R: Send + Sync + 'static> PreparedHydrationSet<R> {
     /// Reserve the actual table for a finite batch before receiving its records.
+    ///
+    /// # Errors
+    ///
+    /// Returns the selected input-page checkout refusal before any records
+    /// are routed or imported.
     pub fn reserve_input_page(&self) -> Result<PreparedHydrationInputPage, MemoryError> {
         self.inputs.try_checkout().map(PreparedHydrationInputPage)
     }
@@ -661,12 +716,17 @@ impl<R: Send + Sync + 'static> PreparedHydrationSet<R> {
         effect_future! {
             exit_with_context; body: move |env: Arc<R>, context| {
                 let set = Arc::clone(&set);
-                let input = input.lock().unwrap_or_else(PoisonError::into_inner).take();
+                let admitted = context.into_admitted().map(|context| {
+                    (context, input.lock().unwrap_or_else(PoisonError::into_inner).take())
+                });
                 async move {
+                    let (context, input) = match admitted {
+                        Ok(admitted) => admitted, Err(error) => return Exit::Fail(error.into()),
+                    };
                     let Some(input) = input else {
                         return Exit::Fail(HydrationError::InputConsumed.into());
                     };
-                    set.run_import(input, policy, env, &context.context).await
+                    set.run_import(input, policy, env, &context).await
                 }
             },
         }
@@ -730,9 +790,13 @@ impl<R: Send + Sync + 'static> PreparedHydrationSet<R> {
                 Ok(reservation) => reservation,
                 Err(error) => return Exit::Fail(error.into()),
             };
+            let entry_context = match context.try_capture() {
+                Ok(context) => context,
+                Err(error) => return Exit::Fail(error.into()),
+            };
             let program = (binding.import)(record.bytes, policy);
             let outcome = runtime::evaluate_context_reserved(context, reservation, |finish| {
-                program.execute(Arc::clone(&env), context.clone(), finish)
+                program.execute(Arc::clone(&env), entry_context, finish)
             })
             .await;
             let outcome = match outcome {

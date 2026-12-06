@@ -9,20 +9,25 @@ use effect::memory::MemoryError;
 use effect::{
     Effect, JsonValue, ParseContext, PureCodec, SchemaIssue, SchemaPolicy, effect_try_sync,
 };
-use std::{collections::BTreeMap, error::Error, fmt, sync::Arc};
 use std::num::NonZeroU8;
+use std::{collections::BTreeMap, error::Error, fmt, sync::Arc};
 
 /// One immutable native selector set, prepared by its owning application.
 #[derive(Clone, Default)]
 pub struct NativeContractValidator {
+    /// Prepared native codecs indexed by their exact contract selector.
     contracts: BTreeMap<String, PureCodec<JsonValue, JsonValue>>,
 }
 impl NativeContractValidator {
     /// Supply caller-native contracts without interpreting filesystem schema text.
-    pub fn new(contracts: BTreeMap<String, PureCodec<JsonValue, JsonValue>>) -> Self {
+    #[must_use]
+    pub const fn new(contracts: BTreeMap<String, PureCodec<JsonValue, JsonValue>>) -> Self {
         Self { contracts }
     }
     /// Prepare the builtin set under the application's explicit construction policy.
+    ///
+    /// # Errors
+    /// Returns the first built-in contract schema-construction error.
     pub fn builtin(policy: effect::ParsePolicy) -> Result<Self, BuiltinContractError> {
         BUILTIN_CONTRACT_SELECTORS
             .iter()
@@ -33,6 +38,9 @@ impl NativeContractValidator {
             .map(Self::new)
     }
     /// Validate a document with shared invocation paths and budgets.
+    ///
+    /// # Errors
+    /// Returns a missing-selector error or the document/context contract validation error.
     pub fn validate(
         &self,
         selector: &str,
@@ -54,6 +62,9 @@ impl NativeContractValidator {
     /// Validate a borrowed document with prepared issue backing and publication.
     /// A rejected document retains both the original schema issue and the prepared
     /// normalized projection. The caller owns the supplied document representation.
+    ///
+    /// # Errors
+    /// Returns a missing-selector or prepared issue/output admission/publication error. A schema rejection is returned as `Ok(Some(...))`.
     pub fn validate_prepared(
         &self,
         selector: &str,
@@ -62,24 +73,35 @@ impl NativeContractValidator {
         outputs: &PreparedValidationResults,
         group_depth: NonZeroU8,
     ) -> Result<Option<PreparedNativeContractRejection>, PreparedNativeContractError> {
-        let codec = self.contracts.get(selector)
+        let codec = self
+            .contracts
+            .get(selector)
             .ok_or(PreparedNativeContractError::MissingSelector)?;
         if context.issue_memory().is_none() {
-            return Err(PreparedNativeContractError::Memory(MemoryError::UnsupportedRunContract));
+            return Err(PreparedNativeContractError::Memory(
+                MemoryError::UnsupportedRunContract,
+            ));
         }
-        let output = outputs.reserve().map_err(PreparedNativeContractError::Memory)?;
-        let validated = context.check_json(document)
+        let output = outputs
+            .reserve()
+            .map_err(PreparedNativeContractError::Memory)?;
+        let validated = context
+            .check_json(document)
             .and_then(|()| codec.decode_ref_in(document, context).map(|_| ()));
         match validated {
             Ok(()) => Ok(None),
             Err(cause) => {
-                let report = output.publish_schema_rejection("", CODE_INVALID_REQUEST, &cause, group_depth)
+                let report = output
+                    .publish_schema_rejection("", CODE_INVALID_REQUEST, &cause, group_depth)
                     .map_err(PreparedNativeContractError::Memory)?;
                 Ok(Some(PreparedNativeContractRejection { cause, report }))
             }
         }
     }
     /// Parse serialized input and validate using one supplied context.
+    ///
+    /// # Errors
+    /// Returns a missing-selector, JSON parsing, policy, or contract validation error.
     pub fn validate_serialized(
         &self,
         selector: &str,
@@ -98,6 +120,9 @@ impl NativeContractValidator {
             })
     }
     /// Prepare a typed value through its declared native codec and validate it.
+    ///
+    /// # Errors
+    /// Returns a document encoding, missing-selector, policy, or contract validation error.
     pub fn validate_typed<A: Send + 'static>(
         &self,
         selector: &str,
@@ -127,18 +152,26 @@ impl NativeContractValidator {
 
 /// A rejected native contract with its original schema cause and bounded CMS report.
 pub struct PreparedNativeContractRejection {
+    /// Original schema rejection retained with its native paths and issue details.
     pub cause: SchemaIssue,
+    /// Prepared normalized CMS validation report retaining its bounded publication storage.
     pub report: PreparedValidationResult,
 }
 
 /// Failure to resolve or run the prepared native contract.
 #[derive(Debug)]
 pub enum PreparedNativeContractError {
+    /// No prepared codec exists for the requested selector.
     MissingSelector,
-    Memory(MemoryError),
+    /// Prepared issue or report storage could not admit or publish the validation attempt.
+    Memory(
+        /// Memory refusal while admitting or writing validation data.
+        MemoryError,
+    ),
 }
 
 impl fmt::Display for PreparedNativeContractError {
+    /// Display the underlying validation failure or missing-selector/input diagnostic.
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::MissingSelector => formatter.write_str("validate schema: missing selector"),
@@ -150,28 +183,52 @@ impl fmt::Display for PreparedNativeContractError {
 impl Error for PreparedNativeContractError {}
 /// Typed preparation uses the application's real codec, not reflection or guessed fields.
 pub struct NativeContractDocument<A: Send + 'static> {
+    /// Application-supplied typed encoder used to produce the JSON validation document.
     codec: PureCodec<A, JsonValue>,
 }
 impl<A: Send + 'static> NativeContractDocument<A> {
-    pub fn new(codec: PureCodec<A, JsonValue>) -> Self {
+    #[must_use]
+    /// Retain the application's typed document codec without reflective field projection.
+    pub const fn new(codec: PureCodec<A, JsonValue>) -> Self {
         Self { codec }
     }
 }
 /// A prepared validator and its original setup error. Error takes precedence.
 #[derive(Clone, Default)]
 pub struct NativeContractHandle {
+    /// Prepared validator selected when no setup error exists.
     pub validator: Option<Arc<NativeContractValidator>>,
+    /// Original setup failure, taking precedence over validator availability.
     pub error: Option<Arc<dyn Error + Send + Sync>>,
 }
 #[derive(Debug)]
+/// Failure to select, prepare, or validate an application-native contract.
 pub enum NativeContractError {
-    Setup(Arc<dyn Error + Send + Sync>),
+    /// Previously recorded validator setup failure, preserved before availability checks.
+    Setup(
+        /// Recorded setup error shared by later validation attempts.
+        Arc<dyn Error + Send + Sync>,
+    ),
+    /// Command input was absent at a required validation boundary.
     MissingInput,
-    MissingValidator(String),
-    MissingSelector(String),
-    Contract(BuiltinContractError),
+    /// The selected contract family has no configured validator for this selector.
+    MissingValidator(
+        /// Selector whose contract family has no validator.
+        String,
+    ),
+    /// The configured validator has no codec registered for this selector.
+    MissingSelector(
+        /// Selector with no codec in the selected validator.
+        String,
+    ),
+    /// Document encoding, parsing, policy, or codec validation failed.
+    Contract(
+        /// Original contract processing error.
+        BuiltinContractError,
+    ),
 }
 impl fmt::Display for NativeContractError {
+    /// Display the underlying validation failure or missing-selector/input diagnostic.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::MissingInput => f.write_str("validate command input: nil input"),
@@ -187,15 +244,18 @@ impl fmt::Display for NativeContractError {
     }
 }
 impl Error for NativeContractError {
+    /// Expose setup or contract causes; missing input/validator/selector conditions have no source.
     fn source(&self) -> Option<&(dyn Error + 'static)> {
         match self {
             Self::Setup(error) => Some(error.as_ref()),
             Self::Contract(error) => Some(error),
-            _ => None,
+            Self::MissingInput | Self::MissingValidator(_) | Self::MissingSelector(_) => None,
         }
     }
 }
 impl NativeContractError {
+    #[must_use]
+    /// Return normalized contract issues, or one form-scoped schema issue describing a non-contract failure.
     pub fn issues(&self) -> Vec<super::ValidationIssue> {
         if let Self::Contract(error) = self {
             return error.issues().to_vec();
@@ -211,6 +271,9 @@ impl NativeContractError {
 }
 /// Select platform/project by the supplied predicate (builtin selectors by default),
 /// then preserve setup failure before checking availability or validating.
+///
+/// # Errors
+/// Returns the selected platform/project validator's missing-selector or contract validation error.
 pub fn route_native_contract(
     selector: &str,
     document: &JsonValue,
@@ -234,18 +297,24 @@ pub fn route_native_contract(
     validator.validate(selector, document, context)
 }
 /// An omitted optional validator accepts the supplied document.
+///
+/// # Errors
+/// Returns the supplied validator's missing-selector or contract validation error; absence of a validator succeeds.
 pub fn validate_native_value(
     validator: Option<&NativeContractValidator>,
     selector: &str,
     document: &JsonValue,
     context: &ParseContext,
 ) -> Result<(), NativeContractError> {
-    match validator {
-        Some(validator) => validator.validate(selector, document, context),
-        None => Ok(()),
-    }
+    validator.map_or_else(
+        || Ok(()),
+        |validator| validator.validate(selector, document, context),
+    )
 }
 /// Missing command input fails even when the optional validator is absent.
+///
+/// # Errors
+/// Returns `MissingInput` when no command input exists, or the supplied validator's contract validation error.
 pub fn validate_native_command_input(
     validator: Option<&NativeContractValidator>,
     input: Option<&crate::commands::CommandInput>,
@@ -262,6 +331,7 @@ pub fn validate_native_command_input(
     Ok(())
 }
 /// Canonical command-input DTO fields; submitted bytes convert only at JSON encoding.
+#[must_use]
 pub fn native_command_input_document(value: &crate::commands::CommandInput) -> JsonValue {
     let list = &value.list_query;
     let detail = &value.detail_query;
@@ -278,10 +348,14 @@ pub fn native_command_input_document(value: &crate::commands::CommandInput) -> J
     serde_json::json!({"Kind":value.kind.as_str(),"Action":value.action.as_str(),"ListQuery":{"Page":list.page,"PageSize":list.page_size,"Search":list.search,"Sort":list.sort,"Filters":filters,"FilterValues":filter_values},"DetailQuery":{"ID":detail.id,"Slug":detail.slug,"Parent":detail.parent,"Locale":detail.locale},"FormValues":value.form_values})
 }
 /// Canonical mutation result document, reading the shared redirect map at invocation.
+#[must_use]
 pub fn native_mutation_result_document(value: &crate::commands::MutationResult) -> JsonValue {
     value.redirect_params.with(|params| serde_json::json!({"Kind":value.kind.as_str(),"Action":value.action.as_str(),"RedirectRoute":value.redirect_route,"RedirectLanguage":value.redirect_language,"RedirectParams":params}))
 }
 /// Canonical validation result document. Non-finite issue arguments are encoding errors.
+///
+/// # Errors
+/// Returns a JSON encoding issue if an issue argument is non-finite.
 pub fn native_validation_result_document(
     value: &ValidationResult,
 ) -> Result<JsonValue, SchemaIssue> {

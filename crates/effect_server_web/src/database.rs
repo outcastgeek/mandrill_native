@@ -32,7 +32,10 @@ pub struct SyncObservation {
 }
 /// Execute the named native SQL readiness query through the supplied existing
 /// client. Backend/decode/cleanup failures retain their typed SQL outcome channels.
-#[expect(clippy::result_large_err, reason = "the statement factory retains the owned native SQL error")]
+#[expect(
+    clippy::result_large_err,
+    reason = "the statement factory retains the owned native SQL error"
+)]
 pub fn readiness<R: Send + Sync + 'static>(client: &SqlClient) -> Effect<bool, SqlError, R> {
     effect_map! {
         program: sql! { scalar; client: client, statement: || sql! { text: "SELECT 1", }, },
@@ -40,8 +43,13 @@ pub fn readiness<R: Send + Sync + 'static>(client: &SqlClient) -> Effect<bool, S
     }
 }
 /// Execute the fixed readiness statement with the selected session and row backing.
-#[expect(clippy::result_large_err, reason = "prepared statement and row projection retain the owned SQL and row errors")]
-pub fn readiness_prepared<R: Send + Sync + 'static>(client: &SqlClient) -> Effect<bool, SqlError, R> {
+#[expect(
+    clippy::result_large_err,
+    reason = "prepared statement and row projection retain the owned SQL and row errors"
+)]
+pub fn readiness_prepared<R: Send + Sync + 'static>(
+    client: &SqlClient,
+) -> Effect<bool, SqlError, R> {
     let decoder = effect_sql::row! {
         project: |row| effect_sql::native_column_ref::<i64>(row, "ready"),
     };

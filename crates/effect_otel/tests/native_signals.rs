@@ -1,6 +1,7 @@
 //! Fixed V07 cases: native context/signals, carriers, and provider ownership.
 #![cfg(feature = "server")]
 
+extern crate effect as fx;
 use effect::{effect, effect_all_concurrent, effect_future, effect_map, effect_try_blocking, span};
 use effect_otel::otel;
 use tokio::join;
@@ -9,8 +10,13 @@ use tokio::join;
     dead_code,
     reason = "Shared café error variants also serve the runnable Server example"
 )]
+/// Shared cafe example environment, provider configuration, and explicit telemetry storage.
 mod cafe_telemetry;
+#[path = "../../effect/tests/support/scope_memory.rs"]
+/// Shared prepared scope funding used by the integration-test environment.
+pub mod scope_memory;
 use cafe_telemetry::{Environment, TelemetryCapacity};
+use effect::memory::{Bytes, MemoryPlan, Partition, RegionId};
 use effect::{
     Effect, Exit, LogLevel, MetricDescriptor, MetricDomain, MetricKind, MetricLabels, MetricName,
     MetricRecorder, MetricSample, MetricValue,
@@ -52,6 +58,36 @@ fn telemetry_capacity() -> Result<TelemetryCapacity, Box<dyn std::error::Error>>
             .ok_or("empty metric vocabulary")?,
         series_per_descriptor: NonZeroUsize::MIN,
     })
+}
+
+/// Construct the native signal test environment from explicit provider and telemetry capacities.
+fn environment(
+    runtime: Arc<tokio::runtime::Runtime>,
+    providers: BorrowedProviders,
+) -> Result<Environment, Box<dyn std::error::Error>> {
+    let region = RegionId::named("native-signal-controls");
+    let capacity = Bytes::new(1024 * 1024);
+    let memory = MemoryPlan::new(
+        capacity,
+        &[Partition {
+            id: region,
+            capacity,
+        }],
+    )?
+    .metadata(region)?
+    .alignment(64)?
+    .prepare()?;
+    let controls = memory.frames(region, 32, std::alloc::Layout::from_size_align(4096, 64)?)?;
+    let env = Environment::new(
+        runtime,
+        providers,
+        telemetry_capacity()?,
+        &memory,
+        region,
+        &controls,
+    )?;
+    let _sealed = memory.seal();
+    Ok(env)
 }
 
 /// Discard only a success payload; typed failures, defects, interruption and the
@@ -119,19 +155,34 @@ fn parent_native_carrier_and_signal_mapping() -> Result<(), Box<dyn std::error::
         .with_simple_exporter(logs.clone())
         .build();
     let providers = BorrowedProviders::new(&traces, &meter, &logger);
-    let environment = Arc::new(Environment::new(
-        runtime.clone(),
-        providers.clone(),
-        telemetry_capacity()?,
-    )?);
+    let environment = Arc::new(environment(runtime.clone(), providers.clone())?);
+    let scopes = scope_memory::ScopeMemory::prepare_parallel(2, 1)?;
+    let construction = scopes.construction(NativeError::Memory)?;
+    let execution = scopes.execution.try_clone()?;
     let child_concurrency =
         NonZeroUsize::new(["first", "second"].len()).ok_or("empty child set")?;
+    let region = effect::memory::RegionId::named("native-propagator");
+    let capacity = effect::memory::Bytes::new(64 * 1024);
+    let memory = effect::memory::MemoryPlan::new(
+        capacity,
+        &[effect::memory::Partition {
+            id: region,
+            capacity,
+        }],
+    )?
+    .metadata(region)?
+    .alignment(64)?
+    .prepare()?;
+    let propagation_frames =
+        memory.frames(region, 1, std::alloc::Layout::from_size_align(256, 64)?)?;
+    let _memory = memory.seal();
     let propagation = Propagation::new(
+        &propagation_frames,
         opentelemetry::propagation::TextMapCompositePropagator::new(vec![
             Box::new(opentelemetry_sdk::propagation::TraceContextPropagator::new()),
             Box::new(opentelemetry_sdk::propagation::BaggagePropagator::new()),
         ]),
-    );
+    )?;
     let carrier = HashMap::from([
         (
             "traceparent".to_owned(),
@@ -150,10 +201,17 @@ fn parent_native_carrier_and_signal_mapping() -> Result<(), Box<dyn std::error::
     );
     let expected_trace = parent.span_context().trace_id();
     let expected_parent = parent.span_context().span_id();
+    let detached = parent.clone();
     let linked = parent.span_context();
-    let source = effect_future! { exit_with_context; body: move |env: Arc<Environment>, context| async move {
+    let source = effect_future! { exit_with_context; body: move |env: Arc<Environment>, context| {
+           let admitted = construction.try_clone().and_then(|storage| execution.try_clone().map(|execution| (storage, execution)));
+           async move {
+               let (storage, execution) = match admitted {
+                   Ok(owners) => owners,
+                   Err(error) => return Exit::Fail(NativeError::Memory(error)),
+               };
                // Core owns sibling joining and retains whichever side actually failed.
-               let children = effect_map! { program: effect_all_concurrent! { concurrency: child_concurrency, items: vec![native_child("first"), native_child("second")], }, map: |spans| {
+               let children = effect_map! { program: effect_all_concurrent! { storage: &storage, execution: &execution, concurrency: child_concurrency, items: vec![native_child("first"), native_child("second")], }, map: |spans| {
                    assert_eq!(spans.len(), 2);
                    if let Some((a, b)) = spans.first().zip(spans.get(1)) {
                        assert_ne!(a.span_id(), b.span_id());
@@ -213,10 +271,24 @@ fn parent_native_carrier_and_signal_mapping() -> Result<(), Box<dyn std::error::
                        env,
                    )
                    .await
-           }, };
+           }
+    }, };
     let program = otel! { name: "order", parent: parent, links: vec![effect_otel::Link::with_context(linked)], effect: source };
     assert!(matches!(
-        runtime.block_on(program.run(environment.clone())),
+        runtime.block_on(program.run_with_frames(environment.clone(), scopes.frames.try_clone()?)),
+        Exit::Success(())
+    ));
+    let outside_span = Otel::log::<NativeError, Environment>(LogLevel::Info, "no local span");
+    assert!(matches!(
+        runtime.block_on(outside_span.run(environment.clone())),
+        Exit::Success(())
+    ));
+    let detached_log = Otel::envelope(
+        detached,
+        Otel::log::<NativeError, Environment>(LogLevel::Info, "detached context"),
+    );
+    assert!(matches!(
+        runtime.block_on(detached_log.run(environment.clone())),
         Exit::Success(())
     ));
     meter.force_flush()?;
@@ -250,12 +322,22 @@ fn parent_native_carrier_and_signal_mapping() -> Result<(), Box<dyn std::error::
             .all(|span| span.parent_span_id == root.span_context.span_id())
     );
     let emitted = logs.get_emitted_logs()?;
-    assert_eq!(emitted.len(), 1);
-    assert!(emitted.iter().all(|log| {
-        log.record
+    assert_eq!(emitted.len(), 3);
+    assert_eq!(
+        emitted[0]
+            .record
             .trace_context()
-            .is_some_and(|ctx| ctx.span_id == root.span_context.span_id())
-    }));
+            .map(|context| context.span_id),
+        Some(root.span_context.span_id())
+    );
+    assert!(emitted[1].record.trace_context().is_none());
+    assert_eq!(
+        emitted[2]
+            .record
+            .trace_context()
+            .map(|context| (context.trace_id, context.span_id)),
+        Some((expected_trace, expected_parent))
+    );
     let exported = metrics.get_finished_metrics()?;
     assert!(exported.iter().flat_map(|batch| batch.scope_metrics()).flat_map(|scope| scope.metrics()).any(|metric| metric.name() == "cafe.orders" && metric.unit() == "{order}" && matches!(metric.data(), opentelemetry_sdk::metrics::data::AggregatedMetrics::U64(opentelemetry_sdk::metrics::data::MetricData::Sum(sum)) if sum.data_points().any(|point| point.value() == 1))));
     let mut outbound = HashMap::new();
@@ -270,12 +352,17 @@ fn parent_native_carrier_and_signal_mapping() -> Result<(), Box<dyn std::error::
             .get("traceparent")
             .is_some_and(|value| value.contains(&root.span_context.span_id().to_string()))
     );
+    assert!(!outbound.contains_key("baggage"));
     // Dropping extension borrows never claims native provider shutdown.
     drop(providers);
     assert!(!spans.is_shutdown_called());
     assert!(!logs.is_shutdown_called());
-    runtime.block_on(environment.tasks.stop().wait());
-    runtime.block_on(environment.blocking.stop().wait());
+    runtime
+        .block_on(environment.tasks.stop().wait())
+        .expect("provider drains");
+    runtime
+        .block_on(environment.blocking.stop().wait())
+        .expect("provider drains");
     logger.shutdown()?;
     traces.shutdown()?;
     meter.shutdown()?;
@@ -296,10 +383,9 @@ fn gauge_latency_precision_and_identity() -> Result<(), Box<dyn std::error::Erro
                 .build(),
         )
         .build();
-    let env = Environment::new(
+    let env = environment(
         runtime.clone(),
         BorrowedProviders::new(&traces, &meter, &logs),
-        telemetry_capacity()?,
     )?;
     let gauge = MetricDescriptor::new(
         MetricName::new("cafe.subscriptions")?,
@@ -347,10 +433,9 @@ fn owned_close_and_partial_acquisition_failure() -> Result<(), Box<dyn std::erro
     let host_traces = SdkTracerProvider::builder().build();
     let host_meter = SdkMeterProvider::builder().build();
     let host_logs = SdkLoggerProvider::builder().build();
-    let env = Arc::new(Environment::new(
+    let env = Arc::new(environment(
         runtime.clone(),
         BorrowedProviders::new(&host_traces, &host_meter, &host_logs),
-        telemetry_capacity()?,
     )?);
     let spans = InMemorySpanExporter::default();
     let logs = InMemoryLogExporter::default();
@@ -390,8 +475,12 @@ fn owned_close_and_partial_acquisition_failure() -> Result<(), Box<dyn std::erro
     let failed = runtime.block_on(OwnedProviders::start(failed, policy).run(env.clone()));
     assert!(matches!(failed, Exit::Fail(_)));
     assert!(rollback_exporter.is_shutdown_called());
-    runtime.block_on(env.tasks.stop().wait());
-    runtime.block_on(env.blocking.stop().wait());
+    runtime
+        .block_on(env.tasks.stop().wait())
+        .expect("provider drains");
+    runtime
+        .block_on(env.blocking.stop().wait())
+        .expect("provider drains");
     host_logs.shutdown()?;
     host_traces.shutdown()?;
     host_meter.shutdown()?;

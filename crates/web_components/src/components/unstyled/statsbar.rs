@@ -1,3 +1,5 @@
+//! Statsbar markup, configuration, and rendering helpers.
+
 #![allow(non_snake_case)]
 
 use crate::components::unstyled::statcard::{self, StatCardProps};
@@ -5,6 +7,7 @@ use crate::components::{ComponentInfo, shared};
 use maud::{Markup, html};
 use std::collections::BTreeMap;
 
+/// Registry entries identifying the renderers exported by this module.
 pub const COMPONENTS: &[ComponentInfo] = &[
     ComponentInfo {
         family: "unstyled",
@@ -19,19 +22,30 @@ pub const COMPONENTS: &[ComponentInfo] = &[
 ];
 
 #[derive(Clone, Debug)]
+/// Configuration for rendering stats bar markup.
 pub struct StatsBarProps {
+    /// Ordered items rendered by this component.
     pub items: Vec<StatCardProps>,
+    /// Columns used when rendering this component.
     pub columns: i32,
+    /// Columns md used when rendering this component.
     pub columns_md: i32,
+    /// Columns sm used when rendering this component.
     pub columns_sm: i32,
+    /// Spacing token between adjacent children.
     pub gap: String,
+    /// Visual variant token used to choose colors and emphasis.
     pub variant: String,
+    /// Additional CSS classes merged into the rendered element's class list.
     pub class: String,
+    /// Additional CSS classes for each rendered item.
     pub item_class: String,
+    /// Additional named HTML attributes available to the renderer.
     pub attributes: BTreeMap<String, String>,
 }
 
 impl Default for StatsBarProps {
+    /// Creates the initial property values used by this component.
     fn default() -> Self {
         Self {
             items: Vec::new(),
@@ -49,12 +63,14 @@ impl Default for StatsBarProps {
 
 impl StatsBarProps {
     #[must_use]
+    /// Sets `items` and returns the updated properties.
     pub fn with_items(mut self, items: Vec<StatCardProps>) -> Self {
         self.items = items;
         self
     }
 
     #[must_use]
+    /// Sets `columns_sm`, `columns_md`, `columns` and returns the updated properties.
     pub const fn with_columns(mut self, sm: i32, md: i32, lg: i32) -> Self {
         self.columns_sm = sm;
         self.columns_md = md;
@@ -63,36 +79,42 @@ impl StatsBarProps {
     }
 
     #[must_use]
+    /// Sets `gap` and returns the updated properties. Spacing token between adjacent children.
     pub fn with_gap(mut self, value: impl Into<String>) -> Self {
         self.gap = value.into();
         self
     }
 
     #[must_use]
+    /// Sets `variant` and returns the updated properties. Visual variant token used to choose colors and emphasis.
     pub fn with_variant(mut self, value: impl Into<String>) -> Self {
         self.variant = value.into();
         self
     }
 
     #[must_use]
+    /// Sets `class` and returns the updated properties. Additional CSS classes merged into the rendered element's class list.
     pub fn with_class(mut self, value: impl Into<String>) -> Self {
         self.class = value.into();
         self
     }
 
     #[must_use]
+    /// Sets `item_class` and returns the updated properties. Additional CSS classes for each rendered item.
     pub fn with_item_class(mut self, value: impl Into<String>) -> Self {
         self.item_class = value.into();
         self
     }
 
     #[must_use]
+    /// Adds or replaces one named attribute and returns the updated properties.
     pub fn with_attribute(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
         self.attributes.insert(name.into(), value.into());
         self
     }
 
     #[must_use]
+    /// Computes classes from `columns_sm`, `columns_md`, `columns`, `gap`, `variant`.
     pub fn build_classes(&self) -> String {
         let grid_classes = format!(
             "grid grid-cols-{} md:grid-cols-{} lg:grid-cols-{} gap-{}",
@@ -110,18 +132,19 @@ impl StatsBarProps {
     }
 
     #[must_use]
+    /// Builds attributes from component configuration and supplied attribute values.
     pub fn build_attributes(&self) -> BTreeMap<String, String> {
         self.attributes.clone()
     }
 }
 
 #[must_use]
+/// Computes int to string for the component's markup or client-side bindings.
 pub const fn intToString(value: i32) -> &'static str {
     match value {
         1 => "1",
         2 => "2",
         3 => "3",
-        4 => "4",
         5 => "5",
         6 => "6",
         _ => "4",
@@ -129,6 +152,7 @@ pub const fn intToString(value: i32) -> &'static str {
 }
 
 #[must_use]
+/// Renders stats bar markup.
 pub fn StatsBar(props: &StatsBarProps) -> Markup {
     let attrs = props.build_attributes();
     html! {
@@ -145,19 +169,23 @@ pub fn StatsBar(props: &StatsBarProps) -> Markup {
 }
 
 #[must_use]
+/// Renders simple stats bar markup.
 pub fn SimpleStatsBar(items: Vec<StatCardProps>) -> Markup {
     StatsBar(&StatsBarProps::default().with_items(items))
 }
 
 #[cfg(test)]
+/// Rendering and property contract checks for this module.
 mod tests {
     use super::*;
 
+    /// Computes item for the component's markup or client-side bindings.
     fn item(value: &str, label: &str) -> StatCardProps {
         StatCardProps::default().with_value(value).with_label(label)
     }
 
     #[test]
+    /// Verifies helpers cover defaults columns variants attrs and ints.
     fn helpers_cover_defaults_columns_variants_attrs_and_ints() {
         let props = StatsBarProps::default();
         assert_eq!(props.columns, 4);
@@ -200,6 +228,7 @@ mod tests {
     }
 
     #[test]
+    /// Verifies statsbar renders items with item class and escapes values.
     fn statsbar_renders_items_with_item_class_and_escapes_values() {
         let html = StatsBar(
             &StatsBarProps::default()
@@ -224,6 +253,7 @@ mod tests {
     }
 
     #[test]
+    /// Verifies simple statsbar and empty items render expected html.
     fn simple_statsbar_and_empty_items_render_expected_html() {
         let simple = SimpleStatsBar(vec![item("24/7", "Support")]).into_string();
         assert!(simple.starts_with(

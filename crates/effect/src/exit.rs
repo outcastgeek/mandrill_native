@@ -11,9 +11,9 @@ pub enum PrimaryOutcome<E> {
     /// The primary operation completed successfully before cleanup.
     Succeeded,
     /// The primary operation failed with an expected application error.
-    Failed(E),
+    Failed(/** Expected application error retained by the primary outcome. */ E),
     /// The primary operation ended in a defect outside the expected-error channel.
-    Defected(Defect),
+    Defected(/** Defect retained by the primary outcome. */ Defect),
     /// The primary operation was interrupted before cleanup.
     WasInterrupted,
 }
@@ -27,9 +27,9 @@ pub enum PrimaryOutcomeRef<'outcome, E> {
     /// The primary operation succeeded; no error is borrowed.
     Succeeded,
     /// Borrows the expected application error without cloning it.
-    Failed(&'outcome E),
+    Failed(/** Borrow of the original expected error. */ &'outcome E),
     /// Borrows the defect without cloning it.
-    Defected(&'outcome Defect),
+    Defected(/** Borrow of the original defect. */ &'outcome Defect),
     /// The primary operation was interrupted; no error is borrowed.
     WasInterrupted,
 }
@@ -41,9 +41,9 @@ pub enum PrimaryOutcomeRef<'outcome, E> {
 /// - `E`: Domain-error type.
 pub enum CleanupFailure<E> {
     /// Resource release failed with an expected application error.
-    ReleaseFailure(E),
+    ReleaseFailure(/** Expected error produced by resource release. */ E),
     /// Resource release ended in a defect.
-    ReleaseDefect(Defect),
+    ReleaseDefect(/** Defect produced by resource release. */ Defect),
     /// Resource release was interrupted.
     ReleaseInterrupted,
 }
@@ -70,15 +70,15 @@ pub struct Finalization<E> {
 /// - `E`: Domain-error type.
 pub enum Exit<A, E> {
     /// The operation succeeded. Carries `A`.
-    Success(A),
+    Success(/** Success value transferred to the outcome observer. */ A),
     /// Expected application failure; `catch_all` can recover this channel.
-    Fail(E),
+    Fail(/** Expected application error transferred to the observer. */ E),
     /// Defect outside the expected `E` channel, such as a caught panic.
-    Die(Defect),
+    Die(/** Defect diagnostic retained by this outcome. */ Defect),
     /// Execution was interrupted.
     Interrupted,
     /// Cleanup failed; retains both the original outcome and cleanup failures.
-    FinalizationFailed(Finalization<E>),
+    FinalizationFailed(/** Primary outcome together with nonempty cleanup diagnostics. */ Finalization<E>),
 }
 
 impl<A, E> Exit<A, E> {
@@ -91,7 +91,7 @@ impl<A, E> Exit<A, E> {
     ///
     /// # Returns
     /// Type: `PrimaryOutcomeRef<'_, E>`.
-    pub fn primary(&self) -> PrimaryOutcomeRef<'_, E> {
+    pub const fn primary(&self) -> PrimaryOutcomeRef<'_, E> {
         match self {
             Self::Success(_) => PrimaryOutcomeRef::Succeeded,
             Self::Fail(error) => PrimaryOutcomeRef::Failed(error),
@@ -178,6 +178,9 @@ impl<A, E> Exit<A, E> {
     ///
     /// # Returns
     /// Type: `Result<A, Exit<B, E>>`.
+    ///
+    /// # Errors
+    /// Returns the original nonsuccess outcome, with its failure, defect, interruption or finalization details preserved.
     pub fn into_failure<B>(self) -> Result<A, Exit<B, E>> {
         match self {
             Self::Success(value) => Ok(value),

@@ -57,11 +57,18 @@ use effect::Effect;
 use crate::definitions::ResourceKind;
 use effect_server::Request;
 
+/// Detail-query admission.
 mod detail_query;
+/// Filter chips and toggle URLs.
 mod filters;
+/// List-query admission, request-value reading and filter application.
 mod list_query;
+/// Relation lookup: typed target selection, consumer-bound scope admission and
+/// closed publication outcomes.
 mod relation;
+/// Search token normalization.
 mod search_tokens;
+/// The query admission service.
 mod service;
 
 pub use self::detail_query::{
@@ -73,16 +80,18 @@ pub use self::filters::{
 };
 pub use self::list_query::{
     CanonicalRouteParams, DEFAULT_MAX_FILTER_VALUES, FilterValueOptions, ListOptions, ListService,
-    PAGE_QUERY_PARAM, ParseNamedPageFunc, PreparedListLimits, QueryValues, RequestLanguageFunc, ResourceListQuery,
-    SEARCH_QUERY_PARAM, SORT_QUERY_PARAM, append_encoded_query, clone_query, filter_query_param,
-    first_non_blank, new_list_service, normalize_filter_values, path_value, request_query_value,
-    request_query_map, request_query_values, resource_filter_mode, resource_filter_url,
-    resource_url_with_query,
+    PAGE_QUERY_PARAM, ParseNamedPageFunc, PreparedListLimits, QueryValues, RequestLanguageFunc,
+    ResourceListQuery, SEARCH_QUERY_PARAM, SORT_QUERY_PARAM, append_encoded_query, clone_query,
+    filter_query_param, first_non_blank, new_list_service, normalize_filter_values, path_value,
+    request_query_map, request_query_value, request_query_values, resource_filter_mode,
+    resource_filter_url, resource_url_with_query,
 };
+pub(crate) use self::list_query::{append_url_component_into, check_request_bytes};
 pub use self::relation::{
-    PreparedRelationLimits, PreparedRelationLookup, RELATION_LOOKUP_CHOICES, RELATION_LOOKUP_INVERSE, RelationContractError, RelationKeyValue,
-    RelationLookupBinding, RelationLookupCause, RelationLookupEmpty, RelationLookupFailed,
-    RelationLookupDecodeError, RelationLookupFound, RelationLookupFunc, RelationLookupInput, RelationLookupMode,
+    PreparedRelationLimits, PreparedRelationLookup, RELATION_LOOKUP_CHOICES,
+    RELATION_LOOKUP_INVERSE, RelationContractError, RelationKeyValue, RelationLookupBinding,
+    RelationLookupCause, RelationLookupDecodeError, RelationLookupEmpty, RelationLookupFailed,
+    RelationLookupFound, RelationLookupFunc, RelationLookupInput, RelationLookupMode,
     RelationLookupObservation, RelationLookupOptions, RelationLookupOutcome, RelationLookupRecord,
     RelationLookupRejected, RelationLookupResult, RelationLookupService, RelationLookupUnavailable,
     RelationQuery, RelationScopeAdmissionFunc, RelationSelection, new_relation_bool_key,
@@ -95,7 +104,6 @@ pub use self::search_tokens::{
     DEFAULT_MAX_SEARCH_TOKENS, SearchTokenOptions, search_tokens, search_tokens_with_options,
 };
 pub use self::service::{Options, QueryService, new_query_service};
-pub(crate) use self::list_query::{append_url_component_into, check_request_bytes};
 
 /// Compile-time witness that the admission service keeps the owner's effect shape.
 ///

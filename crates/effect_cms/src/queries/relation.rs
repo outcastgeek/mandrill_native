@@ -98,10 +98,12 @@ pub const RELATION_LOOKUP_INVERSE: &str = "inverse";
 /// A relation-lookup contract the owner refused, with the refusal text.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct RelationContractError {
+    /// Owner-supplied text explaining the contract refusal.
     message: String,
 }
 
 impl RelationContractError {
+    /// Retains the refusal message for reporting to the caller.
     pub(crate) fn new(message: impl Into<String>) -> Self {
         Self {
             message: message.into(),
@@ -110,12 +112,13 @@ impl RelationContractError {
 
     /// The message text for this refusal.
     #[must_use]
-    pub fn message(&self) -> &str {
+    pub const fn message(&self) -> &str {
         self.message.as_str()
     }
 }
 
 impl fmt::Display for RelationContractError {
+    /// Writes the original contract refusal text.
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter.write_str(self.message.as_str())
     }
@@ -126,27 +129,36 @@ impl std::error::Error for RelationContractError {}
 /// One immutable, typed target key component.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct RelationKeyValue {
+    /// Declaration field identified by this key component.
     field: ResourceFieldKey,
+    /// Scalar type selecting the active value.
     kind: RelationKeyKind,
+    /// Stored bytes for a text key.
     text: InputBytes,
+    /// Stored value for an integer key.
     integer: i64,
+    /// Stored value for a boolean key.
     boolean: bool,
 }
 
 /// The scalar type of one relation key component.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum RelationKeyKind {
+    /// String-valued target key.
     Text,
+    /// Signed integer target key.
     Integer,
+    /// Boolean target key.
     Boolean,
 }
 
 impl RelationKeyKind {
-    fn name(self) -> &'static str {
+    /// Returns the canonical discriminator used in the serialized key.
+    const fn name(self) -> &'static str {
         match self {
-            RelationKeyKind::Text => "string",
-            RelationKeyKind::Integer => "int",
-            RelationKeyKind::Boolean => "bool",
+            Self::Text => "string",
+            Self::Integer => "int",
+            Self::Boolean => "bool",
         }
     }
 }
@@ -154,7 +166,7 @@ impl RelationKeyKind {
 impl RelationKeyValue {
     /// The field this component identifies.
     #[must_use]
-    pub fn field(&self) -> &ResourceFieldKey {
+    pub const fn field(&self) -> &ResourceFieldKey {
         &self.field
     }
 
@@ -169,7 +181,7 @@ impl RelationKeyValue {
 
     /// The integer value, when this component is an integer key.
     #[must_use]
-    pub fn int_value(&self) -> Option<i64> {
+    pub const fn int_value(&self) -> Option<i64> {
         match self.kind {
             RelationKeyKind::Integer => Some(self.integer),
             RelationKeyKind::Text | RelationKeyKind::Boolean => None,
@@ -178,7 +190,7 @@ impl RelationKeyValue {
 
     /// The boolean value, when this component is a boolean key.
     #[must_use]
-    pub fn bool_value(&self) -> Option<bool> {
+    pub const fn bool_value(&self) -> Option<bool> {
         match self.kind {
             RelationKeyKind::Boolean => Some(self.boolean),
             RelationKeyKind::Text | RelationKeyKind::Integer => None,
@@ -261,18 +273,26 @@ fn new_relation_key(
 /// A selection grants no write permission and no right to reveal a target's label.
 #[derive(Clone, Debug, Default)]
 pub struct RelationSelection {
+    /// Shared admission payload, absent for a default selection.
     value: Option<Arc<RelationSelectionValue>>,
 }
 
 /// The admitted selection payload.
 #[derive(Debug)]
 struct RelationSelectionValue {
+    /// Resource kind that owns the relation.
     source: ResourceKind,
+    /// Relation name in the source definition.
     relation: String,
+    /// Exact declaration used to admit the selection.
     declaration: ResourceRelationDefinition,
+    /// Resolved target resource kind.
     target: ResourceKind,
+    /// Tag selecting a member of the declared target set.
     tag: String,
+    /// Admitted key components in canonical order.
     keys: Vec<RelationKeyValue>,
+    /// Published identity derived from the target, tag and canonical keys.
     identity: String,
 }
 
@@ -280,14 +300,19 @@ struct RelationSelectionValue {
 #[derive(Serialize)]
 struct RelationKeyIdentity<'value> {
     #[serde(rename = "Field")]
+    /// Field name written in the key object.
     field: &'value str,
     #[serde(rename = "Type")]
+    /// Canonical string discriminator for the key scalar type.
     kind: &'value str,
     #[serde(rename = "Text")]
+    /// Text slot serialized by the key identity encoder.
     text: &'value InputBytes,
     #[serde(rename = "Integer")]
+    /// Integer slot serialized by the key identity encoder.
     integer: i64,
     #[serde(rename = "Boolean")]
+    /// Boolean slot serialized by the key identity encoder.
     boolean: bool,
 }
 
@@ -295,31 +320,44 @@ struct RelationKeyIdentity<'value> {
 #[derive(Serialize)]
 struct RelationTargetIdentity<'value> {
     #[serde(rename = "Target")]
+    /// Selected target kind written in the identity object.
     target: &'value str,
     #[serde(rename = "Tag")]
+    /// Tag written alongside the target kind.
     tag: &'value str,
     #[serde(rename = "Keys")]
+    /// Serialized key components in identity order.
     keys: Vec<RelationKeyIdentity<'value>>,
 }
 
 /// Decoding retains encounter order, scalar-null no-ops and reused array slots.
 #[derive(Default)]
 struct RelationKeyToken {
+    /// Decoded field identifier to validate against the declaration.
     field: String,
+    /// Received discriminator spelling before admission.
     kind: String,
+    /// Most recent non-null text member.
     text: String,
+    /// Most recent non-null integer member.
     integer: i64,
+    /// Most recent non-null boolean member.
     boolean: bool,
 }
 #[derive(Default)]
+/// Mutable staging record for one decoded relation identity.
 struct RelationTargetToken {
+    /// Most recent non-null target kind in the document.
     target: String,
+    /// Most recent non-null target tag in the document.
     tag: String,
+    /// Reusable key slots filled by the latest array.
     keys: Vec<RelationKeyToken>,
+    /// Logical size of the latest key sequence.
     keys_len: usize,
 }
 
-
+/// Folds recognized field names before matching token object members.
 fn token_field_key(key: &str) -> String {
     key.chars()
         .map(|ch| match ch {
@@ -329,24 +367,35 @@ fn token_field_key(key: &str) -> String {
         })
         .collect()
 }
-struct KeyTokenSeed<'a>(&'a mut RelationKeyToken);
+/// Deserializes one optional key into a reusable slot.
+struct KeyTokenSeed<'a>(
+    /// Key slot updated by non-null members in encounter order.
+    &'a mut RelationKeyToken
+);
 impl<'de> serde::de::DeserializeSeed<'de> for KeyTokenSeed<'_> {
+    /// Decoded members are written directly to the key slot.
     type Value = ();
+    /// Dispatches the optional key object to its visitor.
     fn deserialize<D: serde::Deserializer<'de>>(self, decoder: D) -> Result<(), D::Error> {
         decoder.deserialize_option(self)
     }
 }
 impl<'de> serde::de::Visitor<'de> for KeyTokenSeed<'_> {
+    /// The key visitor updates the existing slot in place.
     type Value = ();
+    /// Reports that a key may be an object or null.
     fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str("a relation key object or null")
     }
+    /// Leaves the current key slot untouched for null.
     fn visit_none<E: serde::de::Error>(self) -> Result<(), E> {
         Ok(())
     }
+    /// Reads a present key as a map.
     fn visit_some<D: serde::Deserializer<'de>>(self, decoder: D) -> Result<(), D::Error> {
         decoder.deserialize_map(self)
     }
+    /// Applies non-null key members in order and rejects unknown member names.
     fn visit_map<M: serde::de::MapAccess<'de>>(self, mut map: M) -> Result<(), M::Error> {
         while let Some(key) = map.next_key::<String>()? {
             match token_field_key(&key).as_str() {
@@ -381,26 +430,37 @@ impl<'de> serde::de::Visitor<'de> for KeyTokenSeed<'_> {
         Ok(())
     }
 }
-struct KeysTokenSeed<'a>(&'a mut RelationTargetToken);
+/// Deserializes an optional key sequence into a target token.
+struct KeysTokenSeed<'a>(
+    /// Target whose key slots and logical length are updated.
+    &'a mut RelationTargetToken
+);
 impl<'de> serde::de::DeserializeSeed<'de> for KeysTokenSeed<'_> {
+    /// Decoded keys are published into the existing target token.
     type Value = ();
+    /// Dispatches null or a key sequence to the visitor.
     fn deserialize<D: serde::Deserializer<'de>>(self, decoder: D) -> Result<(), D::Error> {
         decoder.deserialize_option(self)
     }
 }
 impl<'de> serde::de::Visitor<'de> for KeysTokenSeed<'_> {
+    /// The sequence updates the borrowed target token.
     type Value = ();
+    /// Reports that the key list may be an array or null.
     fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str("a relation keys array or null")
     }
+    /// Clears the key slots and logical length for a null list.
     fn visit_none<E: serde::de::Error>(self) -> Result<(), E> {
         self.0.keys.clear();
         self.0.keys_len = 0;
         Ok(())
     }
+    /// Reads a present key list as a sequence.
     fn visit_some<D: serde::Deserializer<'de>>(self, decoder: D) -> Result<(), D::Error> {
         decoder.deserialize_seq(self)
     }
+    /// Reuses key slots in encounter order and records the decoded sequence length.
     fn visit_seq<S: serde::de::SeqAccess<'de>>(self, mut sequence: S) -> Result<(), S::Error> {
         let mut index = 0;
         loop {
@@ -408,10 +468,10 @@ impl<'de> serde::de::Visitor<'de> for KeysTokenSeed<'_> {
             if !existed {
                 self.0.keys.push(RelationKeyToken::default());
             }
-            if sequence
-                .next_element_seed(KeyTokenSeed(&mut self.0.keys[index]))?
-                .is_none()
-            {
+            let key = self.0.keys.get_mut(index).ok_or_else(|| {
+                <S::Error as serde::de::Error>::custom("relation key index out of bounds")
+            })?;
+            if sequence.next_element_seed(KeyTokenSeed(key))?.is_none() {
                 if !existed {
                     self.0.keys.pop();
                 }
@@ -426,24 +486,35 @@ impl<'de> serde::de::Visitor<'de> for KeysTokenSeed<'_> {
         Ok(())
     }
 }
-struct TargetTokenSeed<'a>(&'a mut RelationTargetToken);
+/// Deserializes an optional target identity object in place.
+struct TargetTokenSeed<'a>(
+    /// Target token updated as recognized members are encountered.
+    &'a mut RelationTargetToken
+);
 impl<'de> serde::de::DeserializeSeed<'de> for TargetTokenSeed<'_> {
+    /// Decoded values are written directly to the target token.
     type Value = ();
+    /// Dispatches a null or map value to the target visitor.
     fn deserialize<D: serde::Deserializer<'de>>(self, decoder: D) -> Result<(), D::Error> {
         decoder.deserialize_option(self)
     }
 }
 impl<'de> serde::de::Visitor<'de> for TargetTokenSeed<'_> {
+    /// The target visitor updates the existing token.
     type Value = ();
+    /// Reports the optional target identity object accepted by this visitor.
     fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str("a relation selection object or null")
     }
+    /// Leaves the target token unchanged for null.
     fn visit_none<E: serde::de::Error>(self) -> Result<(), E> {
         Ok(())
     }
+    /// Reads a present target identity as a map.
     fn visit_some<D: serde::Deserializer<'de>>(self, decoder: D) -> Result<(), D::Error> {
         decoder.deserialize_map(self)
     }
+    /// Applies target, tag and key-list members and rejects unknown fields.
     fn visit_map<M: serde::de::MapAccess<'de>>(self, mut map: M) -> Result<(), M::Error> {
         while let Some(key) = map.next_key::<String>()? {
             match token_field_key(&key).as_str() {
@@ -500,7 +571,7 @@ pub fn new_relation_selection(
         for candidate in &definition.targets {
             if candidate.tag == tag {
                 target = candidate.target.clone();
-                mapping = candidate.keys.clone();
+                mapping.clone_from(&candidate.keys);
                 break;
             }
         }
@@ -537,7 +608,7 @@ pub fn new_relation_selection(
         }
     }
     let identity = json_identity(
-        serde_json::to_string(&RelationTargetIdentity {
+        &serde_json::to_string(&RelationTargetIdentity {
             target: target.as_str(),
             tag,
             keys: keys
@@ -572,7 +643,7 @@ pub fn new_relation_selection(
 /// identity is compared with generated tokens, so the same escaping is applied to the
 /// serialized identity; those characters never occur outside string literals in the
 /// serialized form, so the substitution is exact.
-fn json_identity(json: String) -> String {
+fn json_identity(json: &str) -> String {
     let mut escaped = String::with_capacity(json.len());
     for character in json.chars() {
         match character {
@@ -665,7 +736,7 @@ pub fn parse_relation_selection(
 impl RelationSelection {
     /// Whether this selection was admitted.
     #[must_use]
-    pub fn is_valid(&self) -> bool {
+    pub const fn is_valid(&self) -> bool {
         self.value.is_some()
     }
 
@@ -696,8 +767,7 @@ impl RelationSelection {
     pub fn keys(&self) -> Vec<RelationKeyValue> {
         self.value
             .as_ref()
-            .map(|value| value.keys.clone())
-            .unwrap_or_default()
+            .map_or_default(|value| value.keys.clone())
     }
 
     /// The published selection identity, empty for an unadmitted selection.
@@ -706,8 +776,11 @@ impl RelationSelection {
         self.identity_ref().to_owned()
     }
 
+    /// Borrows the published identity, using an empty string for an unadmitted selection.
     fn identity_ref(&self) -> &str {
-        self.value.as_ref().map_or("", |value| value.identity.as_str())
+        self.value
+            .as_ref()
+            .map_or("", |value| value.identity.as_str())
     }
 
     /// Whether this selection was admitted for the supplied declaration.
@@ -733,14 +806,18 @@ impl RelationSelection {
 /// One presentation record supplied by the scoped lookup.
 #[derive(Clone, Debug, Default)]
 pub struct RelationLookupRecord {
+    /// Shared admitted record, absent on the default placeholder.
     value: Option<Arc<RelationLookupRecordValue>>,
 }
 
 /// The admitted record payload.
 #[derive(Debug)]
 struct RelationLookupRecordValue {
+    /// Admitted target selection supplied for the row.
     selection: RelationSelection,
+    /// Presentation label supplied by the lookup provider.
     label: String,
+    /// Destination link supplied by the lookup provider.
     href: String,
 }
 
@@ -782,10 +859,10 @@ impl RelationLookupRecord {
     pub fn selection(&self) -> RelationSelection {
         self.value
             .as_ref()
-            .map(|value| value.selection.clone())
-            .unwrap_or_default()
+            .map_or_default(|value| value.selection.clone())
     }
 
+    /// Borrows the selection from an admitted record.
     fn selection_ref(&self) -> Option<&RelationSelection> {
         self.value.as_ref().map(|value| &value.selection)
     }
@@ -813,7 +890,10 @@ impl RelationLookupRecord {
 /// two constants are the only admitted spellings and any other value is rejected by
 /// admission.
 #[derive(Clone, Debug, Default, Eq, Hash, Ord, PartialEq, PartialOrd)]
-pub struct RelationLookupMode(String);
+pub struct RelationLookupMode(
+    /// Exact mode spelling supplied by the caller.
+    String
+);
 
 impl RelationLookupMode {
     /// Admit the caller-supplied value exactly as written.
@@ -824,18 +904,20 @@ impl RelationLookupMode {
 
     /// The value exactly as written.
     #[must_use]
-    pub fn as_str(&self) -> &str {
+    pub const fn as_str(&self) -> &str {
         self.0.as_str()
     }
 }
 
 impl From<&str> for RelationLookupMode {
+    /// Retains a mode received as borrowed text.
     fn from(value: &str) -> Self {
         Self::new(value)
     }
 }
 
 impl fmt::Display for RelationLookupMode {
+    /// Writes the original spelling of the lookup mode.
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter.write_str(self.0.as_str())
     }
@@ -843,18 +925,60 @@ impl fmt::Display for RelationLookupMode {
 
 /// Shared typed transport failure; cloning retains the same original error value.
 /// The lock permits Send-only causes without imposing Clone or Sync on the cause.
-pub struct RelationLookupDecodeError<E>{value:Arc<std::sync::Mutex<E>>}
-impl<E> RelationLookupDecodeError<E>{
-    pub fn new(error:E)->Self{Self{value:Arc::new(std::sync::Mutex::new(error))}}
-    pub fn with_error<A>(&self,read:impl FnOnce(&E)->A)->A{read(&self.value.lock().unwrap_or_else(std::sync::PoisonError::into_inner))}
-    pub fn same_cause(&self,other:&Self)->bool{Arc::ptr_eq(&self.value,&other.value)}
+pub struct RelationLookupDecodeError<E> {
+    /// Shared native cause protected by a lock for borrowed inspection.
+    value: Arc<std::sync::Mutex<E>>,
 }
-impl<E> Clone for RelationLookupDecodeError<E>{fn clone(&self)->Self{Self{value:self.value.clone()}}}
-impl<E:fmt::Debug> fmt::Debug for RelationLookupDecodeError<E>{fn fmt(&self,f:&mut fmt::Formatter<'_>)->fmt::Result{self.with_error(|error|fmt::Debug::fmt(error,f))}}
-impl<E:fmt::Display> fmt::Display for RelationLookupDecodeError<E>{fn fmt(&self,f:&mut fmt::Formatter<'_>)->fmt::Result{self.with_error(|error|fmt::Display::fmt(error,f))}}
-impl<E> PartialEq for RelationLookupDecodeError<E>{fn eq(&self,other:&Self)->bool{self.same_cause(other)}}
-impl<E> Eq for RelationLookupDecodeError<E>{}
-impl<E:std::error::Error+'static> std::error::Error for RelationLookupDecodeError<E>{}
+impl<E> RelationLookupDecodeError<E> {
+    /// Retains the original decode error in a shared cause.
+    pub fn new(error: E) -> Self {
+        Self {
+            value: Arc::new(std::sync::Mutex::new(error)),
+        }
+    }
+    /// Invokes the reader with a borrowed cause while holding the error lock.
+    pub fn with_error<A>(&self, read: impl FnOnce(&E) -> A) -> A {
+        read(
+            &self
+                .value
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        )
+    }
+    #[must_use]
+    /// Checks whether two failures retain the same error allocation.
+    pub fn same_cause(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.value, &other.value)
+    }
+}
+impl<E> Clone for RelationLookupDecodeError<E> {
+    /// Retains the same cause rather than copying the native error.
+    fn clone(&self) -> Self {
+        Self {
+            value: self.value.clone(),
+        }
+    }
+}
+impl<E: fmt::Debug> fmt::Debug for RelationLookupDecodeError<E> {
+    /// Formats the native cause via its debug representation while holding the cause lock.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.with_error(|error| fmt::Debug::fmt(error, f))
+    }
+}
+impl<E: fmt::Display> fmt::Display for RelationLookupDecodeError<E> {
+    /// Formats the native cause via its display representation while holding the cause lock.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.with_error(|error| fmt::Display::fmt(error, f))
+    }
+}
+impl<E> PartialEq for RelationLookupDecodeError<E> {
+    /// Compares identity of the retained cause allocation.
+    fn eq(&self, other: &Self) -> bool {
+        self.same_cause(other)
+    }
+}
+impl<E> Eq for RelationLookupDecodeError<E> {}
+impl<E: std::error::Error + 'static> std::error::Error for RelationLookupDecodeError<E> {}
 
 /// Transport input for one relation lookup.
 ///
@@ -880,26 +1004,69 @@ pub struct RelationLookupInput<E> {
     pub selected: Vec<RelationSelection>,
 }
 
-impl<E> Clone for RelationLookupInput<E>{fn clone(&self)->Self{Self{decode_error:self.decode_error.clone(),request:self.request.clone(),source:self.source.clone(),relation:self.relation.clone(),source_id:self.source_id.clone(),revision:self.revision.clone(),mode:self.mode.clone(),selected:self.selected.clone()}}}
-impl<E> Default for RelationLookupInput<E>{fn default()->Self{Self{decode_error:None,request:None,source:Default::default(),relation:String::new(),source_id:Default::default(),revision:Default::default(),mode:Default::default(),selected:Vec::new()}}}
+impl<E> RelationLookupInput<E> {
+    /// Retain the optional request before copying the remaining transport metadata.
+    ///
+    /// # Errors
+    ///
+    /// Returns the request ownership refusal, preserving this input and distinguishing absence from refusal.
+    pub fn try_clone(&self) -> Result<Self, MemoryError> {
+        let request = self.request.as_ref().map(Request::try_clone).transpose()?;
+        Ok(Self {
+            decode_error: self.decode_error.clone(),
+            request,
+            source: self.source.clone(),
+            relation: self.relation.clone(),
+            source_id: self.source_id.clone(),
+            revision: self.revision.clone(),
+            mode: self.mode.clone(),
+            selected: self.selected.clone(),
+        })
+    }
+}
+impl<E> Default for RelationLookupInput<E> {
+    /// Constructs a request input with no request or decoded selections.
+    fn default() -> Self {
+        Self {
+            decode_error: None,
+            request: None,
+            source: ResourceKind::default(),
+            relation: String::new(),
+            source_id: InputBytes::default(),
+            revision: InputBytes::default(),
+            mode: RelationLookupMode::default(),
+            selected: Vec::new(),
+        }
+    }
+}
 
 /// The immutable query handed to the bound scope admission and lookup.
 #[derive(Clone, Debug, Default)]
 pub struct RelationQuery {
+    /// Shared admitted query payload, absent on the default placeholder.
     value: Option<Arc<RelationQueryValue>>,
 }
 
 /// The admitted query payload.
 #[derive(Debug)]
 struct RelationQueryValue {
+    /// Exact resolved declaration the provider is authorized to query.
     descriptor: ResourceRelationDescriptor,
+    /// Identity of the source record passed to the provider.
     source_id: InputBytes,
+    /// Revision supplied for the source record.
     revision: InputBytes,
+    /// Admitted search term for the target page.
     search: InputBytes,
+    /// Admitted locale for provider lookups.
     locale: InputBytes,
+    /// Validated lookup operation selected for this query.
     mode: RelationLookupMode,
+    /// Admitted page number.
     page: i64,
+    /// Maximum provider rows requested for the page.
     page_size: i64,
+    /// Validated targets requested for separate hydration.
     selected: Vec<RelationSelection>,
 }
 
@@ -979,8 +1146,7 @@ impl RelationQuery {
     pub fn selected(&self) -> Vec<RelationSelection> {
         self.value
             .as_ref()
-            .map(|value| value.selected.clone())
-            .unwrap_or_default()
+            .map_or_default(|value| value.selected.clone())
     }
 
     /// The declaration's query scope.
@@ -1012,34 +1178,10 @@ impl RelationQuery {
         String::new()
     }
 
-    /// Build an admitted query.
-    ///
-    /// The parameters are the admitted query's fields in order; the
-    /// caller supplies exactly the values it already holds, so no builder is added.
-    #[allow(clippy::too_many_arguments)]
-    fn admit(
-        descriptor: ResourceRelationDescriptor,
-        source_id: InputBytes,
-        revision: InputBytes,
-        search: InputBytes,
-        locale: InputBytes,
-        mode: RelationLookupMode,
-        page: i64,
-        page_size: i64,
-        selected: Vec<RelationSelection>,
-    ) -> Self {
+    /// Build an admitted query from the caller's existing payload.
+    fn admit(value: RelationQueryValue) -> Self {
         Self {
-            value: Some(Arc::new(RelationQueryValue {
-                descriptor,
-                source_id,
-                revision,
-                search,
-                locale,
-                mode,
-                page,
-                page_size,
-                selected,
-            })),
+            value: Some(Arc::new(value)),
         }
     }
 
@@ -1051,7 +1193,7 @@ impl RelationQuery {
     }
 
     /// The admitted payload, when this query is valid.
-    fn inner(&self) -> Option<&Arc<RelationQueryValue>> {
+    const fn inner(&self) -> Option<&Arc<RelationQueryValue>> {
         self.value.as_ref()
     }
 }
@@ -1070,24 +1212,31 @@ pub type RelationLookupFunc<E, R> = Arc<
 /// The binding names the source/relation it was constructed for, so a lookup cannot
 /// be dispatched by a service-name string.
 pub struct RelationLookupBinding<E: Send + 'static, R: Send + Sync + 'static> {
+    /// Bound capability payload, absent on the default placeholder.
     value: Option<Arc<RelationLookupBindingValue<E, R>>>,
 }
 
 /// The bound capability payload.
 struct RelationLookupBindingValue<E: Send + 'static, R: Send + Sync + 'static> {
+    /// Source kind this binding is allowed to serve.
     source: ResourceKind,
+    /// Relation name this binding is allowed to serve.
     relation: String,
+    /// Callback that admits application scope for an exact query.
     admit: RelationScopeAdmissionFunc<E, R>,
+    /// Callback that observes the query after scope admission.
     lookup: RelationLookupFunc<E, R>,
 }
 
 impl<E: Send + 'static, R: Send + Sync + 'static> Default for RelationLookupBinding<E, R> {
+    /// Constructs an unbound capability placeholder.
     fn default() -> Self {
         Self { value: None }
     }
 }
 
 impl<E: Send + 'static, R: Send + Sync + 'static> Clone for RelationLookupBinding<E, R> {
+    /// Retains the same constructor-bound callbacks.
     fn clone(&self) -> Self {
         Self {
             value: self.value.clone(),
@@ -1127,7 +1276,7 @@ pub fn new_relation_lookup_binding<E: Send + 'static, R: Send + Sync + 'static>(
 impl<E: Send + 'static, R: Send + Sync + 'static> RelationLookupBinding<E, R> {
     /// Whether this binding was admitted.
     #[must_use]
-    pub fn is_valid(&self) -> bool {
+    pub const fn is_valid(&self) -> bool {
         self.value.is_some()
     }
 }
@@ -1158,8 +1307,11 @@ pub struct PreparedRelationLimits {
 
 /// Resources used by the selected relation lookup path.
 pub struct PreparedRelationLookup<E> {
+    /// Reusable prepared form storage for bounded query decoding.
     storage: Arc<PreparedMergedForms>,
+    /// Byte and selection limits enforced before and after provider invocation.
     limits: PreparedRelationLimits,
+    /// Maps native admission refusals into the consumer error channel.
     on_refusal: Arc<dyn Fn(ServerError) -> E + Send + Sync>,
 }
 
@@ -1170,18 +1322,28 @@ impl<E> PreparedRelationLookup<E> {
         limits: PreparedRelationLimits,
         on_refusal: impl Fn(ServerError) -> E + Send + Sync + 'static,
     ) -> Self {
-        Self { storage, limits, on_refusal: Arc::new(on_refusal) }
+        Self {
+            storage,
+            limits,
+            on_refusal: Arc::new(on_refusal),
+        }
     }
 }
 
 /// The scoped relation lookup service.
 pub struct RelationLookupService<E: Send + 'static, R: Send + Sync + 'static> {
-    value:Option<Arc<RelationLookupServiceValue<E,R>>>,
+    /// Shared registry, binding and lookup configuration.
+    value: Option<Arc<RelationLookupServiceValue<E, R>>>,
+    /// Optional bounded query and publication configuration.
     prepared: Option<Arc<PreparedRelationLookup<E>>>,
 }
-struct RelationLookupServiceValue<E:Send+'static,R:Send+Sync+'static>{
+/// Registry, provider binding and settings retained by a constructed lookup service.
+struct RelationLookupServiceValue<E: Send + 'static, R: Send + Sync + 'static> {
+    /// Registry used to resolve the request resource declaration.
     resources: Arc<dyn Registry + Send + Sync>,
+    /// Provider capability bound to the exact source and relation.
     binding: RelationLookupBinding<E, R>,
+    /// Defaults and callbacks used while preparing lookup queries.
     options: RelationLookupOptions,
 }
 
@@ -1206,7 +1368,11 @@ impl<E: Send + 'static, R: Send + Sync + 'static> RelationLookupService<E, R> {
             ));
         }
         Ok(Self {
-            value: Some(Arc::new(RelationLookupServiceValue { resources, binding, options })),
+            value: Some(Arc::new(RelationLookupServiceValue {
+                resources,
+                binding,
+                options,
+            })),
             prepared: None,
         })
     }
@@ -1220,14 +1386,22 @@ impl<E: Send + 'static, R: Send + Sync + 'static> RelationLookupService<E, R> {
 }
 
 impl<E: Send + 'static, R: Send + Sync + 'static> Clone for RelationLookupService<E, R> {
+    /// Shares the constructed service and its selected prepared resources.
     fn clone(&self) -> Self {
-        Self { value: self.value.clone(), prepared: self.prepared.clone() }
+        Self {
+            value: self.value.clone(),
+            prepared: self.prepared.clone(),
+        }
     }
 }
 
 impl<E: Send + 'static, R: Send + Sync + 'static> Default for RelationLookupService<E, R> {
+    /// Constructs the invalid, unconfigured service placeholder.
     fn default() -> Self {
-        Self { value: None, prepared: None }
+        Self {
+            value: None,
+            prepared: None,
+        }
     }
 }
 
@@ -1249,11 +1423,20 @@ pub fn new_relation_lookup_service<E: Send + 'static, R: Send + Sync + 'static>(
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum RelationLookupCause<E> {
     /// The transport adapter's original typed failure.
-    Decode(RelationLookupDecodeError<E>),
+    Decode(
+        /// Retained cause from the transport decoder.
+        RelationLookupDecodeError<E>,
+    ),
     /// The consumer's expected failure value.
-    Consumer(E),
+    Consumer(
+        /// Typed failure supplied by the lookup consumer.
+        E,
+    ),
     /// An owner contract violation, with the message text.
-    Message(String),
+    Message(
+        /// Human-readable lookup contract diagnostic.
+        String,
+    ),
     /// The request's cancellation source.
     Cancelled,
 }
@@ -1264,6 +1447,7 @@ pub enum RelationLookupCause<E> {
 /// observation carries the admitted query payload and a cause entry: a consumer cause
 /// when one was supplied, otherwise the owner's missing-cause diagnostic.
 pub struct RelationLookupObservation<E> {
+    /// Observation from the bound provider, absent for a zero observation.
     value: Option<RelationObservationValue<E>>,
 }
 
@@ -1271,26 +1455,37 @@ pub struct RelationLookupObservation<E> {
 enum RelationObservationValue<E> {
     /// A scoped page and independently hydrated selections.
     Records {
+        /// Exact admitted query allocation the provider observed.
         query: Arc<RelationQueryValue>,
+        /// Rows in the provider's scoped page.
         rows: Vec<RelationLookupRecord>,
+        /// Selected targets independently hydrated by the provider.
         selected: Vec<RelationLookupRecord>,
+        /// Requested targets the provider reported missing.
         missing: Vec<RelationSelection>,
+        /// Total scoped rows reported for pagination.
         total: i64,
+        /// Provider revision associated with the observation.
         revision: InputBytes,
     },
     /// The consumer reported that lookup is unavailable.
     Unavailable {
+        /// Exact admitted query the unavailable outcome refers to.
         query: Arc<RelationQueryValue>,
+        /// Typed reason the provider could not serve the query.
         cause: RelationLookupCause<E>,
     },
     /// The consumer reported a lookup failure.
     Failed {
+        /// Exact admitted query the failure refers to.
         query: Arc<RelationQueryValue>,
+        /// Typed cause of the observed failure.
         cause: RelationLookupCause<E>,
     },
 }
 
 impl<E> Default for RelationLookupObservation<E> {
+    /// Constructs an absent observation, which publication treats as a failure.
     fn default() -> Self {
         Self { value: None }
     }
@@ -1399,17 +1594,24 @@ fn observe_relation_stop<E>(
 /// admitted query, bound observation and requested selection identities.
 #[derive(Clone, Debug, Default)]
 pub struct RelationLookupResult {
+    /// Shared publication validated against the admitted query and requested identities.
     publication: Option<Arc<RelationLookupPublication>>,
 }
 
 /// The validated publication payload.
 #[derive(Debug)]
 struct RelationLookupPublication {
+    /// Admitted query whose scope determines the publication.
     query: RelationQuery,
+    /// Scoped page records accepted for publication.
     rows: Vec<RelationLookupRecord>,
+    /// Requested selections whose records were found.
     selected: Vec<RelationLookupRecord>,
+    /// Requested selections classified as missing.
     missing: Vec<RelationSelection>,
+    /// Validated provider total for the scoped result set.
     total: i64,
+    /// Revision retained from the provider response.
     revision: InputBytes,
 }
 
@@ -1427,8 +1629,7 @@ impl RelationLookupResult {
     pub fn query(&self) -> RelationQuery {
         self.publication
             .as_ref()
-            .map(|publication| publication.query.clone())
-            .unwrap_or_default()
+            .map_or_default(|publication| publication.query.clone())
     }
 
     /// A detached copy of the page records.
@@ -1436,8 +1637,7 @@ impl RelationLookupResult {
     pub fn records(&self) -> Vec<RelationLookupRecord> {
         self.publication
             .as_ref()
-            .map(|publication| publication.rows.clone())
-            .unwrap_or_default()
+            .map_or_default(|publication| publication.rows.clone())
     }
 
     /// A detached copy of the hydrated selected records.
@@ -1445,8 +1645,7 @@ impl RelationLookupResult {
     pub fn selected(&self) -> Vec<RelationLookupRecord> {
         self.publication
             .as_ref()
-            .map(|publication| publication.selected.clone())
-            .unwrap_or_default()
+            .map_or_default(|publication| publication.selected.clone())
     }
 
     /// A detached copy of the selected targets whose labels are unavailable.
@@ -1454,8 +1653,7 @@ impl RelationLookupResult {
     pub fn missing(&self) -> Vec<RelationSelection> {
         self.publication
             .as_ref()
-            .map(|publication| publication.missing.clone())
-            .unwrap_or_default()
+            .map_or_default(|publication| publication.missing.clone())
     }
 
     /// The total number of scoped records.
@@ -1484,13 +1682,14 @@ impl RelationLookupResult {
 /// so only this owner's publication flow constructs one.
 #[derive(Clone, Debug)]
 pub struct RelationLookupFound {
+    /// Validated nonempty publication.
     result: RelationLookupResult,
 }
 
 impl RelationLookupFound {
     /// The published result.
     #[must_use]
-    pub fn result(&self) -> &RelationLookupResult {
+    pub const fn result(&self) -> &RelationLookupResult {
         &self.result
     }
 }
@@ -1501,13 +1700,14 @@ impl RelationLookupFound {
 /// fabricated empty success would carry no validated publication.
 #[derive(Clone, Debug)]
 pub struct RelationLookupEmpty {
+    /// Validated publication carrying no page records.
     result: RelationLookupResult,
 }
 
 impl RelationLookupEmpty {
     /// The published result.
     #[must_use]
-    pub fn result(&self) -> &RelationLookupResult {
+    pub const fn result(&self) -> &RelationLookupResult {
         &self.result
     }
 }
@@ -1515,7 +1715,9 @@ impl RelationLookupEmpty {
 /// A lookup the owner rejected.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct RelationLookupRejected<E> {
+    /// Presentation messages describing the rejection.
     issues: Vec<String>,
+    /// Original cause when the rejection retained one.
     cause: Option<RelationLookupCause<E>>,
 }
 
@@ -1528,7 +1730,7 @@ impl<E> RelationLookupRejected<E> {
 
     /// The rejection cause.
     #[must_use]
-    pub fn cause(&self) -> Option<&RelationLookupCause<E>> {
+    pub const fn cause(&self) -> Option<&RelationLookupCause<E>> {
         self.cause.as_ref()
     }
 }
@@ -1536,13 +1738,14 @@ impl<E> RelationLookupRejected<E> {
 /// A lookup the consumer reported as unavailable.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct RelationLookupUnavailable<E> {
+    /// Cause explaining why the provider was unavailable.
     cause: RelationLookupCause<E>,
 }
 
 impl<E> RelationLookupUnavailable<E> {
     /// The unavailability cause.
     #[must_use]
-    pub fn cause(&self) -> &RelationLookupCause<E> {
+    pub const fn cause(&self) -> &RelationLookupCause<E> {
         &self.cause
     }
 }
@@ -1550,13 +1753,14 @@ impl<E> RelationLookupUnavailable<E> {
 /// A lookup that failed.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct RelationLookupFailed<E> {
+    /// Cause explaining why the lookup failed.
     cause: RelationLookupCause<E>,
 }
 
 impl<E> RelationLookupFailed<E> {
     /// The failure cause.
     #[must_use]
-    pub fn cause(&self) -> &RelationLookupCause<E> {
+    pub const fn cause(&self) -> &RelationLookupCause<E> {
         &self.cause
     }
 }
@@ -1564,38 +1768,51 @@ impl<E> RelationLookupFailed<E> {
 /// The closed relation lookup outcome.
 pub enum RelationLookupOutcome<E> {
     /// Records were published.
-    Found(RelationLookupFound),
+    Found(
+        /// Published records and their lookup metadata.
+        RelationLookupFound,
+    ),
     /// No records were published.
-    Empty(RelationLookupEmpty),
+    Empty(
+        /// Metadata for the successful empty lookup.
+        RelationLookupEmpty,
+    ),
     /// The owner rejected the lookup.
-    Rejected(RelationLookupRejected<E>),
+    Rejected(
+        /// Rejection details supplied by the lookup owner.
+        RelationLookupRejected<E>,
+    ),
     /// The consumer reported lookup as unavailable.
-    Unavailable(RelationLookupUnavailable<E>),
+    Unavailable(
+        /// Reason the lookup could not be provided.
+        RelationLookupUnavailable<E>,
+    ),
     /// The lookup failed.
-    Failed(RelationLookupFailed<E>),
+    Failed(
+        /// Typed failure and context from the lookup.
+        RelationLookupFailed<E>,
+    ),
 }
 
 impl<E> RelationLookupOutcome<E> {
     /// The published result, for the publishing outcomes.
     #[must_use]
-    pub fn result(&self) -> Option<&RelationLookupResult> {
+    pub const fn result(&self) -> Option<&RelationLookupResult> {
         match self {
-            RelationLookupOutcome::Found(found) => Some(found.result()),
-            RelationLookupOutcome::Empty(empty) => Some(empty.result()),
-            RelationLookupOutcome::Rejected(_)
-            | RelationLookupOutcome::Unavailable(_)
-            | RelationLookupOutcome::Failed(_) => None,
+            Self::Found(found) => Some(found.result()),
+            Self::Empty(empty) => Some(empty.result()),
+            Self::Rejected(_) | Self::Unavailable(_) | Self::Failed(_) => None,
         }
     }
 
     /// The failure cause, for the non-publishing outcomes.
     #[must_use]
-    pub fn cause(&self) -> Option<&RelationLookupCause<E>> {
+    pub const fn cause(&self) -> Option<&RelationLookupCause<E>> {
         match self {
-            RelationLookupOutcome::Found(_) | RelationLookupOutcome::Empty(_) => None,
-            RelationLookupOutcome::Rejected(rejected) => rejected.cause(),
-            RelationLookupOutcome::Unavailable(unavailable) => Some(unavailable.cause()),
-            RelationLookupOutcome::Failed(failed) => Some(failed.cause()),
+            Self::Found(_) | Self::Empty(_) => None,
+            Self::Rejected(rejected) => rejected.cause(),
+            Self::Unavailable(unavailable) => Some(unavailable.cause()),
+            Self::Failed(failed) => Some(failed.cause()),
         }
     }
 }
@@ -1616,14 +1833,14 @@ fn failed_message<E>(message: &str) -> RelationLookupOutcome<E> {
 }
 
 /// A lookup that failed because the request was cancelled.
-fn failed_cancelled<E>() -> RelationLookupOutcome<E> {
+const fn failed_cancelled<E>() -> RelationLookupOutcome<E> {
     RelationLookupOutcome::Failed(RelationLookupFailed {
         cause: RelationLookupCause::Cancelled,
     })
 }
 
 /// A lookup that failed for the consumer's own reason.
-fn failed_consumer<E>(cause: E) -> RelationLookupOutcome<E> {
+const fn failed_consumer<E>(cause: E) -> RelationLookupOutcome<E> {
     RelationLookupOutcome::Failed(RelationLookupFailed {
         cause: RelationLookupCause::Consumer(cause),
     })
@@ -1631,42 +1848,62 @@ fn failed_consumer<E>(cause: E) -> RelationLookupOutcome<E> {
 
 /// One resolved lookup input, bound to the constructor-bound capabilities.
 struct RelationResolution<E: Send + 'static, R: Send + Sync + 'static> {
+    /// Owned native request retained through preflight.
     request: Request,
+    /// Relation declaration resolved for this request.
     descriptor: ResourceRelationDescriptor,
+    /// Consumer callback authorizing scope before lookup.
     admit: RelationScopeAdmissionFunc<E, R>,
+    /// Bound lookup callback to invoke after admission.
     lookup: RelationLookupFunc<E, R>,
+    /// Service settings used to validate and enrich the query.
     options: RelationLookupOptions,
+    /// Source record identity received from the transport.
     source_id: InputBytes,
+    /// Source revision received from the transport.
     revision: InputBytes,
+    /// Lookup mode received from the transport.
     mode: RelationLookupMode,
+    /// Selected target candidates to validate before invoking the provider.
     selected: Vec<RelationSelection>,
+    /// Typed transport decode failure taking precedence over provider invocation.
     decode_error: Option<RelationLookupDecodeError<E>>,
 }
 
 /// One admitted lookup query.
 struct RelationAdmission<E: Send + 'static, R: Send + Sync + 'static> {
+    /// Native request retained for cancellation checks.
     request: Request,
+    /// Bound callback selected during preflight.
     lookup: RelationLookupFunc<E, R>,
+    /// Validated query passed to scope admission and lookup.
     query: RelationQuery,
 }
 
 /// One observed lookup ready for publication.
 struct RelationObserved<E: Send + 'static, R: Send + Sync + 'static> {
+    /// Admission and query whose pointer identity the observation must match.
     admission: RelationAdmission<E, R>,
+    /// Scoped rows reported for final validation.
     rows: Vec<RelationLookupRecord>,
+    /// Hydrated rows to reconcile with requested target identities.
     selected: Vec<RelationLookupRecord>,
+    /// Missing identities to reconcile with requested target identities.
     missing: Vec<RelationSelection>,
+    /// Provider row count to validate before publication.
     total: i64,
+    /// Revision to validate and retain with the publication.
     revision: InputBytes,
 }
 
-impl<E: Send + 'static, R: Send + Sync + 'static> Clone for RelationAdmission<E, R> {
-    fn clone(&self) -> Self {
-        Self {
-            request: self.request.clone(),
+impl<E: Send + 'static, R: Send + Sync + 'static> RelationAdmission<E, R> {
+    /// Clones the native request and retains the original bound callback and admitted query.
+    fn try_clone(&self) -> Result<Self, MemoryError> {
+        Ok(Self {
+            request: self.request.try_clone()?,
             lookup: self.lookup.clone(),
             query: self.query.clone(),
-        }
+        })
     }
 }
 
@@ -1682,18 +1919,24 @@ where
     /// rejected/failed outcomes with their consumer cause; defects,
     /// interruption and cleanup failures keep their own effect channels.
     /// The unconstructed default service repeatedly yields None without callbacks.
-    pub fn lookup(&self, input: RelationLookupInput<E>) -> Effect<Option<RelationLookupOutcome<E>>, E, R> {
-        if self.value.is_none(){return effect_sync!{body:||None};}
+    pub fn lookup(
+        &self,
+        input: RelationLookupInput<E>,
+    ) -> Effect<Option<RelationLookupOutcome<E>>, E, R> {
+        if self.value.is_none() {
+            return effect_sync! {body:||None};
+        }
         let service = self.clone();
         effect! {
             let service = service.clone();
             let prepared = service.prepared.clone();
+            let input = match input.try_clone() { Ok(input) => input, Err(error) => effect::effect_die! { defect: effect::Defect::from(error), }? };
             // Resolution reads the request cancellation source and queries the
             // consumer's definition registry, so it runs as part of the description's
             // execution: a registry update between construction and running is seen,
             // and constructing the description performs no work.
             let (resolution, fields) = match prepare_lookup_fields(&service, &input, prepared.as_deref()) {
-                Ok(fields) => (resolve_relation_lookup(&service, &input), fields),
+                Ok(fields) => (resolve_relation_lookup(&service, input), fields),
                 Err(outcome) => (Err(outcome), None),
             };
             let admitted = match resolution {
@@ -1714,6 +1957,7 @@ where
     }
 }
 
+/// Admits bounded lookup fields when a configured request, service and backing are available.
 fn prepare_lookup_fields<E: Send + 'static, R: Send + Sync + 'static>(
     service: &RelationLookupService<E, R>,
     input: &RelationLookupInput<E>,
@@ -1736,29 +1980,46 @@ fn prepare_lookup_fields<E: Send + 'static, R: Send + Sync + 'static>(
             return Err(ServerError::Memory(MemoryError::NoSlot));
         }
         let mut metadata = [
-            input.source.as_str().len(), input.relation.len(), input.source_id.as_bytes().len(),
-            input.revision.as_bytes().len(), input.mode.as_str().len(),
-        ].into_iter().chain(input.selected.iter().map(|selection| selection.identity_ref().len()));
-        let bytes = metadata.try_fold(Bytes::new(0), |bytes, size| bytes.checked_add(Bytes::new(size)))
+            input.source.as_str().len(),
+            input.relation.len(),
+            input.source_id.as_bytes().len(),
+            input.revision.as_bytes().len(),
+            input.mode.as_str().len(),
+        ]
+        .into_iter()
+        .chain(
+            input
+                .selected
+                .iter()
+                .map(|selection| selection.identity_ref().len()),
+        );
+        let bytes = metadata
+            .try_fold(Bytes::new(0), |bytes, size| {
+                bytes.checked_add(Bytes::new(size))
+            })
             .map_err(ServerError::Memory)?;
         check_capacity(bytes.get(), limits.metadata.get())?;
         prepared.storage.read_query(request)
     })();
-    fields.map(Some).map_err(|error| failed_consumer((prepared.on_refusal)(error)))
+    fields
+        .map(Some)
+        .map_err(|error| failed_consumer((prepared.on_refusal)(error)))
 }
 
 /// Resolve the input against the definitions and the constructor-bound capability.
 fn resolve_relation_lookup<E: Send + 'static, R: Send + Sync + 'static>(
     service: &RelationLookupService<E, R>,
-    input: &RelationLookupInput<E>,
+    input: RelationLookupInput<E>,
 ) -> Result<RelationResolution<E, R>, RelationLookupOutcome<E>> {
-    let Some(service)=service.value.as_ref() else{return Err(rejected("relation lookup service is not constructed"))};
+    let Some(service) = service.value.as_ref() else {
+        return Err(rejected("relation lookup service is not constructed"));
+    };
     let Some(binding) = service.binding.value.as_ref() else {
         return Err(rejected(
             "relation lookup requires request, definitions and a bound target",
         ));
     };
-    let Some(request) = input.request.clone() else {
+    let Some(request) = input.request else {
         return Err(rejected(
             "relation lookup requires request, definitions and a bound target",
         ));
@@ -1770,7 +2031,10 @@ fn resolve_relation_lookup<E: Send + 'static, R: Send + Sync + 'static>(
     service
         .resources
         .visit_definition(&input.source, &mut |definition| {
-            descriptor = Some(resolve_resource_relation(definition, input.relation.as_str()));
+            descriptor = Some(resolve_resource_relation(
+                definition,
+                input.relation.as_str(),
+            ));
         })
         .map_err(|error| rejected(&error.to_string()))?;
     let descriptor = match descriptor.ok_or_else(|| {
@@ -1793,12 +2057,55 @@ fn resolve_relation_lookup<E: Send + 'static, R: Send + Sync + 'static>(
         admit: Arc::clone(&binding.admit),
         lookup: Arc::clone(&binding.lookup),
         options: service.options.clone(),
-        source_id: input.source_id.clone(),
-        revision: input.revision.clone(),
-        mode: input.mode.clone(),
-        selected: input.selected.clone(),
-        decode_error: input.decode_error.clone(),
+        source_id: input.source_id,
+        revision: input.revision,
+        mode: input.mode,
+        selected: input.selected,
+        decode_error: input.decode_error,
     })
+}
+
+/// A preflight effect producing an admitted lookup or a closed refusal outcome.
+type RelationQueryPreflight<E, R> =
+    Effect<Result<RelationAdmission<E, R>, RelationLookupOutcome<E>>, E, R>;
+
+/// Preserve rejection precedence before reading query data or invoking consumers.
+fn relation_query_preflight<E, R>(
+    resolution: &RelationResolution<E, R>,
+) -> Option<RelationQueryPreflight<E, R>>
+where
+    E: fmt::Display + Send + 'static,
+    R: Send + Sync + 'static,
+{
+    if !resolution.descriptor.is_valid() {
+        return Some(effect_sync! { body: move || {
+            Err(rejected(
+                "relation lookup resolution is missing or already consumed",
+            ))
+        }, });
+    }
+    if let Some(decode_error) = resolution.decode_error.clone() {
+        return Some(effect_sync! { once; body: move || {
+            Err(RelationLookupOutcome::Rejected(RelationLookupRejected {
+                issues: vec!["invalid selected-target transport".to_owned()],
+                cause: Some(RelationLookupCause::Decode(decode_error)),
+            }))
+        }, });
+    }
+    let mode = resolution.mode.as_str();
+    if mode != RELATION_LOOKUP_CHOICES && mode != RELATION_LOOKUP_INVERSE {
+        return Some(effect_sync! { body: move || {
+            Err(rejected("relation lookup mode must be choices or inverse"))
+        }, });
+    }
+    if mode == RELATION_LOOKUP_INVERSE && resolution.source_id.trim().is_empty() {
+        return Some(effect_sync! { body: move || {
+            Err(rejected(
+                "inverse lookup requires its source record identity",
+            ))
+        }, });
+    }
+    None
 }
 
 /// Admit the lookup query and run the consumer's scope admission.
@@ -1811,53 +2118,31 @@ where
     E: fmt::Display + Send + 'static,
     R: Send + Sync + 'static,
 {
-    if !resolution.descriptor.is_valid() {
-        return effect_sync! { body: move || {
-            Err(rejected(
-                "relation lookup resolution is missing or already consumed",
-            ))
-        }, };
+    if let Some(refusal) = relation_query_preflight(&resolution) {
+        return refusal;
     }
-    if let Some(decode_error) = resolution.decode_error.clone() {
-        return effect_sync! { once; body: move || {
-            Err(RelationLookupOutcome::Rejected(RelationLookupRejected {
-                issues: vec!["invalid selected-target transport".to_owned()],
-                cause: Some(RelationLookupCause::Decode(decode_error)),
-            }))
-        }, };
-    }
-    let mode = resolution.mode.as_str();
-    if mode != RELATION_LOOKUP_CHOICES && mode != RELATION_LOOKUP_INVERSE {
-        return effect_sync! { body: move || {
-            Err(rejected("relation lookup mode must be choices or inverse"))
-        }, };
-    }
-    if mode == RELATION_LOOKUP_INVERSE && resolution.source_id.trim().is_empty() {
-        return effect_sync! { body: move || {
-            Err(rejected(
-                "inverse lookup requires its source record identity",
-            ))
-        }, };
-    }
-    let request = resolution.request.clone();
-    let page = match &resolution.options.parse_named_page {
-        Some(parse) => parse(&request, PAGE_QUERY_PARAM),
-        None => {
-            let raw = fields.map_or_else(
-                || request_query_value_untrimmed(&request, PAGE_QUERY_PARAM),
-                |fields| fields.values(PAGE_QUERY_PARAM.as_bytes()).next()
-                    .map(InputBytes::from).unwrap_or_default(),
-            );
-            if raw.is_empty() {
-                1
-            } else {
-                match raw.to_str().ok().and_then(|raw| raw.parse::<i64>().ok()) {
-                    Some(page) => page,
-                    None => {
-                        return effect_sync! { body: move || {
-                            Err(rejected("relation lookup page must be an integer"))
-                        }, };
-                    }
+    let request = &resolution.request;
+    let page = if let Some(parse) = &resolution.options.parse_named_page {
+        parse(request, PAGE_QUERY_PARAM)
+    } else {
+        let raw = fields.map_or_else(
+            || request_query_value_untrimmed(request, PAGE_QUERY_PARAM),
+            |fields| {
+                fields
+                    .values(PAGE_QUERY_PARAM.as_bytes())
+                    .next()
+                    .map_or_default(InputBytes::from)
+            },
+        );
+        if raw.is_empty() {
+            1
+        } else {
+            match raw.to_str().ok().and_then(|raw| raw.parse::<i64>().ok()) {
+                Some(page) => page,
+                None => {
+                    return effect_sync! { body: move || {
+                        Err(rejected("relation lookup page must be an integer"))
+                    }, };
                 }
             }
         }
@@ -1886,7 +2171,7 @@ where
     drop(seen);
     let locale = match &resolution.options.request_language {
         Some(resolve) => {
-            let locale = resolve(&request);
+            let locale = resolve(request);
             let locale = crate::validation::trim_unicode_whitespace(locale.as_bytes());
             if let Some(prepared) = prepared
                 && let Err(error) = check_capacity(locale.len(), prepared.limits.metadata.get())
@@ -1899,49 +2184,65 @@ where
         None => InputBytes::default(),
     };
     let search = fields.map_or_else(
-        || request_query_value(&request, SEARCH_QUERY_PARAM),
+        || request_query_value(request, SEARCH_QUERY_PARAM),
         |fields| QueryValuesRef::Prepared(fields).trimmed(SEARCH_QUERY_PARAM),
     );
-    let query = RelationQuery::admit(
-        resolution.descriptor,
-        resolution.source_id,
-        resolution.revision,
+    let query = RelationQuery::admit(RelationQueryValue {
+        descriptor: resolution.descriptor,
+        source_id: resolution.source_id,
+        revision: resolution.revision,
         search,
         locale,
-        resolution.mode,
+        mode: resolution.mode,
         page,
         page_size,
-        resolution.selected,
-    );
+        selected: resolution.selected,
+    });
     if request.cancellation().is_requested() {
         return effect_sync! { body: move || Err(failed_cancelled()), };
     }
-    let admission = RelationAdmission { request: resolution.request, lookup: resolution.lookup, query };
+    let admission = RelationAdmission {
+        request: resolution.request,
+        lookup: resolution.lookup,
+        query,
+    };
     let admit = resolution.admit;
     let callback_query = admission.query.clone();
-    let check = admission.request.clone();
     effect! {
-        let admission = admission.clone();
-        let check = check.clone();
+        let admit = Arc::clone(&admit);
+        let callback_query = callback_query.clone();
+        let admission = match admission.try_clone() { Ok(value) => value, Err(error) => effect::effect_die! { defect: effect::Defect::from(error), }? };
         let attempted = effect! { either; program: admit(&callback_query), }?;
-        match attempted {
-            Ok(()) => {
-                if check.cancellation().is_requested() {
-                    Err(failed_cancelled())
-                } else {
-                    Ok(admission)
-                }
+        relation_scope_admission_result(admission, attempted)
+    }
+}
+
+/// Checks cancellation after scope authorization and retains a consumer refusal when lookup may not proceed.
+fn relation_scope_admission_result<E, R>(
+    admission: RelationAdmission<E, R>,
+    attempted: Result<(), E>,
+) -> Result<RelationAdmission<E, R>, RelationLookupOutcome<E>>
+where
+    E: fmt::Display + Send + 'static,
+    R: Send + Sync + 'static,
+{
+    match attempted {
+        Ok(()) => {
+            if admission.request.cancellation().is_requested() {
+                Err(failed_cancelled())
+            } else {
+                Ok(admission)
             }
-            Err(error) => {
-                if check.cancellation().is_requested() {
-                    Err(failed_cancelled())
-                } else {
-                    let issue = format!("relation lookup scope rejected: {error}");
-                    Err(RelationLookupOutcome::Rejected(RelationLookupRejected {
-                        issues: vec![issue],
-                        cause: Some(RelationLookupCause::Consumer(error)),
-                    }))
-                }
+        }
+        Err(error) => {
+            if admission.request.cancellation().is_requested() {
+                Err(failed_cancelled())
+            } else {
+                let issue = format!("relation lookup scope rejected: {error}");
+                Err(RelationLookupOutcome::Rejected(RelationLookupRejected {
+                    issues: vec![issue],
+                    cause: Some(RelationLookupCause::Consumer(error)),
+                }))
             }
         }
     }
@@ -1960,21 +2261,21 @@ where
     }
     let lookup = Arc::clone(&admission.lookup);
     let callback_query = admission.query.clone();
-    let request = admission.request.clone();
     effect! {
-        let admission = admission.clone();
-        let request = request.clone();
+        let lookup = Arc::clone(&lookup);
+        let callback_query = callback_query.clone();
+        let admission = match admission.try_clone() { Ok(value) => value, Err(error) => effect::effect_die! { defect: effect::Defect::from(error), }? };
         let attempted = effect! { either; program: lookup(&callback_query), }?;
         match attempted {
             Ok(observation) => {
-                if request.cancellation().is_requested() {
+                if admission.request.cancellation().is_requested() {
                     Err(failed_cancelled())
                 } else {
                     finish_observation(admission, observation)
                 }
             }
             Err(error) => {
-                if request.cancellation().is_requested() {
+                if admission.request.cancellation().is_requested() {
                     Err(failed_cancelled())
                 } else {
                     Err(failed_consumer(error))
@@ -2070,7 +2371,8 @@ fn publish_relation_lookup<E: Send + 'static, R: Send + Sync + 'static>(
         return failed_message("relation lookup source revision changed");
     }
     if let Some(prepared) = prepared
-        && let Err(error) = check_published_relation(&rows, &selected, &missing, &revision, prepared.limits)
+        && let Err(error) =
+            check_published_relation(&rows, &selected, &missing, &revision, prepared.limits)
     {
         return failed_consumer((prepared.on_refusal)(error));
     }
@@ -2087,7 +2389,9 @@ fn publish_relation_lookup<E: Send + 'static, R: Send + Sync + 'static>(
         .collect();
     let mut accounted: BTreeSet<&str> = BTreeSet::new();
     for record in &selected {
-        let identity = record.selection_ref().map_or("", RelationSelection::identity_ref);
+        let identity = record
+            .selection_ref()
+            .map_or("", RelationSelection::identity_ref);
         if !requested.contains(identity) || !accounted.insert(identity) {
             return failed_message("relation lookup hydrated an unrequested or repeated selection");
         }
@@ -2103,7 +2407,10 @@ fn publish_relation_lookup<E: Send + 'static, R: Send + Sync + 'static>(
             );
         }
         for record in &rows {
-            if record.selection_ref().is_some_and(|selection| selection.identity_ref() == identity) {
+            if record
+                .selection_ref()
+                .is_some_and(|selection| selection.identity_ref() == identity)
+            {
                 return failed_message("relation lookup marked a visible page record unavailable");
             }
         }
@@ -2131,6 +2438,7 @@ fn publish_relation_lookup<E: Send + 'static, R: Send + Sync + 'static>(
     }
 }
 
+/// Checks combined selected fanout and retained metadata bytes before publishing provider rows.
 fn check_published_relation(
     rows: &[RelationLookupRecord],
     selected: &[RelationLookupRecord],
@@ -2138,15 +2446,33 @@ fn check_published_relation(
     revision: &InputBytes,
     limits: PreparedRelationLimits,
 ) -> Result<(), ServerError> {
-    let fanout = selected.len().checked_add(missing.len())
+    let fanout = selected
+        .len()
+        .checked_add(missing.len())
         .ok_or(ServerError::Memory(MemoryError::ArithmeticOverflow))?;
     if fanout > limits.selections.get() {
         return Err(ServerError::Memory(MemoryError::NoSlot));
     }
-    let mut sizes = rows.iter().chain(selected).filter_map(|record| record.value.as_ref())
-        .flat_map(|record| [record.selection.identity_ref().len(), record.label.len(), record.href.len()])
-        .chain(missing.iter().map(|selection| selection.identity_ref().len()));
-    let bytes = sizes.try_fold(Bytes::new(revision.as_bytes().len()), |bytes, size| bytes.checked_add(Bytes::new(size)))
+    let mut sizes = rows
+        .iter()
+        .chain(selected)
+        .filter_map(|record| record.value.as_ref())
+        .flat_map(|record| {
+            [
+                record.selection.identity_ref().len(),
+                record.label.len(),
+                record.href.len(),
+            ]
+        })
+        .chain(
+            missing
+                .iter()
+                .map(|selection| selection.identity_ref().len()),
+        );
+    let bytes = sizes
+        .try_fold(Bytes::new(revision.as_bytes().len()), |bytes, size| {
+            bytes.checked_add(Bytes::new(size))
+        })
         .map_err(ServerError::Memory)?;
     check_capacity(bytes.get(), limits.metadata.get())
 }

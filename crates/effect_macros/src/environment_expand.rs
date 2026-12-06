@@ -6,18 +6,27 @@ use syn::meta::ParseNestedMeta;
 use syn::punctuated::Punctuated;
 use syn::{DeriveInput, Expr, Ident, Lifetime, Token, Type, WherePredicate};
 
+/// Parsed capability projection and its explicitly selected provider, bounds and error mapping.
 #[derive(Default)]
 struct Selection {
+    /// Expression or member used to obtain the capability from the environment.
     get: Option<Expr>,
+    /// Provider type explicitly selected for the generated delegation.
     provider: Option<Type>,
+    /// Optional associated error type for the capability implementation.
     error: Option<Type>,
+    /// Optional callback translating server errors into the environment error type.
     map: Option<Expr>,
+    /// Additional capability bounds requested by the declaration.
     requires: Vec<WherePredicate>,
+    /// Lifetime selected for a borrowed memory capability.
     lifetime: Option<Lifetime>,
+    /// State type selected for capability delegation.
     state: Option<Type>,
 }
 
 impl Selection {
+    /// Parse the explicit capability selection, rejecting unsupported or duplicate options.
     fn parse(meta: &ParseNestedMeta<'_>) -> syn::Result<Self> {
         if meta.input.peek(Token![=]) {
             return Ok(Self {
@@ -66,17 +75,14 @@ impl Selection {
 /// Keep original generics and any expressly selected bounds on this implementation.
 fn capability_impl(
     input: &DeriveInput,
-    trait_path: TokenStream,
-    mut requires: Vec<WherePredicate>,
-    members: TokenStream,
+    trait_path: &TokenStream,
+    requires: Vec<WherePredicate>,
+    members: &TokenStream,
 ) -> TokenStream {
     let name = &input.ident;
     let mut generics = input.generics.clone();
     if !requires.is_empty() {
-        generics
-            .make_where_clause()
-            .predicates
-            .extend(requires.drain(..));
+        generics.make_where_clause().predicates.extend(requires);
     }
     let (impl_generics, ty_generics, where_clause) = generics.split_for_impl();
     quote! {
@@ -87,8 +93,8 @@ fn capability_impl(
 }
 
 /// A bare field name is borrowed from self; other expressions give the reference explicitly.
-fn projection(expression: Expr) -> TokenStream {
-    if let Expr::Path(path) = &expression
+fn projection(expression: &Expr) -> TokenStream {
+    if let Expr::Path(path) = expression
         && path.qself.is_none()
         && let Some(field) = path.path.get_ident()
         && field != "self"
@@ -98,6 +104,7 @@ fn projection(expression: Expr) -> TokenStream {
     quote!(#expression)
 }
 
+/// Generate a capability implementation returning a borrow of the selected provider.
 fn borrowed(
     capability: &Ident,
     selection: Selection,
@@ -125,7 +132,12 @@ fn borrowed(
         "request" => (Some("effect-server"), "HasRequest", "Request", false),
         "tokio" => (Some("effect-server"), "HasTokio", "TokioHandle", false),
         "otel" => (Some("effect-otel"), "HasOtel", "OtelBackend", false),
-        "cms_memory" => (Some("effect_cms"), "HasCmsMemory", "PreparedCmsMemory", false),
+        "cms_memory" => (
+            Some("effect_cms"),
+            "HasCmsMemory",
+            "PreparedCmsMemory",
+            false,
+        ),
         _ => return Err(meta.error("unknown environment capability")),
     };
     let Selection {
@@ -142,7 +154,7 @@ fn borrowed(
             meta.error("borrowed capability requires get, with provider for an associated type")
         );
     }
-    let get = projection(get.ok_or_else(|| meta.error("missing capability projection"))?);
+    let get = projection(&get.ok_or_else(|| meta.error("missing capability projection"))?);
     let path = match package {
         Some(package) => crate::extension_support::crate_path(package)?,
         None => crate::expand::effect_crate_path()?,
@@ -191,7 +203,15 @@ fn shared(
         "key_value_store" => ("persistence", "HasKeyValueStore", Some("Store")),
         _ => return Err(meta.error("unknown shared environment capability")),
     };
-    let Selection { get, provider, error, map, requires, lifetime, state } = selection;
+    let Selection {
+        get,
+        provider,
+        error,
+        map,
+        requires,
+        lifetime,
+        state,
+    } = selection;
     if error.is_some() || map.is_some() || lifetime.is_some() {
         return Err(meta.error("shared capability requires an owned Arc projection"));
     }
@@ -201,17 +221,24 @@ fn shared(
     let trait_name = Ident::new(trait_name, Span::mixed_site());
     let args = match (name.as_str(), state) {
         ("atomic_projection_store", Some(state)) => quote!(<#state>),
-        ("atomic_projection_store", None) => return Err(meta.error("missing projection state type")),
+        ("atomic_projection_store", None) => {
+            return Err(meta.error("missing projection state type"));
+        }
         (_, None) => quote!(),
         (_, Some(_)) => return Err(meta.error("this capability has no projection state type")),
     };
     let (associated_member, target) = match (associated, provider) {
         (Some(associated), Some(provider)) => {
             let associated = Ident::new(associated, Span::mixed_site());
-            (quote!(type #associated = #provider;), quote!(Self::#associated))
+            (
+                quote!(type #associated = #provider;),
+                quote!(Self::#associated),
+            )
         }
         (Some(_), None) => return Err(meta.error("missing shared provider type")),
-        (None, Some(_)) => return Err(meta.error("this capability has no associated provider type")),
+        (None, Some(_)) => {
+            return Err(meta.error("this capability has no associated provider type"));
+        }
         (None, None) => (quote!(), quote!(#core::transactional::TransactionDomain)),
     };
     Ok((
@@ -224,6 +251,7 @@ fn shared(
     ))
 }
 
+/// Generate the selected server-error type and its explicit mapping callback.
 fn server_error(
     selection: Selection,
     meta: &ParseNestedMeta<'_>,
@@ -252,6 +280,7 @@ fn server_error(
     Ok((quote!(#server::HasServerError), requires, members))
 }
 
+/// Generate a borrowed memory capability using the selected memory lifetime.
 fn memory(
     selection: Selection,
     meta: &ParseNestedMeta<'_>,
@@ -269,7 +298,7 @@ fn memory(
         return Err(meta.error("memory requires an explicit lifetime and borrowed projection"));
     }
     let lifetime = lifetime.ok_or_else(|| meta.error("missing memory backing lifetime"))?;
-    let get = projection(get.ok_or_else(|| meta.error("missing memory projection"))?);
+    let get = projection(&get.ok_or_else(|| meta.error("missing memory projection"))?);
     let effect = crate::expand::effect_crate_path()?;
     let members = quote! {
         fn memory(&self) -> &#effect::memory::Memory<#lifetime> { #get }
@@ -282,7 +311,7 @@ fn memory(
 }
 
 /// Resolve only the facades used by the requested capabilities.
-pub(crate) fn expand(input: DeriveInput) -> syn::Result<TokenStream> {
+pub fn expand(input: &DeriveInput) -> syn::Result<TokenStream> {
     let mut implementations = TokenStream::new();
     let mut seen = std::collections::HashSet::new();
     for attribute in input
@@ -302,12 +331,16 @@ pub(crate) fn expand(input: DeriveInput) -> syn::Result<TokenStream> {
             let (trait_path, requires, members) = match capability.to_string().as_str() {
                 "server_error" => server_error(selection, &meta)?,
                 "memory" => memory(selection, &meta)?,
-                "transaction_domain" | "cluster_activation_store" | "event_journal"
-                | "atomic_projection_store" | "persisted_queue_store" | "workflow_engine"
+                "transaction_domain"
+                | "cluster_activation_store"
+                | "event_journal"
+                | "atomic_projection_store"
+                | "persisted_queue_store"
+                | "workflow_engine"
                 | "key_value_store" => shared(capability, selection, &meta)?,
                 _ => borrowed(capability, selection, &meta)?,
             };
-            implementations.extend(capability_impl(&input, trait_path, requires, members));
+            implementations.extend(capability_impl(input, &trait_path, requires, &members));
             Ok(())
         })?;
     }
@@ -322,7 +355,7 @@ pub(crate) fn expand(input: DeriveInput) -> syn::Result<TokenStream> {
 
 /// The CMS owns the trait, while Server owns the generic request wrapper. Emit
 /// the same public capability through the wrapper's selected app environment.
-pub(crate) fn delegate_cms_request_environment(input: syn::ItemTrait) -> syn::Result<TokenStream> {
+pub fn delegate_cms_request_environment(input: &syn::ItemTrait) -> syn::Result<TokenStream> {
     let capability = &input.ident;
     if capability != "HasCmsMemory" {
         return Err(syn::Error::new_spanned(capability, "expected HasCmsMemory"));
@@ -341,26 +374,46 @@ pub(crate) fn delegate_cms_request_environment(input: syn::ItemTrait) -> syn::Re
 
 /// Select whether the existing Arc implementation covers one concrete provider
 /// or the owners admitted by the same original provider trait.
-pub(crate) struct ArcCapability {
+pub struct ArcCapability {
+    /// Capability name selecting the supported Arc delegation.
     kind: Ident,
+    /// Provider type explicitly selected for the generated delegation.
     provider: Type,
 }
 
 impl syn::parse::Parse for ArcCapability {
+    /// Parse the explicit capability selection, rejecting unsupported or duplicate options.
     fn parse(input: syn::parse::ParseStream<'_>) -> syn::Result<Self> {
         let kind = input.parse()?;
         input.parse::<Token![=]>()?;
-        Ok(Self { kind, provider: input.parse()? })
+        Ok(Self {
+            kind,
+            provider: input.parse()?,
+        })
     }
 }
 
-pub(crate) fn delegate_arc_capability(selection: ArcCapability, input: syn::ItemTrait) -> syn::Result<TokenStream> {
+/// Generate the selected capability trait implementation for an Arc-wrapped provider.
+pub fn delegate_arc_capability(
+    selection: ArcCapability,
+    input: &syn::ItemTrait,
+) -> syn::Result<TokenStream> {
     let name = &input.ident;
-    let [syn::TraitItem::Type(associated), syn::TraitItem::Fn(accessor)] = input.items.as_slice() else {
-        return Err(syn::Error::new_spanned(name, "expected a single associated provider and Arc accessor"));
+    let [
+        syn::TraitItem::Type(associated),
+        syn::TraitItem::Fn(accessor),
+    ] = input.items.as_slice()
+    else {
+        return Err(syn::Error::new_spanned(
+            name,
+            "expected a single associated provider and Arc accessor",
+        ));
     };
     if !input.generics.params.is_empty() {
-        return Err(syn::Error::new_spanned(name, "select an Arc adapter for a nongeneric capability"));
+        return Err(syn::Error::new_spanned(
+            name,
+            "select an Arc adapter for a nongeneric capability",
+        ));
     }
     let signature = &accessor.sig;
     let associated = &associated.ident;
@@ -369,7 +422,12 @@ pub(crate) fn delegate_arc_capability(selection: ArcCapability, input: syn::Item
     let (generics, target) = match selection.kind.to_string().as_str() {
         "concrete" => (quote!(), quote!(#provider)),
         "generic" => (quote!(<#param: #provider>), quote!(#param)),
-        _ => return Err(syn::Error::new_spanned(selection.kind, "expected concrete or generic Arc provider")),
+        _ => {
+            return Err(syn::Error::new_spanned(
+                selection.kind,
+                "expected concrete or generic Arc provider",
+            ));
+        }
     };
     Ok(quote! {
         #input

@@ -10,9 +10,15 @@ pub fn stable_media_id(provider: &str, raw_url: &str) -> String {
     hasher.update(b"|");
     hasher.update(raw_url.trim().as_bytes());
     let digest = hasher.finalize();
-    digest
-        .iter()
-        .take(12)
-        .map(|byte| format!("{byte:02x}"))
-        .collect()
+    let mut identity = String::with_capacity(24);
+    for byte in digest.iter().take(12) {
+        for digit in [byte >> 4, byte & 0x0f] {
+            identity.push(char::from(if digit < 10 {
+                b'0' + digit
+            } else {
+                b'a' + (digit - 10)
+            }));
+        }
+    }
+    identity
 }

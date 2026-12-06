@@ -75,7 +75,7 @@ pub struct DetailService {
 impl DetailService {
     /// Construct the detail-query admission service.
     #[must_use]
-    pub fn new(options: DetailOptions) -> Self {
+    pub const fn new(options: DetailOptions) -> Self {
         Self { options }
     }
 
@@ -93,7 +93,10 @@ impl DetailService {
         R: Send + Sync + 'static,
     {
         let options = self.options.clone();
-        let request = request.clone();
+        let request = match request.try_clone() {
+            Ok(request) => request,
+            Err(error) => return effect::effect_die! { defect: effect::Defect::from(error), },
+        };
         effect_sync! {
             body: move || {
                 let fields = request_query_map(&request);
@@ -113,7 +116,10 @@ impl DetailService {
         limits: PreparedDetailLimits,
     ) -> Effect<ResourceDetailQuery, ServerError, R> {
         let service = self.clone();
-        let request = request.clone();
+        let request = match request.try_clone() {
+            Ok(request) => request,
+            Err(error) => return effect::effect_die! { defect: effect::Defect::from(error), },
+        };
         effect_try_sync! {
             body: move || {
                 check_request_bytes(&request, limits.request)?;
@@ -141,7 +147,7 @@ impl DetailService {
 
 /// Construct the detail-query admission service.
 #[must_use]
-pub fn new_detail_service(options: DetailOptions) -> DetailService {
+pub const fn new_detail_service(options: DetailOptions) -> DetailService {
     DetailService::new(options)
 }
 

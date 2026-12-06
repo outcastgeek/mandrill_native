@@ -10,6 +10,7 @@ path = "src/main.rs"
 
 [dependencies]
 clap = { workspace = true, features = ["derive"] }
+effect = { path = "../effect" }
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
 

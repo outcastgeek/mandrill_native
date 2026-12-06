@@ -25,14 +25,12 @@ use effect::{Effect, effect, effect_sync};
 use effect_server::Request;
 
 use crate::definitions::{
-    Registry, RESOURCE_VIEW_MODE_EDIT, RESOURCE_VIEW_MODE_NEW, ResourceKind, ResourceViewMode,
+    RESOURCE_VIEW_MODE_EDIT, RESOURCE_VIEW_MODE_NEW, Registry, ResourceKind, ResourceViewMode,
 };
 use crate::localization::TranslateKeyFunc;
-use crate::routing::{
-    RoutePathBuilder, resource_form_action_href, resource_form_cancel_href,
-};
+use crate::routing::{RoutePathBuilder, resource_form_action_href, resource_form_cancel_href};
 use crate::validation::{
-    CODE_VALID, CODE_INVALID_REQUEST, ValidationResult, invalid_validation_result,
+    CODE_INVALID_REQUEST, CODE_VALID, ValidationResult, invalid_validation_result,
 };
 
 use super::sections::{
@@ -129,35 +127,30 @@ where
     R: Send + Sync + 'static,
 {
     /// Build a new-form page.
-    #[must_use]
     pub fn new_page(
         &self,
         context: Arc<C>,
         request: &Request,
         kind: &ResourceKind,
     ) -> Effect<Option<ResourceFormPageVM>, E, R> {
-        match self.new_page.as_ref() {
-            Some(build) => build(context, request, kind),
-            None => disabled_page::<C, E, R>(),
-        }
+        self.new_page
+            .as_ref()
+            .map_or_else(disabled_page::<E, R>, |build| build(context, request, kind))
     }
 
     /// Build an edit-form page.
-    #[must_use]
     pub fn edit_page(
         &self,
         context: Arc<C>,
         request: &Request,
         kind: &ResourceKind,
     ) -> Effect<Option<ResourceFormPageVM>, E, R> {
-        match self.edit_page.as_ref() {
-            Some(build) => build(context, request, kind),
-            None => disabled_page::<C, E, R>(),
-        }
+        self.edit_page
+            .as_ref()
+            .map_or_else(disabled_page::<E, R>, |build| build(context, request, kind))
     }
 
     /// Rebuild a page from a validation result.
-    #[must_use]
     pub fn rehydrate(
         &self,
         context: Arc<C>,
@@ -166,14 +159,14 @@ where
         mode: &ResourceViewMode,
         result: &ValidationResult,
     ) -> Effect<Option<ResourceFormPageVM>, E, R> {
-        match self.rehydrate.as_ref() {
-            Some(build) => build(context, request, kind, mode, result),
-            None => disabled_page::<C, E, R>(),
-        }
+        self.rehydrate
+            .as_ref()
+            .map_or_else(disabled_page::<E, R>, |build| {
+                build(context, request, kind, mode, result)
+            })
     }
 
     /// Build a page for a surface.
-    #[must_use]
     pub fn page(
         &self,
         context: Arc<C>,
@@ -181,10 +174,11 @@ where
         kind: &ResourceKind,
         mode: &ResourceViewMode,
     ) -> Effect<Option<ResourceFormPageVM>, E, R> {
-        match self.page.as_ref() {
-            Some(build) => build(context, request, kind, mode),
-            None => disabled_page::<C, E, R>(),
-        }
+        self.page
+            .as_ref()
+            .map_or_else(disabled_page::<E, R>, |build| {
+                build(context, request, kind, mode)
+            })
     }
 }
 
@@ -292,35 +286,34 @@ where
     R: Send + Sync + 'static,
 {
     let source = source.clone();
-    let request = request.clone();
+    let request = match request.try_clone() {
+        Ok(request) => request,
+        Err(error) => return effect::effect_die! { defect: effect::Defect::from(error), },
+    };
     let kind = kind.clone();
     let mode = mode.clone();
     let result = result.clone();
     effect! {
         let context = Arc::clone(&context);
-        let request = request.clone();
         let kind = kind.clone();
         let mode = mode.clone();
         let result = result.clone();
         let source = source.clone();
+        let request = match request.try_clone() { Ok(request) => request, Err(error) => effect::effect_die! { defect: effect::Defect::from(error), }? };
         let selected = match mode.as_str() {
-            RESOURCE_VIEW_MODE_NEW => {
-                effect! { either; program: source.new_page(Arc::clone(&context), &request, &kind), }?
-            }
-            RESOURCE_VIEW_MODE_EDIT => {
-                effect! { either; program: source.edit_page(Arc::clone(&context), &request, &kind), }?
-            }
-            _ => effect! {
-                either; program: source.page(Arc::clone(&context), &request, &kind, &mode),
-            }?,
+            RESOURCE_VIEW_MODE_NEW => source.new_page(Arc::clone(&context), &request, &kind),
+            RESOURCE_VIEW_MODE_EDIT => source.edit_page(Arc::clone(&context), &request, &kind),
+            _ => source.page(Arc::clone(&context), &request, &kind, &mode),
         };
-        let mut page = selected.ok().flatten();
-        if !result.code.as_str().is_empty() && result.code.as_str() != CODE_VALID {
+        let selected = effect! { either; program: selected, }?;
+        let page = if !result.code.as_str().is_empty() && result.code.as_str() != CODE_VALID {
             let selection = effect! {
                 either; program: source.rehydrate(context, &request, &kind, &mode, &result),
             }?;
-            page = selection.ok().flatten();
-        }
+            selection.ok().flatten()
+        } else {
+            selected.ok().flatten()
+        };
         ResourceFormFrame {
             page_vm: page.unwrap_or_default(),
         }
@@ -406,10 +399,14 @@ where
         state,
         translate_key,
     } = binding;
-    let request = request.clone();
+    let request = match request.try_clone() {
+        Ok(request) => request,
+        Err(error) => return effect::effect_die! { defect: effect::Defect::from(error), },
+    };
     effect! {
+        let error_message = error_message.clone();
+        let validation = validation.clone();
         let context = Arc::clone(&context);
-        let request = request.clone();
         let kind = kind.clone();
         let mode = mode.clone();
         let forms = forms.clone();
@@ -421,6 +418,7 @@ where
         let state = state.clone();
         let resources = resources.clone();
         let translate_key = translate_key.clone();
+        let request = match request.try_clone() { Ok(request) => request, Err(error) => effect::effect_die! { defect: effect::Defect::from(error), }? };
         let result = resource_form_frame_validation(&mode, &error_message, &validation);
         let frame = resolve_resource_form_frame_with_validation(
             context,
@@ -430,7 +428,7 @@ where
             &mode,
             &result,
         )?;
-        let mut page = frame.page_vm.clone();
+        let mut page = frame.page_vm;
         page.action_href = resource_form_action_href(
             &request,
             &page.routes,
@@ -463,7 +461,7 @@ where
     }
 }
 
-fn disabled_page<C, E, R>() -> Effect<Option<ResourceFormPageVM>, E, R>
+fn disabled_page<E, R>() -> Effect<Option<ResourceFormPageVM>, E, R>
 where
     E: Send + 'static,
     R: Send + Sync + 'static,

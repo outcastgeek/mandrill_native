@@ -1,9 +1,12 @@
+//! Formerror markup, configuration, and rendering helpers.
+
 #![allow(non_snake_case)]
 
 use crate::components::{ComponentInfo, shared};
 use maud::{Markup, html};
 use std::collections::BTreeMap;
 
+/// Registry entries identifying the renderers exported by this module.
 pub const COMPONENTS: &[ComponentInfo] = &[
     ComponentInfo {
         family: "unstyled",
@@ -28,17 +31,26 @@ pub const COMPONENTS: &[ComponentInfo] = &[
 ];
 
 #[derive(Clone, Debug, Eq, PartialEq)]
+/// Configuration for rendering form error markup.
 pub struct FormErrorProps {
+    /// Message used when rendering this component.
     pub message: String,
+    /// DOM identifier used to associate this element with labels and controls.
     pub id: String,
+    /// Size token used to choose dimensions, spacing, or typography.
     pub size: &'static str,
+    /// Whether to display icon.
     pub show_icon: bool,
+    /// Additional CSS classes merged into the rendered element's class list.
     pub class: String,
+    /// Additional named HTML attributes available to the renderer.
     pub attributes: BTreeMap<String, String>,
+    /// Live-region announcement mode for content updates.
     pub aria_live: &'static str,
 }
 
 impl Default for FormErrorProps {
+    /// Creates the initial property values with `size = shared::SIZE_SM`, `show_icon = true`.
     fn default() -> Self {
         Self {
             message: String::new(),
@@ -54,48 +66,56 @@ impl Default for FormErrorProps {
 
 impl FormErrorProps {
     #[must_use]
+    /// Sets `message` and returns the updated properties.
     pub fn with_message(mut self, message: impl Into<String>) -> Self {
         self.message = message.into();
         self
     }
 
     #[must_use]
+    /// Sets `id` and returns the updated properties. DOM identifier used to associate this element with labels and controls.
     pub fn with_id(mut self, id: impl Into<String>) -> Self {
         self.id = id.into();
         self
     }
 
     #[must_use]
-    pub fn with_size(mut self, size: &'static str) -> Self {
+    /// Sets `size` and returns the updated properties. Size token used to choose dimensions, spacing, or typography.
+    pub const fn with_size(mut self, size: &'static str) -> Self {
         self.size = size;
         self
     }
 
     #[must_use]
+    /// Sets `show_icon` and returns the updated properties.
     pub const fn with_show_icon(mut self, show_icon: bool) -> Self {
         self.show_icon = show_icon;
         self
     }
 
     #[must_use]
+    /// Sets `class` and returns the updated properties. Additional CSS classes merged into the rendered element's class list.
     pub fn with_class(mut self, class: impl Into<String>) -> Self {
         self.class = class.into();
         self
     }
 
     #[must_use]
+    /// Adds or replaces one named attribute and returns the updated properties.
     pub fn with_attribute(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
         self.attributes.insert(name.into(), value.into());
         self
     }
 
     #[must_use]
-    pub fn with_aria_live(mut self, aria_live: &'static str) -> Self {
+    /// Sets `aria_live` and returns the updated properties. Live-region announcement mode for content updates.
+    pub const fn with_aria_live(mut self, aria_live: &'static str) -> Self {
         self.aria_live = aria_live;
         self
     }
 
     #[must_use]
+    /// Computes classes from `size`, `class`.
     pub fn build_classes(&self) -> String {
         let size_class = match self.size {
             shared::SIZE_XS => "text-xs",
@@ -112,6 +132,7 @@ impl FormErrorProps {
     }
 
     #[must_use]
+    /// Builds attributes from component configuration and supplied attribute values.
     pub fn build_attributes(&self) -> BTreeMap<String, String> {
         let mut attrs = self.attributes.clone();
         attrs.insert("role".to_string(), "alert".to_string());
@@ -122,6 +143,7 @@ impl FormErrorProps {
     }
 }
 
+/// Computes error icon for the component's markup or client-side bindings.
 fn error_icon() -> Markup {
     html! {
         svg class="w-4 h-4 mt-0.5 flex-shrink-0" fill="none" stroke="currentColor" viewBox="0 0 24 24" aria-hidden="true" {
@@ -130,7 +152,9 @@ fn error_icon() -> Markup {
     }
 }
 
-fn error_container(props: &FormErrorProps, body: Markup) -> Markup {
+/// Computes error container for the component's markup or client-side bindings.
+fn error_container(props: &FormErrorProps, body: impl std::borrow::Borrow<Markup>) -> Markup {
+    let body = body.borrow();
     let attrs = props.build_attributes();
     html! {
         div
@@ -146,6 +170,7 @@ fn error_container(props: &FormErrorProps, body: Markup) -> Markup {
 }
 
 #[must_use]
+/// Renders form error markup.
 pub fn FormError(props: &FormErrorProps) -> Markup {
     if props.message.is_empty() {
         return html! {};
@@ -162,6 +187,7 @@ pub fn FormError(props: &FormErrorProps) -> Markup {
 }
 
 #[must_use]
+/// Renders form error with icon markup.
 pub fn FormErrorWithIcon(props: &FormErrorProps, icon: Option<Markup>) -> Markup {
     if props.message.is_empty() {
         return html! {};
@@ -180,6 +206,7 @@ pub fn FormErrorWithIcon(props: &FormErrorProps, icon: Option<Markup>) -> Markup
 }
 
 #[must_use]
+/// Renders form error list markup.
 pub fn FormErrorList(errors: &[&str], props: &FormErrorProps) -> Markup {
     if errors.is_empty() {
         return html! {};
@@ -206,6 +233,7 @@ pub fn FormErrorList(errors: &[&str], props: &FormErrorProps) -> Markup {
 }
 
 #[must_use]
+/// Renders inline error markup.
 pub fn InlineError(message: impl Into<String>) -> Markup {
     FormError(
         &FormErrorProps::default()
@@ -217,9 +245,11 @@ pub fn InlineError(message: impl Into<String>) -> Markup {
 }
 
 #[cfg(test)]
+/// Rendering and property contract checks for this module.
 mod tests {
     use super::*;
 
+    /// Supported sizes exercised by the rendering contract checks.
     const SIZES: &[(&str, &str)] = &[
         (shared::SIZE_XS, "text-xs"),
         (shared::SIZE_SM, "text-sm"),
@@ -229,6 +259,7 @@ mod tests {
     ];
 
     #[test]
+    /// Verifies default props match go defaults.
     fn default_props_match_go_defaults() {
         let props = FormErrorProps::default();
         assert_eq!(props.size, shared::SIZE_SM);
@@ -237,6 +268,7 @@ mod tests {
     }
 
     #[test]
+    /// Verifies helper classes and attributes cover sizes aria and custom attributes.
     fn helper_classes_and_attributes_cover_sizes_aria_and_custom_attributes() {
         for &(size, expected) in SIZES {
             let props = FormErrorProps::default()
@@ -260,6 +292,7 @@ mod tests {
     }
 
     #[test]
+    /// Verifies form error renders nothing for empty message and full html for message.
     fn form_error_renders_nothing_for_empty_message_and_full_html_for_message() {
         assert_eq!(FormError(&FormErrorProps::default()).into_string(), "");
 
@@ -288,6 +321,7 @@ mod tests {
     }
 
     #[test]
+    /// Verifies form error with icon renders optional custom icon.
     fn form_error_with_icon_renders_optional_custom_icon() {
         let props = FormErrorProps::default().with_message("Invalid");
         assert_eq!(
@@ -306,6 +340,7 @@ mod tests {
     }
 
     #[test]
+    /// Verifies form error list renders empty single and multiple variations.
     fn form_error_list_renders_empty_single_and_multiple_variations() {
         assert_eq!(
             FormErrorList(&[], &FormErrorProps::default()).into_string(),
@@ -323,6 +358,7 @@ mod tests {
     }
 
     #[test]
+    /// Verifies inline error renders small polite error with icon.
     fn inline_error_renders_small_polite_error_with_icon() {
         let html = InlineError("Inline").into_string();
         assert!(html.contains("text-sm"));

@@ -5,9 +5,11 @@ use super::{
     RpcStreamHandler, RpcStreamProducer,
 };
 use crate::{Effect, JsonValue, PureCodec};
-use crate::{effect, effect_map_error};
 use std::collections::BTreeMap;
 use std::sync::Arc;
+/// Client transform callbacks retained in the caller's construction frames.
+mod client_callback;
+use client_callback::ClientCallback;
 
 #[derive(Debug)]
 /// A client transform failure distinguished from transport and domain errors.
@@ -23,6 +25,70 @@ pub enum RpcClientMiddlewareError<DomainError, Backend, MiddlewareError> {
     Client(RpcClientError<DomainError, Backend>),
     /// The requested state lies after the current range. Retains the `MiddlewareError` detail.
     After(MiddlewareError),
+}
+
+/// Caller-funded controls for middleware and its nested normal RPC call.
+pub struct RpcClientMiddlewareMemory<DomainError, Backend, MiddlewareError, R>
+where
+    DomainError: Send + 'static,
+    Backend: Send + 'static,
+    MiddlewareError: Send + 'static,
+    R: Send + Sync + 'static,
+{
+    construction: crate::EffectConstruction<
+        R,
+        RpcClientMiddlewareError<DomainError, Backend, MiddlewareError>,
+    >,
+    cleanup: crate::PreparedCleanupConfig<
+        RpcClientMiddlewareError<DomainError, Backend, MiddlewareError>,
+    >,
+    client: crate::EffectConstruction<R, RpcClientError<DomainError, Backend>>,
+    execution: crate::PreparedScopedExecution<RpcClientError<DomainError, Backend>>,
+    channel_environment: Arc<()>,
+}
+impl<DomainError, Backend, MiddlewareError, R>
+    RpcClientMiddlewareMemory<DomainError, Backend, MiddlewareError, R>
+where
+    DomainError: Send + 'static,
+    Backend: Send + 'static,
+    MiddlewareError: Send + 'static,
+    R: Send + Sync + 'static,
+{
+    ///
+    /// # Errors
+    /// Returns the actual selected frame reservation refusal before retaining the callback.
+    pub fn try_new(
+        construction: &crate::EffectConstruction<
+            R,
+            RpcClientMiddlewareError<DomainError, Backend, MiddlewareError>,
+        >,
+        cleanup: &crate::PreparedCleanupConfig<
+            RpcClientMiddlewareError<DomainError, Backend, MiddlewareError>,
+        >,
+        client: &crate::EffectConstruction<R, RpcClientError<DomainError, Backend>>,
+        execution: &crate::PreparedScopedExecution<RpcClientError<DomainError, Backend>>,
+        channel_environment: Arc<()>,
+    ) -> Result<Self, crate::memory::MemoryError> {
+        Ok(Self {
+            construction: construction.try_clone()?,
+            cleanup: cleanup.try_clone()?,
+            client: client.try_clone()?,
+            execution: execution.try_clone()?,
+            channel_environment,
+        })
+    }
+    ///
+    /// # Errors
+    /// Returns the actual ownership refusal if the existing regional controls cannot be retained.
+    pub fn try_clone(&self) -> Result<Self, crate::memory::MemoryError> {
+        Self::try_new(
+            &self.construction,
+            &self.cleanup,
+            &self.client,
+            &self.execution,
+            Arc::clone(&self.channel_environment),
+        )
+    }
 }
 
 /// Request/response transformations retain all client failure channels. The
@@ -48,12 +114,12 @@ where
     R: Send + Sync + 'static,
 {
     client: RpcClient<Q, A, DomainError, Backend>,
-    before: Arc<dyn Fn(Q) -> Effect<Q, MiddlewareError, R> + Send + Sync>,
-    after: Arc<dyn Fn(A) -> Effect<B, MiddlewareError, R> + Send + Sync>,
+    before: ClientCallback<Q, Q, MiddlewareError, R>,
+    after: ClientCallback<A, B, MiddlewareError, R>,
 }
 
-impl<Q, A, B, DomainError, Backend, MiddlewareError, R> Clone
-    for RpcClientMiddleware<Q, A, B, DomainError, Backend, MiddlewareError, R>
+impl<Q, A, B, DomainError, Backend, MiddlewareError, R>
+    RpcClientMiddleware<Q, A, B, DomainError, Backend, MiddlewareError, R>
 where
     Q: Send + 'static,
     A: Send + 'static,
@@ -66,12 +132,15 @@ where
     ///
     /// # Returns
     /// Type: `Self`.
-    fn clone(&self) -> Self {
-        Self {
-            client: self.client.clone(),
-            before: Arc::clone(&self.before),
-            after: Arc::clone(&self.after),
-        }
+    ///
+    /// # Errors
+    /// Returns the actual ownership refusal if the existing regional controls cannot be retained.
+    pub fn try_clone(&self) -> Result<Self, crate::memory::MemoryError> {
+        Ok(Self {
+            client: self.client.try_clone()?,
+            before: self.before.try_clone()?,
+            after: self.after.try_clone()?,
+        })
     }
 }
 
@@ -87,7 +156,6 @@ where
     R: HasRpcChannel + Send + Sync + 'static,
     R::Channel: RpcChannel<Error = Backend>,
 {
-    #[must_use]
     /// Construct a `RpcClientMiddleware` from its required inputs and explicit policies.
     ///
     /// # Type parameters
@@ -106,16 +174,20 @@ where
     ///
     /// # Returns
     /// Type: `Self`.
+    ///
+    /// # Errors
+    /// Returns the actual callback frame reservation or ownership refusal before installing either middleware stage.
     pub fn new(
+        storage: &crate::EffectConstruction<R, MiddlewareError>,
         client: RpcClient<Q, A, DomainError, Backend>,
         before: impl Fn(Q) -> Effect<Q, MiddlewareError, R> + Send + Sync + 'static,
         after: impl Fn(A) -> Effect<B, MiddlewareError, R> + Send + Sync + 'static,
-    ) -> Self {
-        Self {
+    ) -> Result<Self, crate::memory::MemoryError> {
+        Ok(Self {
             client,
-            before: Arc::new(before),
-            after: Arc::new(after),
-        }
+            before: ClientCallback::new(storage, before)?,
+            after: ClientCallback::new(storage, after)?,
+        })
     }
 
     /// Invoke the typed operation through its selected channel or handler.
@@ -139,78 +211,158 @@ where
     /// Returns a lazy `Effect` with the declared success, error, and environment types.
     pub fn call(
         &self,
+        memory: &RpcClientMiddlewareMemory<DomainError, Backend, MiddlewareError, R>,
         request: Q,
         call: RpcCallId,
         metadata: BTreeMap<Arc<str>, Arc<str>>,
     ) -> Effect<B, RpcClientMiddlewareError<DomainError, Backend, MiddlewareError>, R> {
-        let client = self.clone();
-        {
-            let __dsl_program = self.call_raw(request, call, metadata);
-            effect! {
-            let client = client.clone(); let response = __dsl_program.clone()?; {
-                effect_map_error! {
-                    program: client
-                    .apply_after(response), map: RpcClientMiddlewareError::After, }
-            }? }
-        }
+        self.call_with_storage(memory, request, call, metadata)
     }
 
-    /// Return only after the remote call has produced a successful typed
-    /// response. A mutation bridge must publish local invalidation at this
-    /// boundary, even if the subsequent response transform fails.
-    ///
-    /// # Type parameters
-    /// - `B`: Transformed value type.
-    /// - `DomainError`: Expected domain-error type.
-    /// - `Backend`: Backend-specific error or provider type.
-    /// - `MiddlewareError`: Error produced by the middleware layer.
-    /// - `A`: Success or application-value type.
-    /// - `Q`: Request type.
-    /// - `R`: Environment type.
-    ///
-    /// # Parameters
-    /// - `request` (`Q`): The typed request to process.
-    /// - `call` (`RpcCallId`): Identity and contents of the selected RPC call.
-    /// - `metadata` (`BTreeMap<Arc<str>, Arc<str>>`): Version, identity, or protection data associated with the payload.
-    ///
-    /// # Returns
-    /// Type: `Effect<A, RpcClientMiddlewareError<DomainError, Backend, MiddlewareError>, R>`.
-    /// Returns a lazy `Effect` with the declared success, error, and environment types.
-    pub(crate) fn call_raw(
+    /// Run all three normal middleware phases with caller-funded controls.
+    /// After-phase capacity is admitted before any before/client work starts.
+    pub fn call_with_storage(
         &self,
+        memory: &RpcClientMiddlewareMemory<DomainError, Backend, MiddlewareError, R>,
+        request: Q,
+        call: RpcCallId,
+        metadata: BTreeMap<Arc<str>, Arc<str>>,
+    ) -> Effect<B, RpcClientMiddlewareError<DomainError, Backend, MiddlewareError>, R> {
+        let program = self.call_raw_with_storage(memory, request, call, metadata);
+        let cleanup = match memory.cleanup.try_clone() {
+            Ok(cleanup) => cleanup,
+            Err(error) => return Effect::construction_refused(&memory.construction, error),
+        };
+        let bound = cleanup.retained_entries();
+        let on_capacity = memory.construction.on_capacity;
+        let after = match self.after.try_clone() {
+            Ok(after) => after,
+            Err(error) => return Effect::construction_refused(&memory.construction, error),
+        };
+        crate::effect_future! {exit_with_context;storage:&memory.construction,
+            body:move |environment:Arc<R>,native:crate::NativeContext| {
+                let admitted = (|| {
+                    let first_context = native.admitted()?.try_capture()?;
+                    let second_context = native.admitted()?.try_capture()?;
+                    let mapper = crate::effect_future! {exit_mapper_admit;cleanup:&cleanup,}?;
+                    let pool = native.admitted()?.frames().ok_or(crate::memory::MemoryError::MissingRuntimeStorage)?;
+                    let raw_terminal = crate::internal::runtime::PreparedNestedReservation::<A,RpcClientMiddlewareError<DomainError,Backend,MiddlewareError>>::reserve(pool)?;
+                    let after_terminal = crate::internal::runtime::PreparedNestedReservation::<B,MiddlewareError>::reserve(pool)?;
+                    Ok::<_,crate::memory::MemoryError>((first_context,second_context,mapper,raw_terminal,after_terminal,program.try_clone_recipe()?,cleanup.try_clone()?,after.try_clone()?))
+                })();
+                async move {
+                    let (first_context,second_context,mapper,raw_terminal,after_terminal,program,cleanup,after) = match admitted {
+                        Ok(admitted)=>admitted,
+                        Err(error)=>return crate::Exit::Fail(on_capacity(error)),
+                    };
+                    let origin = match native.admitted() { Ok(context) => context, Err(error) => return crate::Exit::Fail(on_capacity(error)) };
+                    let outcome = crate::internal::runtime::evaluate_context_reserved(origin,raw_terminal,
+                        |finish|program.execute(Arc::clone(&environment),first_context,finish)).await;
+                    let response = match outcome.into_failure() {
+                        Ok(response)=>response,Err(failure)=>return failure,
+                    };
+                    let program = after.call(response);
+                    let Some(source_bound) = program.cleanup_bound() else {
+                        return crate::Exit::Fail(on_capacity(crate::memory::MemoryError::UnsupportedRunContract));
+                    };
+                    if let Err(error) = crate::PreparedExitMapper::validate_bound(&cleanup,source_bound) {
+                        return crate::Exit::Fail(on_capacity(error));
+                    }
+                    let outcome = crate::internal::runtime::evaluate_context_reserved(origin,after_terminal,
+                        |finish|program.execute(environment,second_context,finish)).await;
+                    crate::effect_future! {exit_mapper_map;mapper:mapper,outcome:outcome,on_error:RpcClientMiddlewareError::After,}
+                }
+            },
+        }.with_cleanup_bound(Some(bound))
+    }
+
+    /// Run through the same before/client boundary with explicit caller
+    /// storage. Both error mappers and nested terminal controls are admitted
+    /// before the request is consumed or the before callback is invoked.
+    pub(crate) fn call_raw_with_storage(
+        &self,
+        memory: &RpcClientMiddlewareMemory<DomainError, Backend, MiddlewareError, R>,
         request: Q,
         call: RpcCallId,
         metadata: BTreeMap<Arc<str>, Arc<str>>,
     ) -> Effect<A, RpcClientMiddlewareError<DomainError, Backend, MiddlewareError>, R> {
-        let client = self.client.clone();
-        effect! {
-        bind;
-        program: effect_map_error! { program: (self.before)(request), map: RpcClientMiddlewareError::Before, },
-        body: move |request| {
-                       effect_map_error! {
-                           program: client
-                           .call(request, call.clone(), metadata.clone()), map: RpcClientMiddlewareError::Client, }
-                   },
-        }
+        let retained = (|| {
+            Ok::<_, crate::memory::MemoryError>((
+                memory.try_clone()?,
+                self.client.try_clone()?,
+                self.before.try_clone()?,
+            ))
+        })();
+        let (memory, client_owner, before) = match retained {
+            Ok(retained) => retained,
+            Err(error) => return Effect::construction_refused(&memory.construction, error),
+        };
+        let RpcClientMiddlewareMemory {
+            construction,
+            cleanup,
+            client,
+            execution,
+            channel_environment,
+        } = memory;
+        let bound = cleanup.retained_entries();
+        let on_capacity = construction.on_capacity;
+        let pending =
+            crate::internal::destruction::MetadataLock::new(Some((request, call, metadata)));
+        crate::effect_future! {exit_with_context;storage:&construction,
+            body:move |environment:Arc<R>,native:crate::NativeContext| {
+                let admitted = (|| {
+                    let first_context = native.admitted()?.try_capture()?;
+                    let second_context = native.admitted()?.try_capture()?;
+                    let before_mapper = crate::effect_future! {exit_mapper_admit;cleanup:&cleanup,}?;
+                    let client_mapper = crate::effect_future! {exit_mapper_admit;cleanup:&cleanup,}?;
+                    let pool = native.admitted()?.frames().ok_or(crate::memory::MemoryError::MissingRuntimeStorage)?;
+                    let before_terminal = crate::internal::runtime::PreparedNestedReservation::<Q,MiddlewareError>::reserve(pool)?;
+                    let client_terminal = crate::internal::runtime::PreparedNestedReservation::<A,RpcClientError<DomainError,Backend>>::reserve(pool)?;
+                    Ok::<_,crate::memory::MemoryError>((first_context,second_context,before_mapper,client_mapper,before_terminal,client_terminal,client_owner.try_clone()?,client.try_clone()?,execution.try_clone()?,cleanup.try_clone()?,before.try_clone()?))
+                })();
+                let input = if admitted.is_ok() {pending.lock().take()} else {None};
+                let channel_environment = Arc::clone(&channel_environment);
+                async move {
+                    let (first_context,second_context,before_mapper,client_mapper,before_terminal,client_terminal,client_owner,client,execution,cleanup,before) = match admitted {
+                        Ok(admitted)=>admitted,
+                        Err(error)=>return crate::Exit::Fail(on_capacity(error)),
+                    };
+                    let origin = match native.admitted() { Ok(context) => context, Err(error) => return crate::Exit::Fail(on_capacity(error)) };
+                    let Some((request,call,metadata)) = input else {
+                        return crate::Exit::Fail(RpcClientMiddlewareError::Client(RpcClientError::InputConsumed));
+                    };
+                    let program = before.call(request);
+                    let Some(source_bound) = program.cleanup_bound() else {
+                        return crate::Exit::Fail(on_capacity(crate::memory::MemoryError::UnsupportedRunContract));
+                    };
+                    if let Err(error) = crate::PreparedExitMapper::validate_bound(&cleanup,source_bound) {
+                        return crate::Exit::Fail(on_capacity(error));
+                    }
+                    let outcome = crate::internal::runtime::evaluate_context_reserved(origin,before_terminal,
+                        |finish|program.execute(Arc::clone(&environment),first_context,finish)).await;
+                    let request = match crate::effect_future! {exit_mapper_map;mapper:before_mapper,outcome:outcome,on_error:RpcClientMiddlewareError::Before,}.into_failure() {
+                        Ok(request)=>request,Err(failure)=>return failure,
+                    };
+                    let program = client_owner.call(&client,&execution,channel_environment,request,call,metadata);
+                    let Some(source_bound) = program.cleanup_bound() else {
+                        return crate::Exit::Fail(on_capacity(crate::memory::MemoryError::UnsupportedRunContract));
+                    };
+                    if let Err(error) = crate::PreparedExitMapper::validate_bound(&cleanup,source_bound) {
+                        return crate::Exit::Fail(on_capacity(error));
+                    }
+                    let outcome = crate::internal::runtime::evaluate_context_reserved(origin,client_terminal,
+                        |finish|program.execute(environment,second_context,finish)).await;
+                    crate::effect_future! {exit_mapper_map;mapper:client_mapper,outcome:outcome,on_error:RpcClientMiddlewareError::Client,}
+                }
+            },
+        }.with_cleanup_bound(Some(bound))
     }
 
-    /// # Type parameters
-    /// - `Q`: Request type.
-    /// - `DomainError`: Expected domain-error type.
-    /// - `Backend`: Backend-specific error or provider type.
-    /// - `MiddlewareError`: Error produced by the middleware layer.
-    /// - `A`: Success or application-value type.
-    /// - `B`: Transformed output type.
-    /// - `R`: Environment type.
-    ///
-    /// # Parameters
-    /// - `response` (`A`): The response supplied to this operation.
-    ///
-    /// # Returns
-    /// Type: `Effect<B, MiddlewareError, R>`.
-    /// Returns a lazy `Effect` with the declared success, error, and environment types.
-    pub(crate) fn apply_after(&self, response: A) -> Effect<B, MiddlewareError, R> {
-        (self.after)(response)
+    /// Retain the existing response callback without cloning admission ownership.
+    pub(crate) fn after_handler(
+        &self,
+    ) -> Result<ClientCallback<A, B, MiddlewareError, R>, crate::memory::MemoryError> {
+        self.after.try_clone()
     }
 }
 
@@ -271,7 +423,7 @@ impl RpcServerMiddleware {
         RpcHandler::new(operation, move |request| {
             let handler = Arc::clone(&handler);
             let after = Arc::clone(&after);
-            let handled = crate::effect! {
+            let program = crate::effect! {
                 bind;
                 program: crate::effect_map_error! { program: before(request), map: RpcServerMiddlewareError::Before, },
                 body: move |request| crate::effect_map_error! {
@@ -280,7 +432,7 @@ impl RpcServerMiddleware {
             };
             crate::effect! {
                 bind;
-                program: handled,
+                program: program,
                 body: move |response| crate::effect_map_error! {
                     program: after(response), map: RpcServerMiddlewareError::After,
                 },

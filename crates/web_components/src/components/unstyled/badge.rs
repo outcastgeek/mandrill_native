@@ -1,9 +1,12 @@
+//! Badge markup, configuration, and rendering helpers.
+
 #![allow(non_snake_case)]
 
 use crate::components::{ComponentInfo, shared};
 use maud::{Markup, html};
 use std::collections::BTreeMap;
 
+/// Registry entries identifying the renderers exported by this module.
 pub const COMPONENTS: &[ComponentInfo] = &[
     ComponentInfo {
         family: "unstyled",
@@ -28,18 +31,28 @@ pub const COMPONENTS: &[ComponentInfo] = &[
 ];
 
 #[derive(Clone, Debug, Eq, PartialEq)]
+/// Configuration for rendering badge markup.
 pub struct BadgeProps {
+    /// Visual variant token used to choose colors and emphasis.
     pub variant: &'static str,
+    /// Size token used to choose dimensions, spacing, or typography.
     pub size: &'static str,
+    /// Whether the badge uses fully rounded ends.
     pub pill: bool,
+    /// Whether a removal button is shown alongside the badge content.
     pub removable: bool,
+    /// Client-side expression run by the removal control.
     pub on_remove: String,
+    /// Additional CSS classes merged into the rendered element's class list.
     pub class: String,
+    /// Additional named HTML attributes available to the renderer.
     pub attributes: BTreeMap<String, String>,
+    /// Accessible name supplied to assistive technology.
     pub aria_label: String,
 }
 
 impl Default for BadgeProps {
+    /// Creates the initial property values with `variant = shared::VARIANT_DEFAULT`, `size = shared::SIZE_MD`, `pill = false`, `removable = false`.
     fn default() -> Self {
         Self {
             variant: shared::VARIANT_DEFAULT,
@@ -56,54 +69,63 @@ impl Default for BadgeProps {
 
 impl BadgeProps {
     #[must_use]
-    pub fn with_variant(mut self, variant: &'static str) -> Self {
+    /// Sets `variant` and returns the updated properties. Visual variant token used to choose colors and emphasis.
+    pub const fn with_variant(mut self, variant: &'static str) -> Self {
         self.variant = variant;
         self
     }
 
     #[must_use]
-    pub fn with_size(mut self, size: &'static str) -> Self {
+    /// Sets `size` and returns the updated properties. Size token used to choose dimensions, spacing, or typography.
+    pub const fn with_size(mut self, size: &'static str) -> Self {
         self.size = size;
         self
     }
 
     #[must_use]
+    /// Sets `pill` and returns the updated properties. Whether the badge uses fully rounded ends.
     pub const fn with_pill(mut self, pill: bool) -> Self {
         self.pill = pill;
         self
     }
 
     #[must_use]
+    /// Sets `removable` and returns the updated properties. Whether a removal button is shown alongside the badge content.
     pub const fn with_removable(mut self, removable: bool) -> Self {
         self.removable = removable;
         self
     }
 
     #[must_use]
+    /// Sets `on_remove` and returns the updated properties. Client-side expression run by the removal control.
     pub fn with_on_remove(mut self, on_remove: impl Into<String>) -> Self {
         self.on_remove = on_remove.into();
         self
     }
 
     #[must_use]
+    /// Sets `class` and returns the updated properties. Additional CSS classes merged into the rendered element's class list.
     pub fn with_class(mut self, class: impl Into<String>) -> Self {
         self.class = class.into();
         self
     }
 
     #[must_use]
+    /// Adds or replaces one named attribute and returns the updated properties.
     pub fn with_attribute(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
         self.attributes.insert(name.into(), value.into());
         self
     }
 
     #[must_use]
+    /// Sets `aria_label` and returns the updated properties. Accessible name supplied to assistive technology.
     pub fn with_aria_label(mut self, aria_label: impl Into<String>) -> Self {
         self.aria_label = aria_label.into();
         self
     }
 
     #[must_use]
+    /// Computes classes from `variant`, `size`, `pill`, `class`.
     pub fn build_classes(&self) -> String {
         shared::build_classes(&[
             "inline-flex items-center justify-center gap-1 font-medium transition-all duration-150 border hover:brightness-95",
@@ -119,6 +141,7 @@ impl BadgeProps {
     }
 
     #[must_use]
+    /// Builds attributes from component configuration and supplied attribute values.
     pub fn build_attributes(&self) -> BTreeMap<String, String> {
         let mut attrs = self.attributes.clone();
         if !self.aria_label.is_empty() {
@@ -128,6 +151,7 @@ impl BadgeProps {
     }
 
     #[must_use]
+    /// Builds remove attributes from component configuration and supplied attribute values.
     pub fn get_remove_attributes(&self) -> BTreeMap<String, String> {
         let mut attrs = BTreeMap::new();
         if !self.on_remove.is_empty() {
@@ -138,7 +162,9 @@ impl BadgeProps {
 }
 
 #[must_use]
-pub fn Badge(props: &BadgeProps, children: Markup) -> Markup {
+/// Renders badge markup. Emits client-side event bindings for its controls.
+pub fn Badge(props: &BadgeProps, children: impl std::borrow::Borrow<Markup>) -> Markup {
+    let children = children.borrow();
     let classes = props.build_classes();
     let attrs = props.build_attributes();
     let remove_attrs = props.get_remove_attributes();
@@ -174,7 +200,9 @@ pub fn Badge(props: &BadgeProps, children: Markup) -> Markup {
 }
 
 #[must_use]
-pub fn BadgeWithIcon(props: &BadgeProps, children: Markup) -> Markup {
+/// Renders badge with icon markup. Emits client-side event bindings for its controls.
+pub fn BadgeWithIcon(props: &BadgeProps, children: impl std::borrow::Borrow<Markup>) -> Markup {
+    let children = children.borrow();
     let classes = props.build_classes();
     let attrs = props.build_attributes();
     html! {
@@ -194,7 +222,9 @@ pub fn BadgeWithIcon(props: &BadgeProps, children: Markup) -> Markup {
 }
 
 #[must_use]
-pub fn BadgeGroup(class: impl Into<String>, children: Markup) -> Markup {
+/// Renders badge group markup.
+pub fn BadgeGroup(class: impl Into<String>, children: impl std::borrow::Borrow<Markup>) -> Markup {
+    let children = children.borrow();
     let class = class.into();
     html! {
         div class=(shared::build_classes(&["flex flex-wrap gap-2", class.as_str()])) {
@@ -204,6 +234,7 @@ pub fn BadgeGroup(class: impl Into<String>, children: Markup) -> Markup {
 }
 
 #[must_use]
+/// Renders dot badge markup.
 pub fn DotBadge(variant: &'static str, class: impl Into<String>) -> Markup {
     let class = class.into();
     html! {
@@ -218,9 +249,11 @@ pub fn DotBadge(variant: &'static str, class: impl Into<String>) -> Markup {
 }
 
 #[cfg(test)]
+/// Rendering and property contract checks for this module.
 mod tests {
     use super::*;
 
+    /// Supported variants exercised by the rendering contract checks.
     const VARIANTS: &[&str] = &[
         shared::VARIANT_DEFAULT,
         shared::VARIANT_PRIMARY,
@@ -231,9 +264,11 @@ mod tests {
         shared::VARIANT_INFO,
         shared::VARIANT_OUTLINE,
     ];
+    /// Supported sizes exercised by the rendering contract checks.
     const SIZES: &[&str] = &[shared::SIZE_SM, shared::SIZE_MD, shared::SIZE_LG];
 
     #[test]
+    /// Verifies default props match templ defaults.
     fn default_props_match_templ_defaults() {
         let props = BadgeProps::default();
         assert_eq!(props.variant, shared::VARIANT_DEFAULT);
@@ -243,6 +278,7 @@ mod tests {
     }
 
     #[test]
+    /// Verifies build classes covers variants sizes and pill state.
     fn build_classes_covers_variants_sizes_and_pill_state() {
         for &variant in VARIANTS {
             for &size in SIZES {
@@ -264,6 +300,7 @@ mod tests {
     }
 
     #[test]
+    /// Verifies build attributes and remove attributes cover custom aria and onclick.
     fn build_attributes_and_remove_attributes_cover_custom_aria_and_onclick() {
         let props = BadgeProps::default()
             .with_attribute("data-on:click", "$active = true")
@@ -282,6 +319,7 @@ mod tests {
     }
 
     #[test]
+    /// Verifies renders badge html for removable and non removable variations.
     fn renders_badge_html_for_removable_and_non_removable_variations() {
         for removable in [false, true] {
             let html = Badge(
@@ -306,6 +344,7 @@ mod tests {
     }
 
     #[test]
+    /// Verifies renders badge with icon group and dot badge html.
     fn renders_badge_with_icon_group_and_dot_badge_html() {
         let icon = BadgeWithIcon(&BadgeProps::default(), html! { "Icon" }).into_string();
         let group = BadgeGroup("custom", html! { "Items" }).into_string();
@@ -326,6 +365,7 @@ mod tests {
     }
 
     #[test]
+    /// Verifies maud escapes rendered attribute values and children.
     fn maud_escapes_rendered_attribute_values_and_children() {
         let html = Badge(
             &BadgeProps::default()

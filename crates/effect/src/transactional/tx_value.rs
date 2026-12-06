@@ -1,11 +1,14 @@
 //! Value ownership requirements for transactional cells.
 
 use std::any::Any;
+use std::collections::hash_map::RandomState;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
-use std::hash::Hash;
+use std::hash::{BuildHasher, Hash};
 use std::sync::Arc;
 
-/// Opt-in immutable transactional value. Implementations promise that no
+/// Opt-in immutable transactional value.
+///
+/// Implementations promise that no
 /// aliases can mutate observable contents outside a transaction. Built-in
 /// implementations are limited to recursively immutable shapes; a custom
 /// type with interior mutability must not implement this contract.
@@ -44,7 +47,8 @@ impl<T: TxValue> TxValue for Vec<T> {}
 impl<T: TxValue> TxValue for VecDeque<T> {}
 impl<T: TxValue + Ord> TxValue for BTreeSet<T> {}
 impl<K: TxValue + Ord, V: TxValue> TxValue for BTreeMap<K, V> {}
-impl<T: TxValue + Eq + Hash> TxValue for HashSet<T> {}
-impl<K: TxValue + Eq + Hash, V: TxValue> TxValue for HashMap<K, V> {}
+impl TxValue for RandomState {}
+impl<T: TxValue + Eq + Hash, S: BuildHasher + TxValue> TxValue for HashSet<T, S> {}
+impl<K: TxValue + Eq + Hash, V: TxValue, S: BuildHasher + TxValue> TxValue for HashMap<K, V, S> {}
 impl<A: TxValue, B: TxValue> TxValue for (A, B) {}
 impl<A: TxValue, B: TxValue, C: TxValue> TxValue for (A, B, C) {}

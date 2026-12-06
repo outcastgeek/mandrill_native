@@ -12,11 +12,12 @@ use crate::internal::runtime;
 use crate::{Defect, Effect, Exit};
 
 // SI unit conversion, not a scheduling quantum or configurable policy.
+/// Exact SI conversion used to reject fractional-millisecond timestamps.
 const NANOS_PER_MILLISECOND: u32 = 1_000_000;
 
 /// Signed Unix epoch milliseconds, independent of a process-local Instant.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub struct UtcMillis(i64);
+pub struct UtcMillis(/** Signed milliseconds elapsed relative to the Unix epoch. */ i64);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 /// A typed failure converting or calculating an instant or duration.
@@ -67,6 +68,9 @@ impl UtcMillis {
     ///
     /// # Returns
     /// Type: `Result<Self, TimeError>`.
+    ///
+    /// # Errors
+    /// Returns `SubmillisecondPrecision` if the input has fractional milliseconds, or `OutOfRange` if its signed millisecond value is not representable.
     pub fn from_system_time(value: SystemTime) -> Result<Self, TimeError> {
         let (before_epoch, duration) = match value.duration_since(UNIX_EPOCH) {
             Ok(duration) => (false, duration),
@@ -86,6 +90,9 @@ impl UtcMillis {
     ///
     /// # Returns
     /// Type: `Result<SystemTime, TimeError>`.
+    ///
+    /// # Errors
+    /// Returns `OutOfRange` if the host system-time representation cannot represent this instant.
     pub fn to_system_time(self) -> Result<SystemTime, TimeError> {
         let magnitude = Duration::from_millis(self.0.unsigned_abs());
         if self.0.is_negative() {
@@ -103,6 +110,9 @@ impl UtcMillis {
     ///
     /// # Returns
     /// Type: `Result<Self, TimeError>`.
+    ///
+    /// # Errors
+    /// Returns `SubmillisecondPrecision` for a fractional-millisecond duration, or `OutOfRange` if the sum is not representable.
     pub fn checked_add(self, duration: Duration) -> Result<Self, TimeError> {
         if !duration
             .subsec_nanos()
@@ -125,6 +135,9 @@ impl UtcMillis {
     ///
     /// # Returns
     /// Type: `Result<Self, TimeError>`.
+    ///
+    /// # Errors
+    /// Returns `SubmillisecondPrecision` for a fractional-millisecond duration, or `OutOfRange` if the difference is not representable.
     pub fn checked_sub(self, duration: Duration) -> Result<Self, TimeError> {
         if !duration
             .subsec_nanos()
@@ -160,10 +173,10 @@ impl UtcMillis {
     }
 }
 
-/// Persistable wall-clock deadline. A process-local monotonic ClockTick is a
+/// Persistable wall-clock deadline. A process-local monotonic `ClockTick` is a
 /// different type and cannot be substituted or serialized as this value.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub struct Deadline(UtcMillis);
+pub struct Deadline(/** UTC instant at which this wall-clock deadline expires. */ UtcMillis);
 
 impl Deadline {
     #[must_use]
@@ -184,6 +197,9 @@ impl Deadline {
     ///
     /// # Returns
     /// Type: `Result<Self, TimeError>`.
+    ///
+    /// # Errors
+    /// Returns `SubmillisecondPrecision` for a fractional-millisecond duration, or `OutOfRange` if the resulting deadline is not representable.
     pub fn after(now: UtcMillis, duration: Duration) -> Result<Self, TimeError> {
         now.checked_add(duration).map(Self)
     }
@@ -215,6 +231,9 @@ impl Deadline {
     ///
     /// # Returns
     /// Type: `Result<Option<Duration>, TimeError>`.
+    ///
+    /// # Errors
+    /// Returns `OutOfRange` if the remaining millisecond difference cannot be represented as a duration.
     pub fn remaining(self, now: UtcMillis) -> Result<Option<Duration>, TimeError> {
         if self.has_elapsed(now) {
             return Ok(None);
@@ -225,7 +244,7 @@ impl Deadline {
     }
 }
 
-/// Portable wall-clock time. A monotonic ClockTick is intentionally not a
+/// Portable wall-clock time. A monotonic `ClockTick` is intentionally not a
 /// durable timestamp and must not be persisted as a deadline.
 pub trait WallClock: Send + Sync + 'static {
     /// Provider-specific failure type returned by this capability.
@@ -246,10 +265,10 @@ pub trait HasWallClock {
 
 /// A controllable, shareable wall-clock capability. Advancing it never starts
 /// a timer or runtime; callers supply it through their environment.
-#[derive(Clone)]
-#[derive(crate::EffectEnvironment)]
+#[derive(Clone, crate::EffectEnvironment)]
 #[effect_environment(wall_clock(provider = Self, get = self))]
 pub struct TestWallClock {
+    /// Shared atomic wall-clock milliseconds controlled by the test host.
     millis: Arc<AtomicI64>,
 }
 
@@ -295,6 +314,9 @@ impl TestWallClock {
     ///
     /// # Returns
     /// Type: `Result<UtcMillis, TimeError>`.
+    ///
+    /// # Errors
+    /// Returns `SubmillisecondPrecision` for a fractional-millisecond duration, or `OutOfRange` if advancing the current instant would overflow.
     pub fn advance(&self, duration: Duration) -> Result<UtcMillis, TimeError> {
         loop {
             let current = self.millis.load(Ordering::Acquire);
@@ -323,7 +345,6 @@ impl WallClock for TestWallClock {
         effect_sync! { body: move || UtcMillis::new(millis.load(Ordering::Acquire)), }
     }
 }
-
 
 impl<E, R> Effect<UtcMillis, E, R>
 where

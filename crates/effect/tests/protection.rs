@@ -19,6 +19,7 @@ mod drive;
 struct Error(&'static str);
 
 #[test]
+/// Checks that ensuring runs for each started exit and borrows a primary error without cloning it.
 fn ensuring_runs_for_each_started_outcome_and_borrows_non_clone_primary_error() {
     let cleanups = Arc::new(AtomicUsize::new(0));
     let witness = Arc::clone(&cleanups);
@@ -59,8 +60,10 @@ ensuring; program: body, release: { let __dsl_cleanup = finalizer.clone(); move 
 }
 
 #[test]
-fn ensuring_awaits_masked_cleanup_after_cancellation_but_skips_pre_cancelled_start() {
-    let token = Arc::new(Cancellation::new());
+/// Checks that active cancellation waits for masked cleanup and pre-cancellation prevents acquisition from starting.
+fn ensuring_awaits_masked_cleanup_after_cancellation_but_skips_pre_cancelled_start()
+-> Result<(), Box<dyn std::error::Error>> {
+    let token = Arc::new(Cancellation::try_new()?);
     let count = Arc::new(AtomicUsize::new(0));
     let witness = Arc::clone(&count);
     let finalizer = {
@@ -73,7 +76,7 @@ fn ensuring_awaits_masked_cleanup_after_cancellation_but_skips_pre_cancelled_sta
         }, };
         __dsl_program
     };
-    let entered = Cancellation::new();
+    let entered = Cancellation::try_new()?;
     let entered_witness = entered.clone();
     let program = effect_resource! {
     ensuring; program: effect_future! { body: move |cancel| {
@@ -90,11 +93,13 @@ fn ensuring_awaits_masked_cleanup_after_cancellation_but_skips_pre_cancelled_sta
     assert_eq!(count.load(Ordering::SeqCst), 1);
     assert_eq!(block_on(program.run_cancellable(token)), Exit::Interrupted);
     assert_eq!(count.load(Ordering::SeqCst), 1);
+    Ok(())
 }
 
 #[test]
-fn pre_cancelled_run_does_not_start_protected_work() {
-    let cancellation = Arc::new(Cancellation::new());
+/// Checks that masking cannot start protected work for a run already cancelled.
+fn pre_cancelled_run_does_not_start_protected_work() -> Result<(), Box<dyn std::error::Error>> {
+    let cancellation = Arc::new(Cancellation::try_new()?);
     assert!(cancellation.request());
     let calls = Arc::new(AtomicUsize::new(0));
     let witness = Arc::clone(&calls);
@@ -106,11 +111,14 @@ fn pre_cancelled_run_does_not_start_protected_work() {
         Exit::Interrupted
     );
     assert_eq!(calls.load(Ordering::SeqCst), 0);
+    Ok(())
 }
 
 #[test]
-fn masked_body_completes_before_parent_publishes_interruption() {
-    let cancellation = Arc::new(Cancellation::new());
+/// Checks that the parent waits for its masked body before publishing interruption.
+fn masked_body_completes_before_parent_publishes_interruption()
+-> Result<(), Box<dyn std::error::Error>> {
+    let cancellation = Arc::new(Cancellation::try_new()?);
     let request = Arc::clone(&cancellation);
     let continued = Arc::new(AtomicUsize::new(0));
     let witness = Arc::clone(&continued);
@@ -127,8 +135,10 @@ fn masked_body_completes_before_parent_publishes_interruption() {
         Exit::Interrupted
     );
     assert_eq!(continued.load(Ordering::SeqCst), 1);
+    Ok(())
 }
 
+/// Signals that the child entered, then waits for its cancellation token.
 fn wait_for_cancel(entered: Cancellation) -> Effect<(), Error, Cancellation> {
     effect_future! { body: move |cancel| {
         let _ = entered.request();
@@ -139,8 +149,10 @@ fn wait_for_cancel(entered: Cancellation) -> Effect<(), Error, Cancellation> {
 }
 
 #[test]
-fn interruption_cleanup_is_masked_awaited_and_runs_once() {
-    let cancellation = Arc::new(Cancellation::new());
+/// Checks that interruption waits for one masked cleanup even when cancellation remains requested.
+fn interruption_cleanup_is_masked_awaited_and_runs_once() -> Result<(), Box<dyn std::error::Error>>
+{
+    let cancellation = Arc::new(Cancellation::try_new()?);
     let request = Arc::clone(&cancellation);
     let settled = Arc::new(AtomicUsize::new(0));
     let witness = Arc::clone(&settled);
@@ -159,7 +171,7 @@ fn interruption_cleanup_is_masked_awaited_and_runs_once() {
             }
         })
     }, };
-    let entered = Cancellation::new();
+    let entered = Cancellation::try_new()?;
     let program =
         effect_on_interrupt! { program: wait_for_cancel(entered.clone()), finalizer: finalizer, };
     let (outcome, ()) = block_on(join(program.run_cancellable(cancellation), async move {
@@ -168,13 +180,16 @@ fn interruption_cleanup_is_masked_awaited_and_runs_once() {
     }));
     assert_eq!(outcome, Exit::Interrupted);
     assert_eq!(settled.load(Ordering::SeqCst), 1);
+    Ok(())
 }
 
 #[test]
-fn nested_cleanup_failures_retain_interruption_and_release_order_without_clone() {
-    let cancellation = Arc::new(Cancellation::new());
+/// Checks that nested cleanup retains the interrupted primary and release order without cloning failures.
+fn nested_cleanup_failures_retain_interruption_and_release_order_without_clone()
+-> Result<(), Box<dyn std::error::Error>> {
+    let cancellation = Arc::new(Cancellation::try_new()?);
     let request = Arc::clone(&cancellation);
-    let entered = Cancellation::new();
+    let entered = Cancellation::try_new()?;
     let program = effect_on_interrupt! { program: effect_on_interrupt! { program: wait_for_cancel(entered.clone()), finalizer: effect_try_sync! { body: { let __dsl_error = || Error("inner"); move || Err(__dsl_error()) }, on_error: ::core::convert::identity, }, }, finalizer: effect_try_sync! { body: { let __dsl_error = || Error("outer"); move || Err(__dsl_error()) }, on_error: ::core::convert::identity, }, };
     let (outcome, ()) = block_on(join(program.run_cancellable(cancellation), async move {
         entered.cancelled().await;
@@ -188,13 +203,15 @@ fn nested_cleanup_failures_retain_interruption_and_release_order_without_clone()
             rest: vec![CleanupFailure::ReleaseFailure(Error("outer"))].into(),
         })
     );
+    Ok(())
 }
 
 #[test]
-fn finalizer_panic_is_retained_as_a_release_defect() {
-    let cancellation = Arc::new(Cancellation::new());
+/// Checks that a panic during finalization appears as a release defect in the exit.
+fn finalizer_panic_is_retained_as_a_release_defect() -> Result<(), Box<dyn std::error::Error>> {
+    let cancellation = Arc::new(Cancellation::try_new()?);
     let request = Arc::clone(&cancellation);
-    let entered = Cancellation::new();
+    let entered = Cancellation::try_new()?;
     let program = effect_on_interrupt! { program: wait_for_cancel(entered.clone()), finalizer: effect_sync! { body: || {
         std::panic::resume_unwind(Box::new("cleanup"))
     }, }, };
@@ -210,9 +227,11 @@ fn finalizer_panic_is_retained_as_a_release_defect() {
             rest: effect::CleanupFailures::default(),
         })
     );
+    Ok(())
 }
 
 #[test]
+/// Checks that interruption-specific cleanup is skipped for non-interrupted exits.
 fn other_outcomes_do_not_run_interruption_cleanup() {
     let calls = Arc::new(AtomicUsize::new(0));
     let witness = Arc::clone(&calls);

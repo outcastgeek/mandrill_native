@@ -1,9 +1,12 @@
+//! HTML attribute-spread integration checks for evaluation order, escaping, and template nesting.
+
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use web_components::html;
 
 #[test]
+/// Verifies spreads preserve attribute order and evaluate once.
 fn spreads_preserve_attribute_order_and_evaluate_once() {
     let events = RefCell::new(Vec::new());
     let record = |event| {
@@ -55,6 +58,7 @@ fn spreads_preserve_attribute_order_and_evaluate_once() {
 }
 
 #[test]
+/// Verifies spreads work on nested and void elements in template control flow.
 fn spreads_work_on_nested_and_void_elements_in_template_control_flow() {
     let section_attrs = BTreeMap::from([(String::from("data-section"), String::from("menu"))]);
     let child_calls = Cell::new(0);
@@ -88,6 +92,7 @@ fn spreads_work_on_nested_and_void_elements_in_template_control_flow() {
 }
 
 #[test]
+/// Verifies spreads in match arms preserve ranges and utf8 markup.
 fn spreads_in_match_arms_preserve_ranges_and_utf8_markup() {
     let limit = 2;
     let empty = [] as [(&str, &str); 0];
@@ -113,6 +118,7 @@ fn spreads_in_match_arms_preserve_ranges_and_utf8_markup() {
 }
 
 #[test]
+/// Verifies invalid attribute names stop before later attributes or children.
 fn invalid_attribute_names_stop_before_later_attributes_or_children() {
     for name in [
         "",

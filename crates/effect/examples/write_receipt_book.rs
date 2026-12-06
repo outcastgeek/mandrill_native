@@ -5,12 +5,14 @@
 //! CSV rows. One pooled file stays open between appends; one permit per outlet
 //! prevents overlapping writes, and scope close flushes and closes the file.
 pub mod cafe_support;
+#[path = "support/program_memory.rs"]
+mod program_memory;
+
 use cafe_support::Cafe;
 use effect::memory::{Bytes, MemoryError, PreparedMemory, RegionId};
 use effect::{
-    effect,
     Effect, Exit, Pool, PreparedPoolSnapshots, PreparedPoolStorage, PreparedSemaphoreError, Scope,
-    effect_permit, effect_scope, effect_try_blocking, memory, pool,
+    effect, effect_permit, effect_scope, effect_try_blocking, memory, pool,
 };
 use std::num::NonZeroUsize;
 use std::{fs::File, io::Write, path::PathBuf, sync::Arc};
@@ -29,60 +31,78 @@ fn write_book(
     path: Arc<PathBuf>,
     memory: Arc<PreparedMemory<'static>>,
     snapshots: Arc<PreparedPoolSnapshots<File, BookError>>,
+    control: Arc<program_memory::ScopedExecution<Cafe, BookError>>,
 ) -> Effect<(), BookError, Cafe> {
+    let body_control = Arc::clone(&control);
     effect_scope! {
-        body |scope: Scope<BookError>| {
+        storage: &control.storage, execution: &control.execution,
+        body: move |scope: Scope<BookError>| {
             let path = path.clone();
             let memory = memory.clone();
             let snapshots = snapshots.clone();
-            let files = pool! {
-                scope: scope.clone(),
-                memory: PreparedPoolStorage {
-                    memory: memory.clone(), region: BOOK_REGION, capacity: FILES,
-                    waiters: WAITERS, population_calls: POPULATION_CALLS,
-                    lease_controls: LEASE_CONTROLS, cleanup_outcomes: CLEANUP_OUTCOMES,
-                    cleanup_entries: CLEANUP_ENTRIES, on_error: Arc::new(BookError::PoolAdmission),
-                },
-                idle_ttl: None,
-                create {
-                    let path = path.clone();
-                    effect_try_blocking! {
-                        body |_cancel| { File::options().write(true).create_new(true).open(path.as_ref()).map_err(BookError::Io) },
-                    }?
-                },
-                validate |file: &File| { let writable = file.metadata().is_ok(); writable },
-                dispose |file: File| {
-                    effect_try_blocking! { once; body |_cancel| { file.sync_all().map_err(BookError::Io) }, }?;
-                },
-            }?;
-            pool! { ensure_size; pool: files, target: FILES.get(), }?;
-            let outlet = effect_permit! { partitioned_make; capacity: NonZeroUsize::MIN, };
-            let using_files = files.clone(); let using_scope = scope.clone();
-            effect_permit! {
-                partitioned; semaphore: outlet, key: String::from("front-counter"), permits: NonZeroUsize::MIN,
-                on_error: BookError::Admission,
-                body {
-                    let files = using_files.clone(); let scope = using_scope.clone();
+            let body_control = Arc::clone(&body_control);
+            let append_control = Arc::clone(&body_control);
+            effect! {
+                storage: &body_control.storage;
+                scopes: &body_control.scopes;
+                let scope = scope.clone();
+                let path = path.clone();
+                let memory = memory.clone();
+                let snapshots = snapshots.clone();
+                let append_control = append_control.clone();
+                let open = effect_try_blocking! {
+                    body: move |_| File::options().write(true).create_new(true).open(path.as_ref()),
+                    on_error: BookError::Io,
+                };
+                let files = pool! {
+                    scope: scope.clone(),
+                    memory: PreparedPoolStorage {
+                        memory: memory.clone(), region: BOOK_REGION, capacity: FILES,
+                        waiters: WAITERS, population_calls: POPULATION_CALLS,
+                        lease_controls: LEASE_CONTROLS, cleanup_outcomes: CLEANUP_OUTCOMES,
+                        cleanup_entries: CLEANUP_ENTRIES, on_error: Arc::new(BookError::PoolAdmission),
+                    },
+                    idle_ttl: None,
+                    create: open,
+                    validate: |file: &File| {
+                        let writable = file.metadata().is_ok();
+                        effect::effect_sync! { body: move || writable, }
+                    },
+                    dispose: |file: File| effect_try_blocking! {
+                        once; body: move |_| file.sync_all(), on_error: BookError::Io,
+                    },
+                }?;
+                pool! { ensure_size; pool: files, target: FILES.get(), }?;
+                let outlet = effect_permit! { partitioned_make; capacity: NonZeroUsize::MIN, };
+                let using_files = files.clone(); let using_scope = scope.clone();
+                let append = effect! {
+                    storage: &append_control.storage;
+                    scopes: &append_control.scopes;
+                    let files = using_files.clone();
+                    let scope = using_scope.clone();
                     for receipt in ["104,Maya,950", "105,Lee,325"] {
                         let file = pool! { acquire; pool: files, scope: scope.clone(), }?;
                         let writing = file.clone();
                         effect_try_blocking! {
-                            once;
-                            body |_cancel| {
+                            once; body: move |_| {
                                 writing.with(|file| { let mut file = file; writeln!(file, "{receipt}") })
                                     .map_err(BookError::Owner)?.map_err(BookError::Io)
                             },
                         }?;
                         pool! { release; lease: file, }?;
                     }
-                },
-            }?;
-            let reusable = pool! {
-                exists_idle; pool: files, memory: snapshots.clone(),
-                on_capacity |error| { BookError::Inspection(error) },
-                predicate |file: &File| { file.metadata().is_ok() },
-            }?;
-            assert!(reusable, "the pooled file must return after its append lease");
+                };
+                effect_permit! {
+                    partitioned; semaphore: outlet, key: String::from("front-counter"), permits: NonZeroUsize::MIN,
+                    on_error: BookError::Admission, body: append,
+                }?;
+                let reusable = pool! {
+                    exists_idle; pool: files, memory: snapshots.clone(),
+                    on_capacity |error| { BookError::Inspection(error) },
+                    predicate |file: &File| { file.metadata().is_ok() },
+                }?;
+                assert!(reusable, "the pooled file must return after its append lease");
+            }
         },
     }
 }
@@ -102,6 +122,7 @@ pub enum BookError {
 }
 /// The caller names a fresh book; the run returns only after its pooled file is closed.
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let backing = program_memory::initialize(64 * 1024 * 1024)?;
     let path = Arc::new(PathBuf::from(
         std::env::args_os()
             .nth(1)
@@ -120,6 +141,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         FILES,
     )?)?
     .checked_add(Bytes::new(32 * 1024))?; // Region allocator headers and alignment.
+    let book_bytes = book_bytes
+        .checked_add(cafe_support::activation_capacity().storage_bytes()?)?
+        .checked_add(Bytes::new(16 * 1024))?;
     let metadata_bytes = Bytes::new(32 * 1024);
     let total = book_bytes
         .checked_add(metadata_bytes)?
@@ -129,7 +153,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             total: total, mode: prepared, metadata: metadata,
             partition metadata: metadata_bytes, partition book: book_bytes,
         }?
-        .prepare()?,
+        .prepare_in(backing)?,
     );
     let snapshots = Arc::new(PreparedPoolSnapshots::prepare(
         &memory,
@@ -137,17 +161,26 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         NonZeroUsize::MIN,
         FILES,
     )?);
+    let activation = std::sync::Arc::new(effect::cluster! {
+        memory: &memory,
+        region: BOOK_REGION,
+        store_capacity: cafe_support::activation_capacity(),
+    }?);
     let env: Arc<Cafe> = Cafe::open(
         (),
         NonZeroUsize::MIN.saturating_add(15),
         NonZeroUsize::MIN.saturating_add(3),
+        activation,
+    )?;
+    let control = Arc::new(program_memory::scoped(
+        backing,
+        "receipt-book",
+        BookError::Inspection,
+    )?);
+    let program = write_book(path.clone(), memory, snapshots, Arc::clone(&control));
+    let result = futures_executor::block_on(
+        program.run_with_frames(env.clone(), control.frames.try_clone()?),
     );
-    let result =
-        futures_executor::block_on(effect! {
-            run;
-            program: write_book(path.clone(), memory, snapshots),
-            environment: env.clone(),
-        });
     env.base
         .finish()
         .map_err(|error| error.message().to_owned())?;

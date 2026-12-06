@@ -21,13 +21,30 @@ use super::{
 /// A caller-owned resource-page value borrowed by the renderer on each invocation.
 #[derive(Clone)]
 pub enum ResourcePageModel {
-    Form(Arc<ResourceFormPageVM>),
-    List(Arc<ResourceListPageVM>),
-    Detail(Arc<ResourceDetailPageVM>),
-    Dashboard(Arc<ResourceDashboardPageVM>),
+    /// Shared caller-owned form page model.
+    Form(
+        /// Caller-owned form page model retained for rendering.
+        Arc<ResourceFormPageVM>,
+    ),
+    /// Shared caller-owned list page model.
+    List(
+        /// Caller-owned list page model retained for rendering.
+        Arc<ResourceListPageVM>,
+    ),
+    /// Shared caller-owned detail page model.
+    Detail(
+        /// Caller-owned detail page model retained for rendering.
+        Arc<ResourceDetailPageVM>,
+    ),
+    /// Shared caller-owned dashboard page model.
+    Dashboard(
+        /// Caller-owned dashboard page model retained for rendering.
+        Arc<ResourceDashboardPageVM>,
+    ),
 }
 
 impl ResourcePageModel {
+    /// Borrow the retained typed page without cloning its content.
     fn view(&self) -> ResourcePageRef<'_> {
         match self {
             Self::Form(page) => ResourcePageRef::Form(page),
@@ -38,14 +55,21 @@ impl ResourcePageModel {
     }
 }
 
+#[derive(Clone, Copy)]
+/// Borrowed typed page selection used for bounded inspection and rendering.
 enum ResourcePageRef<'a> {
+    /// Borrowed form page for cardinality checks and rendering.
     Form(&'a ResourceFormPageVM),
+    /// Borrowed list page for cardinality checks and rendering.
     List(&'a ResourceListPageVM),
+    /// Borrowed detail page for cardinality/depth checks and rendering.
     Detail(&'a ResourceDetailPageVM),
+    /// Borrowed dashboard page for cardinality checks and rendering.
     Dashboard(&'a ResourceDashboardPageVM),
 }
 
 impl ResourcePageRef<'_> {
+    /// Count the selected page's traversed records and enforce nested detail depth before invoking renderers.
     fn check_model(&self, limits: ResourcePageRenderLimits) -> Result<(), MemoryError> {
         let mut budget = ModelBudget {
             records: limits.model_records.get(),
@@ -102,28 +126,36 @@ impl ResourcePageRef<'_> {
 /// Query and page producer used by a prepared definition reply.
 #[derive(Clone, Copy)]
 pub enum ResourcePageSurface {
+    /// Use list query admission and list page production.
     List,
+    /// Use detail query admission and detail page production.
     Detail,
+    /// Use list query admission and dashboard page production.
     Dashboard,
 }
 
 /// Reply from a definition page, carrying its query/render service failures.
 pub type DefinitionPageReply<E, R> = Effect<Reply<RenderingError<E>, R>, RenderingError<E>, R>;
 
+/// Remaining record budget consumed while inspecting the selected page model.
 struct ModelBudget {
+    /// Number of additional traversed records that may be admitted.
     records: usize,
 }
 
 impl ModelBudget {
+    /// Subtract a record count, returning slot refusal when the budget is exhausted.
     fn count(&mut self, count: usize) -> Result<(), MemoryError> {
         self.records = self.records.checked_sub(count).ok_or(MemoryError::NoSlot)?;
         Ok(())
     }
 
+    /// Charge a supplied shared list's length, with absence contributing no records.
     fn shared<T>(&mut self, source: Option<&SharedList<T>>) -> Result<(), MemoryError> {
         self.count(source.map_or(0, SharedList::len))
     }
 
+    /// Charge fields and their attributes, options, errors, localized tabs, and relation editor records.
     fn fields(&mut self, fields: &[ResourceFieldVM]) -> Result<(), MemoryError> {
         self.count(fields.len())?;
         for field in fields {
@@ -155,6 +187,7 @@ impl ModelBudget {
         Ok(())
     }
 
+    /// Charge list items and metadata/actions, traversing children only when a detail depth is supplied.
     fn items(
         &mut self,
         items: &[ResourceListItemVM],
@@ -178,11 +211,26 @@ impl ModelBudget {
 /// Failure to admit, render or publish a resource page.
 #[derive(Debug)]
 pub enum PreparedResourceReplyError {
-    Request(ServerError),
-    Render(ResourceRenderError),
-    Output(MemoryError),
+    /// The native request could not supply the prepared output capability.
+    Request(
+        /// Native error acquiring prepared output for the request.
+        ServerError,
+    ),
+    /// Canonical resource rendering could not supply a required editor.
+    Render(
+        /// Cause of the missing or invalid resource editor.
+        ResourceRenderError,
+    ),
+    /// Rendered markup exceeded prepared output or combined native/response capacity.
+    Output(
+        /// Memory error from publishing the prepared response.
+        MemoryError,
+    ),
     /// The current resource page cannot be inspected within its admitted limits.
-    Model(MemoryError),
+    Model(
+        /// Memory error raised while inspecting the page model.
+        MemoryError,
+    ),
 }
 
 /// Resource page cardinality, depth and simultaneous native/response byte bounds.
@@ -197,17 +245,18 @@ pub struct ResourcePageRenderLimits {
 }
 
 impl std::fmt::Display for PreparedResourceReplyError {
+    /// Display the underlying request, render, output, or model-admission failure.
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Request(error) => write!(formatter, "{error}"),
             Self::Render(error) => write!(formatter, "{error}"),
-            Self::Output(error) => write!(formatter, "{error}"),
-            Self::Model(error) => write!(formatter, "{error}"),
+            Self::Output(error) | Self::Model(error) => write!(formatter, "{error}"),
         }
     }
 }
 
 impl std::error::Error for PreparedResourceReplyError {
+    /// Expose the typed underlying failure for error-chain inspection.
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Request(error) => Some(error),
@@ -221,6 +270,9 @@ impl std::error::Error for PreparedResourceReplyError {
 ///
 /// Before copying, count the returned Maud string's capacity together with the
 /// full physical destination. A refusal preserves existing destination bytes.
+///
+/// # Errors
+/// Returns a memory error if markup/destination overlap exceeds the bound, arithmetic overflows, or the destination cannot fit the markup.
 pub fn write_maud_markup(
     output: &mut Buffer<'_>,
     markup: Markup,
@@ -234,6 +286,7 @@ pub fn write_maud_markup(
     output.extend_from_slice(markup.as_bytes())
 }
 
+/// Reject combined native/response capacity exceeding the caller's selected bound.
 fn check_markup_overlap(requested: Bytes, capacity: Bytes) -> Result<(), MemoryError> {
     if requested > capacity {
         return Err(MemoryError::ValueTooLarge {
@@ -276,6 +329,7 @@ where
     }
 }
 
+/// Publish a retained prepared byte view as UTF-8 HTML.
 fn prepared_html_reply<E: Send + 'static, R: Send + Sync + 'static>(
     body: BufferView<'static>,
 ) -> Reply<E, R> {
@@ -325,7 +379,10 @@ impl ResourcePageRenderer {
         on_error: impl Fn(PreparedResourceReplyError) -> E + Send + Sync + 'static,
     ) -> Effect<Reply<E, R>, E, R> {
         let renderer = self.clone();
-        let request = request.clone();
+        let request = match request.try_clone() {
+            Ok(request) => request,
+            Err(error) => return effect::effect_die! { defect: effect::Defect::from(error), },
+        };
         effect::effect_try_sync! {
             body: move || {
                 let output = take_page_output(&request, limits)?;
@@ -428,6 +485,7 @@ impl ResourcePageRenderer {
         }
     }
 
+    /// Reserve output before evaluating an effectful model and keep it retained through bounded rendering.
     fn reply_from_model<A, E, R>(
         &self,
         model: Effect<A, E, R>,
@@ -447,7 +505,7 @@ impl ResourcePageRenderer {
             let model = model.clone();
             let on_error = on_error.clone();
             let request = server! { request; }?;
-            let request_for_output = request.clone();
+            let request_for_output = match request.try_clone() { Ok(request) => request, Err(error) => effect::effect_die! { defect: effect::Defect::from(error), }? };
             let on_reserve_error = on_error.clone();
             let output = effect::effect_try_sync! {
                 once;
@@ -463,6 +521,7 @@ impl ResourcePageRenderer {
         }
     }
 
+    /// Inspect model limits, render the typed page, and copy markup into the already reserved reply buffer.
     fn render_in_output<E: Send + 'static, R: Send + Sync + 'static>(
         &self,
         request: &Request,
@@ -486,6 +545,7 @@ impl ResourcePageRenderer {
     }
 }
 
+/// Claim the native request output slot and validate its capacity against the combined bound.
 fn take_page_output(
     request: &Request,
     limits: ResourcePageRenderLimits,

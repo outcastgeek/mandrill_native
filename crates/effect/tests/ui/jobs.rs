@@ -1,4 +1,4 @@
-use mandrill_effect::{BlockingExecutor, CpuExecutor, Defect, Effect, HasBlockingExecutor, HasCpuExecutor, ScheduledJob};
+use effect::{BlockingExecutor, CpuExecutor, Defect, Effect, HasBlockingExecutor, HasCpuExecutor, ScheduledJob};
 use std::cell::Cell;
 
 struct Workers;

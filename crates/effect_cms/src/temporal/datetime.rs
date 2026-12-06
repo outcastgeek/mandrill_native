@@ -453,9 +453,9 @@ fn format_localized_time<C: TemporalContext + ?Sized>(ctx: &C, value: &ZonedDate
     let translated = ctx.translate(TIME_FORMAT_KEY, &[]);
     let mut layout = translated.trim().to_owned();
     if layout.is_empty() || layout == TIME_FORMAT_KEY {
-        layout = "15:04".to_owned();
+        "15:04".clone_into(&mut layout);
         if ctx.translate(USE_24_HOUR_KEY, &[]) == "false" {
-            layout = "3:04 PM".to_owned();
+            "3:04 PM".clone_into(&mut layout);
         }
     }
     format_layout(value, &layout)
@@ -463,7 +463,7 @@ fn format_localized_time<C: TemporalContext + ?Sized>(ctx: &C, value: &ZonedDate
 
 /// Format a localized date/time.
 #[must_use]
-pub(crate) fn format_localized_date_time_in_zone<C: TemporalContext + ?Sized>(
+pub fn format_localized_date_time_in_zone<C: TemporalContext + ?Sized>(
     ctx: &C,
     date_time: &str,
     time_zone: &str,
@@ -528,14 +528,14 @@ pub fn format_localized_date_short<C: TemporalContext + ?Sized>(
 
 /// Format the three source UNIX layouts without chrono's civil-year bound.
 fn format_unix(unix_ts: i64, local: &TemporalZone, layout: &str) -> String {
+    const ABSOLUTE_YEARS: i128 = 292_277_022_400;
+    const DAYS_PER_ERA: i128 = 146_097;
+    const UNIX_TO_ABSOLUTE: i128 = (ABSOLUTE_YEARS / 400 * DAYS_PER_ERA + 719_468) * 86_400;
     if unix_ts == 0 {
         return String::new();
     }
     // Go's presentation epoch is March 1, -292277022400. Its unsigned
     // absolute seconds retain the source wrapping behavior at i64 extremes.
-    const ABSOLUTE_YEARS: i128 = 292_277_022_400;
-    const DAYS_PER_ERA: i128 = 146_097;
-    const UNIX_TO_ABSOLUTE: i128 = (ABSOLUTE_YEARS / 400 * DAYS_PER_ERA + 719_468) * 86_400;
     let seconds =
         (i128::from(unix_ts) + i128::from(local.unix_offset_seconds(unix_ts)) + UNIX_TO_ABSOLUTE)
             .rem_euclid(1_i128 << 64);
@@ -543,7 +543,7 @@ fn format_unix(unix_ts: i64, local: &TemporalZone, layout: &str) -> String {
     let era = days / DAYS_PER_ERA;
     let day_of_era = days % DAYS_PER_ERA;
     let year_of_era =
-        (day_of_era - day_of_era / 1460 + day_of_era / 36524 - day_of_era / 146096) / 365;
+        (day_of_era - day_of_era / 1460 + day_of_era / 36524 - day_of_era / 146_096) / 365;
     let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
     let march_month = (5 * day_of_year + 2) / 153;
     let day = day_of_year - (153 * march_month + 2) / 5 + 1;
@@ -557,9 +557,21 @@ fn format_unix(unix_ts: i64, local: &TemporalZone, layout: &str) -> String {
     if layout == LOCAL_DATE_LAYOUT {
         return format!("{year_text}-{month:02}-{day:02}");
     }
-    let month_name = [
-        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
-    ][(month - 1) as usize];
+    // The civil-date calculation above yields months 1 through 12.
+    let month_name = match month {
+        1 => "Jan",
+        2 => "Feb",
+        3 => "Mar",
+        4 => "Apr",
+        5 => "May",
+        6 => "Jun",
+        7 => "Jul",
+        8 => "Aug",
+        9 => "Sep",
+        10 => "Oct",
+        11 => "Nov",
+        _ => "Dec",
+    };
     if layout == "Jan 2, 2006 15:04" {
         let daytime = seconds % 86_400;
         format!(

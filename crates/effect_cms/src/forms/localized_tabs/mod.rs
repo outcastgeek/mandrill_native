@@ -26,32 +26,41 @@ use std::sync::Arc;
 
 use effect_server::Request;
 use maud::Markup;
+
+type LocalizedFieldIdentity = Arc<dyn Fn(&str) -> String + Send + Sync + 'static>;
+type LocalizedPlaceholder = Arc<dyn Fn(&Request) -> String + Send + Sync + 'static>;
+type LocalizedPanelRenderer =
+    Arc<dyn Fn(&LocalizedTextAreaPanelVM) -> Markup + Send + Sync + 'static>;
+type LocalizedFormatRenderer =
+    Arc<dyn Fn(&LocalizedFormatSelectVM) -> Markup + Send + Sync + 'static>;
 use url::form_urlencoded;
 
 use crate::attachments::{MediaAttachmentFormItem, MediaAttachmentManagerProps};
 use crate::commands::InputBytes;
 use crate::localization::{
-    FormatNormalizer, FormatNormalizerRef, LocalizedContentDraft, LocalizedTextDraft, Normalizer, TranslateKeyFunc,
-    normalize_authoring_language,
+    FormatNormalizer, FormatNormalizerRef, LocalizedContentDraft, LocalizedTextDraft, Normalizer,
+    TranslateKeyFunc, normalize_authoring_language,
 };
 use crate::queries::first_non_blank;
 use crate::validation::{ValidationIssueVM, trim_unicode_whitespace};
 
+/// Localized authoring state, signal names, form attributes and client actions.
 mod authoring;
-mod render;
+/// The localized label's single-string formatting boundary.
 mod label_format;
+/// Maud rendering for the localized tabs widget, its alerts and helper panels.
+mod render;
 use label_format::format_with_language_name;
 
 pub use self::authoring::{
     LOCALIZED_TRANSLATION_WIDGET_KEY_FIELD_NAME, LocalizedAuthoringSignals,
-    LocalizedTabsAuthoringOptions, LocalizedTabsAuthoringProps, localized_authoring_form_attributes,
-    localized_authoring_form_attributes_for_widgets, localized_authoring_signals_for_widget,
-    localized_field_attributes, localized_field_signal_name,
-    localized_form_error_alert_class, localized_format_attributes,
-    localized_format_signal_name, localized_has_content_signal_name,
-    localized_normalize_language, localized_submit_control_attributes,
-    new_localized_tabs_authoring_props, normalize_localized_signal_part,
-    set_localized_authoring_availability,
+    LocalizedTabsAuthoringOptions, LocalizedTabsAuthoringProps,
+    localized_authoring_form_attributes, localized_authoring_form_attributes_for_widgets,
+    localized_authoring_signals_for_widget, localized_field_attributes,
+    localized_field_signal_name, localized_form_error_alert_class, localized_format_attributes,
+    localized_format_signal_name, localized_has_content_signal_name, localized_normalize_language,
+    localized_submit_control_attributes, new_localized_tabs_authoring_props,
+    normalize_localized_signal_part, set_localized_authoring_availability,
 };
 pub use self::render::{
     localized_form_error_alert, localized_format_select, localized_live_submit_alerts,
@@ -64,11 +73,10 @@ pub use self::render::{
 pub const MEDIA_SHORTCODE_TOOLBAR_HELP_KEY: &str = "media.shortcode.toolbar_help";
 
 /// Resolves a language's display name.
-pub type LocalizedLanguageNameFunc =
-    Arc<dyn Fn(&Request, &str) -> String + Send + Sync + 'static>;
+pub type LocalizedLanguageNameFunc = TranslateKeyFunc<Request>;
 
 /// The request-scoped localization runtime.
-#[derive(Clone, Default)]
+#[derive(Default)]
 pub struct LocalizedTabsRuntime {
     /// The current request.
     pub request: Option<Request>,
@@ -115,7 +123,7 @@ pub struct LocalizedTabsAuthoringConfig {
 }
 
 /// Configures the media tools.
-#[derive(Clone, Default)]
+#[derive(Default)]
 pub struct LocalizedTabsMediaToolsConfig {
     /// The request that overrides the runtime request.
     pub request: Option<Request>,
@@ -145,7 +153,7 @@ impl std::fmt::Debug for LocalizedTabsMediaToolsConfig {
 }
 
 /// Configures the localized tabs props.
-#[derive(Clone, Debug, Default)]
+#[derive(Debug, Default)]
 pub struct LocalizedTabsPropsOptions {
     /// The localization runtime.
     pub runtime: LocalizedTabsRuntime,
@@ -183,7 +191,7 @@ impl LocalizedTabLabelMode {
 
     /// The value as written.
     #[must_use]
-    pub fn as_str(&self) -> &str {
+    pub const fn as_str(&self) -> &str {
         self.0.as_str()
     }
 }
@@ -212,7 +220,7 @@ pub struct LocalizedTabLabelOptions {
 }
 
 /// Configures one localized text tab set.
-#[derive(Clone, Default)]
+#[derive(Default)]
 pub struct LocalizedTextTabSetOptions {
     /// The localization runtime.
     pub runtime: LocalizedTabsRuntime,
@@ -229,7 +237,7 @@ pub struct LocalizedTextTabSetOptions {
     /// The placeholder key.
     pub placeholder_key: String,
     /// The panel renderer.
-    pub panel: Option<Arc<dyn Fn(&LocalizedTextAreaPanelVM) -> Markup + Send + Sync + 'static>>,
+    pub panel: Option<LocalizedPanelRenderer>,
 }
 
 impl std::fmt::Debug for LocalizedTextTabSetOptions {
@@ -247,7 +255,7 @@ impl std::fmt::Debug for LocalizedTextTabSetOptions {
 }
 
 /// Configures one localized content tab set.
-#[derive(Clone, Default)]
+#[derive(Default)]
 pub struct LocalizedContentTabSetOptions {
     /// The text tab options.
     pub text: LocalizedTextTabSetOptions,
@@ -351,14 +359,25 @@ pub fn translated_language_name_tab_label(key: &str) -> LocalizedTabLabelOptions
 }
 
 /// Build the localized tabs props.
-#[must_use]
+///
+/// # Errors
+/// Returns a memory error if an obligatory media request cannot be retained before translation/render callbacks.
 pub fn new_localized_tabs_props(
     request: &Request,
     options: LocalizedTabsPropsOptions,
-) -> LocalizedTabsProps {
+) -> Result<LocalizedTabsProps, effect::memory::MemoryError> {
+    let mut options = options;
+    if let Some(media) = &mut options.media_tools
+        && media.request.is_none()
+    {
+        media.request = Some(request.try_clone()?);
+    }
     let runtime = options.runtime;
     let mut props = LocalizedTabsProps {
-        default_value: first_non_blank(&[options.default_value.clone(), runtime.default_value.clone()]),
+        default_value: first_non_blank(&[
+            options.default_value.clone(),
+            runtime.default_value.clone(),
+        ]),
         aria_label: translate_runtime_key(request, &runtime, options.aria_label_key.as_str()),
         default_badge_text: translate_runtime_key(
             request,
@@ -391,9 +410,9 @@ pub fn new_localized_tabs_props(
             request,
             &runtime,
             media_tools,
-        )));
+        )?));
     }
-    props
+    Ok(props)
 }
 
 /// Build the localized text tab set from text drafts.
@@ -403,7 +422,11 @@ pub fn build_localized_text_tab_set(
     drafts: &[LocalizedTextDraft],
     options: &LocalizedTextTabSetOptions,
 ) -> Vec<LocalizedTab> {
-    build_localized_text_tabs(request, drafts, &localized_text_tabs_options(request, options))
+    build_localized_text_tabs(
+        request,
+        drafts,
+        &localized_text_tabs_options(request, options),
+    )
 }
 
 /// Build the localized description tab set from content drafts.
@@ -455,14 +478,10 @@ pub fn build_localized_content_tab_set(
 pub fn localized_field_name_func(
     field_key: &str,
     normalize: Option<Normalizer>,
-) -> Arc<dyn Fn(&str) -> String + Send + Sync + 'static> {
+) -> LocalizedFieldIdentity {
     let field_key = field_key.to_owned();
     Arc::new(move |lang: &str| {
-        crate::localization::localized_field_name(
-            field_key.as_str(),
-            lang,
-            normalize.as_deref(),
-        )
+        crate::localization::localized_field_name(field_key.as_str(), lang, normalize.as_deref())
     })
 }
 
@@ -471,7 +490,7 @@ pub fn localized_field_name_func(
 pub fn localized_field_id_func(
     field_key: &str,
     normalize: Option<Normalizer>,
-) -> Arc<dyn Fn(&str) -> String + Send + Sync + 'static> {
+) -> LocalizedFieldIdentity {
     let field_key = field_key.trim().to_owned();
     Arc::new(move |lang: &str| {
         if field_key.is_empty() {
@@ -490,7 +509,7 @@ pub fn new_localized_format_select_helper(
     request: &Request,
     runtime: &LocalizedTabsRuntime,
     config: Option<&LocalizedFormatSelectConfig>,
-) -> Option<Arc<dyn Fn(&LocalizedFormatSelectVM) -> Markup + Send + Sync + 'static>> {
+) -> Option<LocalizedFormatRenderer> {
     let config = config?;
     let options = localized_format_options(request, runtime, &config.options);
     let label = translate_runtime_key(request, runtime, config.label_key.as_str());
@@ -572,43 +591,62 @@ fn new_localized_tabs_media_tools_props(
     request: &Request,
     runtime: &LocalizedTabsRuntime,
     config: LocalizedTabsMediaToolsConfig,
-) -> LocalizedMediaToolsProps {
-    let media_request = config.request.unwrap_or_else(|| request.clone());
-    new_localized_media_tools_props(LocalizedMediaToolsOptions {
-        request: Some(media_request.clone()),
-        shortcode_base_url: first_non_blank(&[
-            config.shortcode_base_url,
-            runtime.media_shortcode_base_url.clone(),
-        ]),
-        owner_form_id: InputBytes::default(),
-        attachment_id: InputBytes::default(),
-        field_key: config.field_key,
-        help_text: first_non_blank(&[
-            config.help_text,
-            translate_runtime_key(&media_request, runtime, config.help_text_key.as_str()),
-        ]),
-        label: String::new(),
-        manager: config.manager,
-    })
+) -> Result<LocalizedMediaToolsProps, effect::memory::MemoryError> {
+    let media_request = match config.request {
+        Some(request) => request,
+        None => request.try_clone()?,
+    };
+    let help_text = first_non_blank(&[
+        config.help_text,
+        translate_runtime_key(&media_request, runtime, config.help_text_key.as_str()),
+    ]);
+    Ok(new_localized_media_tools_props(
+        LocalizedMediaToolsOptions {
+            request: Some(media_request),
+            shortcode_base_url: first_non_blank(&[
+                config.shortcode_base_url,
+                runtime.media_shortcode_base_url.clone(),
+            ]),
+            owner_form_id: InputBytes::default(),
+            attachment_id: InputBytes::default(),
+            field_key: config.field_key,
+            help_text,
+            label: String::new(),
+            manager: config.manager,
+        },
+    ))
 }
 
 fn localized_tab_label_func(
     _request: &Request,
     runtime: &LocalizedTabsRuntime,
     options: &LocalizedTabLabelOptions,
-) -> Arc<dyn Fn(&Request, &str) -> String + Send + Sync + 'static> {
-    let runtime = runtime.clone();
+) -> TranslateKeyFunc<Request> {
+    let translate = runtime.translate_key.clone();
+    let language_name = runtime.language_name.clone();
     let options = options.clone();
-    Arc::new(move |request: &Request, lang: &str| match options.mode.as_str() {
-        LOCALIZED_TAB_LABEL_TRANSLATED => translate_runtime_key(request, &runtime, options.key.as_str()),
-        LOCALIZED_TAB_LABEL_TRANSLATED_WITH_LANGUAGE_NAME => {
-            let label = translate_runtime_key(request, &runtime, options.key.as_str());
-            if label.is_empty() {
-                return localized_runtime_language_name(request, &runtime, lang);
+    Arc::new(move |request: &Request, lang: &str| {
+        let name = || {
+            language_name
+                .as_ref()
+                .map(|resolve| resolve(request, lang).trim().to_owned())
+                .filter(|name| !name.is_empty())
+                .unwrap_or_else(|| lang.trim().to_owned())
+        };
+        match options.mode.as_str() {
+            LOCALIZED_TAB_LABEL_TRANSLATED => {
+                translate_key(request, translate.as_ref(), options.key.as_str())
             }
-            format_with_language_name(label.as_str(), localized_runtime_language_name(request, &runtime, lang).as_str())
+            LOCALIZED_TAB_LABEL_TRANSLATED_WITH_LANGUAGE_NAME => {
+                let label = translate_key(request, translate.as_ref(), options.key.as_str());
+                if label.is_empty() {
+                    name()
+                } else {
+                    format_with_language_name(label.as_str(), name().as_str())
+                }
+            }
+            _ => name(),
         }
-        _ => localized_runtime_language_name(request, &runtime, lang),
     })
 }
 
@@ -616,35 +654,28 @@ fn localized_placeholder_func(
     _request: &Request,
     runtime: &LocalizedTabsRuntime,
     key: &str,
-) -> Arc<dyn Fn(&Request) -> String + Send + Sync + 'static> {
-    let runtime = runtime.clone();
+) -> LocalizedPlaceholder {
+    let translate = runtime.translate_key.clone();
     let key = key.to_owned();
-    Arc::new(move |request: &Request| translate_runtime_key(request, &runtime, key.as_str()))
-}
-
-fn localized_runtime_language_name(
-    request: &Request,
-    runtime: &LocalizedTabsRuntime,
-    lang: &str,
-) -> String {
-    if let Some(language_name) = runtime.language_name.as_ref() {
-        let name = language_name(request, lang).trim().to_owned();
-        if !name.is_empty() {
-            return name;
-        }
-    }
-    lang.trim().to_owned()
+    Arc::new(move |request: &Request| translate_key(request, translate.as_ref(), key.as_str()))
 }
 
 fn translate_runtime_key(request: &Request, runtime: &LocalizedTabsRuntime, key: &str) -> String {
+    translate_key(request, runtime.translate_key.as_ref(), key)
+}
+fn translate_key(
+    request: &Request,
+    translate: Option<&TranslateKeyFunc<Request>>,
+    key: &str,
+) -> String {
     let key = key.trim();
     if key.is_empty() {
         return String::new();
     }
-    match runtime.translate_key.as_ref() {
-        Some(translate) => translate(request, key).trim().to_owned(),
-        None => key.to_owned(),
-    }
+    translate.map_or_else(
+        || key.to_owned(),
+        |translate| translate(request, key).trim().to_owned(),
+    )
 }
 
 /// One localized text-area panel's inputs.
@@ -703,17 +734,17 @@ pub struct LocalizedTextTabsOptions {
     /// The caller's language normalizer.
     pub normalize_language: Option<Normalizer>,
     /// The field-name function.
-    pub field_name: Option<Arc<dyn Fn(&str) -> String + Send + Sync + 'static>>,
+    pub field_name: Option<LocalizedFieldIdentity>,
     /// The field-id function.
-    pub field_id: Option<Arc<dyn Fn(&str) -> String + Send + Sync + 'static>>,
+    pub field_id: Option<LocalizedFieldIdentity>,
     /// The tab-label function.
-    pub tab_label: Option<Arc<dyn Fn(&Request, &str) -> String + Send + Sync + 'static>>,
+    pub tab_label: Option<TranslateKeyFunc<Request>>,
     /// The field-label function.
-    pub field_label: Option<Arc<dyn Fn(&Request, &str) -> String + Send + Sync + 'static>>,
+    pub field_label: Option<TranslateKeyFunc<Request>>,
     /// The placeholder function.
-    pub placeholder: Option<Arc<dyn Fn(&Request) -> String + Send + Sync + 'static>>,
+    pub placeholder: Option<LocalizedPlaceholder>,
     /// The panel renderer.
-    pub panel: Option<Arc<dyn Fn(&LocalizedTextAreaPanelVM) -> Markup + Send + Sync + 'static>>,
+    pub panel: Option<LocalizedPanelRenderer>,
 }
 
 impl std::fmt::Debug for LocalizedTextTabsOptions {
@@ -733,14 +764,13 @@ pub struct LocalizedContentTabsOptions {
     /// The text tab options.
     pub text: LocalizedTextTabsOptions,
     /// The format field-name function.
-    pub format_field_name: Option<Arc<dyn Fn(&str) -> String + Send + Sync + 'static>>,
+    pub format_field_name: Option<LocalizedFieldIdentity>,
     /// The format field-id function.
-    pub format_field_id: Option<Arc<dyn Fn(&str) -> String + Send + Sync + 'static>>,
+    pub format_field_id: Option<LocalizedFieldIdentity>,
     /// The caller's content-format normalizer.
     pub normalize_format: Option<FormatNormalizer>,
     /// The after-helpers renderer.
-    pub after_helpers:
-        Option<Arc<dyn Fn(&LocalizedFormatSelectVM) -> Markup + Send + Sync + 'static>>,
+    pub after_helpers: Option<LocalizedFormatRenderer>,
 }
 
 impl std::fmt::Debug for LocalizedContentTabsOptions {
@@ -760,7 +790,11 @@ pub fn build_localized_text_tabs(
     options: &LocalizedTextTabsOptions,
 ) -> Vec<LocalizedTab> {
     build_localized_description_tabs(request, drafts, options, |draft: &LocalizedTextDraft| {
-        (draft.lang.clone(), draft.description.clone(), draft.required)
+        (
+            draft.lang.clone(),
+            draft.description.clone(),
+            draft.required,
+        )
     })
 }
 
@@ -772,7 +806,11 @@ pub fn build_localized_content_description_tabs(
     options: &LocalizedTextTabsOptions,
 ) -> Vec<LocalizedTab> {
     build_localized_description_tabs(request, drafts, options, |draft: &LocalizedContentDraft| {
-        (draft.lang.clone(), draft.description.clone(), draft.required)
+        (
+            draft.lang.clone(),
+            draft.description.clone(),
+            draft.required,
+        )
     })
 }
 
@@ -785,7 +823,10 @@ fn build_localized_description_tabs<T>(
     let mut tabs = Vec::with_capacity(drafts.len());
     for value in drafts {
         let (draft_lang, description, required) = project(value);
-        let lang = normalize_authoring_language(draft_lang.as_str(), options.normalize_language.as_deref());
+        let lang = normalize_authoring_language(
+            draft_lang.as_str(),
+            options.normalize_language.as_deref(),
+        );
         let field_id = localized_text_field_id(lang.as_str(), options);
         let field_label = localized_field_label(request, lang.as_str(), options);
         let label = localized_tab_label(request, lang.as_str(), options);
@@ -799,7 +840,7 @@ fn build_localized_description_tabs<T>(
             options,
         );
         tabs.push(LocalizedTab {
-            value: lang.clone(),
+            value: lang,
             label,
             required,
             has_content: !trim_unicode_whitespace(description.as_bytes()).is_empty(),
@@ -848,7 +889,7 @@ pub fn build_localized_content_tabs(
             &options.text,
         );
         tabs.push(LocalizedTab {
-            value: lang.clone(),
+            value: lang,
             label,
             required: draft.required,
             has_content: !trim_unicode_whitespace(draft.content.as_bytes()).is_empty(),
@@ -885,13 +926,11 @@ fn localized_text_panel(
     let name = options
         .field_name
         .as_ref()
-        .map(|field_name| field_name(lang))
-        .unwrap_or_default();
+        .map_or_default(|field_name| field_name(lang));
     let placeholder = options
         .placeholder
         .as_ref()
-        .map(|placeholder| placeholder(request))
-        .unwrap_or_default();
+        .map_or_default(|placeholder| placeholder(request));
     Some(panel(&LocalizedTextAreaPanelVM {
         lang: lang.to_owned(),
         name,
@@ -916,13 +955,11 @@ fn localized_format_helper(
     let name = options
         .format_field_name
         .as_ref()
-        .map(|field_name| field_name(lang))
-        .unwrap_or_default();
+        .map_or_default(|field_name| field_name(lang));
     let id = options
         .format_field_id
         .as_ref()
-        .map(|field_id| field_id(lang))
-        .unwrap_or_default();
+        .map_or_default(|field_id| field_id(lang));
     Some(after_helpers(&LocalizedFormatSelectVM {
         lang: lang.to_owned(),
         name,
@@ -939,10 +976,10 @@ fn localized_tab_label(
     lang: &str,
     options: &LocalizedTextTabsOptions,
 ) -> String {
-    match options.tab_label.as_ref() {
-        Some(tab_label) => tab_label(request, lang).trim().to_owned(),
-        None => lang.to_owned(),
-    }
+    options.tab_label.as_ref().map_or_else(
+        || lang.to_owned(),
+        |tab_label| tab_label(request, lang).trim().to_owned(),
+    )
 }
 
 fn localized_field_label(
@@ -950,30 +987,30 @@ fn localized_field_label(
     lang: &str,
     options: &LocalizedTextTabsOptions,
 ) -> String {
-    match options.field_label.as_ref() {
-        Some(field_label) => field_label(request, lang).trim().to_owned(),
-        None => localized_tab_label(request, lang, options),
-    }
+    options.field_label.as_ref().map_or_else(
+        || localized_tab_label(request, lang, options),
+        |field_label| field_label(request, lang).trim().to_owned(),
+    )
 }
 
 fn localized_text_field_id(lang: &str, options: &LocalizedTextTabsOptions) -> String {
-    match options.field_id.as_ref() {
-        Some(field_id) => field_id(lang).trim().to_owned(),
-        None => String::new(),
-    }
+    options
+        .field_id
+        .as_ref()
+        .map_or_else(String::new, |field_id| field_id(lang).trim().to_owned())
 }
 
 fn normalize_localized_format(
     format: &[u8],
     normalize: Option<FormatNormalizerRef<'_>>,
 ) -> InputBytes {
-    match normalize {
-        Some(normalize) => {
+    normalize.map_or_else(
+        || InputBytes::from(trim_unicode_whitespace(format)),
+        |normalize| {
             let normalized = normalize(format);
             InputBytes::from(trim_unicode_whitespace(normalized.as_bytes()))
-        }
-        None => InputBytes::from(trim_unicode_whitespace(format)),
-    }
+        },
+    )
 }
 
 /// One rendered content-format option.
@@ -1001,7 +1038,7 @@ pub struct LocalizedFormatSelectProps {
 }
 
 /// Configures the media tools.
-#[derive(Clone, Default)]
+#[derive(Default)]
 pub struct LocalizedMediaToolsOptions {
     /// The request; absent is the nil-request contract.
     pub request: Option<Request>,
@@ -1042,11 +1079,15 @@ pub fn new_localized_media_tools_props(
     options: LocalizedMediaToolsOptions,
 ) -> LocalizedMediaToolsProps {
     let manager = options.manager.as_ref();
-    let mut owner_form_id = options.owner_form_id.trim().to_owned();
-    let mut attachment_id = options.attachment_id.trim().to_owned();
+    let mut owner_form_id = options.owner_form_id.trim();
+    let mut attachment_id = options.attachment_id.trim();
     if let Some(manager) = manager {
-        if owner_form_id.is_empty() { owner_form_id = manager.mounts.owner_form_id.trim(); }
-        if attachment_id.is_empty() { attachment_id = manager.mounts.section_id.trim(); }
+        if owner_form_id.is_empty() {
+            owner_form_id = manager.mounts.owner_form_id.trim();
+        }
+        if attachment_id.is_empty() {
+            attachment_id = manager.mounts.section_id.trim();
+        }
     }
     let mut props = LocalizedMediaToolsProps {
         request: options.request,
@@ -1062,10 +1103,10 @@ pub fn new_localized_media_tools_props(
         attachments: Vec::new(),
     };
     if let Some(manager) = manager {
-        props.scope = manager.scope.trim().to_owned();
-        props.dialog_id = manager.mounts.shortcode_dialog_id.trim().to_owned();
-        props.root_id = manager.mounts.shortcode_root_id.trim().to_owned();
-        props.attachments = manager.attachments.clone();
+        props.scope = manager.scope.trim();
+        props.dialog_id = manager.mounts.shortcode_dialog_id.trim();
+        props.root_id = manager.mounts.shortcode_root_id.trim();
+        props.attachments.clone_from(&manager.attachments);
     }
     props
 }
@@ -1098,11 +1139,19 @@ pub fn localized_media_open_url(
         ("field_label", field_label.as_bytes()),
     ];
     params.sort_by(|left, right| left.0.cmp(right.0));
-    let query = params.into_iter().map(|(name, value)| {
-        format!("{}={}", form_urlencoded::byte_serialize(name.trim().as_bytes()).collect::<String>(), form_urlencoded::byte_serialize(crate::validation::trim_unicode_whitespace(value)).collect::<String>())
-    }).collect::<Vec<_>>().join("&");
+    let query = params
+        .into_iter()
+        .map(|(name, value)| {
+            format!(
+                "{}={}",
+                form_urlencoded::byte_serialize(name.trim().as_bytes()).collect::<String>(),
+                form_urlencoded::byte_serialize(crate::validation::trim_unicode_whitespace(value))
+                    .collect::<String>()
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("&");
     append_query_string(props.open_url.as_str(), &query)
-
 }
 
 /// Whether the props carry a renderable media-tools mount.
@@ -1207,7 +1256,7 @@ impl std::fmt::Debug for LocalizedTabsProps {
 }
 
 /// The media tools inside localized tabs.
-#[derive(Clone, Default)]
+#[derive(Default)]
 pub struct LocalizedMediaToolsProps {
     /// The request.
     pub request: Option<Request>,
@@ -1251,6 +1300,7 @@ impl std::fmt::Debug for LocalizedMediaToolsProps {
     }
 }
 
-pub(crate) fn media_insert_action(media: &LocalizedMediaToolsProps) -> String {
+/// Returns the picker URL used to insert media from a localized tab.
+pub fn media_insert_action(media: &LocalizedMediaToolsProps) -> String {
     media.open_url.clone()
 }

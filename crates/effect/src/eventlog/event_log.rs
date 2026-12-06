@@ -200,8 +200,137 @@ impl<P: Send + Sync + 'static, A: Send + 'static, E: Send + 'static> EventLog<P,
     ///
     /// # Returns
     /// Type: `Self`.
-    pub fn new(definition: EventDefinition<P, A, E>, commit: EventCommitPolicy) -> Self {
+    pub const fn new(definition: EventDefinition<P, A, E>, commit: EventCommitPolicy) -> Self {
         Self { definition, commit }
+    }
+
+    fn event_envelope(
+        definition: &EventDefinition<P, A, E>,
+        identity: (&EventJournalId, &AggregateId, &EventId, UtcMillis),
+        payload: &P,
+        outcome: Option<&Result<A, E>>,
+    ) -> Result<EventEnvelope, EventCodecError> {
+        let (journal, aggregate, event, occurred_at) = identity;
+        definition.envelope(
+            journal.clone(),
+            aggregate.clone(),
+            event.clone(),
+            payload,
+            outcome,
+            occurred_at,
+        )
+    }
+
+    fn handle_receipt<R, HandlerError>(
+        definition: &EventDefinition<P, A, E>,
+        expected_envelope: &EventEnvelope,
+        expected: JournalCursor,
+        result: &Arc<Mutex<Option<Result<A, E>>>>,
+        receipt: AppendReceipt,
+    ) -> EventRunEffect<A, E, HandlerError, R>
+    where
+        R: HasEventJournal + Send + Sync + 'static,
+        HandlerError: Send + 'static,
+    {
+        match receipt {
+            AppendReceipt::Accepted { event } => {
+                if event == expected_envelope.id {
+                    effect_sync! { body: || EventRunOutcome::Accepted, }
+                } else {
+                    crate::effect_from_result! { once; result: Err(
+                        EventRunError::InvalidCommitReceipt {
+                            requested: expected_envelope.id.clone(),
+                            recorded: event,
+                        },
+                    ), }
+                }
+            }
+            AppendReceipt::Decided(AppendDecision::Committed(entry)) => {
+                if entry.event != *expected_envelope
+                    || expected.value().checked_add(1) != Some(entry.sequence.get())
+                {
+                    return crate::effect_from_result! { once; result: Err(
+                        EventRunError::InvalidCommitReceipt {
+                            requested: expected_envelope.id.clone(),
+                            recorded: entry.event.id,
+                        },
+                    ), };
+                }
+                let result = result
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .take()
+                    .ok_or(EventRunError::InputConsumed)
+                    .map(|result| EventRunOutcome::Committed {
+                        result,
+                        cursor: JournalCursor::new(entry.sequence.get()),
+                    });
+                crate::effect_from_result! { once; result: result, }
+            }
+            AppendReceipt::Decided(AppendDecision::Duplicate(entry)) => {
+                if entry.event != *expected_envelope {
+                    return effect_sync! {
+                        body: || {
+                        EventRunOutcome::ConflictingEventId
+                    }, };
+                }
+                let result = definition
+                    .decode_outcome(&entry.event)
+                    .map_err(recorded_outcome_error)
+                    .map(|result| EventRunOutcome::Duplicate {
+                        result,
+                        cursor: JournalCursor::new(entry.sequence.get()),
+                    });
+                crate::effect_from_result! { once; result: result, }
+            }
+            AppendReceipt::Decided(AppendDecision::ConflictingEventId) => {
+                effect_sync! { body: || EventRunOutcome::ConflictingEventId, }
+            }
+            AppendReceipt::Decided(AppendDecision::CompactedEventId) => {
+                effect_sync! { body: || EventRunOutcome::CompactedEventId, }
+            }
+            AppendReceipt::Decided(AppendDecision::StaleCursor { actual }) => effect_sync! {
+                body: move || EventRunOutcome::StaleCursor {
+                actual,
+            }, },
+        }
+    }
+
+    fn duplicate<R, HandlerError>(
+        definition: &EventDefinition<P, A, E>,
+        existing: &super::JournalEntry,
+        identity: (&EventJournalId, &AggregateId, &EventId, UtcMillis),
+        payload: &P,
+    ) -> EventRunEffect<A, E, HandlerError, R>
+    where
+        R: HasEventJournal + Send + Sync + 'static,
+        HandlerError: Send + 'static,
+    {
+        let (journal, aggregate, event, occurred_at) = identity;
+        let intent = match Self::event_envelope(
+            definition,
+            (journal, aggregate, event, occurred_at),
+            payload,
+            None,
+        ) {
+            Ok(intent) => intent,
+            Err(error) => {
+                return crate::effect_from_result! { once; result: Err(EventRunError::Codec(
+                    error,
+                )), };
+            }
+        };
+        if !same_event_intent(&existing.event, &intent) {
+            return effect_sync! { body: || EventRunOutcome::ConflictingEventId, };
+        }
+        let result = definition
+            .decode_outcome(&existing.event)
+            .map_err(recorded_outcome_error)
+            .map(|result| EventRunOutcome::Duplicate {
+                result,
+                cursor: JournalCursor::new(existing.sequence.get()),
+            });
+        crate::effect_from_result! { once; result: result, }
     }
 
     /// Execute the selected typed operation using its declared environment capabilities.
@@ -246,7 +375,7 @@ impl<P: Send + Sync + 'static, A: Send + 'static, E: Send + 'static> EventLog<P,
         {
             let __dsl_program = service! { env: |env: &R| env.event_journal(), };
             effect! {
-                let __dsl_program = __dsl_program.clone(); let aggregate = aggregate.clone(); let definition = definition.clone(); let event = event.clone(); let handler = handler.clone(); let journal = journal.clone(); let payload = payload.clone(); let stream = stream.clone(); let store = __dsl_program.clone()?; {
+                let __dsl_program = __dsl_program.clone(); let aggregate = aggregate.clone(); let definition = definition.clone(); let event = event.clone(); let handler = handler.clone(); let journal = journal.clone(); let payload = payload.clone(); let stream = stream.clone(); let store = __dsl_program?; {
                 let definition = definition.clone();
                 let handler = Arc::clone(&handler);
                 let stream = stream.clone();
@@ -259,35 +388,12 @@ impl<P: Send + Sync + 'static, A: Send + 'static, E: Send + 'static> EventLog<P,
                     program: effect_map_error! {
                     program: store
                     .inspect(stream, event.clone()), map: EventRunError::Journal, }, project: |_: &R| (), }; effect! {
-                        let __dsl_program = __dsl_program.clone(); let aggregate = aggregate.clone(); let definition = definition.clone(); let event = event.clone(); let handler = handler.clone(); let journal = journal.clone(); let payload = payload.clone(); let store = store.clone(); let existing = __dsl_program.clone()?; (move || {
+                        let __dsl_program = __dsl_program.clone(); let aggregate = aggregate.clone(); let definition = definition.clone(); let event = event.clone(); let handler = handler.clone(); let journal = journal.clone(); let payload = payload.clone(); let store = store.clone(); let existing = __dsl_program?; (move || {
                         match existing {
                             EventInspection::Present(existing) => {
-                                let intent = match definition.envelope(
-                                    journal.clone(),
-                                    aggregate.clone(),
-                                    event.clone(),
-                                    &payload,
-                                    None,
-                                    occurred_at,
-                                ) {
-                                    Ok(intent) => intent,
-                                    Err(error) => {
-                                        return crate::effect_from_result! { once; result: Err(EventRunError::Codec(
-                                            error,
-                                        )), };
-                                    }
-                                };
-                                if !same_event_intent(&existing.event, &intent) {
-                                    return effect_sync! { body: || EventRunOutcome::ConflictingEventId, };
-                                }
-                                let result = definition
-                                    .decode_outcome(&existing.event)
-                                    .map_err(recorded_outcome_error)
-                                    .map(|result| EventRunOutcome::Duplicate {
-                                        result,
-                                        cursor: JournalCursor::new(existing.sequence.get()),
-                                    });
-                                return crate::effect_from_result! { once; result: result, };
+                                return Self::duplicate::<R, HandlerError>(
+                                    &definition, &existing, (&journal, &aggregate, &event, occurred_at), &payload,
+                                );
                             }
                             EventInspection::Compacted => {
                                 return effect_sync! { body: || EventRunOutcome::CompactedEventId, };
@@ -301,10 +407,10 @@ impl<P: Send + Sync + 'static, A: Send + 'static, E: Send + 'static> EventLog<P,
                         let aggregate = aggregate.clone();
                         let payload_for_handler = Arc::clone(&payload);
                         let payload_for_envelope = Arc::clone(&payload);
-                        let definition_for_result = definition.clone();
+                        let definition_for_result = definition;
                         {
                             let __dsl_program = effect_map_error! { program: handler(payload_for_handler), map: EventRunError::HandlerBeforeAppend, }; effect! {
-                            let __dsl_program = __dsl_program.clone(); let aggregate = aggregate.clone(); let definition_for_result = definition_for_result.clone(); let event = event.clone(); let journal = journal.clone(); let payload_for_envelope = payload_for_envelope.clone(); let store = store.clone(); let result = __dsl_program.clone()?; (move || {
+                            let __dsl_program = __dsl_program.clone(); let aggregate = aggregate.clone(); let definition_for_result = definition_for_result.clone(); let event = event.clone(); let journal = journal.clone(); let payload_for_envelope = payload_for_envelope.clone(); let store = store.clone(); let result = __dsl_program?; (move || {
                                 let definition = definition_for_result.clone();
                                 let result = if matches!(commit, EventCommitPolicy::SuccessOnly) {
                                     match result {
@@ -319,13 +425,8 @@ impl<P: Send + Sync + 'static, A: Send + 'static, E: Send + 'static> EventLog<P,
                                 } else {
                                     result
                                 };
-                                let envelope = match definition.envelope(
-                                    journal.clone(),
-                                    aggregate.clone(),
-                                    event.clone(),
-                                    &payload_for_envelope,
-                                    Some(&result),
-                                    occurred_at,
+                                let envelope = match Self::event_envelope(
+                                    &definition, (&journal, &aggregate, &event, occurred_at), &payload_for_envelope, Some(&result),
                                 ) {
                                     Ok(value) => value,
                                     Err(error) => {
@@ -336,7 +437,7 @@ impl<P: Send + Sync + 'static, A: Send + 'static, E: Send + 'static> EventLog<P,
                                 };
                                 let result = Arc::new(Mutex::new(Some(result)));
                                 let error_event = event.clone();
-                                let definition_for_receipt = definition.clone();
+                                let definition_for_receipt = definition;
                                 let expected_envelope = envelope.clone();
                                 {
                                     let __dsl_program = effect_provide_some! {
@@ -346,71 +447,9 @@ impl<P: Send + Sync + 'static, A: Send + 'static, E: Send + 'static> EventLog<P,
                                         event: error_event.clone(),
                                         source,
                                     }, }, project: |_: &R| (), };  effect! {
-                                        let __dsl_program = __dsl_program.clone(); let definition_for_receipt = definition_for_receipt.clone(); let expected_envelope = expected_envelope.clone(); let result = result.clone(); let receipt = __dsl_program?; (move || match receipt {
-                                        AppendReceipt::Accepted { event } => {
-                                            if event != expected_envelope.id {
-                                                crate::effect_from_result! { once; result: Err(
-                                                    EventRunError::InvalidCommitReceipt {
-                                                        requested: expected_envelope.id.clone(),
-                                                        recorded: event,
-                                                    },
-                                                ), }
-                                            } else {
-                                                effect_sync! { body: || EventRunOutcome::Accepted, }
-                                            }
-                                        }
-                                        AppendReceipt::Decided(AppendDecision::Committed(entry)) => {
-                                            if entry.event != expected_envelope
-                                                || expected.value().checked_add(1)
-                                                    != Some(entry.sequence.get())
-                                            {
-                                                return crate::effect_from_result! { once; result: Err(
-                                                    EventRunError::InvalidCommitReceipt {
-                                                        requested: expected_envelope.id.clone(),
-                                                        recorded: entry.event.id.clone(),
-                                                    },
-                                                ), };
-                                            }
-                                            let result = result
-                                                .lock()
-                                                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                                                .take()
-                                                .ok_or(EventRunError::InputConsumed)
-                                                .map(|result| EventRunOutcome::Committed {
-                                                    result,
-                                                    cursor: JournalCursor::new(entry.sequence.get()),
-                                                });
-                                            crate::effect_from_result! { once; result: result, }
-                                        }
-                                        AppendReceipt::Decided(AppendDecision::Duplicate(entry)) => {
-                                            if entry.event != expected_envelope {
-                                                return effect_sync! {
-                                                    body: || {
-                                                    EventRunOutcome::ConflictingEventId
-                                                }, };
-                                            }
-                                            let result = definition_for_receipt
-                                                .decode_outcome(&entry.event)
-                                                .map_err(recorded_outcome_error)
-                                                .map(|result| EventRunOutcome::Duplicate {
-                                                    result,
-                                                    cursor: JournalCursor::new(entry.sequence.get()),
-                                                });
-                                            crate::effect_from_result! { once; result: result, }
-                                        }
-                                        AppendReceipt::Decided(AppendDecision::ConflictingEventId) => {
-                                            effect_sync! { body: || EventRunOutcome::ConflictingEventId, }
-                                        }
-                                        AppendReceipt::Decided(AppendDecision::CompactedEventId) => {
-                                            effect_sync! { body: || EventRunOutcome::CompactedEventId, }
-                                        }
-                                        AppendReceipt::Decided(AppendDecision::StaleCursor {
-                                            actual,
-                                        }) => effect_sync! {
-                                            body: move || EventRunOutcome::StaleCursor {
-                                            actual,
-                                        }, },
-                                    })()? } }
+                                        let __dsl_program = __dsl_program.clone(); let definition_for_receipt = definition_for_receipt.clone(); let expected_envelope = expected_envelope.clone(); let result = result.clone(); let receipt = __dsl_program?; Self::handle_receipt::<R, HandlerError>(
+                                            &definition_for_receipt, &expected_envelope, expected, &result, receipt,
+                                        )? } }
                             })()? } }
                     })()? } }
             }? }

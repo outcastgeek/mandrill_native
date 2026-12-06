@@ -1,3 +1,5 @@
+//! Neomorphic switchfield markup built on the unstyled component contracts.
+
 #![allow(non_snake_case)]
 #![allow(clippy::needless_pass_by_value)]
 
@@ -8,6 +10,7 @@ use maud::Markup;
 
 pub use base::{SwitchCard, SwitchGroup, SwitchProps, SwitchWithInlineLabel, SwitchWithLabel};
 
+/// Registry entries identifying the renderers exported by this module.
 pub const COMPONENTS: &[ComponentInfo] = &[
     ComponentInfo {
         family: "neomorphism",
@@ -62,17 +65,20 @@ pub const COMPONENTS: &[ComponentInfo] = &[
 ];
 
 #[must_use]
+/// Clones the base properties and merges component classes with the caller's classes.
 fn addNeomorphClasses(props: &SwitchProps) -> SwitchProps {
     props.clone()
 }
 
 #[must_use]
+/// Renders `Switch` using the base markup with this family's styling applied.
 pub fn Switch(props: &SwitchProps) -> Markup {
     let neo_props = addNeomorphClasses(props);
     base::Switch(&neo_props)
 }
 
 #[must_use]
+/// Renders dark mode switch markup.
 pub fn DarkModeSwitch(id: &str, checked: bool) -> Markup {
     SwitchWithLabel(
         &SwitchProps::default()
@@ -86,6 +92,7 @@ pub fn DarkModeSwitch(id: &str, checked: bool) -> Markup {
 }
 
 #[must_use]
+/// Renders notifications switch markup.
 pub fn NotificationsSwitch(id: &str, checked: bool) -> Markup {
     SwitchWithLabel(
         &SwitchProps::default()
@@ -99,6 +106,7 @@ pub fn NotificationsSwitch(id: &str, checked: bool) -> Markup {
 }
 
 #[must_use]
+/// Renders auto save switch markup.
 pub fn AutoSaveSwitch(id: &str, checked: bool, loading: bool) -> Markup {
     SwitchWithLabel(
         &SwitchProps::default()
@@ -113,6 +121,7 @@ pub fn AutoSaveSwitch(id: &str, checked: bool, loading: bool) -> Markup {
 }
 
 #[must_use]
+/// Renders privacy switch markup.
 pub fn PrivacySwitch(id: &str, checked: bool) -> Markup {
     SwitchWithLabel(
         &SwitchProps::default()
@@ -126,6 +135,7 @@ pub fn PrivacySwitch(id: &str, checked: bool) -> Markup {
 }
 
 #[must_use]
+/// Renders email notifications switch markup.
 pub fn EmailNotificationsSwitch(id: &str, checked: bool) -> Markup {
     SwitchWithInlineLabel(
         &SwitchProps::default()
@@ -138,8 +148,10 @@ pub fn EmailNotificationsSwitch(id: &str, checked: bool) -> Markup {
 }
 
 #[cfg(test)]
+/// Rendering and property contract checks for this module.
 mod tests {
     use super::*;
+    /// Asserts no placeholder markers in rendered HTML, reporting the output on failure.
     fn assert_no_placeholder_markers(html: &str) {
         assert!(
             !html.contains("data-family="),
@@ -156,6 +168,7 @@ mod tests {
     }
 
     #[test]
+    /// Verifies registry matches neomorphism source components.
     fn registry_matches_neomorphism_source_components() {
         assert_eq!(COMPONENTS.len(), 10);
         assert!(COMPONENTS.iter().all(
@@ -214,6 +227,7 @@ mod tests {
     }
 
     #[test]
+    /// Verifies wrapped components render unstyled html with neomorphism classes.
     fn wrapped_components_render_unstyled_html_with_neomorphism_classes() {
         let html = Switch(&SwitchProps::default()).into_string();
         assert_no_placeholder_markers(&html);
@@ -221,6 +235,7 @@ mod tests {
     }
 
     #[test]
+    /// Verifies neomorphism only components render html without generated stub markers.
     fn neomorphism_only_components_render_html_without_generated_stub_markers() {
         let html = DarkModeSwitch("sample", true).into_string();
         assert_no_placeholder_markers(&html);

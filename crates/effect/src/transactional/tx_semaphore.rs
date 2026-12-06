@@ -4,8 +4,8 @@ use super::{
     HasTransactionDomain, Transaction, TransactionDomain, TransactionDomainError, TransactionError,
     TransactionPolicy, TxRef,
 };
-use crate::{Effect, ResourceValue, Scope};
 use crate::transaction;
+use crate::{Effect, ResourceValue, Scope};
 use std::num::NonZeroUsize;
 use std::sync::Arc;
 
@@ -41,6 +41,8 @@ impl TxSemaphore {
     ///
     /// # Returns
     /// Type: `Result<Self, TransactionDomainError>`.
+    /// # Errors
+    /// Returns the selected transaction domain's cell capacity, identity or memory admission refusal.
     pub fn new(domain: &TransactionDomain, permits: usize) -> Result<Self, TransactionDomainError> {
         domain.reference(permits).map(|cell| Self { cell })
     }
@@ -131,6 +133,7 @@ impl TxSemaphore {
     where
         R: HasTransactionDomain + Send + Sync + 'static,
     {
-        self.acquire(permits).acquire_scoped(scope, self.release(permits), policy)
+        self.acquire(permits)
+            .acquire_scoped(scope, self.release(permits), policy)
     }
 }

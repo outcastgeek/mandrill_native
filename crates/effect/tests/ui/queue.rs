@@ -1,4 +1,4 @@
-use mandrill_effect::{AsyncQueue, Effect, QueueCapacity, QueueError, QueueShutdown};
+use effect::{AsyncQueue, Effect, QueueCapacity, QueueError, QueueShutdown};
 use std::cell::Cell;
 
 struct Data(Cell<usize>); // Neither Clone nor Sync.

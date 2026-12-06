@@ -124,6 +124,7 @@ struct ActiveRequest {
 /// `install` invokes this inside the early outer selection decorator, before the
 /// span starts; manually appending it after authentication hooks loses that order.
 pub fn extract_parent<E, R>(
+    storage: &effect::EffectConstruction<R, E>,
     request: Request,
     propagation: Propagation,
     on_error: impl Fn(NativeError) -> E + Send + Sync + 'static,
@@ -133,6 +134,7 @@ where
     R: Send + Sync + 'static,
 {
     effect_try_sync! {
+    storage: storage,
     body: move || {
         let context = propagation.extract_headers(&OtelContext::default(), request.headers())?;
         request.insert_extension(IncomingContext { context });
@@ -178,19 +180,20 @@ pub struct RequestSpan {
 /// or serialized here. Observer errors retain Server's complete primary outcome.
 #[must_use]
 pub fn install<E, R>(
+    storage: &effect::EffectConstruction<R, E>,
     server: Server<E, R>,
     propagation: Propagation,
     metadata: impl Fn(&Request) -> RequestSpan + Send + Sync + 'static,
     observe: impl Fn(RequestObservation) -> Effect<(), E, R> + Send + Sync + 'static,
     on_error: impl Fn(NativeError) -> E + Send + Sync + 'static,
-) -> Server<E, R>
+) -> Result<Server<E, R>, effect::memory::MemoryError>
 where
     E: Send + 'static,
     R: HasOtel + Send + Sync + 'static,
 {
     otel! {
         install_request_hooks;
-        hooks: RequestHooks::new(metadata, observe, on_error),
+        hooks: RequestHooks::new(storage, metadata, observe, on_error)?,
         server: server,
         propagation: propagation,
     }
@@ -199,57 +202,89 @@ where
 /// Retain the selected metadata, observer and error projection for reuse across
 /// server installations. Each observer produces a typed Effect in the host's R.
 pub struct RequestHooks<E: Send + 'static, R: HasOtel + Send + Sync + 'static> {
+    /// Prepared construction or payload backing selected for this operation.
+    storage: effect::EffectConstruction<R, E>,
+    /// Prepared metadata bytes or recipes retained for this operation.
     metadata: Arc<dyn Fn(&Request) -> RequestSpan + Send + Sync>,
+    /// Prepared observer admitted before native work is handed off.
     observe: Arc<dyn Fn(RequestObservation) -> Effect<(), E, R> + Send + Sync>,
+    /// Configured callback mapping instrumentation failure into its selected error boundary.
     on_error: Arc<dyn Fn(NativeError) -> E + Send + Sync>,
 }
 
-impl<E: Send + 'static, R: HasOtel + Send + Sync + 'static> Clone for RequestHooks<E, R> {
-    fn clone(&self) -> Self {
-        Self {
+impl<E: Send + 'static, R: HasOtel + Send + Sync + 'static> RequestHooks<E, R> {
+    /// Retain another handle to the same backing, propagating refusal before publishing an alias.
+    pub fn try_clone(&self) -> Result<Self, effect::memory::MemoryError> {
+        Ok(Self {
+            storage: self.storage.try_clone()?,
             metadata: Arc::clone(&self.metadata),
             observe: Arc::clone(&self.observe),
             on_error: Arc::clone(&self.on_error),
-        }
+        })
     }
 }
 
 impl<E: Send + 'static, R: HasOtel + Send + Sync + 'static> RequestHooks<E, R> {
     /// Select the request span metadata, observer and native error mapping.
     pub fn new(
+        storage: &effect::EffectConstruction<R, E>,
         metadata: impl Fn(&Request) -> RequestSpan + Send + Sync + 'static,
         observe: impl Fn(RequestObservation) -> Effect<(), E, R> + Send + Sync + 'static,
         on_error: impl Fn(NativeError) -> E + Send + Sync + 'static,
-    ) -> Self {
-        Self {
+    ) -> Result<Self, effect::memory::MemoryError> {
+        Ok(Self {
+            storage: storage.try_clone()?,
             metadata: Arc::new(metadata),
             observe: Arc::new(observe),
             on_error: Arc::new(on_error),
-        }
+        })
+    }
+
+    /// Map a checked composition refusal through the same selected request policy.
+    pub fn map_error(&self, error: NativeError) -> E {
+        (self.on_error)(error)
     }
 
     /// Install the retained hooks using the server's outer selection and completion boundaries.
-    #[must_use]
-    pub fn install(&self, server: Server<E, R>, propagation: Propagation) -> Server<E, R> {
+    pub fn install(
+        &self,
+        server: Server<E, R>,
+        propagation: Propagation,
+    ) -> Result<Server<E, R>, effect::memory::MemoryError> {
         let Self {
+            storage,
             on_error,
             metadata,
             observe,
-        } = self.clone();
-        server! {
+        } = self.try_clone()?;
+        Ok(server! {
             source: server,
             around_selection(move |request, complete| {
                 let on_error = Arc::clone(&on_error);
                 let metadata = Arc::clone(&metadata);
-                let extract = extract_parent(request.clone(), propagation.clone(), move |error| {
-                    on_error(error)
-                });
+                let propagation = match propagation.try_clone() {
+                    Ok(propagation) => propagation,
+                    Err(error) => return effect::effect_fail! {storage: &storage, error: on_error(NativeError::Memory(error)),},
+                };
+                let extraction_request = match request.try_clone() {
+                    Ok(request) => request,
+                    Err(error) => return effect::effect_fail! {storage: &storage, error: on_error(NativeError::Memory(error)),},
+                };
+                let extraction_error = Arc::clone(&on_error);
+                let extract = extract_parent(&storage, extraction_request, propagation, move |error| extraction_error(error));
+                let retained_request = effect_try_sync! {
+                    storage: &storage,
+                    body: move || request.try_clone(),
+                    on_error: move |error| on_error(NativeError::Memory(error)),
+                };
                 effect! {
-                    let request = request.clone();
+                    let retained_request = retained_request.clone();
+                    let extract = extract.clone();
                     let complete = complete.clone();
                     let metadata = Arc::clone(&metadata);
+                    let request = retained_request.clone()?;
                     extract.clone()?;
-                    let metadata_request = request.clone();
+                    let metadata_request = retained_request.clone()?;
                     let span = service! {
                         env: move |env: &R| {
                             match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -277,7 +312,7 @@ impl<E: Send + 'static, R: HasOtel + Send + Sync + 'static> RequestHooks<E, R> {
                 let observe = Arc::clone(&observe);
                 observe_completion(request, completion, move |summary| observe(summary))
             }),
-        }
+        })
     }
 }
 
@@ -304,7 +339,10 @@ where
     bind;
     program: otel! { current_context; },
     body: move |context| {
-           let request = request.clone();
+           let request = match request.try_clone() {
+               Ok(request) => request,
+               Err(error) => return effect::effect_die! { defect: effect::Defect::from(error), },
+           };
            service! {
                env: move |env: &R| {
                let (started, clock_origin) =

@@ -22,7 +22,7 @@ pub enum RateLimitDefinitionError {
 }
 
 /// A caller-selected whole-millisecond interval. It is data, not a timer or
-/// scheduler quantum. All comparisons use explicit UtcMillis arguments.
+/// scheduler quantum. All comparisons use explicit `UtcMillis` arguments.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RateLimitPeriod(NonZeroU64);
 
@@ -44,6 +44,9 @@ impl RateLimitPeriod {
     ///
     /// # Returns
     /// Type: `Result<Self, RateLimitDefinitionError>`.
+    ///
+    /// # Errors
+    /// Returns an unsupported submillisecond period, integer overflow, or zero-period definition failure.
     pub fn from_duration(duration: Duration) -> Result<Self, RateLimitDefinitionError> {
         if !duration
             .subsec_nanos()
@@ -67,6 +70,7 @@ impl RateLimitPeriod {
 }
 
 /// Feedback changes the next allowance inside explicitly selected bounds.
+///
 /// Feedback order is `(instant, ordinal)`; older or repeated reports are
 /// ignored atomically. There is no hidden sampling or smoothing constant.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -92,6 +96,9 @@ impl AdaptiveWindowPolicy {
     ///
     /// # Returns
     /// Type: `Result<Self, RateLimitDefinitionError>`.
+    ///
+    /// # Errors
+    /// Returns `RateLimitDefinitionError::InvalidAdaptiveBounds` for inconsistent selected adaptive bounds.
     pub fn new(
         period: RateLimitPeriod,
         minimum: NonZeroU64,
@@ -255,7 +262,9 @@ pub enum FeedbackOutcome {
     },
 }
 
-/// Atomic per-key allowance and feedback. A shared provider may apply the
+/// Atomic per-key allowance and feedback.
+///
+/// A shared provider may apply the
 /// contract across processes; the core memory implementation is local only.
 /// A policy change under the same key is an error, never an implicit reset.
 pub trait RateLimitStore: Send + Sync + 'static {

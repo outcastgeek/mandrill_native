@@ -1,4 +1,4 @@
-//! Existing ownership grammar lowered before ordinary ResourceBinding erasure.
+//! Existing ownership grammar lowered before ordinary `ResourceBinding` erasure.
 use crate::callback_expand::Input;
 use crate::domain_expand::BodyCategory;
 use crate::prepared_program_expand::{effect_callback, program};
@@ -6,11 +6,8 @@ use proc_macro2::TokenStream;
 use quote::quote;
 use syn::Expr;
 
-pub(crate) fn resource_program(
-    name: &str,
-    input: Input,
-    path: &TokenStream,
-) -> syn::Result<TokenStream> {
+/// Lower resource acquisition, use and release callbacks into a prepared graph description.
+pub fn resource_program(name: &str, input: Input, path: &TokenStream) -> syn::Result<TokenStream> {
     let mode = input.mode(
         &[
             "binding",
@@ -25,7 +22,7 @@ pub(crate) fn resource_program(
     let mut fields = input.fields;
     let graph = quote!(#path::__private::prepared_graph);
     if mode == "release_effect" {
-        let source = fields.transform("program", |expr, _| program(expr, path))?;
+        let source = fields.transform("program", |expr, _| program(&expr, path))?;
         return fields.finish(quote!(#source));
     }
     if mode == "release_sync" || mode == "release_try_sync" {
@@ -61,7 +58,7 @@ pub(crate) fn resource_program(
         return fields.finish_inferred(quote!(P,B,N),&[("binding",quote!(P)),("body",quote!(B))],quote!(P::Bound<B,N>),quote!(P: #graph::Bindable,N: #graph::Description<Error=P::Error,Env=P::Env>,B: FnOnce(P::Value)->N + Send + 'static),quote!(#graph::bind(#binding,#callback)));
     }
     let acquire = fields.transform("acquire", |expr, inline| {
-        crate::prepared_program_expand::program_field(expr, inline, path)
+        crate::prepared_program_expand::program_field(&expr, inline, path)
     })?;
     let drop_backed = name == "effect_using" && !fields.contains("release");
     let release = if drop_backed {
@@ -95,13 +92,17 @@ pub(crate) fn resource_program(
         if drop_backed {
             return fields.finish(quote!(#graph::bind(#description,#callback)));
         }
-        let arguments = [("acquire", quote!(A)), ("release", quote!(F)), ("body", quote!(B))];
+        let arguments = [
+            ("acquire", quote!(A)),
+            ("release", quote!(F)),
+            ("body", quote!(B)),
+        ];
         fields.finish_inferred(quote!(A,F,C,B,N),&arguments,quote!(#graph::Using<A,F,C,B,N>),quote!(#bounds,N: #graph::Description<Error=A::Error,Env=A::Env>,B: FnOnce(#graph::ResourceValue<A::Value>)->N + Send + 'static),quote!(#graph::bind(#description,#callback)))
     }
 }
 /// Primary-aware factories keep native prefix statements/immediate borrowing;
 /// only their returned constructor is lowered, never reinterpreted as a DSL.
-pub(crate) fn native_release(expression: Expr, path: &TokenStream) -> syn::Result<TokenStream> {
+pub fn native_release(expression: Expr, path: &TokenStream) -> syn::Result<TokenStream> {
     let Expr::Closure(mut callback) = expression else {
         return Ok(quote!(#expression));
     };
@@ -120,16 +121,17 @@ pub(crate) fn native_release(expression: Expr, path: &TokenStream) -> syn::Resul
                 None
             };
             if let Some(value) = value {
-                *tail = syn::Stmt::Expr(syn::parse2(program(value, path)?)?, None);
+                *tail = syn::Stmt::Expr(syn::parse2(program(&value, path)?)?, None);
             }
         }
     } else {
-        *callback.body = syn::parse2(program(*callback.body, path)?)?;
+        *callback.body = syn::parse2(program(&callback.body, path)?)?;
     }
     Ok(quote!(#callback))
 }
 
-pub(crate) fn release(
+/// Lower a release callback with the selected primary-outcome and ownership contract.
+pub fn release(
     fields: &mut crate::domain_expand::Fields,
     path: &TokenStream,
 ) -> syn::Result<TokenStream> {

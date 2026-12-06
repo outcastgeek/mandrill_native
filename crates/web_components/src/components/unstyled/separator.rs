@@ -1,9 +1,12 @@
+//! Separator markup, configuration, and rendering helpers.
+
 #![allow(non_snake_case)]
 
 use crate::components::{ComponentInfo, shared};
 use maud::{Markup, html};
 use std::collections::BTreeMap;
 
+/// Registry entries identifying the renderers exported by this module.
 pub const COMPONENTS: &[ComponentInfo] = &[
     ComponentInfo {
         family: "unstyled",
@@ -38,17 +41,26 @@ pub const COMPONENTS: &[ComponentInfo] = &[
 ];
 
 #[derive(Clone, Debug, Eq, PartialEq)]
+/// Configuration for rendering separator markup.
 pub struct SeparatorProps {
+    /// Axis along which the component lays out its content.
     pub orientation: &'static str,
+    /// Inline CSS declarations emitted by the renderer.
     pub style: &'static str,
+    /// Spacing used when rendering this component.
     pub spacing: &'static str,
+    /// Whether to enable has text for this component.
     pub has_text: bool,
+    /// Text used when rendering this component.
     pub text: String,
+    /// Additional CSS classes merged into the rendered element's class list.
     pub class: String,
+    /// Additional named HTML attributes available to the renderer.
     pub attributes: BTreeMap<String, String>,
 }
 
 impl Default for SeparatorProps {
+    /// Creates the initial property values with `has_text = false`.
     fn default() -> Self {
         Self {
             orientation: "horizontal",
@@ -64,24 +76,28 @@ impl Default for SeparatorProps {
 
 impl SeparatorProps {
     #[must_use]
-    pub fn with_orientation(mut self, orientation: &'static str) -> Self {
+    /// Sets `orientation` and returns the updated properties. Axis along which the component lays out its content.
+    pub const fn with_orientation(mut self, orientation: &'static str) -> Self {
         self.orientation = orientation;
         self
     }
 
     #[must_use]
-    pub fn with_style(mut self, style: &'static str) -> Self {
+    /// Sets `style` and returns the updated properties. Inline CSS declarations emitted by the renderer.
+    pub const fn with_style(mut self, style: &'static str) -> Self {
         self.style = style;
         self
     }
 
     #[must_use]
-    pub fn with_spacing(mut self, spacing: &'static str) -> Self {
+    /// Sets `spacing` and returns the updated properties.
+    pub const fn with_spacing(mut self, spacing: &'static str) -> Self {
         self.spacing = spacing;
         self
     }
 
     #[must_use]
+    /// Sets `has_text`, `text` and returns the updated properties.
     pub fn with_text(mut self, text: impl Into<String>) -> Self {
         self.has_text = true;
         self.text = text.into();
@@ -89,18 +105,21 @@ impl SeparatorProps {
     }
 
     #[must_use]
+    /// Sets `class` and returns the updated properties. Additional CSS classes merged into the rendered element's class list.
     pub fn with_class(mut self, class: impl Into<String>) -> Self {
         self.class = class.into();
         self
     }
 
     #[must_use]
+    /// Adds or replaces one named attribute and returns the updated properties.
     pub fn with_attribute(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
         self.attributes.insert(name.into(), value.into());
         self
     }
 
     #[must_use]
+    /// Computes classes from `orientation`, `spacing`, `class`.
     pub fn build_classes(&self) -> String {
         let base_classes = if self.orientation == "vertical" {
             "inline-block h-full"
@@ -110,12 +129,10 @@ impl SeparatorProps {
         let spacing_class = match (self.orientation, self.spacing) {
             ("vertical", "none") => "mx-0",
             ("vertical", "sm") => "mx-2",
-            ("vertical", "md") => "mx-4",
             ("vertical", "lg") => "mx-6",
             ("vertical", _) => "mx-4",
             (_, "none") => "my-0",
             (_, "sm") => "my-2",
-            (_, "md") => "my-4",
             (_, "lg") => "my-6",
             (_, _) => "my-4",
         };
@@ -123,6 +140,7 @@ impl SeparatorProps {
     }
 
     #[must_use]
+    /// Computes line classes from `style`, `orientation`.
     pub fn build_line_classes(&self) -> String {
         let style_class = match self.style {
             "dashed" => "border-dashed",
@@ -138,6 +156,7 @@ impl SeparatorProps {
     }
 
     #[must_use]
+    /// Computes text container classes from `orientation`.
     pub fn build_text_container_classes(&self) -> &'static str {
         if self.orientation == "vertical" {
             "flex flex-col items-center h-full"
@@ -147,6 +166,7 @@ impl SeparatorProps {
     }
 
     #[must_use]
+    /// Computes text classes from `orientation`.
     pub fn build_text_classes(&self) -> &'static str {
         if self.orientation == "vertical" {
             "px-2 text-sm text-muted-foreground whitespace-nowrap rotate-90"
@@ -156,6 +176,7 @@ impl SeparatorProps {
     }
 
     #[must_use]
+    /// Builds attributes from component configuration and supplied attribute values.
     pub fn build_attributes(&self) -> BTreeMap<String, String> {
         let mut attrs = self.attributes.clone();
         attrs.insert("role".to_string(), "separator".to_string());
@@ -172,6 +193,7 @@ impl SeparatorProps {
 }
 
 #[must_use]
+/// Renders separator markup. Emits client-side event bindings for its controls.
 pub fn Separator(props: &SeparatorProps) -> Markup {
     let attrs = props.build_attributes();
     html! {
@@ -200,6 +222,7 @@ pub fn Separator(props: &SeparatorProps) -> Markup {
 }
 
 #[must_use]
+/// Renders horizontal separator markup.
 pub fn HorizontalSeparator(spacing: &'static str, class: impl Into<String>) -> Markup {
     Separator(
         &SeparatorProps::default()
@@ -211,6 +234,7 @@ pub fn HorizontalSeparator(spacing: &'static str, class: impl Into<String>) -> M
 }
 
 #[must_use]
+/// Renders vertical separator markup.
 pub fn VerticalSeparator(spacing: &'static str, class: impl Into<String>) -> Markup {
     Separator(
         &SeparatorProps::default()
@@ -222,6 +246,7 @@ pub fn VerticalSeparator(spacing: &'static str, class: impl Into<String>) -> Mar
 }
 
 #[must_use]
+/// Renders dashed separator markup.
 pub fn DashedSeparator(spacing: &'static str, class: impl Into<String>) -> Markup {
     Separator(
         &SeparatorProps::default()
@@ -233,6 +258,7 @@ pub fn DashedSeparator(spacing: &'static str, class: impl Into<String>) -> Marku
 }
 
 #[must_use]
+/// Renders dotted separator markup.
 pub fn DottedSeparator(spacing: &'static str, class: impl Into<String>) -> Markup {
     Separator(
         &SeparatorProps::default()
@@ -244,6 +270,7 @@ pub fn DottedSeparator(spacing: &'static str, class: impl Into<String>) -> Marku
 }
 
 #[must_use]
+/// Renders separator with text markup.
 pub fn SeparatorWithText(
     text: impl Into<String>,
     spacing: &'static str,
@@ -260,14 +287,19 @@ pub fn SeparatorWithText(
 }
 
 #[cfg(test)]
+/// Rendering and property contract checks for this module.
 mod tests {
     use super::*;
 
+    /// Supported orientations exercised by the rendering contract checks.
     const ORIENTATIONS: &[&str] = &["horizontal", "vertical"];
+    /// Supported styles exercised by the rendering contract checks.
     const STYLES: &[&str] = &["solid", "dashed", "dotted", "unknown"];
+    /// Supported spacings exercised by the rendering contract checks.
     const SPACINGS: &[&str] = &["none", "sm", "md", "lg", "unknown"];
 
     #[test]
+    /// Verifies default props match templ defaults.
     fn default_props_match_templ_defaults() {
         let props = SeparatorProps::default();
         assert_eq!(props.orientation, "horizontal");
@@ -277,6 +309,7 @@ mod tests {
     }
 
     #[test]
+    /// Verifies build classes covers orientation spacing and custom class.
     fn build_classes_covers_orientation_spacing_and_custom_class() {
         for &orientation in ORIENTATIONS {
             for &spacing in SPACINGS {
@@ -309,6 +342,7 @@ mod tests {
     }
 
     #[test]
+    /// Verifies build line classes covers orientation and style combinations.
     fn build_line_classes_covers_orientation_and_style_combinations() {
         for &orientation in ORIENTATIONS {
             for &style in STYLES {
@@ -333,6 +367,7 @@ mod tests {
     }
 
     #[test]
+    /// Verifies text and attribute helpers cover orientation variations.
     fn text_and_attribute_helpers_cover_orientation_variations() {
         for &orientation in ORIENTATIONS {
             let props = SeparatorProps::default()
@@ -370,6 +405,7 @@ mod tests {
     }
 
     #[test]
+    /// Verifies renders separator html for all finite variations.
     fn renders_separator_html_for_all_finite_variations() {
         for &orientation in ORIENTATIONS {
             for &style in STYLES {
@@ -398,6 +434,7 @@ mod tests {
     }
 
     #[test]
+    /// Verifies convenience components render expected html.
     fn convenience_components_render_expected_html() {
         assert!(
             HorizontalSeparator("sm", "x")

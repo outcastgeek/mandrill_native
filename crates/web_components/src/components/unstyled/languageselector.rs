@@ -1,9 +1,12 @@
+//! Languageselector markup, configuration, and rendering helpers.
+
 #![allow(non_snake_case)]
 
 use crate::components::ComponentInfo;
 use maud::{Markup, html};
 use std::collections::BTreeMap;
 
+/// Registry entries identifying the renderers exported by this module.
 pub const COMPONENTS: &[ComponentInfo] = &[
     ComponentInfo {
         family: "unstyled",
@@ -23,15 +26,21 @@ pub const COMPONENTS: &[ComponentInfo] = &[
 ];
 
 #[derive(Clone, Debug, Eq, PartialEq)]
+/// Value describing language in component rendering.
 pub struct Language {
+    /// Code used when rendering this component.
     pub code: String,
+    /// Name used to identify this value in forms or component state.
     pub name: String,
+    /// Flag used when rendering this component.
     pub flag: String,
+    /// Whether to enable default for this component.
     pub default: bool,
 }
 
 impl Language {
     #[must_use]
+    /// Constructs this value from the supplied configuration.
     pub fn new(code: impl Into<String>, name: impl Into<String>, flag: impl Into<String>) -> Self {
         Self {
             code: code.into(),
@@ -42,6 +51,7 @@ impl Language {
     }
 
     #[must_use]
+    /// Sets `default` and returns the updated properties.
     pub const fn with_default(mut self, value: bool) -> Self {
         self.default = value;
         self
@@ -49,19 +59,30 @@ impl Language {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
+/// Configuration for rendering language selector markup.
 pub struct LanguageSelectorProps {
+    /// Ordered languages rendered by this component.
     pub languages: Vec<Language>,
+    /// Language code used to mark the selected language.
     pub current_language: String,
+    /// Client-side expression run by the change handler.
     pub on_change: String,
+    /// Whether to display flags.
     pub show_flags: bool,
+    /// Whether to render the compact layout.
     pub compact: bool,
+    /// Whether to enable drop up for this component.
     pub drop_up: bool,
+    /// Additional CSS classes merged into the rendered element's class list.
     pub class: String,
+    /// Additional named HTML attributes available to the renderer.
     pub attrs: BTreeMap<String, String>,
+    /// DOM identifier used to associate this element with labels and controls.
     pub id: String,
 }
 
 impl Default for LanguageSelectorProps {
+    /// Creates the initial property values with `show_flags = true`, `compact = false`, `drop_up = false`.
     fn default() -> Self {
         Self {
             languages: vec![
@@ -83,60 +104,70 @@ impl Default for LanguageSelectorProps {
 
 impl LanguageSelectorProps {
     #[must_use]
+    /// Sets `id` and returns the updated properties. DOM identifier used to associate this element with labels and controls.
     pub fn with_id(mut self, value: impl Into<String>) -> Self {
         self.id = value.into();
         self
     }
 
     #[must_use]
+    /// Sets `languages` and returns the updated properties.
     pub fn with_languages(mut self, value: Vec<Language>) -> Self {
         self.languages = value;
         self
     }
 
     #[must_use]
+    /// Sets `current_language` and returns the updated properties. Language code used to mark the selected language.
     pub fn with_current_language(mut self, value: impl Into<String>) -> Self {
         self.current_language = value.into();
         self
     }
 
     #[must_use]
+    /// Sets `on_change` and returns the updated properties. Client-side expression run by the change handler.
     pub fn with_on_change(mut self, value: impl Into<String>) -> Self {
         self.on_change = value.into();
         self
     }
 
     #[must_use]
+    /// Sets `show_flags` and returns the updated properties.
     pub const fn with_show_flags(mut self, value: bool) -> Self {
         self.show_flags = value;
         self
     }
 
     #[must_use]
+    /// Sets `compact` and returns the updated properties. Whether to render the compact layout.
     pub const fn with_compact(mut self, value: bool) -> Self {
         self.compact = value;
         self
     }
 
     #[must_use]
+    /// Sets `drop_up` and returns the updated properties.
     pub const fn with_drop_up(mut self, value: bool) -> Self {
         self.drop_up = value;
         self
     }
 
     #[must_use]
+    /// Sets `class` and returns the updated properties. Additional CSS classes merged into the rendered element's class list.
     pub fn with_class(mut self, value: impl Into<String>) -> Self {
         self.class = value.into();
         self
     }
 
     #[must_use]
+    /// Adds or replaces one named attribute and returns the updated properties.
     pub fn with_attr(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
         self.attrs.insert(name.into(), value.into());
         self
     }
 
     #[must_use]
+    /// Returns current language for the current component configuration.
     pub fn get_current_language(&self) -> Language {
         for language in &self.languages {
             if language.code == self.current_language {
@@ -151,6 +182,7 @@ impl LanguageSelectorProps {
 }
 
 #[must_use]
+/// Computes build language selector classes for the component's markup or client-side bindings.
 pub fn buildLanguageSelectorClasses(props: &LanguageSelectorProps) -> String {
     if props.class.is_empty() {
         "language-selector relative inline-block".to_string()
@@ -160,6 +192,7 @@ pub fn buildLanguageSelectorClasses(props: &LanguageSelectorProps) -> String {
 }
 
 #[must_use]
+/// Computes get language item classes for the component's markup or client-side bindings.
 pub fn getLanguageItemClasses(code: &str, current_code: &str) -> String {
     let base = "flex items-center gap-2 w-full px-3 py-2 text-left hover:bg-muted transition-colors duration-150";
     if code == current_code {
@@ -169,6 +202,7 @@ pub fn getLanguageItemClasses(code: &str, current_code: &str) -> String {
     }
 }
 
+/// Computes signal id for the component's markup or client-side bindings.
 fn signal_id(props: &LanguageSelectorProps) -> &str {
     if props.id.is_empty() {
         "langSel"
@@ -178,27 +212,32 @@ fn signal_id(props: &LanguageSelectorProps) -> &str {
 }
 
 #[must_use]
+/// Computes build signals for the component's markup or client-side bindings.
 pub fn buildSignals(props: &LanguageSelectorProps) -> String {
     format!("{{{}Open: false}}", signal_id(props))
 }
 
 #[must_use]
+/// Computes build open expression for the component's markup or client-side bindings.
 pub fn buildOpenExpression(props: &LanguageSelectorProps) -> String {
     format!("${}Open", signal_id(props))
 }
 
 #[must_use]
+/// Computes build toggle expression for the component's markup or client-side bindings.
 pub fn buildToggleExpression(props: &LanguageSelectorProps) -> String {
     let id = signal_id(props);
     format!("${id}Open = !${id}Open")
 }
 
 #[must_use]
+/// Computes build close expression for the component's markup or client-side bindings.
 pub fn buildCloseExpression(props: &LanguageSelectorProps) -> String {
     format!("${}Open = false", signal_id(props))
 }
 
 #[must_use]
+/// Computes dropdown classes for the component's markup or client-side bindings.
 pub fn dropdownClasses(props: &LanguageSelectorProps) -> String {
     let base = "absolute z-50 min-w-[150px] rounded-md border border-border bg-background text-foreground shadow-lg transition-all duration-200";
     if props.drop_up {
@@ -209,10 +248,12 @@ pub fn dropdownClasses(props: &LanguageSelectorProps) -> String {
 }
 
 #[must_use]
+/// Computes build rotate expression for the component's markup or client-side bindings.
 pub fn buildRotateExpression(props: &LanguageSelectorProps) -> String {
     format!("${}Open ? 'rotate-180' : ''", signal_id(props))
 }
 
+/// Computes chevron for the component's markup or client-side bindings.
 fn chevron(props: &LanguageSelectorProps) -> Markup {
     html! {
         svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" class="transition-transform" data-class=(buildRotateExpression(props)) {
@@ -221,6 +262,7 @@ fn chevron(props: &LanguageSelectorProps) -> Markup {
     }
 }
 
+/// Computes checkmark for the component's markup or client-side bindings.
 fn checkmark() -> Markup {
     html! {
         svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" class="ml-auto" {
@@ -230,6 +272,7 @@ fn checkmark() -> Markup {
 }
 
 #[must_use]
+/// Renders language selector markup. Initializes the client-side signals used by its bindings. Emits client-side event bindings for its controls.
 pub fn LanguageSelector(props: &LanguageSelectorProps) -> Markup {
     let current = props.get_current_language();
     html! {
@@ -287,11 +330,13 @@ pub fn LanguageSelector(props: &LanguageSelectorProps) -> Markup {
 }
 
 #[must_use]
+/// Renders simple language selector markup.
 pub fn SimpleLanguageSelector() -> Markup {
     LanguageSelector(&LanguageSelectorProps::default())
 }
 
 #[must_use]
+/// Renders compact language selector markup.
 pub fn CompactLanguageSelector() -> Markup {
     LanguageSelector(
         &LanguageSelectorProps::default()
@@ -301,10 +346,12 @@ pub fn CompactLanguageSelector() -> Markup {
 }
 
 #[cfg(test)]
+/// Rendering and property contract checks for this module.
 mod tests {
     use super::*;
 
     #[test]
+    /// Verifies helpers cover defaults current language classes and datastar expressions.
     fn helpers_cover_defaults_current_language_classes_and_datastar_expressions() {
         let props = LanguageSelectorProps::default();
         assert_eq!(props.current_language, "en");
@@ -368,6 +415,7 @@ mod tests {
     }
 
     #[test]
+    /// Verifies language selector renders trigger menu flags current check and onchange.
     fn language_selector_renders_trigger_menu_flags_current_check_and_onchange() {
         let props = LanguageSelectorProps::default()
             .with_id("locale")
@@ -390,6 +438,7 @@ mod tests {
     }
 
     #[test]
+    /// Verifies compact no flags empty id and simple variants render expected html.
     fn compact_no_flags_empty_id_and_simple_variants_render_expected_html() {
         let custom = LanguageSelector(
             &LanguageSelectorProps::default()

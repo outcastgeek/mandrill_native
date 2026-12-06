@@ -1,0 +1,13 @@
+[package]
+name = "sql-row-step-untrusted-callback"
+version = "0.0.0"
+edition = "2024"
+
+[workspace]
+
+[dependencies]
+effect-sql = { path = "../../..", features = ["macros"] }
+
+[profile.dev]
+debug = 0
+incremental = false

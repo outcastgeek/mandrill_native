@@ -31,66 +31,106 @@ pub struct MergedFormCapacity {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+/// Sort precedence of a decoded pair: URL-encoded body, query, then multipart.
 enum Source {
+    /// A URL-encoded body field, ordered before query fields.
     Body,
+    /// A URI query field, ordered between URL-encoded and multipart fields.
     Query,
+    /// A multipart body field, ordered after query fields.
     Multipart,
 }
 
+/// Ranges into prepared decoded bytes, together with source and insertion order.
 struct Pair {
+    /// Decoded field-name range in the shared byte buffer.
     key: Range<usize>,
+    /// Decoded field-value range in the shared byte buffer.
     value: Range<usize>,
+    /// Origin determining precedence among values with the same key.
     source: Source,
+    /// Insertion index preserving repeated-value order within a source.
     order: usize,
 }
 
+/// Prepared pair table and byte backing leased together for one snapshot.
 struct FormStorage {
+    /// Fixed-capacity decoded pair descriptors.
     pairs: FixedVector<'static, Pair>,
+    /// Shared decoded key/value backing indexed by pair ranges.
     bytes: Buffer<'static>,
 }
 
 /// Actual region storage for merged byte-valued form snapshots.
 pub struct PreparedMergedForms {
+    /// Pool admitting concurrently retained merged form snapshots.
     slots: SlotPool<'static, FormStorage>,
+    /// Physical pair, byte, and encoded-segment bounds provisioned at startup.
     capacity: MergedFormCapacity,
 }
 
 /// A retained merged form. Values borrow the prepared byte backing.
 pub struct PreparedMergedForm {
+    /// Lease keeping this snapshot's pair table and byte backing alive.
     cell: SlotLease<'static, FormStorage>,
+    /// Recoverable parsing diagnostic retained with successfully decoded fields.
     diagnostic: Option<ServerError>,
+    /// Whether validation should exclude the diagnostic because it came from multipart parsing.
     diagnostic_is_multipart: bool,
 }
 
 #[derive(Clone, Copy)]
+/// Select full merged form semantics or validation-specific body handling.
 enum ReadMode {
+    /// Merged form parsing under the selected policy and initialization mode.
     Merge(MergedFormPolicy, InitializeForm),
+    /// Validation parsing using URL-encoded limits and compatible retained form reuse.
     Validate(ByteFormPolicy),
 }
 
 #[derive(Clone, Copy)]
+/// Body-reading policy recorded with a reusable request snapshot.
 enum RetainedBody {
+    /// The body was read as URL-encoded data under these bounds.
     Urlencoded(ByteFormPolicy),
+    /// The body was read as multipart data under this policy.
     Multipart(MergedFormPolicy),
+    /// Native completed form fields were copied without reclaiming the body.
     Acknowledged(ByteFormPolicy),
 }
 
 #[derive(Clone)]
+/// Request extension identifying the owner, URI, and policy of a shared form snapshot.
 struct RetainedForm {
+    /// Storage owner whose identity must match for snapshot reuse.
     owner: Arc<PreparedMergedForms>,
+    /// Body policy used to establish compatibility with later readers.
     body: RetainedBody,
+    /// URI whose query was included when the snapshot was built.
     uri: http::Uri,
+    /// Shared lease-backed snapshot retained by the request extension.
     form: Arc<PreparedMergedForm>,
 }
 
-pub(crate) enum ValidationFormRead {
-    Local(PreparedMergedForm),
-    Shared(Arc<PreparedMergedForm>),
+/// Validation snapshot ownership: local when unshared, or shared through a request extension.
+pub enum ValidationFormRead {
+    /// Snapshot owned directly by this validation read.
+    Local(
+        /// Merged form owned by this validation read.
+        PreparedMergedForm,
+    ),
+    /// Snapshot sharing the request's existing regional lease.
+    Shared(
+        /// Retained reference to the request's merged form.
+        Arc<PreparedMergedForm>,
+    ),
 }
 
 impl std::ops::Deref for ValidationFormRead {
+    /// Merged form projection exposed through either ownership variant.
     type Target = PreparedMergedForm;
 
+    /// Borrow the same merged form regardless of its local or shared ownership.
     fn deref(&self) -> &Self::Target {
         match self {
             Self::Local(form) => form,
@@ -100,6 +140,7 @@ impl std::ops::Deref for ValidationFormRead {
 }
 
 impl ReadMode {
+    /// Check whether a retained body policy satisfies this read mode, including multipart-specific rules.
     fn accepts(self, body: RetainedBody) -> bool {
         match (self, body) {
             (
@@ -124,6 +165,9 @@ impl ReadMode {
 
 impl PreparedMergedForms {
     /// Calculate payload and slot-table demand. The memory plan accounts for allocator overhead.
+    ///
+    /// # Errors
+    /// Returns a memory error if pair-table layout or combined form storage demand overflows.
     pub fn storage_bytes(capacity: MergedFormCapacity) -> Result<Bytes, MemoryError> {
         let pair_bytes = Layout::array::<Pair>(capacity.pairs.get())
             .map_err(|_| MemoryError::InvalidLayout)?
@@ -133,7 +177,10 @@ impl PreparedMergedForms {
             .checked_add(each.checked_mul(capacity.forms.get())?)
     }
 
-    /// Prepare the record tables and byte buffers at startup.
+    /// Prepare the record tables and byte buffers under the supplied pair, byte, and segment limits.
+    ///
+    /// # Errors
+    /// Returns a memory error if the selected region cannot prepare every form record and byte buffer.
     pub fn prepare(
         memory: &PreparedMemory<'static>,
         region: RegionId,
@@ -159,20 +206,31 @@ impl PreparedMergedForms {
         on_error: impl Fn(ServerError) -> E + Send + Sync + 'static,
     ) -> Effect<PreparedMergedForm, E, R> {
         let storage = self.clone();
-        let request = request.clone();
+        let request = request.try_clone();
         effect_try_future! {
             body: move |_| {
                 let storage = storage.clone();
-                let request = request.clone();
-                async move {
-                    let (form, _) = storage.read_inner(&request, ReadMode::Merge(policy, mode)).await?;
-                    Ok(form)
-                }
+                let request = request.as_ref().map_err(|error| *error).and_then(Request::try_clone);
+                async move { let request = request.map_err(ServerError::Memory)?; storage.read_request(&request, policy, mode).await }
             },
             on_error: on_error,
         }
     }
 
+    /// Build a merged snapshot and return its retained partial-parse diagnostic with the fields.
+    pub(crate) async fn read_request(
+        &self,
+        request: &Request,
+        policy: MergedFormPolicy,
+        mode: InitializeForm,
+    ) -> Result<PreparedMergedForm, ServerError> {
+        let (form, _) = self
+            .read_inner(request, ReadMode::Merge(policy, mode))
+            .await?;
+        Ok(form)
+    }
+
+    /// Claim a snapshot slot and decode only URI query pairs under the startup segment bound.
     pub(crate) fn read_query(&self, request: &Request) -> Result<PreparedMergedForm, ServerError> {
         let mut cell = self.slots.try_checkout().map_err(ServerError::Memory)?;
         cell.pairs.clear();
@@ -187,6 +245,7 @@ impl PreparedMergedForms {
         })
     }
 
+    /// Read or reuse a compatible validation snapshot under the supplied URL-encoded policy.
     pub(crate) async fn read_validation(
         self: &Arc<Self>,
         request: &Request,
@@ -207,12 +266,13 @@ impl PreparedMergedForms {
         on_error: impl Fn(ServerError) -> E + Send + Sync + 'static,
     ) -> Effect<Arc<PreparedMergedForm>, E, R> {
         let storage = self.clone();
-        let request = request.clone();
+        let request = request.try_clone();
         effect_try_future! {
             body: move |_| {
                 let storage = storage.clone();
-                let request = request.clone();
+                let request = request.as_ref().map_err(|error| *error).and_then(Request::try_clone);
                 async move {
+                    let request = request.map_err(ServerError::Memory)?;
                     let form = storage.read_shared(&request, ReadMode::Merge(policy, mode)).await?;
                     Ok(match form {
                         ValidationFormRead::Local(form) => Arc::new(form),
@@ -224,6 +284,7 @@ impl PreparedMergedForms {
         }
     }
 
+    /// Reuse a compatible request extension or publish the newly built body-bearing snapshot.
     async fn read_shared(
         self: &Arc<Self>,
         request: &Request,
@@ -255,6 +316,7 @@ impl PreparedMergedForms {
         }
     }
 
+    /// Return an existing snapshot only when storage identity, URI, and body policy agree.
     fn retained_form(
         self: &Arc<Self>,
         request: &Request,
@@ -274,6 +336,7 @@ impl PreparedMergedForms {
         Ok(Some(retained.form))
     }
 
+    /// Claim prepared storage, decode query and eligible body fields, and retain recoverable syntax failures.
     async fn read_inner(
         &self,
         request: &Request,
@@ -324,14 +387,9 @@ impl PreparedMergedForms {
         if reads_body {
             body_policy = Some(RetainedBody::Urlencoded(urlencoded));
             let rollback = cell.checkpoint();
-            let result = async {
-                let body = request.read_prepared_bytes_limited(urlencoded.body).await?;
-                let issue =
-                    cell.append_pairs(body.as_ref(), self.capacity.body_segments, Source::Body)?;
-                cell.check_fields(rollback.0, urlencoded.fields, urlencoded.values)?;
-                Ok(issue)
-            }
-            .await;
+            let result = self
+                .read_urlencoded(request, &mut cell, urlencoded, rollback.0)
+                .await;
             if let Some(error) = media_error
                 && !matches!(
                     &result,
@@ -366,35 +424,11 @@ impl PreparedMergedForms {
                 .is_some_and(|value| value.trim().eq_ignore_ascii_case("multipart/form-data"))
         {
             body_policy = Some(RetainedBody::Multipart(policy));
-            let rollback = cell.checkpoint();
-            let result = request
-                .read_accounted_multipart_into(
-                    policy.multipart,
-                    policy.multipart_values.bytes,
-                    policy.file_memory,
-                    &mut MultipartFields {
-                        storage: &mut cell,
-                        fields: policy.multipart_fields,
-                        values: policy.multipart_values,
-                        open_key: 0..0,
-                        field_count: 0,
-                    },
-                )
-                .await;
-            if let Err(error) = result {
-                if matches!(
-                    error,
-                    ServerError::Memory(_)
-                        | ServerError::BodyClaimed
-                        | ServerError::FormPolicyConflict
-                ) {
-                    return Err(error);
-                }
-                cell.restore(rollback);
-                if diagnostic.is_none() {
-                    diagnostic = Some(error);
-                    diagnostic_is_multipart = true;
-                }
+            if let Some(error) = Self::read_multipart(request, &mut cell, policy).await?
+                && diagnostic.is_none()
+            {
+                diagnostic = Some(error);
+                diagnostic_is_multipart = true;
             }
         }
         cell.sort_pairs();
@@ -407,9 +441,58 @@ impl PreparedMergedForms {
             body_policy,
         ))
     }
+
+    /// Read the bounded prepared body, decode its pairs, and enforce body field/repetition limits.
+    async fn read_urlencoded(
+        &self,
+        request: &Request,
+        cell: &mut FormStorage,
+        policy: ByteFormPolicy,
+        first_body_pair: usize,
+    ) -> Result<Option<ServerError>, ServerError> {
+        let body = request.read_prepared_bytes_limited(policy.body).await?;
+        let issue = cell.append_pairs(body.as_ref(), self.capacity.body_segments, Source::Body)?;
+        cell.check_fields(first_body_pair, policy.fields, policy.values)?;
+        Ok(issue)
+    }
+
+    /// Stream multipart fields into prepared storage, rolling back recoverable failures to the entry checkpoint.
+    async fn read_multipart(
+        request: &Request,
+        cell: &mut FormStorage,
+        policy: MergedFormPolicy,
+    ) -> Result<Option<ServerError>, ServerError> {
+        let rollback = cell.checkpoint();
+        let result = request
+            .read_accounted_multipart_into(
+                policy.multipart,
+                policy.multipart_values.bytes,
+                policy.file_memory,
+                &mut MultipartFields {
+                    storage: cell,
+                    fields: policy.multipart_fields,
+                    values: policy.multipart_values,
+                    open_key: 0..0,
+                    field_count: 0,
+                },
+            )
+            .await;
+        if let Err(error) = result {
+            if matches!(
+                error,
+                ServerError::Memory(_) | ServerError::BodyClaimed | ServerError::FormPolicyConflict
+            ) {
+                return Err(error);
+            }
+            cell.restore(rollback);
+            return Ok(Some(error));
+        }
+        Ok(None)
+    }
 }
 
 impl FormStorage {
+    /// Append already decoded name/value bytes as a body pair, propagating prepared capacity refusal.
     fn append_decoded_pair(&mut self, key: &[u8], value: &[u8]) -> Result<(), ServerError> {
         let start = self.bytes.len();
         self.bytes
@@ -429,16 +512,20 @@ impl FormStorage {
             .map_err(|_| ServerError::Memory(MemoryError::NoSlot))
     }
 
-    fn checkpoint(&self) -> (usize, usize) {
+    /// Capture pair and byte lengths for rolling back a body parse attempt.
+    const fn checkpoint(&self) -> (usize, usize) {
         (self.pairs.len(), self.bytes.len())
     }
 
+    /// Discard pair descriptors and bytes written after the supplied checkpoint.
     fn restore(&mut self, (pairs, bytes): (usize, usize)) {
         while self.pairs.len() > pairs {
             let _ = self.pairs.pop();
         }
         self.bytes.truncate(bytes);
     }
+    /// Decode bounded ampersand-separated segments, retaining valid pairs alongside a syntax diagnostic.
+    /// `source` determines the new pairs' precedence among values with the same key.
     fn append_pairs(
         &mut self,
         encoded: &[u8],
@@ -457,13 +544,13 @@ impl FormStorage {
             if segment.is_empty() {
                 continue;
             }
-            let (key, value) = match segment.iter().position(|byte| *byte == b'=') {
-                Some(separator) => {
+            let (key, value) = segment.iter().position(|byte| *byte == b'=').map_or_else(
+                || (segment, &[][..]),
+                |separator| {
                     let (key, tail) = segment.split_at(separator);
                     (key, tail.strip_prefix(b"=").unwrap_or_default())
-                }
-                None => (segment, &[][..]),
-            };
+                },
+            );
             let checkpoint = self.bytes.len();
             let parsed = self.append_pair(key, value, source);
             if let Err(error) = parsed {
@@ -480,6 +567,7 @@ impl FormStorage {
         Ok(diagnostic)
     }
 
+    /// Percent-decode a name/value pair into prepared bytes and append its descriptor.
     fn append_pair(&mut self, key: &[u8], value: &[u8], source: Source) -> Result<(), ServerError> {
         let start = self.bytes.len();
         append_decoded_url_encoded_component(key, &mut self.bytes)?;
@@ -495,10 +583,12 @@ impl FormStorage {
             .map_err(|_| ServerError::Memory(MemoryError::NoSlot))
     }
 
+    /// Sort all descriptors by decoded key, source precedence, and insertion order.
     fn sort_pairs(&mut self) {
         self.sort_from(0);
     }
 
+    /// Sort a suffix of descriptors while retaining the preceding pairs unchanged.
     fn sort_from(&mut self, first: usize) {
         let bytes = self.bytes.as_slice();
         if let Some(pairs) = self.pairs.as_mut_slice().get_mut(first..) {
@@ -512,6 +602,7 @@ impl FormStorage {
         }
     }
 
+    /// Sort the selected suffix and enforce unique-field, repetition, and value-byte limits.
     fn check_fields(
         &mut self,
         first: usize,
@@ -547,15 +638,22 @@ impl FormStorage {
     }
 }
 
+/// Streaming multipart destination writing into the active prepared form lease.
 struct MultipartFields<'a> {
+    /// Prepared destination receiving decoded names and streamed field bytes.
     storage: &'a mut FormStorage,
+    /// Maximum distinct multipart field names accepted.
     fields: NonZeroUsize,
+    /// Per-name repetition and per-value byte bounds.
     values: ByteFieldBounds,
+    /// Range of the multipart field name currently being streamed.
     open_key: Range<usize>,
+    /// Distinct multipart field names completed so far.
     field_count: usize,
 }
 
 impl MultipartFieldDestination for MultipartFields<'_> {
+    /// Append the next multipart name and remember its range before streaming its value.
     fn begin_field(&mut self, name: &[u8]) -> Result<(), ServerError> {
         let start = self.storage.bytes.len();
         self.storage
@@ -566,6 +664,7 @@ impl MultipartFieldDestination for MultipartFields<'_> {
         Ok(())
     }
 
+    /// Append streamed multipart value bytes, propagating prepared destination refusal.
     fn append_field(&mut self, bytes: &[u8]) -> Result<(), ServerError> {
         self.storage
             .bytes
@@ -573,6 +672,7 @@ impl MultipartFieldDestination for MultipartFields<'_> {
             .map_err(ServerError::Memory)
     }
 
+    /// Check multipart name/repetition bounds and publish the completed field descriptor.
     fn finish_field(&mut self) -> Result<(), ServerError> {
         let bytes = self.storage.bytes.as_slice();
         let key = bytes.get(self.open_key.clone());
@@ -606,7 +706,8 @@ impl MultipartFieldDestination for MultipartFields<'_> {
 }
 
 impl PreparedMergedForm {
-    pub(crate) fn take_diagnostic(&mut self) -> Option<ServerError> {
+    /// Remove and return the retained recoverable parsing diagnostic.
+    pub(crate) const fn take_diagnostic(&mut self) -> Option<ServerError> {
         self.diagnostic.take()
     }
 
@@ -615,10 +716,12 @@ impl PreparedMergedForm {
         self.borrow_pairs(true)
     }
 
+    /// Borrow decoded pairs while excluding multipart-origin fields.
     pub(crate) fn validation_pairs(&self) -> impl Iterator<Item = (&[u8], &[u8])> {
         self.borrow_pairs(false)
     }
 
+    /// Borrow byte ranges from retained storage, optionally including multipart fields.
     fn borrow_pairs(&self, multipart: bool) -> impl Iterator<Item = (&[u8], &[u8])> {
         let bytes = self.cell.bytes.as_slice();
         self.cell.pairs.as_slice().iter().filter_map(move |pair| {
@@ -636,6 +739,7 @@ impl PreparedMergedForm {
             .filter_map(move |(key, value)| (key == name).then_some(value))
     }
 
+    /// Borrow only query-origin values matching the supplied byte field name.
     pub(crate) fn query_values<'a>(
         &'a self,
         name: &'a [u8],
@@ -652,11 +756,12 @@ impl PreparedMergedForm {
 
     /// Syntax diagnostic retained alongside valid partial fields.
     #[must_use]
-    pub fn diagnostic(&self) -> Option<&ServerError> {
+    pub const fn diagnostic(&self) -> Option<&ServerError> {
         self.diagnostic.as_ref()
     }
 
-    pub(crate) fn validation_diagnostic(&self) -> Option<&ServerError> {
+    /// Expose a retained diagnostic to validation unless it originated in multipart parsing.
+    pub(crate) const fn validation_diagnostic(&self) -> Option<&ServerError> {
         if self.diagnostic_is_multipart {
             None
         } else {

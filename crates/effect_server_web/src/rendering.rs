@@ -2,7 +2,7 @@
 //!
 //! Web supplies ownership/security boundaries, not labels or a dashboard product.
 //! Untrusted text uses the selected renderer's escaping operations. Native trusted
-//! markup crosses an explicit finite Server HtmlContent boundary.
+//! markup crosses an explicit finite Server `HtmlContent` boundary.
 
 use crate::effect_map;
 use effect::Effect;
@@ -59,16 +59,20 @@ impl<A: Send + 'static, E: Send + 'static, R: Send + Sync + 'static> Renderer<A,
 
 /// A fixed HTML destination reserved for the selected request.
 pub struct PreparedHtmlWriter<'a> {
+    /// Admitted byte destination receiving escaped text and explicit trusted markup.
     output: &'a mut Buffer<'static>,
+    /// First sticky output or formatting failure restored to the Server error channel.
     failure: Option<WriteFailure>,
 }
 
 #[derive(Clone, Copy)]
+/// First sticky failure from bounded HTML output or typed text formatting.
 enum WriteFailure {
     Memory(MemoryError),
     Format,
 }
 impl WriteFailure {
+    /// Restore the original memory refusal or the fixed HTML formatting category.
     fn into_error(self) -> ServerError {
         match self {
             Self::Memory(error) => ServerError::Memory(error),
@@ -79,6 +83,9 @@ impl WriteFailure {
 
 impl PreparedHtmlWriter<'_> {
     /// Format a typed message in its pinned language and escape it directly into the admitted HTML.
+    ///
+    /// # Errors
+    /// Returns catalogue or argument-formatting failure, HTML formatting refusal, or prepared output-buffer exhaustion. Failed output is rolled back.
     pub fn write_message<C, M>(
         &mut self,
         catalog: &crate::localization::PinnedCatalog<C>,
@@ -104,6 +111,9 @@ impl PreparedHtmlWriter<'_> {
     }
 
     /// Write escaped HTML text with the same five escapes as `HtmlContent::text`.
+    ///
+    /// # Errors
+    /// Returns the first recorded formatting or prepared output-buffer refusal.
     pub fn write_text(&mut self, text: &str) -> Result<(), ServerError> {
         let mut start = 0;
         for (index, character) in text.char_indices() {
@@ -123,6 +133,9 @@ impl PreparedHtmlWriter<'_> {
     }
 
     /// Format escaped text without an intermediate String.
+    ///
+    /// # Errors
+    /// Returns the first recorded failure, a formatter error, or prepared output-buffer exhaustion.
     pub fn write_text_fmt(&mut self, args: fmt::Arguments<'_>) -> Result<(), ServerError> {
         if let Some(failure) = self.failure {
             return Err(failure.into_error());
@@ -137,6 +150,9 @@ impl PreparedHtmlWriter<'_> {
     }
 
     /// Write explicit trusted markup without re-escaping it.
+    ///
+    /// # Errors
+    /// Returns the first recorded failure or prepared output-buffer exhaustion.
     pub fn write_trusted(&mut self, markup: &str) -> Result<(), ServerError> {
         if let Some(failure) = self.failure {
             return Err(failure.into_error());
@@ -150,8 +166,10 @@ impl PreparedHtmlWriter<'_> {
     }
 }
 
+/// Formatting adapter routing every text fragment through HTML escaping.
 struct EscapedFormat<'writer, 'output>(&'writer mut PreparedHtmlWriter<'output>);
 impl fmt::Write for EscapedFormat<'_, '_> {
+    /// Escape a formatter-provided text fragment directly into the admitted HTML buffer.
     fn write_str(&mut self, text: &str) -> fmt::Result {
         self.0.write_text(text).map_err(|_| fmt::Error)
     }
@@ -159,6 +177,9 @@ impl fmt::Write for EscapedFormat<'_, '_> {
 
 /// Render into the selected request's preadmitted output buffer and transfer it to HTTP.
 /// The finite reply witness retains the same backing when selected for caching.
+///
+/// # Errors
+/// Returns request output-buffer selection failure through `on_error`, or the renderer's error.
 pub fn prepared_html<A, E: Send + 'static, R: Send + Sync + 'static>(
     request: &Request,
     model: A,
@@ -170,6 +191,9 @@ pub fn prepared_html<A, E: Send + 'static, R: Send + Sync + 'static>(
 }
 
 /// Clear an already selected output lease, render into it and transfer its filled buffer to HTTP.
+///
+/// # Errors
+/// Returns the renderer's error or output-transfer failure through `on_error`.
 pub fn prepared_html_into<A, E: Send + 'static, R: Send + Sync + 'static>(
     mut output: BufferLease<'static>,
     model: A,

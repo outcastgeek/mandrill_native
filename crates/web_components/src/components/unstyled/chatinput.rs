@@ -1,10 +1,14 @@
+//! Chatinput markup, configuration, and rendering helpers.
+
 #![allow(non_snake_case)]
 
 use crate::components::unstyled::button::{Button, ButtonProps, loadingSpinner};
 use crate::components::{ComponentInfo, shared};
 use maud::{Markup, html};
 use std::collections::BTreeMap;
+use std::fmt::Write as _;
 
+/// Registry entries identifying the renderers exported by this module.
 pub const COMPONENTS: &[ComponentInfo] = &[
     ComponentInfo {
         family: "unstyled",
@@ -18,39 +22,85 @@ pub const COMPONENTS: &[ComponentInfo] = &[
     },
 ];
 
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct ChatInputProps {
-    pub name: String,
-    pub placeholder: String,
-    pub rows: i32,
-    pub value: String,
-    pub form_id: String,
-    pub form_action: String,
-    pub csrf_token: String,
-    pub csrf_field_name: String,
-    pub submit_button_text: String,
-    pub stop_button_text: String,
-    pub data_model: String,
-    pub loading_signal: String,
-    pub show_loading_state: bool,
-    pub sticky_bottom: bool,
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+/// Value describing chat input submission in component rendering.
+pub struct ChatInputSubmission {
+    /// Whether the form control requires a value for submission.
     pub required: bool,
-    pub size: &'static str,
-    pub min_height: String,
-    pub class: String,
-    pub textarea_class: String,
-    pub attributes: BTreeMap<String, String>,
-    pub textarea_attributes: BTreeMap<String, String>,
-    pub on_submit_extra: String,
+    /// Whether Enter is prevented from submitting the chat input.
     pub disable_enter_submit: bool,
+}
+
+impl Default for ChatInputSubmission {
+    /// Creates the initial property values with `required = true`, `disable_enter_submit = false`.
+    fn default() -> Self {
+        Self {
+            required: true,
+            disable_enter_submit: false,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+/// Configuration for rendering chat input markup.
+pub struct ChatInputProps {
+    /// Submission used when rendering this component.
+    pub submission: ChatInputSubmission,
+    /// Name used to identify this value in forms or component state.
+    pub name: String,
+    /// Prompt displayed while the input has no value.
+    pub placeholder: String,
+    /// Rows used when rendering this component.
+    pub rows: i32,
+    /// Current value used to render the component.
+    pub value: String,
+    /// DOM identifier for the form element or controlled region.
+    pub form_id: String,
+    /// Form action used when rendering this component.
+    pub form_action: String,
+    /// CSRF token included as a hidden field in form markup.
+    pub csrf_token: String,
+    /// Name of the hidden input carrying the CSRF token.
+    pub csrf_field_name: String,
+    /// Displayed submit button text.
+    pub submit_button_text: String,
+    /// Displayed stop button text.
+    pub stop_button_text: String,
+    /// Data model used when rendering this component.
+    pub data_model: String,
+    /// Client-side signal controlling the loading presentation.
+    pub loading_signal: String,
+    /// Whether to display loading state.
+    pub show_loading_state: bool,
+    /// Whether to enable sticky bottom for this component.
+    pub sticky_bottom: bool,
+    /// Size token used to choose dimensions, spacing, or typography.
+    pub size: &'static str,
+    /// CSS min height used to size the rendered element.
+    pub min_height: String,
+    /// Additional CSS classes merged into the rendered element's class list.
+    pub class: String,
+    /// Additional CSS classes for the textarea element.
+    pub textarea_class: String,
+    /// Additional named HTML attributes available to the renderer.
+    pub attributes: BTreeMap<String, String>,
+    /// Named HTML attributes supplied for the textarea element.
+    pub textarea_attributes: BTreeMap<String, String>,
+    /// On submit extra used when rendering this component.
+    pub on_submit_extra: String,
+    /// Keyboard hint used when rendering this component.
     pub keyboard_hint: String,
+    /// Upper limit for length.
     pub max_length: i32,
+    /// Whether to display char count.
     pub show_char_count: bool,
 }
 
 impl Default for ChatInputProps {
+    /// Creates the initial property values with `rows = 1`, `show_loading_state = true`, `sticky_bottom = true`, `size = shared::SIZE_MD`, `max_length = 0`.
     fn default() -> Self {
         Self {
+            submission: ChatInputSubmission::default(),
             name: "message".to_string(),
             placeholder: String::new(),
             rows: 1,
@@ -65,7 +115,6 @@ impl Default for ChatInputProps {
             loading_signal: "isLoading".to_string(),
             show_loading_state: true,
             sticky_bottom: true,
-            required: true,
             size: shared::SIZE_MD,
             min_height: String::new(),
             class: String::new(),
@@ -73,7 +122,6 @@ impl Default for ChatInputProps {
             attributes: BTreeMap::new(),
             textarea_attributes: BTreeMap::new(),
             on_submit_extra: String::new(),
-            disable_enter_submit: false,
             keyboard_hint: String::new(),
             max_length: 0,
             show_char_count: false,
@@ -83,106 +131,127 @@ impl Default for ChatInputProps {
 
 impl ChatInputProps {
     #[must_use]
+    /// Sets `name` and returns the updated properties. Name used to identify this value in forms or component state.
     pub fn with_name(mut self, value: impl Into<String>) -> Self {
         self.name = value.into();
         self
     }
     #[must_use]
+    /// Sets `placeholder` and returns the updated properties. Prompt displayed while the input has no value.
     pub fn with_placeholder(mut self, value: impl Into<String>) -> Self {
         self.placeholder = value.into();
         self
     }
     #[must_use]
+    /// Sets `rows` and returns the updated properties.
     pub const fn with_rows(mut self, value: i32) -> Self {
         self.rows = value;
         self
     }
     #[must_use]
+    /// Sets `value` and returns the updated properties. Current value used to render the component.
     pub fn with_value(mut self, value: impl Into<String>) -> Self {
         self.value = value.into();
         self
     }
     #[must_use]
+    /// Sets `form_id` and returns the updated properties.
     pub fn with_form_id(mut self, value: impl Into<String>) -> Self {
         self.form_id = value.into();
         self
     }
     #[must_use]
+    /// Sets `form_action` and returns the updated properties.
     pub fn with_form_action(mut self, value: impl Into<String>) -> Self {
         self.form_action = value.into();
         self
     }
     #[must_use]
+    /// Sets `csrf_token` and returns the updated properties. CSRF token included as a hidden field in form markup.
     pub fn with_csrf_token(mut self, value: impl Into<String>) -> Self {
         self.csrf_token = value.into();
         self
     }
     #[must_use]
+    /// Sets `csrf_field_name` and returns the updated properties. Name of the hidden input carrying the CSRF token.
     pub fn with_csrf_field_name(mut self, value: impl Into<String>) -> Self {
         self.csrf_field_name = value.into();
         self
     }
     #[must_use]
+    /// Sets `submit_button_text` and returns the updated properties.
     pub fn with_submit_button_text(mut self, value: impl Into<String>) -> Self {
         self.submit_button_text = value.into();
         self
     }
     #[must_use]
+    /// Sets `stop_button_text` and returns the updated properties.
     pub fn with_stop_button_text(mut self, value: impl Into<String>) -> Self {
         self.stop_button_text = value.into();
         self
     }
     #[must_use]
+    /// Sets `data_model` and returns the updated properties.
     pub fn with_data_model(mut self, value: impl Into<String>) -> Self {
         self.data_model = value.into();
         self
     }
     #[must_use]
+    /// Sets `loading_signal` and returns the updated properties. Client-side signal controlling the loading presentation.
     pub fn with_loading_signal(mut self, value: impl Into<String>) -> Self {
         self.loading_signal = value.into();
         self
     }
     #[must_use]
+    /// Sets `sticky_bottom` and returns the updated properties.
     pub const fn with_sticky_bottom(mut self, value: bool) -> Self {
         self.sticky_bottom = value;
         self
     }
     #[must_use]
+    /// Sets `show_loading_state` and returns the updated properties.
     pub const fn with_show_loading_state(mut self, value: bool) -> Self {
         self.show_loading_state = value;
         self
     }
     #[must_use]
+    /// Sets `submission.required` and returns the updated properties.
     pub const fn with_required(mut self, value: bool) -> Self {
-        self.required = value;
+        self.submission.required = value;
         self
     }
     #[must_use]
+    /// Sets `size` and returns the updated properties. Size token used to choose dimensions, spacing, or typography.
     pub const fn with_size(mut self, value: &'static str) -> Self {
         self.size = value;
         self
     }
     #[must_use]
+    /// Sets `class` and returns the updated properties. Additional CSS classes merged into the rendered element's class list.
     pub fn with_class(mut self, value: impl Into<String>) -> Self {
         self.class = value.into();
         self
     }
     #[must_use]
+    /// Sets `textarea_class` and returns the updated properties.
     pub fn with_textarea_class(mut self, value: impl Into<String>) -> Self {
         self.textarea_class = value.into();
         self
     }
     #[must_use]
+    /// Sets `min_height` and returns the updated properties.
     pub fn with_min_height(mut self, value: impl Into<String>) -> Self {
         self.min_height = value.into();
         self
     }
     #[must_use]
+    /// Adds or replaces one named attribute and returns the updated properties.
     pub fn with_attribute(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
         self.attributes.insert(name.into(), value.into());
         self
     }
     #[must_use]
+    /// Adds or replaces one named attribute and returns the updated properties.
     pub fn with_textarea_attribute(
         mut self,
         name: impl Into<String>,
@@ -192,31 +261,37 @@ impl ChatInputProps {
         self
     }
     #[must_use]
+    /// Sets `on_submit_extra` and returns the updated properties.
     pub fn with_on_submit_extra(mut self, value: impl Into<String>) -> Self {
         self.on_submit_extra = value.into();
         self
     }
     #[must_use]
+    /// Sets `submission.disable_enter_submit` and returns the updated properties.
     pub const fn with_disable_enter_submit(mut self, value: bool) -> Self {
-        self.disable_enter_submit = value;
+        self.submission.disable_enter_submit = value;
         self
     }
     #[must_use]
+    /// Sets `keyboard_hint` and returns the updated properties.
     pub fn with_keyboard_hint(mut self, value: impl Into<String>) -> Self {
         self.keyboard_hint = value.into();
         self
     }
     #[must_use]
+    /// Sets `max_length` and returns the updated properties.
     pub const fn with_max_length(mut self, value: i32) -> Self {
         self.max_length = value;
         self
     }
     #[must_use]
+    /// Sets `show_char_count` and returns the updated properties.
     pub const fn with_show_char_count(mut self, value: bool) -> Self {
         self.show_char_count = value;
         self
     }
     #[must_use]
+    /// Computes container classes from `sticky_bottom`, `class`.
     pub fn build_container_classes(&self) -> String {
         shared::build_classes(&[
             "flex-shrink-0 bg-background border-t border-border px-3 py-2",
@@ -229,6 +304,7 @@ impl ChatInputProps {
         ])
     }
     #[must_use]
+    /// Returns textarea style for the current component configuration.
     pub fn build_textarea_style(&self) -> String {
         if self.min_height.is_empty() {
             "max-height: 200px; overflow-y: auto;".to_string()
@@ -240,7 +316,8 @@ impl ChatInputProps {
         }
     }
     #[must_use]
-    pub fn get_name(&self) -> &str {
+    /// Returns name for the current component configuration.
+    pub const fn get_name(&self) -> &str {
         if self.name.is_empty() {
             "message"
         } else {
@@ -248,7 +325,8 @@ impl ChatInputProps {
         }
     }
     #[must_use]
-    pub fn get_data_model(&self) -> &str {
+    /// Returns data model for the current component configuration.
+    pub const fn get_data_model(&self) -> &str {
         if self.data_model.is_empty() {
             "message"
         } else {
@@ -256,7 +334,8 @@ impl ChatInputProps {
         }
     }
     #[must_use]
-    pub fn get_loading_signal(&self) -> &str {
+    /// Returns loading signal used to connect this instance's client-side bindings.
+    pub const fn get_loading_signal(&self) -> &str {
         if self.loading_signal.is_empty() {
             "isLoading"
         } else {
@@ -264,6 +343,7 @@ impl ChatInputProps {
         }
     }
     #[must_use]
+    /// Returns placeholder for the current component configuration.
     pub fn get_placeholder(&self) -> String {
         if self.placeholder.is_empty() {
             "Type a message...".to_string()
@@ -272,6 +352,7 @@ impl ChatInputProps {
         }
     }
     #[must_use]
+    /// Returns submit button text for the current component configuration.
     pub fn get_submit_button_text(&self) -> String {
         if self.submit_button_text.is_empty() {
             "Send".to_string()
@@ -280,6 +361,7 @@ impl ChatInputProps {
         }
     }
     #[must_use]
+    /// Returns stop button text for the current component configuration.
     pub fn get_stop_button_text(&self) -> String {
         if self.stop_button_text.is_empty() {
             "Stop".to_string()
@@ -288,11 +370,13 @@ impl ChatInputProps {
         }
     }
     #[must_use]
+    /// Returns rows for the current component configuration.
     pub const fn get_rows(&self) -> i32 {
         if self.rows <= 0 { 1 } else { self.rows }
     }
     #[must_use]
-    pub fn get_csrf_field_name(&self) -> &str {
+    /// Returns csrf field name for the current component configuration.
+    pub const fn get_csrf_field_name(&self) -> &str {
         if self.csrf_field_name.is_empty() {
             "_csrf"
         } else {
@@ -300,6 +384,7 @@ impl ChatInputProps {
         }
     }
     #[must_use]
+    /// Builds datastar textarea attrs from component configuration and supplied attribute values.
     pub fn build_datastar_textarea_attrs(&self) -> BTreeMap<String, String> {
         let mut attrs =
             BTreeMap::from([("data-bind".to_string(), self.get_data_model().to_string())]);
@@ -314,11 +399,13 @@ impl ChatInputProps {
 }
 
 #[must_use]
-pub fn autoResizeJS() -> &'static str {
+/// Computes auto resize js for the component's markup or client-side bindings.
+pub const fn autoResizeJS() -> &'static str {
     "evt.target.style.height = 'auto'; evt.target.style.height = Math.min(evt.target.scrollHeight, 200) + 'px'"
 }
 
 #[must_use]
+/// Computes char count input js for the component's markup or client-side bindings.
 pub fn charCountInputJS(char_count_id: &str, max_length: i32) -> String {
     format!(
         "; var cc = document.getElementById('{char_count_id}'); if(cc) cc.textContent = evt.target.value.length + ' / {max_length}'"
@@ -326,16 +413,19 @@ pub fn charCountInputJS(char_count_id: &str, max_length: i32) -> String {
 }
 
 #[must_use]
+/// Computes reset textarea js for the component's markup or client-side bindings.
 pub fn resetTextareaJS(name: &str) -> String {
     format!("; var ta = evt.target.elements.{name}; if(ta) {{ ta.style.height = 'auto'; }}")
 }
 
 #[must_use]
+/// Computes char count id for the component's markup or client-side bindings.
 pub fn charCountID(props: &ChatInputProps) -> String {
     format!("char-count-{}", props.get_name())
 }
 
 #[must_use]
+/// Computes build auto resize and char count attrs for the component's markup or client-side bindings.
 pub fn buildAutoResizeAndCharCountAttrs(props: &ChatInputProps) -> BTreeMap<String, String> {
     let mut js = autoResizeJS().to_string();
     if props.show_char_count && props.max_length > 0 {
@@ -345,6 +435,7 @@ pub fn buildAutoResizeAndCharCountAttrs(props: &ChatInputProps) -> BTreeMap<Stri
 }
 
 #[must_use]
+/// Computes simple chat input container class for the component's markup or client-side bindings.
 pub fn simpleChatInputContainerClass(props: &ChatInputProps) -> String {
     if props.class.is_empty() {
         "w-full".to_string()
@@ -354,6 +445,7 @@ pub fn simpleChatInputContainerClass(props: &ChatInputProps) -> String {
 }
 
 #[must_use]
+/// Computes build submit handler for the component's markup or client-side bindings.
 pub fn buildSubmitHandler(props: &ChatInputProps) -> String {
     let loading_signal = props.get_loading_signal();
     let data_model = props.get_data_model();
@@ -361,25 +453,30 @@ pub fn buildSubmitHandler(props: &ChatInputProps) -> String {
     let mut base = format!(
         "evt.preventDefault(); var inputVal = evt.target.elements.{name}.value.trim(); if(!inputVal) return;"
     );
-    base.push_str(&format!(
+    // String formatting with only native string/integer arguments cannot return fmt::Error.
+    let _ = write!(
+        base,
         " ${loading_signal} = true; if(window.forceScrollToBottom) window.forceScrollToBottom();"
-    ));
+    );
     if !props.form_action.is_empty() && !props.csrf_token.is_empty() {
-        base.push_str(&format!(
+        let _ = write!(
+            base,
             " @post('{}', {{contentType: 'form', headers: {{'X-CSRF-Token': '{}'}}}});",
             props.form_action, props.csrf_token
-        ));
+        );
     }
-    base.push_str(&format!(
+    let _ = write!(
+        base,
         " evt.target.elements.{name}.value = ''; ${data_model} = ''"
-    ));
+    );
     base.push_str(&resetTextareaJS(name));
     if props.show_char_count && props.max_length > 0 {
-        base.push_str(&format!(
+        let _ = write!(
+            base,
             "; var cc = document.getElementById('{}'); if(cc) cc.textContent = '0 / {}'",
             charCountID(props),
             props.max_length
-        ));
+        );
     }
     if !props.on_submit_extra.is_empty() {
         base.push_str("; ");
@@ -388,6 +485,7 @@ pub fn buildSubmitHandler(props: &ChatInputProps) -> String {
     base
 }
 
+/// Computes arrow up icon for the component's markup or client-side bindings.
 fn arrow_up_icon() -> Markup {
     html! {
         svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" {
@@ -397,13 +495,15 @@ fn arrow_up_icon() -> Markup {
     }
 }
 
+/// Computes icon button classes for the selected configuration.
 fn icon_button_classes(props: &ButtonProps) -> String {
     let mut icon_props = props.clone();
     icon_props.class = shared::build_classes(&[props.class.as_str(), "aspect-square p-0"]);
     icon_props.build_classes()
 }
 
-fn submit_icon_button(props: &ChatInputProps, data_show: Option<String>) -> Markup {
+/// Computes submit icon button for the component's markup or client-side bindings.
+fn submit_icon_button(props: &ChatInputProps, data_show: Option<&str>) -> Markup {
     let button_props = ButtonProps::default()
         .with_type("submit")
         .with_variant(shared::VARIANT_PRIMARY)
@@ -415,13 +515,14 @@ fn submit_icon_button(props: &ChatInputProps, data_show: Option<String>) -> Mark
             type="submit"
             class=(icon_button_classes(&button_props))
             aria-label=(props.get_submit_button_text())
-            data-show=[data_show.as_deref()]
+            data-show=[data_show]
         {
             (arrow_up_icon())
         }
     }
 }
 
+/// Computes stop icon button for the component's markup or client-side bindings.
 fn stop_icon_button(props: &ChatInputProps) -> Markup {
     let button_props = ButtonProps::default()
         .with_type("button")
@@ -447,6 +548,7 @@ fn stop_icon_button(props: &ChatInputProps) -> Markup {
 }
 
 #[must_use]
+/// Renders chat input markup. Emits client-side event bindings for its controls.
 pub fn ChatInput(props: &ChatInputProps) -> Markup {
     let form_attrs = &props.attributes;
     let textarea_attrs = &props.textarea_attributes;
@@ -476,9 +578,9 @@ pub fn ChatInput(props: &ChatInputProps) -> Markup {
                             props.textarea_class.as_str(),
                         ]))
                         style=(props.build_textarea_style())
-                        required[props.required]
+                        required[props.submission.required]
                         maxlength=[if props.max_length > 0 { Some(props.max_length.to_string()) } else { None }]
-                        data-on:keydown=[if props.disable_enter_submit { None } else { Some("if(evt.key === 'Enter' && !evt.shiftKey) { evt.preventDefault(); if(evt.target.value.trim()) evt.target.form.requestSubmit(); }") }]
+                        data-on:keydown=[if props.submission.disable_enter_submit { None } else { Some("if(evt.key === 'Enter' && !evt.shiftKey) { evt.preventDefault(); if(evt.target.value.trim()) evt.target.form.requestSubmit(); }") }]
                         data-on:input=[shared::attr_value(&auto_attrs, "data-on:input")]
                         data-bind=[shared::attr_value(&ds_attrs, "data-bind")]
                         data-attr:disabled=[shared::attr_value(&ds_attrs, "data-attr:disabled")]
@@ -488,7 +590,12 @@ pub fn ChatInput(props: &ChatInputProps) -> Markup {
                         (&props.value)
                     }
                     @if props.show_loading_state {
-                        (submit_icon_button(props, Some(format!("!${}", props.get_loading_signal()))))
+                        ({
+                            let data_show = Some(format!("!${}", props.get_loading_signal()));
+                            let markup = submit_icon_button(props, data_show.as_deref());
+                            drop(data_show);
+                            markup
+                        })
                         (stop_icon_button(props))
                     } @else {
                         (submit_icon_button(props, None))
@@ -497,7 +604,7 @@ pub fn ChatInput(props: &ChatInputProps) -> Markup {
             }
             @if !props.keyboard_hint.is_empty() || (props.show_char_count && props.max_length > 0) {
                 div class="flex justify-between items-center mt-1.5 px-1" {
-                    @if !props.keyboard_hint.is_empty() && !props.disable_enter_submit {
+                    @if !props.keyboard_hint.is_empty() && !props.submission.disable_enter_submit {
                         p class="text-[11px] text-muted-foreground" aria-hidden="true" {
                             (&props.keyboard_hint)
                         }
@@ -516,6 +623,7 @@ pub fn ChatInput(props: &ChatInputProps) -> Markup {
 }
 
 #[must_use]
+/// Renders simple chat input markup. Emits client-side event bindings for its controls.
 pub fn SimpleChatInput(props: &ChatInputProps) -> Markup {
     let auto_attrs = buildAutoResizeAndCharCountAttrs(props);
     let ds_attrs = props.build_datastar_textarea_attrs();
@@ -532,7 +640,7 @@ pub fn SimpleChatInput(props: &ChatInputProps) -> Markup {
                             props.textarea_class.as_str(),
                         ]))
                         style=(props.build_textarea_style())
-                        required[props.required]
+                        required[props.submission.required]
                         data-on:input=[shared::attr_value(&auto_attrs, "data-on:input")]
                         data-bind=[shared::attr_value(&ds_attrs, "data-bind")]
                         data-attr:disabled=[shared::attr_value(&ds_attrs, "data-attr:disabled")]
@@ -553,10 +661,12 @@ pub fn SimpleChatInput(props: &ChatInputProps) -> Markup {
 }
 
 #[cfg(test)]
+/// Rendering and property contract checks for this module.
 mod tests {
     use super::*;
 
     #[test]
+    /// Verifies helpers cover defaults builders datastar and submit handler.
     fn helpers_cover_defaults_builders_datastar_and_submit_handler() {
         let props = ChatInputProps::default();
         assert_eq!(props.get_name(), "message");
@@ -639,6 +749,7 @@ mod tests {
     }
 
     #[test]
+    /// Verifies submit and autoresize helpers cover csrf charcount and extra js.
     fn submit_and_autoresize_helpers_cover_csrf_charcount_and_extra_js() {
         let props = ChatInputProps::default()
             .with_name("body")
@@ -663,6 +774,7 @@ mod tests {
     }
 
     #[test]
+    /// Verifies chat input renders form textarea datastar buttons hint and count.
     fn chat_input_renders_form_textarea_datastar_buttons_hint_and_count() {
         let rendered = ChatInput(
             &ChatInputProps::default()
@@ -717,6 +829,7 @@ mod tests {
     }
 
     #[test]
+    /// Verifies chat input renders no loading state and disabled enter variations.
     fn chat_input_renders_no_loading_state_and_disabled_enter_variations() {
         let rendered = ChatInput(
             &ChatInputProps::default()
@@ -737,6 +850,7 @@ mod tests {
     }
 
     #[test]
+    /// Verifies simple chat input renders minimal layout and button.
     fn simple_chat_input_renders_minimal_layout_and_button() {
         assert_eq!(
             simpleChatInputContainerClass(&ChatInputProps::default()),

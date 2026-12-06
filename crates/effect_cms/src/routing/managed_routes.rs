@@ -79,19 +79,56 @@ use std::num::NonZeroUsize;
 use std::sync::Arc;
 use std::time::Duration;
 
+use effect::memory::MemoryError;
 use effect::{
     ConsoleChannel, Effect, Fiber, HasClock, HasConsole, HasTaskSpawner, Schedule, Scope,
-    Semaphore, SemaphoreError, effect, effect_all_concurrent, effect_from_result,
-    effect_map_error, effect_permit, effect_recover, effect_retry, effect_scope, effect_sync,
-    effect_try_sync,
+    Semaphore, SemaphoreError, effect, effect_all_concurrent, effect_from_result, effect_map_error,
+    effect_permit, effect_recover, effect_retry, effect_scope, effect_sync, effect_try_sync,
 };
-use effect::memory::MemoryError;
 use effect_server::{Reply, Request, Router, ServerError};
 use http::Method;
 
+/// Bounded storage and indexing for the prepared route table.
+///
 mod prepared;
-pub use prepared::{PreparedManagedRouteCapacity, PreparedManagedRouteStorage};
 use prepared::RouteTable;
+pub use prepared::{PreparedManagedRouteCapacity, PreparedManagedRouteStorage};
+
+/// Caller-funded execution for ordered CMS route startup and its synchronization joins.
+pub struct RouteExecution<R, X: Send + 'static> {
+    /// Caller-provided construction storage for startup effects.
+    pub(crate) storage: effect::EffectConstruction<R, X>,
+    /// Pool of prepared scopes used during route startup.
+    pub(crate) scopes: effect::PreparedScopePool<X>,
+    /// Prepared interpreter execution retained for route startup and joins.
+    execution: effect::PreparedScopedExecution<X>,
+}
+impl<R, X: Send + 'static> RouteExecution<R, X> {
+    /// Retain the caller's existing startup scope rows and interpreter frames.
+    ///
+    /// # Errors
+    /// Returns a memory error if retaining caller storage or reserving scope execution fails.
+    pub fn new(
+        storage: &effect::EffectConstruction<R, X>,
+        scopes: &effect::PreparedScopePool<X>,
+        frames: &effect::memory::RunFrames,
+    ) -> Result<Self, MemoryError> {
+        Ok(Self {
+            storage: storage.try_clone()?,
+            scopes: scopes.try_clone()?,
+            execution: effect_scope! { prepare_execution; scopes: scopes, frames: frames, }?,
+        })
+    }
+
+    /// Retain another handle to the storage, scope pool, and prepared execution.
+    pub(crate) fn try_clone(&self) -> Result<Self, MemoryError> {
+        Ok(Self {
+            storage: self.storage.try_clone()?,
+            scopes: self.scopes.try_clone()?,
+            execution: self.execution.try_clone()?,
+        })
+    }
+}
 
 /// Produces the response for one registered route.
 ///
@@ -163,7 +200,10 @@ pub const PERMISSION_MODE_ALL: &str = "all";
 /// enforcement, so the `any` spelling, an empty value and any other value select
 /// any-permission enforcement.
 #[derive(Clone, Debug, Default, Eq, Hash, Ord, PartialEq, PartialOrd)]
-pub struct PermissionMode(String);
+pub struct PermissionMode(
+    /// Caller-supplied mode text retained exactly as provided.
+    String
+);
 
 impl PermissionMode {
     /// Admit the caller-supplied mode exactly as written.
@@ -174,30 +214,34 @@ impl PermissionMode {
 
     /// The mode exactly as written.
     #[must_use]
-    pub fn as_str(&self) -> &str {
+    pub const fn as_str(&self) -> &str {
         self.0.as_str()
     }
 }
 
 impl From<&str> for PermissionMode {
+    /// Copy borrowed mode text without normalizing it.
     fn from(value: &str) -> Self {
         Self::new(value)
     }
 }
 
 impl From<String> for PermissionMode {
+    /// Take ownership of the original mode text.
     fn from(value: String) -> Self {
         Self::new(value)
     }
 }
 
 impl AsRef<str> for PermissionMode {
+    /// Borrow the unmodified mode text.
     fn as_ref(&self) -> &str {
         self.0.as_str()
     }
 }
 
 impl fmt::Display for PermissionMode {
+    /// Write the mode text verbatim.
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter.write_str(self.0.as_str())
     }
@@ -254,6 +298,7 @@ impl<E: Send + 'static, R: Send + Sync + 'static> ManagedRoute<E, R> {
 }
 
 impl<E: Send + 'static, R: Send + Sync + 'static> Clone for ManagedRoute<E, R> {
+    /// Copy the route description and retain its shared request handler.
     fn clone(&self) -> Self {
         Self {
             name: self.name.clone(),
@@ -352,6 +397,7 @@ impl<E: Send + 'static, R: Send + Sync + 'static> RouteCatalogue<E, R> {
 }
 
 impl<E: Send + 'static, R: Send + Sync + 'static> Clone for RouteCatalogue<E, R> {
+    /// Retain the catalogue capabilities for lookup, creation, and permission writes.
     fn clone(&self) -> Self {
         Self {
             permission_by_name: Arc::clone(&self.permission_by_name),
@@ -366,7 +412,9 @@ impl<E: Send + 'static, R: Send + Sync + 'static> Clone for RouteCatalogue<E, R>
 
 /// Enforces one permission requirement on a handler.
 pub struct PermissionMiddleware<E: Send + 'static, R: Send + Sync + 'static> {
+    /// Builder that admits a handler when any declared permission is present.
     require_any: PermissionRequirementBuilder<E, R>,
+    /// Builder that admits a handler only when all declared permissions are present.
     require_all: PermissionRequirementBuilder<E, R>,
 }
 
@@ -397,6 +445,7 @@ impl<E: Send + 'static, R: Send + Sync + 'static> PermissionMiddleware<E, R> {
 }
 
 impl<E: Send + 'static, R: Send + Sync + 'static> Clone for PermissionMiddleware<E, R> {
+    /// Retain both permission-requirement builders.
     fn clone(&self) -> Self {
         Self {
             require_any: Arc::clone(&self.require_any),
@@ -425,6 +474,7 @@ pub struct AccessControl<E: Send + 'static, R: Send + Sync + 'static> {
 }
 
 impl<E: Send + 'static, R: Send + Sync + 'static> Clone for AccessControl<E, R> {
+    /// Retain the optional capabilities and copy the synchronization policy.
     fn clone(&self) -> Self {
         Self {
             middleware: self.middleware.clone(),
@@ -437,6 +487,7 @@ impl<E: Send + 'static, R: Send + Sync + 'static> Clone for AccessControl<E, R> 
 }
 
 impl<E: Send + 'static, R: Send + Sync + 'static> Default for AccessControl<E, R> {
+    /// Start with no capabilities and use configured defaults for zero retry settings.
     fn default() -> Self {
         Self {
             middleware: None,
@@ -453,15 +504,22 @@ impl<E: Send + 'static, R: Send + Sync + 'static> Default for AccessControl<E, R
 /// The program runs the additive synchronization once per retry; the route identity is
 /// retained for the failure report.
 pub struct MetadataSync<E: Send + 'static, R: Send + Sync + 'static> {
+    /// Declared name used to identify the route in reports.
     route_name: String,
+    /// Normalized HTTP method used during catalogue lookup.
     method: String,
+    /// Trimmed route pattern used during catalogue lookup.
     pattern: String,
+    /// Factory for the synchronization effect used by each attempt.
     program: Arc<dyn Fn() -> Effect<(), MetadataSyncError<E>, R> + Send + Sync + 'static>,
+    /// Number of retries allowed after the initial attempt.
     retries: usize,
+    /// Delay between unsuccessful attempts.
     delay: Duration,
 }
 
 impl<E: Send + 'static, R: Send + Sync + 'static> MetadataSync<E, R> {
+    /// Capture the route identity, retry policy, and synchronization factory.
     fn new(
         route_name: String,
         method: String,
@@ -482,24 +540,23 @@ impl<E: Send + 'static, R: Send + Sync + 'static> MetadataSync<E, R> {
 
     /// The route name this synchronization describes.
     #[must_use]
-    pub fn route_name(&self) -> &str {
+    pub const fn route_name(&self) -> &str {
         self.route_name.as_str()
     }
 
     /// The normalized method this synchronization describes.
     #[must_use]
-    pub fn method(&self) -> &str {
+    pub const fn method(&self) -> &str {
         self.method.as_str()
     }
 
     /// The trimmed pattern this synchronization describes.
     #[must_use]
-    pub fn pattern(&self) -> &str {
+    pub const fn pattern(&self) -> &str {
         self.pattern.as_str()
     }
 
     /// Build the retrying synchronization program.
-    #[must_use]
     pub fn program(&self) -> Effect<(), MetadataSyncError<E>, R>
     where
         R: HasClock,
@@ -515,6 +572,7 @@ impl<E: Send + 'static, R: Send + Sync + 'static> MetadataSync<E, R> {
 }
 
 impl<E: Send + 'static, R: Send + Sync + 'static> Clone for MetadataSync<E, R> {
+    /// Copy route identity and policy while retaining the shared effect factory.
     fn clone(&self) -> Self {
         Self {
             route_name: self.route_name.clone(),
@@ -581,6 +639,7 @@ pub struct Options<E: Send + 'static, R: Send + Sync + 'static> {
 }
 
 impl<E: Send + 'static, R: Send + Sync + 'static> Clone for Options<E, R> {
+    /// Copy route descriptions and retain the associated access-control capabilities.
     fn clone(&self) -> Self {
         Self {
             access: self.access.clone(),
@@ -595,14 +654,28 @@ impl<E: Send + 'static, R: Send + Sync + 'static> Clone for Options<E, R> {
 /// performed by the same service shares it, so concurrent registration calls cannot
 /// exceed it.
 pub struct Service<E: Send + 'static, R: Send + Sync + 'static> {
+    /// Shared configuration for access control and declared routes.
     options: Arc<Options<E, R>>,
+    /// Semaphore shared by all metadata synchronizations for the service.
     slots: Arc<Semaphore>,
+    /// Prepared storage and indexed route table when bounded registration is configured.
     prepared: Option<PreparedRoutes<E, R>>,
 }
 
-type PreparedRoutes<E, R> = (Arc<PreparedManagedRouteStorage<E, R>>, Arc<RouteTable<E, R>>);
+/// Mounted routes and the optional fiber observing the started synchronization batch.
+type StartedRouteRegistrations<E, R, X> = (RegisteredRoutes<E, R>, Option<Fiber<(), X>>);
+/// Optional updated router and optional registration for one route.
+type MountedRouteRegistration<E, R> =
+    (Option<Router<E, R>>, Option<ManagedRouteRegistration<E, R>>);
+
+/// Shared prepared storage paired with the table of admitted route descriptions.
+type PreparedRoutes<E, R> = (
+    Arc<PreparedManagedRouteStorage<E, R>>,
+    Arc<RouteTable<E, R>>,
+);
 
 impl<E: Send + 'static, R: Send + Sync + 'static> Clone for Service<E, R> {
+    /// Retain the configuration, synchronization semaphore, and optional prepared table.
     fn clone(&self) -> Self {
         Self {
             options: self.options.clone(),
@@ -625,17 +698,24 @@ impl<E: Send + 'static, R: Send + Sync + 'static> Service<E, R> {
     }
 
     /// Move configured route descriptions into one admitted startup table.
+    ///
+    /// # Errors
+    /// Returns a memory error if the routes exceed configured limits or no route-table slot is available.
     pub fn new_prepared(
         options: Options<E, R>,
         storage: Arc<PreparedManagedRouteStorage<E, R>>,
     ) -> Result<Self, MemoryError> {
         let Options { access, routes } = options;
         let table = storage.store(routes)?;
-        let mut service = Self::new(Options { access, routes: Vec::new() });
+        let mut service = Self::new(Options {
+            access,
+            routes: Vec::new(),
+        });
         service.prepared = Some((storage, Arc::new(table)));
         Ok(service)
     }
 
+    /// Read descriptions from the prepared table when available, otherwise from the service options.
     fn routes(&self) -> &[ManagedRoute<E, R>] {
         match &self.prepared {
             Some((_, table)) => table.as_slice(),
@@ -644,7 +724,10 @@ impl<E: Send + 'static, R: Send + Sync + 'static> Service<E, R> {
     }
 
     /// Reuse this service's synchronization capacity for a newly resolved route set.
-    pub(crate) fn with_routes(&self, routes: Vec<ManagedRoute<E, R>>) -> Result<Self, ManagedRouteError> {
+    pub(crate) fn with_routes(
+        &self,
+        routes: Vec<ManagedRoute<E, R>>,
+    ) -> Result<Self, ManagedRouteError> {
         let (routes, prepared) = if let Some((storage, _)) = &self.prepared {
             let table = storage.store(routes).map_err(registration_memory)?;
             (Vec::new(), Some((storage.clone(), Arc::new(table))))
@@ -652,7 +735,10 @@ impl<E: Send + 'static, R: Send + Sync + 'static> Service<E, R> {
             (routes, None)
         };
         Ok(Self {
-            options: Arc::new(Options { access: self.options.access.clone(), routes }),
+            options: Arc::new(Options {
+                access: self.options.access.clone(),
+                routes,
+            }),
             slots: Arc::clone(&self.slots),
             prepared,
         })
@@ -672,13 +758,15 @@ impl<E: Send + 'static, R: Send + Sync + 'static> Service<E, R> {
         router: Option<Router<E, R>>,
         mounter: Option<&ManagedRouteMounter<E, R>>,
     ) -> Result<RegisteredRoutes<E, R>, ManagedRouteError> {
-        let mut routes = Vec::new();
+        let mut registrations = Vec::new();
         let mut current = router;
         if current.is_some() {
             if self.prepared.is_some() {
-                routes.try_reserve_exact(self.routes().len()).map_err(|_| registration_memory(MemoryError::CollectionReservationFailed))?;
+                registrations
+                    .try_reserve_exact(self.routes().len())
+                    .map_err(|_| registration_memory(MemoryError::CollectionReservationFailed))?;
             } else {
-                routes.reserve(self.routes().len());
+                registrations.reserve(self.routes().len());
             }
         }
         for route in self.routes() {
@@ -692,12 +780,12 @@ impl<E: Send + 'static, R: Send + Sync + 'static> Service<E, R> {
             }
             current = next;
             if let Some(registration) = registration {
-                routes.push(registration);
+                registrations.push(registration);
             }
         }
         Ok(RegisteredRoutes {
             router: current,
-            routes,
+            routes: registrations,
         })
     }
 
@@ -719,28 +807,48 @@ impl<E: Send + 'static, R: Send + Sync + 'static> Service<E, R> {
     /// application-lifetime scope it runs in.
     pub fn register_and_start_routes<X>(
         &self,
+        execution: &RouteExecution<R, X>,
         owner: &Scope<X>,
         router: Option<Router<E, R>>,
         mounter: Option<&ManagedRouteMounter<E, R>>,
-    ) -> Effect<(RegisteredRoutes<E, R>, Option<Fiber<(), X>>), X, R>
+    ) -> Effect<StartedRouteRegistrations<E, R, X>, X, R>
     where
         E: fmt::Display + Send + 'static,
         X: From<ManagedStartError<E>> + Send + Sync + 'static,
         R: HasClock + HasConsole + HasTaskSpawner + Send + Sync + 'static,
     {
+        let authority = match execution.try_clone() {
+            Ok(authority) => authority,
+            Err(error) => {
+                return effect_from_result! { once; storage: &execution.storage, result: Err(execution.storage.capacity_error(error)), };
+            }
+        };
         let service = self.clone();
-        let owner = owner.clone();
-        let router = router.clone();
+        let owner = match owner.try_clone() {
+            Ok(owner) => owner,
+            Err(error) => {
+                return effect_from_result! { once; storage: &execution.storage, result: Err(execution.storage.capacity_error(error)), };
+            }
+        };
+        let router = router;
         let mounter = mounter.cloned();
         effect! {
+            storage: &execution.storage; scopes: &execution.scopes;
+            let admitted = effect::effect_from_result! {
+                once;
+                storage: &authority.storage,
+                result: authority.try_clone().map_err(|error| authority.storage.capacity_error(error)),
+            };
             let service = service.clone();
             let slots = Arc::clone(&service.slots);
-            let owner = owner.clone();
+            let owner = owner.try_clone();
             let router = router.clone();
             let mounter = mounter.clone();
             let mut current = router;
             let mut registrations = Vec::new();
             let mut children: Vec<Effect<(), X, R>> = Vec::new();
+            let authority = admitted?;
+            let owner = effect::effect_from_result! { once; storage: &authority.storage, result: owner.map_err(|error| authority.storage.capacity_error(error)), }?;
             let registration_error = |error| X::from(ManagedStartError::Registration(error));
             if current.is_some() && service.prepared.is_some() {
                 let count = service.routes().len();
@@ -761,14 +869,7 @@ impl<E: Send + 'static, R: Send + Sync + 'static> Service<E, R> {
                 let sync = effect_try_sync! {
                     once;
                     body: move || {
-                        if !has_router || preflight_route.name.trim().is_empty()
-                            || preflight_route.pattern.trim().is_empty() {
-                            return Ok(None);
-                        }
-                        let Some(permissions) = access.checked_permissions(&preflight_route)? else {
-                            return Ok(None);
-                        };
-                        Ok::<_, ManagedRouteError>(access.metadata_sync(&preflight_route, &permissions))
+                        access.preflight_metadata_sync(has_router, &preflight_route)
                     },
                     on_error: registration_error,
                 }?;
@@ -796,14 +897,14 @@ impl<E: Send + 'static, R: Send + Sync + 'static> Service<E, R> {
                 None
             } else {
                 let workers = NonZeroUsize::new(children.len()).unwrap_or(NonZeroUsize::MIN);
-                let batch = effect! {
-                    let children = children.clone();
-                    let completed = effect_all_concurrent! {
+                let batch = effect::effect_map! {
+                    program: effect_all_concurrent! {
+                        storage: &authority.storage,
+                        execution: &authority.execution,
                         items: children,
                         concurrency: workers,
-                    }?;
-                    drop(completed);
-                    ()
+                    },
+                    map: drop,
                 };
                 let fiber = effect_scope! { fork; scope: owner, program: batch, }?;
                 Some(fiber)
@@ -829,7 +930,7 @@ pub fn register<E, R>(
     access: &AccessControl<E, R>,
     mounter: Option<&ManagedRouteMounter<E, R>>,
     route: &ManagedRoute<E, R>,
-) -> Result<(Option<Router<E, R>>, Option<ManagedRouteRegistration<E, R>>), ManagedRouteError>
+) -> Result<MountedRouteRegistration<E, R>, ManagedRouteError>
 where
     E: Send + 'static,
     R: Send + Sync + 'static,
@@ -862,7 +963,7 @@ impl<E: Send + 'static, R: Send + Sync + 'static> AccessControl<E, R> {
 
     /// The configured delay between metadata-synchronization attempts.
     #[must_use]
-    pub fn sync_retry_delay(&self) -> Duration {
+    pub const fn sync_retry_delay(&self) -> Duration {
         if self.async_sync_retry_delay.is_zero() {
             DEFAULT_ASYNC_SYNC_RETRY_DELAY
         } else {
@@ -886,8 +987,15 @@ impl<E: Send + 'static, R: Send + Sync + 'static> AccessControl<E, R> {
         let Some(handler) = route.handler.as_ref() else {
             return Ok(None);
         };
-        let Some(permissions) = self.checked_permissions(route)? else { return Ok(None); };
-        let middleware = self.middleware.as_ref().expect("permission preflight checked middleware");
+        let Some(permissions) = self.checked_permissions(route)? else {
+            return Ok(None);
+        };
+        let middleware =
+            self.middleware
+                .as_ref()
+                .ok_or_else(|| AccessControlError::MissingMiddleware {
+                    name: route.name.clone(),
+                })?;
         let metadata_sync = self.metadata_sync(route, permissions.as_slice());
         let guard = if route.permission_mode.as_str() == PERMISSION_MODE_ALL {
             middleware.require_all(permissions.as_slice())
@@ -910,16 +1018,40 @@ impl<E: Send + 'static, R: Send + Sync + 'static> AccessControl<E, R> {
     }
 
     /// Validate protection prerequisites before starting any synchronization.
-    fn checked_permissions(&self, route: &ManagedRoute<E, R>) -> Result<Option<Vec<String>>, AccessControlError> {
-        if route.handler.is_none() { return Ok(None); }
+    fn checked_permissions(
+        &self,
+        route: &ManagedRoute<E, R>,
+    ) -> Result<Option<Vec<String>>, AccessControlError> {
+        if route.handler.is_none() {
+            return Ok(None);
+        }
         let permissions = route_permissions(route);
         if permissions.is_empty() {
-            return Err(AccessControlError::MissingPermissions { name: route.name.clone() });
+            return Err(AccessControlError::MissingPermissions {
+                name: route.name.clone(),
+            });
         }
         if self.middleware.is_none() {
-            return Err(AccessControlError::MissingMiddleware { name: route.name.clone() });
+            return Err(AccessControlError::MissingMiddleware {
+                name: route.name.clone(),
+            });
         }
         Ok(Some(permissions))
+    }
+
+    /// Skip routes that cannot mount, validate their permissions, and prepare metadata before mounting.
+    fn preflight_metadata_sync(
+        &self,
+        has_router: bool,
+        route: &ManagedRoute<E, R>,
+    ) -> Result<Option<MetadataSync<E, R>>, ManagedRouteError> {
+        if !has_router || route.name.trim().is_empty() || route.pattern.trim().is_empty() {
+            return Ok(None);
+        }
+        let Some(permissions) = self.checked_permissions(route)? else {
+            return Ok(None);
+        };
+        Ok(self.metadata_sync(route, &permissions))
     }
 
     /// Prepare the metadata synchronization for one route.
@@ -948,7 +1080,6 @@ impl<E: Send + 'static, R: Send + Sync + 'static> AccessControl<E, R> {
     /// Synchronize one route's permission metadata once.
     ///
     /// An absent catalogue or disabled synchronization performs no work.
-    #[must_use]
     pub fn sync_metadata(
         &self,
         route: &ManagedRoute<E, R>,
@@ -980,42 +1111,13 @@ impl<E: Send + 'static, R: Send + Sync + 'static> AccessControl<E, R> {
             let check_names = names.clone();
             effect_try_sync! {
                 once;
-                body: move || {
-                    if check_pattern.is_empty() {
-                        return Err(MetadataSyncError::EmptyPattern {
-                            name: check_name.clone(),
-                        });
-                    }
-                    if check_names.is_empty() {
-                        return Err(MetadataSyncError::NoPermissions { name: check_name });
-                    }
-                    Ok(())
-                },
+                body: move || validate_metadata_sync(check_name, &check_pattern, &check_names),
             }?;
-            let mut resolved: Vec<RoutePermission> = Vec::with_capacity(names.len());
-            for permission_name in names.iter() {
-                let lookup = catalogue.clone();
-                let requested = permission_name.clone();
-                let map_name = requested.clone();
-                let found = effect_map_error! {
-                    program: (lookup.permission_by_name)(requested.as_str()),
-                    map move |source| {
-                        MetadataSyncError::ResolvePermission {
-                            name: map_name.clone(),
-                            source,
-                        }
-                    },
-                }?;
-                let missing_name = requested.clone();
-                let permission = effect_try_sync! {
-                    once;
-                    body: move || match found {
-                        Some(permission) => Ok(permission),
-                        None => Err(MetadataSyncError::PermissionNotFound { name: missing_name }),
-                    },
-                }?;
-                resolved.push(permission);
-            }
+            let lookup = catalogue.clone();
+            let resolved = effect::effect_for_each! {
+                values: names,
+                body: move |requested: String| resolve_metadata_permission(&lookup, requested),
+            }?;
             let lookup_method = method.clone();
             let lookup_pattern = pattern.clone();
             let existing = effect_map_error! {
@@ -1028,20 +1130,18 @@ impl<E: Send + 'static, R: Send + Sync + 'static> AccessControl<E, R> {
                     }
                 },
             }?;
+            let create_catalogue = catalogue.clone();
+            let create_method_name = method.clone();
+            let create_pattern_name = pattern.clone();
             let record = match existing {
                 Some(record) => record,
                 None => {
-                    let draft = RouteDraft {
-                        pattern: pattern.clone(),
-                        method: method.clone(),
-                        display_name: display_name.clone(),
-                        description: description.clone(),
-                        category: category.clone(),
-                        is_public: false,
-                    };
-                    let create_method = method.clone();
-                    let create_pattern = pattern.clone();
-                    let create_route = catalogue.clone();
+                    let draft = metadata_route_draft(
+                        &create_pattern_name, &create_method_name, &display_name, &description, &category,
+                    );
+                    let create_method = create_method_name.clone();
+                    let create_pattern = create_pattern_name.clone();
+                    let create_route = create_catalogue.clone();
                     let create_program = effect_map_error! {
                         program: (create_route.create_route)(&draft),
                         map move |source| {
@@ -1057,86 +1157,174 @@ impl<E: Send + 'static, R: Send + Sync + 'static> AccessControl<E, R> {
                         Ok(record) => record,
                         Err(failure) => {
                             let rechecked = lenient_route_lookup::<E, R>(
-                                catalogue.clone(),
-                                method.clone(),
-                                pattern.clone(),
-                                method.clone(),
-                                pattern.clone(),
+                                &create_catalogue,
+                                &create_method_name,
+                                &create_pattern_name,
+                                create_method_name.clone(),
+                                create_pattern_name.clone(),
                             )?;
                             effect_try_sync! {
                                 once;
-                                body: move || match rechecked {
-                                    Some(record) => Ok(record),
-                                    None => Err(failure),
-                                },
+                                body: move || rechecked.ok_or(failure),
                             }?
                         }
                     }
                 }
             };
-            let requirement_method = method.clone();
-            let requirement_pattern = pattern.clone();
-            let requirement = effect_map_error! {
-                program: (catalogue.route_requirement)(record.id.as_str()),
+            let requirement = lookup_metadata_requirement(&catalogue, &record.id, &method, &pattern)?;
+            let route_id = record.id;
+            let additions = effect::effect_for_each! {
+                produce: move || resolved.clone().into_iter(),
+                body: move |permission: RoutePermission| add_metadata_permission(
+                    &catalogue, &route_id, &method, &pattern, requirement.as_ref(), permission,
+                ),
+            };
+            additions?;
+            ()
+        }
+    }
+}
+
+/// Build the owned catalogue draft with public access disabled.
+fn metadata_route_draft(
+    pattern: &str,
+    method: &str,
+    display_name: &str,
+    description: &str,
+    category: &str,
+) -> RouteDraft {
+    RouteDraft {
+        pattern: pattern.to_owned(),
+        method: method.to_owned(),
+        display_name: display_name.to_owned(),
+        description: description.to_owned(),
+        category: category.to_owned(),
+        is_public: false,
+    }
+}
+
+/// Fetch a route requirement and attach method and pattern to catalogue errors.
+fn lookup_metadata_requirement<E: Send + 'static, R: Send + Sync + 'static>(
+    catalogue: &RouteCatalogue<E, R>,
+    route_id: &str,
+    method: &str,
+    pattern: &str,
+) -> Effect<Option<RouteRequirement>, MetadataSyncError<E>, R> {
+    let requirement_method = method.to_owned();
+    let requirement_pattern = pattern.to_owned();
+    effect_map_error! {
+        program: (catalogue.route_requirement)(route_id),
+        map move |source| {
+            MetadataSyncError::ResolveRoutePermissions {
+                method: requirement_method.clone(),
+                pattern: requirement_pattern.clone(),
+                source,
+            }
+        },
+    }
+}
+
+/// Reject an empty pattern or permission list before invoking catalogue capabilities.
+fn validate_metadata_sync<E>(
+    name: String,
+    pattern: &str,
+    names: &[String],
+) -> Result<(), MetadataSyncError<E>> {
+    if pattern.is_empty() {
+        return Err(MetadataSyncError::EmptyPattern { name });
+    }
+    if names.is_empty() {
+        return Err(MetadataSyncError::NoPermissions { name });
+    }
+    Ok(())
+}
+
+/// Resolve a named permission, preserving the distinction between a lookup error and a missing record.
+fn resolve_metadata_permission<E: Send + 'static, R: Send + Sync + 'static>(
+    lookup: &RouteCatalogue<E, R>,
+    requested: String,
+) -> Effect<RoutePermission, MetadataSyncError<E>, R> {
+    let lookup = lookup.clone();
+    effect! {
+        let requested = requested.clone();
+        let map_name = requested.clone();
+        let found = effect_map_error! {
+            program: (lookup.permission_by_name)(requested.as_str()),
+            map move |source| {
+                MetadataSyncError::ResolvePermission { name: map_name.clone(), source }
+            },
+        }?;
+        effect_try_sync! {
+            once;
+            body: move || found.ok_or(MetadataSyncError::PermissionNotFound { name: requested }),
+        }?
+    }
+}
+
+/// Add a missing association and accept a failed write only if reconciliation finds it present.
+fn add_metadata_permission<E: Send + 'static, R: Send + Sync + 'static>(
+    catalogue: &RouteCatalogue<E, R>,
+    route_id: &str,
+    method: &str,
+    pattern: &str,
+    requirement: Option<&RouteRequirement>,
+    permission: RoutePermission,
+) -> Effect<(), MetadataSyncError<E>, R> {
+    let catalogue = catalogue.clone();
+    let route_id = route_id.to_owned();
+    let method = method.to_owned();
+    let pattern = pattern.to_owned();
+    let requirement = requirement.cloned();
+    effect! {
+        let permission = permission.clone();
+        let route_id = route_id.clone();
+        let method = method.clone();
+        let pattern = pattern.clone();
+        let catalogue = catalogue.clone();
+        let already_required = requirement.as_ref().is_some_and(|requirement| {
+            requirement.required_permissions.iter().any(|existing| {
+                !existing.id.trim().is_empty() && existing.id == permission.id
+            })
+        });
+        if !already_required {
+            let add_permission_name = permission.name.clone();
+            let add_method = method.clone();
+            let add_pattern = pattern.clone();
+            let add_catalogue = catalogue.clone();
+            let add_route_id = route_id.clone();
+            let add_permission_id = permission.id.clone();
+            let add_program = effect_map_error! {
+                program: (add_catalogue.add_permission)(
+                    add_route_id.as_str(),
+                    add_permission_id.as_str(),
+                ),
                 map move |source| {
-                    MetadataSyncError::ResolveRoutePermissions {
-                        method: requirement_method.clone(),
-                        pattern: requirement_pattern.clone(),
+                    MetadataSyncError::AddPermission {
+                        permission: add_permission_name.clone(),
+                        method: add_method.clone(),
+                        pattern: add_pattern.clone(),
                         source,
                     }
                 },
-            }?;
-            for permission in resolved {
-                if requirement.as_ref().is_some_and(|requirement| {
-                    requirement.required_permissions.iter().any(|existing| {
-                        !existing.id.trim().is_empty() && existing.id == permission.id
-                    })
-                }) {
-                    continue;
-                }
-                let add_permission_name = permission.name.clone();
-                let add_method = method.clone();
-                let add_pattern = pattern.clone();
-                let add_catalogue = catalogue.clone();
-                let add_route_id = record.id.clone();
-                let add_permission_id = permission.id.clone();
-                let add_program = effect_map_error! {
-                    program: (add_catalogue.add_permission)(
-                        add_route_id.as_str(),
-                        add_permission_id.as_str(),
-                    ),
-                    map move |source| {
-                        MetadataSyncError::AddPermission {
-                            permission: add_permission_name.clone(),
-                            method: add_method.clone(),
-                            pattern: add_pattern.clone(),
-                            source,
-                        }
-                    },
-                };
-                let add_outcome = effect! { either; program: add_program, }?;
-                match add_outcome {
-                    Ok(()) => (),
-                    Err(failure) => {
-                        let required_now = lenient_route_permission::<E, R>(
-                            catalogue.clone(),
-                            record.id.clone(),
-                            permission.id.clone(),
-                            permission.name.clone(),
-                            method.clone(),
-                            pattern.clone(),
-                        )?;
-                        effect_try_sync! {
-                            once;
-                            body: move || match required_now {
-                                true => Ok(()),
-                                false => Err(failure),
-                            },
-                        }?
-                    }
+            };
+            let add_outcome = effect! { either; program: add_program, }?;
+            match add_outcome {
+                Ok(()) => (),
+                Err(failure) => {
+                    let required_now = lenient_route_permission::<E, R>(
+                        &catalogue,
+                        &route_id,
+                        &permission.id,
+                        permission.name.clone(),
+                        method.clone(),
+                        pattern.clone(),
+                    )?;
+                    effect_try_sync! {
+                        once;
+                        body: move || if required_now { Ok(()) } else { Err(failure) },
+                    }?
                 }
             }
-            ()
         }
     }
 }
@@ -1157,6 +1345,7 @@ pub enum AccessControlError {
 }
 
 impl fmt::Display for AccessControlError {
+    /// Report the invalid route configuration with its declared name.
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::MissingPermissions { name } => {
@@ -1181,18 +1370,26 @@ impl std::error::Error for AccessControlError {}
 #[derive(Debug)]
 pub enum ManagedRouteError {
     /// The route description was refused by protection.
-    Access(AccessControlError),
+    Access(
+        /// Refusal from the route protection policy.
+        AccessControlError,
+    ),
     /// No mounter was supplied for an admitted route.
     MissingMounter,
     /// The consumer's server refused the mounted route.
-    Server(ServerError),
+    Server(
+        /// Native error from mounting the route.
+        ServerError,
+    ),
 }
 
-fn registration_memory(error: MemoryError) -> ManagedRouteError {
+/// Wrap a storage admission failure as a server-side registration error.
+const fn registration_memory(error: MemoryError) -> ManagedRouteError {
     ManagedRouteError::Server(ServerError::Memory(error))
 }
 
 impl fmt::Display for ManagedRouteError {
+    /// Display the underlying access or server error, or identify the missing mounter.
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Access(error) => fmt::Display::fmt(error, formatter),
@@ -1205,6 +1402,7 @@ impl fmt::Display for ManagedRouteError {
 }
 
 impl std::error::Error for ManagedRouteError {
+    /// Expose the underlying access or server error when present.
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Access(error) => Some(error),
@@ -1215,6 +1413,7 @@ impl std::error::Error for ManagedRouteError {
 }
 
 impl From<AccessControlError> for ManagedRouteError {
+    /// Wrap an access-control failure encountered during registration.
     fn from(error: AccessControlError) -> Self {
         Self::Access(error)
     }
@@ -1229,14 +1428,24 @@ impl From<AccessControlError> for ManagedRouteError {
 #[derive(Debug)]
 pub enum ManagedStartError<E> {
     /// A route could not be admitted or mounted.
-    Registration(ManagedRouteError),
+    Registration(
+        /// Failure admitting or mounting one managed route.
+        ManagedRouteError,
+    ),
     /// A synchronization reported an expected failure.
-    Sync(MetadataSyncError<E>),
+    Sync(
+        /// Typed failure from metadata synchronization.
+        MetadataSyncError<E>,
+    ),
     /// A synchronization slot could not be acquired or released.
-    SyncSlots(SemaphoreError),
+    SyncSlots(
+        /// Synchronization slot acquisition or release failure.
+        SemaphoreError,
+    ),
 }
 
 impl<E: fmt::Display> fmt::Display for ManagedStartError<E> {
+    /// Display registration, synchronization, or slot admission failures.
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Registration(error) => fmt::Display::fmt(error, formatter),
@@ -1247,6 +1456,7 @@ impl<E: fmt::Display> fmt::Display for ManagedStartError<E> {
 }
 
 impl<E: std::error::Error + 'static> std::error::Error for ManagedStartError<E> {
+    /// Expose the error for the phase that failed.
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Registration(error) => Some(error),
@@ -1257,6 +1467,7 @@ impl<E: std::error::Error + 'static> std::error::Error for ManagedStartError<E> 
 }
 
 impl<E> From<ManagedRouteError> for ManagedStartError<E> {
+    /// Preserve a registration failure in its operational error variant.
     fn from(error: ManagedRouteError) -> Self {
         Self::Registration(error)
     }
@@ -1333,7 +1544,7 @@ pub enum MetadataSyncError<E> {
 impl<E> MetadataSyncError<E> {
     /// The consumer's failure cause, when this variant carries one.
     #[must_use]
-    pub fn source_error(&self) -> Option<&E> {
+    pub const fn source_error(&self) -> Option<&E> {
         match self {
             Self::ResolvePermission { source, .. }
             | Self::ResolveRoute { source, .. }
@@ -1348,6 +1559,7 @@ impl<E> MetadataSyncError<E> {
 }
 
 impl<E: fmt::Display> fmt::Display for MetadataSyncError<E> {
+    /// Include the affected route or permission and any underlying catalogue error.
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::EmptyPattern { name } => {
@@ -1400,6 +1612,7 @@ impl<E: fmt::Display> fmt::Display for MetadataSyncError<E> {
 }
 
 impl<E: std::error::Error + 'static> std::error::Error for MetadataSyncError<E> {
+    /// Expose the catalogue error when the failure originated in a supplied capability.
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         self.source_error().map(|source| source as _)
     }
@@ -1416,10 +1629,13 @@ where
     X: From<ManagedStartError<E>> + Send + Sync + 'static,
     R: HasClock + HasConsole + Send + Sync + 'static,
 {
-    let route_name = sync.route_name().to_owned();
-    let method = sync.method().to_owned();
-    let pattern = sync.pattern().to_owned();
     let program = sync.program();
+    let MetadataSync {
+        route_name,
+        method,
+        pattern,
+        ..
+    } = sync;
     let reported = effect_recover! {
         program: effect_map_error! {
             program: program,
@@ -1448,9 +1664,9 @@ where
 /// A reconciliation read reports "not found" for an absent record and for a failed read,
 /// because the caller then reports the original write failure.
 fn lenient_route_lookup<E, R>(
-    catalogue: RouteCatalogue<E, R>,
-    method: String,
-    pattern: String,
+    catalogue: &RouteCatalogue<E, R>,
+    method: &str,
+    pattern: &str,
     map_method: String,
     map_pattern: String,
 ) -> Effect<Option<RouteRecord>, MetadataSyncError<E>, R>
@@ -1459,7 +1675,7 @@ where
     R: Send + Sync + 'static,
 {
     let lookup = effect_map_error! {
-        program: (catalogue.route_by_path_and_method)(pattern.as_str(), method.as_str()),
+        program: (catalogue.route_by_path_and_method)(pattern, method),
         map move |source| {
             MetadataSyncError::ResolveRoute {
                 method: map_method.clone(),
@@ -1479,9 +1695,9 @@ where
 /// A reconciliation read reports "not required" for a failed read, because the caller then
 /// reports the original write failure.
 fn lenient_route_permission<E, R>(
-    catalogue: RouteCatalogue<E, R>,
-    route_id: String,
-    permission_id: String,
+    catalogue: &RouteCatalogue<E, R>,
+    route_id: &str,
+    permission_id: &str,
     permission: String,
     method: String,
     pattern: String,
@@ -1491,7 +1707,7 @@ where
     R: Send + Sync + 'static,
 {
     let check = effect_map_error! {
-        program: (catalogue.route_has_permission)(route_id.as_str(), permission_id.as_str()),
+        program: (catalogue.route_has_permission)(route_id, permission_id),
         map move |source| {
             MetadataSyncError::AddPermission {
                 permission: permission.clone(),
@@ -1567,21 +1783,27 @@ pub fn normalize_permissions(permissions: &[String]) -> Vec<String> {
 /// The value is trimmed and upper-cased; an empty value becomes the read method.
 #[must_use]
 pub fn route_method(method: &str) -> String {
-    let method: String = method.trim().chars().map(|ch| {
-        // Simple uppercase keeps one scalar; full uppercase expands these Greek
-        // forms instead of retaining their capital prosgegrammeni counterpart.
-        match ch {
-            '\u{1f80}'..='\u{1f87}' | '\u{1f90}'..='\u{1f97}' | '\u{1fa0}'..='\u{1fa7}' =>
-                char::from_u32(ch as u32 + 8).expect("Greek uppercase scalar"),
-            '\u{1fb3}' | '\u{1fc3}' | '\u{1ff3}' =>
-                char::from_u32(ch as u32 + 9).expect("Greek uppercase scalar"),
-            _ => {
-                let mut upper = ch.to_uppercase();
-                let first = upper.next().unwrap_or(ch);
-                if upper.next().is_none() { first } else { ch }
+    let method: String = method
+        .trim()
+        .chars()
+        .map(|ch| {
+            // Simple uppercase keeps one scalar; full uppercase expands these Greek
+            // forms instead of retaining their capital prosgegrammeni counterpart.
+            match ch {
+                '\u{1f80}'..='\u{1f87}' | '\u{1f90}'..='\u{1f97}' | '\u{1fa0}'..='\u{1fa7}' => {
+                    char::from_u32(u32::from(ch) + 8).unwrap_or(ch)
+                }
+                '\u{1fb3}' | '\u{1fc3}' | '\u{1ff3}' => {
+                    char::from_u32(u32::from(ch) + 9).unwrap_or(ch)
+                }
+                _ => {
+                    let mut upper = ch.to_uppercase();
+                    let first = upper.next().unwrap_or(ch);
+                    if upper.next().is_none() { first } else { ch }
+                }
             }
-        }
-    }).collect();
+        })
+        .collect();
     if method.is_empty() {
         return Method::GET.as_str().to_owned();
     }

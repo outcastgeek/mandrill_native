@@ -15,8 +15,9 @@ use std::task::{Context, Waker};
 
 const WORK: RegionId = RegionId::named("work");
 
+/// Prepare bounded work and control storage for lifecycle ownership checks.
 fn memory() -> Result<PreparedMemory<'static>, MemoryError> {
-    memory! { total: 256 KiB, mode: prepared, metadata: work, alignment: 16, partition work: 256 KiB, }?.prepare()
+    memory! { total: 256 KiB, mode: prepared, metadata: work, alignment: 64, partition work: 256 KiB, }?.prepare()
 }
 
 #[derive(Clone, Copy)]
@@ -33,6 +34,7 @@ struct NativeEnv {
 }
 
 #[test]
+/// Verify a native root retains output and cancellation storage until its owners retire.
 fn native_root_holds_output_and_cancellation_owners_until_retirement() -> Result<(), MemoryError> {
     let plan = effect_prepare! {
         plan;
@@ -149,6 +151,7 @@ fn native_root_holds_output_and_cancellation_owners_until_retirement() -> Result
 struct OwnedResource(u8);
 
 #[test]
+/// Verify explicit prepared resource release preserves the primary outcome and cleanup ordering.
 fn explicit_prepared_using_release_preserves_primary_and_cleanup_order() -> Result<(), MemoryError>
 {
     let released = Arc::new(AtomicUsize::new(0));
@@ -208,6 +211,7 @@ fn explicit_prepared_using_release_preserves_primary_and_cleanup_order() -> Resu
 }
 
 #[test]
+/// Verify missing contextual-exit frames refuse execution before invoking the factory.
 fn contextual_exit_mode_refuses_before_factory_without_selected_frames()
 -> Result<(), Box<dyn std::error::Error>> {
     use effect::memory::RunFrames;
@@ -215,12 +219,19 @@ fn contextual_exit_mode_refuses_before_factory_without_selected_frames()
     let entries = Arc::new(AtomicUsize::new(0));
     let entered = entries.clone();
     let expressed = AtomicUsize::new(0);
-    let program: Effect<u8, MemoryError> = effect::effect_future! {
-        exit_with_context;
+    let prepared = memory()?;
+    let layout = std::alloc::Layout::from_size_align(4096, 64)?;
+    let recipes = prepared.frames(WORK, 4, layout)?;
+    let storage = effect::effect! {
+        construction; pool: &recipes,
         on_capacity: {
             assert_eq!(expressed.fetch_add(1, Ordering::Relaxed), 0);
             std::convert::identity
         },
+    }?;
+    let program: Effect<u8, MemoryError> = effect::effect_future! {
+        exit_with_context;
+        storage: &storage,
         body: {
             assert_eq!(expressed.fetch_add(1, Ordering::Relaxed), 1);
             move |_: Arc<()>, context: NativeContext| {
@@ -239,12 +250,11 @@ fn contextual_exit_mode_refuses_before_factory_without_selected_frames()
         Exit::Fail(MemoryError::MissingRuntimeStorage)
     );
     assert_eq!(entries.load(Ordering::Relaxed), 0);
-    let prepared = memory()?;
-    let layout = std::alloc::Layout::from_size_align(4096, 16)?;
     let frames = RunFrames::new(
-        prepared.frames(WORK, 2, layout)?,
-        prepared.frames(WORK, 1, layout)?,
-    )?;
+        prepared.frames(WORK, 16, layout)?,
+        prepared.frames(WORK, 8, layout)?,
+    )?
+    .with_cancellation(&prepared, WORK, 1, 4)?;
     let _sealed = prepared.seal();
     assert_eq!(
         block_on(program.run_with_frames(Arc::new(()), frames)),

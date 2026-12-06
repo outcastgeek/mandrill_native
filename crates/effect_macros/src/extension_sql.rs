@@ -11,10 +11,13 @@ use syn::{
 };
 use syn::{parenthesized, parse_quote};
 
+/// Ordered fields for a prepared SQL row operation.
 struct PreparedRowsInput {
+    /// Parsed ordered inputs consumed by the corresponding SQL constructor.
     fields: crate::domain_expand::Fields,
 }
 impl Parse for PreparedRowsInput {
+    /// Parse the required SQL mode prefix and its ordered constructor fields.
     fn parse(input: ParseStream<'_>) -> syn::Result<Self> {
         let mode: Ident = input.parse()?;
         if mode != "prepared_rows" {
@@ -26,6 +29,7 @@ impl Parse for PreparedRowsInput {
         })
     }
 }
+/// Construct the selected prepared row operation from ordered DSL fields.
 fn prepared_rows(input: TokenStream, path: &TokenStream) -> syn::Result<TokenStream> {
     let PreparedRowsInput { mut fields } = syn::parse2(input)?;
     let memory = fields.transform("memory", |value, _| Ok(quote!(&(#value))))?;
@@ -34,10 +38,13 @@ fn prepared_rows(input: TokenStream, path: &TokenStream) -> syn::Result<TokenStr
     fields.finish(quote!(#path::PreparedSqlRowsPool::prepare(#memory, #region, #capacity)))
 }
 
+/// Ordered fields for an atomic SQL query operation.
 struct AtomicQueryInput {
+    /// Parsed ordered inputs consumed by the corresponding SQL constructor.
     fields: crate::domain_expand::Fields,
 }
 impl Parse for AtomicQueryInput {
+    /// Parse the required SQL mode prefix and its ordered constructor fields.
     fn parse(input: ParseStream<'_>) -> syn::Result<Self> {
         let mode: Ident = input.parse()?;
         if mode != "atomic_query" {
@@ -49,26 +56,30 @@ impl Parse for AtomicQueryInput {
         })
     }
 }
+/// Lower an atomic query using the selected query fields and callbacks.
 fn atomic_query(input: TokenStream) -> syn::Result<TokenStream> {
     let AtomicQueryInput { fields } = syn::parse2(input)?;
     atomic_rows(
         fields,
         "statement",
-        quote!(query_into_rows_atomic),
-        quote!(query_bytes_into_rows_atomic),
+        &quote!(query_into_rows_atomic),
+        &quote!(query_bytes_into_rows_atomic),
     )
 }
 
+/// Lower atomic row operations using the selected fields and facade path.
 fn atomic_rows(
     mut fields: crate::domain_expand::Fields,
     source_field: &str,
-    typed_method: TokenStream,
-    bytes_method: TokenStream,
+    typed_method: &TokenStream,
+    bytes_method: &TokenStream,
 ) -> syn::Result<TokenStream> {
     let client = fields.transform("client", |value, _| Ok(quote!(&(#value))))?;
     let source = fields.take(source_field)?;
     let output = if !fields.contains("decoder")
-        && ["column", "kind", "buffers"].iter().any(|name| fields.contains(name))
+        && ["column", "kind", "buffers"]
+            .iter()
+            .any(|name| fields.contains(name))
     {
         let column = fields.take("column")?;
         let kind = fields.take("kind")?;
@@ -83,10 +94,13 @@ fn atomic_rows(
     fields.finish(output)
 }
 
+/// Parsed statement description whose computation is lowered as a prepared program.
 struct PreparedStatementInput {
+    /// Parsed callback description retained for prepared-program lowering.
     description: Description,
 }
 impl Parse for PreparedStatementInput {
+    /// Parse the required SQL mode prefix and its ordered constructor fields.
     fn parse(input: ParseStream<'_>) -> syn::Result<Self> {
         let mode: Ident = input.parse()?;
         if mode != "prepared_statement" {
@@ -98,6 +112,7 @@ impl Parse for PreparedStatementInput {
         })
     }
 }
+/// Lower the statement's typed description into a prepared SQL statement.
 fn prepared_statement(input: TokenStream, path: &TokenStream) -> syn::Result<TokenStream> {
     let PreparedStatementInput {
         description: Description(entries),
@@ -160,10 +175,13 @@ fn prepared_statement(input: TokenStream, path: &TokenStream) -> syn::Result<Tok
         quote!((|| -> ::core::result::Result<_, #path::PreparedSqlStatementError> { #(#body)* #builder.finish() })()),
     )
 }
+/// Ordered inputs selecting a prepared statement pool.
 struct PreparedStatementPoolInput {
+    /// Parsed ordered inputs consumed by the corresponding SQL constructor.
     fields: crate::domain_expand::Fields,
 }
 impl Parse for PreparedStatementPoolInput {
+    /// Parse the required SQL mode prefix and its ordered constructor fields.
     fn parse(input: ParseStream<'_>) -> syn::Result<Self> {
         let mode: Ident = input.parse()?;
         if mode != "prepared_statement_pool" {
@@ -178,6 +196,7 @@ impl Parse for PreparedStatementPoolInput {
         })
     }
 }
+/// Construct a prepared statement pool from explicitly selected capacity fields.
 fn prepared_statement_pool(input: TokenStream, path: &TokenStream) -> syn::Result<TokenStream> {
     let PreparedStatementPoolInput { mut fields } = syn::parse2(input)?;
     let memory = fields.transform("memory", |value, _| Ok(quote!(&(#value))))?;
@@ -193,10 +212,13 @@ fn prepared_statement_pool(input: TokenStream, path: &TokenStream) -> syn::Resul
     fields.finish(output)
 }
 
+/// Ordered fields configuring an explicitly selected SQL client.
 struct ClientInput {
+    /// Parsed ordered inputs consumed by the corresponding SQL constructor.
     fields: crate::domain_expand::Fields,
 }
 impl Parse for ClientInput {
+    /// Parse the required SQL mode prefix and its ordered constructor fields.
     fn parse(input: ParseStream<'_>) -> syn::Result<Self> {
         let mode: Ident = input.parse()?;
         if mode != "client" {
@@ -208,10 +230,12 @@ impl Parse for ClientInput {
         })
     }
 }
+/// Construct a SQL client with its explicitly selected provider and configuration.
 fn client(input: TokenStream, path: &TokenStream) -> syn::Result<TokenStream> {
     let ClientInput { mut fields } = syn::parse2(input)?;
     let pool = fields.take("pool")?;
-    let mut client = quote!(#path::SqlClient::new(#pool));
+    let recipes = fields.take("recipes")?;
+    let mut client = quote!(#path::SqlClient::new(#pool,#recipes));
     if fields.contains("row_lanes") {
         let lanes = fields.take("row_lanes")?;
         client = quote!(#client.with_row_lanes(#lanes));
@@ -229,10 +253,13 @@ fn client(input: TokenStream, path: &TokenStream) -> syn::Result<TokenStream> {
     fields.finish(output)
 }
 
+/// Ordered inputs selecting native prepared-row operations.
 struct PreparedNativeRowsInput {
+    /// Parsed ordered inputs consumed by the corresponding SQL constructor.
     fields: crate::domain_expand::Fields,
 }
 impl Parse for PreparedNativeRowsInput {
+    /// Parse the required SQL mode prefix and its ordered constructor fields.
     fn parse(input: ParseStream<'_>) -> syn::Result<Self> {
         let mode: Ident = input.parse()?;
         if mode != "prepared_native_rows" {
@@ -247,6 +274,7 @@ impl Parse for PreparedNativeRowsInput {
         })
     }
 }
+/// Construct native prepared-row operations with their selected row owner.
 fn prepared_native_rows(input: TokenStream, path: &TokenStream) -> syn::Result<TokenStream> {
     let PreparedNativeRowsInput { mut fields } = syn::parse2(input)?;
     let memory = fields.transform("memory", |value, _| Ok(quote!(&(#value))))?;
@@ -261,10 +289,13 @@ fn prepared_native_rows(input: TokenStream, path: &TokenStream) -> syn::Result<T
     fields.finish(output)
 }
 
+/// Ordered inputs selecting a prepared SQL session pool.
 struct PreparedSessionPoolInput {
+    /// Parsed ordered inputs consumed by the corresponding SQL constructor.
     fields: crate::domain_expand::Fields,
 }
 impl Parse for PreparedSessionPoolInput {
+    /// Parse the required SQL mode prefix and its ordered constructor fields.
     fn parse(input: ParseStream<'_>) -> syn::Result<Self> {
         let mode: Ident = input.parse()?;
         if mode != "prepared_session_pool" {
@@ -279,6 +310,7 @@ impl Parse for PreparedSessionPoolInput {
         })
     }
 }
+/// Construct a prepared SQL session pool with explicit memory selections.
 fn prepared_session_pool(input: TokenStream, path: &TokenStream) -> syn::Result<TokenStream> {
     let PreparedSessionPoolInput { mut fields } = syn::parse2(input)?;
     let memory = fields.transform("memory", |value, _| Ok(quote!(&(#value))))?;
@@ -287,10 +319,13 @@ fn prepared_session_pool(input: TokenStream, path: &TokenStream) -> syn::Result<
     fields.finish(quote!(#path::PreparedSqlSessionPool::prepare(#memory, #region, #capacity)))
 }
 
+/// Ordered inputs selecting a prepared SQL batch pool.
 struct BatchPoolInput {
+    /// Parsed ordered inputs consumed by the corresponding SQL constructor.
     fields: crate::domain_expand::Fields,
 }
 impl Parse for BatchPoolInput {
+    /// Parse the required SQL mode prefix and its ordered constructor fields.
     fn parse(input: ParseStream<'_>) -> syn::Result<Self> {
         let mode: Ident = input.parse()?;
         if mode != "prepared_batch_pool" {
@@ -302,6 +337,7 @@ impl Parse for BatchPoolInput {
         })
     }
 }
+/// Construct a prepared SQL batch pool from explicit capacity selections.
 fn prepared_batch_pool(input: TokenStream, path: &TokenStream) -> syn::Result<TokenStream> {
     let BatchPoolInput { mut fields } = syn::parse2(input)?;
     let memory = fields.transform("memory", |value, _| Ok(quote!(&(#value))))?;
@@ -309,10 +345,13 @@ fn prepared_batch_pool(input: TokenStream, path: &TokenStream) -> syn::Result<To
     let capacity = fields.take("capacity")?;
     fields.finish(quote!(#path::PreparedSqlBatchPool::prepare(#memory, #region, #capacity)))
 }
+/// Parsed batch description lowered as a prepared program.
 struct PreparedBatchInput {
+    /// Parsed callback description retained for prepared-program lowering.
     description: Description,
 }
 impl Parse for PreparedBatchInput {
+    /// Parse the required SQL mode prefix and its ordered constructor fields.
     fn parse(input: ParseStream<'_>) -> syn::Result<Self> {
         let mode: Ident = input.parse()?;
         if mode != "prepared_batch" {
@@ -324,6 +363,7 @@ impl Parse for PreparedBatchInput {
         })
     }
 }
+/// Lower a typed batch description into a prepared SQL batch.
 fn prepared_batch(input: TokenStream, path: &TokenStream) -> syn::Result<TokenStream> {
     let PreparedBatchInput {
         description: Description(entries),
@@ -374,10 +414,13 @@ fn prepared_batch(input: TokenStream, path: &TokenStream) -> syn::Result<TokenSt
         quote!((|| -> ::core::result::Result<_, #path::PreparedSqlStatementError> { #(#body)* Ok(#builder.finish()) })()),
     )
 }
+/// Ordered fields for atomic batch execution.
 struct AtomicBatchInput {
+    /// Parsed ordered inputs consumed by the corresponding SQL constructor.
     fields: crate::domain_expand::Fields,
 }
 impl Parse for AtomicBatchInput {
+    /// Parse the required SQL mode prefix and its ordered constructor fields.
     fn parse(input: ParseStream<'_>) -> syn::Result<Self> {
         let mode: Ident = input.parse()?;
         if mode != "atomic_batch" {
@@ -389,20 +432,24 @@ impl Parse for AtomicBatchInput {
         })
     }
 }
+/// Lower atomic batch execution using its explicitly selected fields.
 fn atomic_batch(input: TokenStream) -> syn::Result<TokenStream> {
     let AtomicBatchInput { fields } = syn::parse2(input)?;
     atomic_rows(
         fields,
         "batch",
-        quote!(batch_into_rows_atomic),
-        quote!(batch_bytes_into_rows_atomic),
+        &quote!(batch_into_rows_atomic),
+        &quote!(batch_bytes_into_rows_atomic),
     )
 }
 
+/// Ordered fields reserving SQL session capacity.
 struct ReserveSessionInput {
+    /// Parsed ordered inputs consumed by the corresponding SQL constructor.
     fields: crate::domain_expand::Fields,
 }
 impl Parse for ReserveSessionInput {
+    /// Parse the required SQL mode prefix and its ordered constructor fields.
     fn parse(input: ParseStream<'_>) -> syn::Result<Self> {
         let mode: Ident = input.parse()?;
         if mode != "reserve_session" {
@@ -414,16 +461,20 @@ impl Parse for ReserveSessionInput {
         })
     }
 }
+/// Emit SQL session reservation from the selected capacity and owner fields.
 fn reserve_session(input: TokenStream) -> syn::Result<TokenStream> {
     let ReserveSessionInput { mut fields } = syn::parse2(input)?;
     let client = fields.transform("client", |value, _| Ok(quote!(&(#value))))?;
     fields.finish(quote!(#client.kernel().reserve_prepared_session()))
 }
 
+/// Ordered fields reserving SQL row capacity.
 struct ReserveRowsInput {
+    /// Parsed ordered inputs consumed by the corresponding SQL constructor.
     fields: crate::domain_expand::Fields,
 }
 impl Parse for ReserveRowsInput {
+    /// Parse the required SQL mode prefix and its ordered constructor fields.
     fn parse(input: ParseStream<'_>) -> syn::Result<Self> {
         let mode: Ident = input.parse()?;
         if mode != "reserve_rows" {
@@ -435,6 +486,7 @@ impl Parse for ReserveRowsInput {
         })
     }
 }
+/// Emit SQL row reservation from the selected capacity and owner fields.
 fn reserve_rows(input: TokenStream) -> syn::Result<TokenStream> {
     let ReserveRowsInput { mut fields } = syn::parse2(input)?;
     let client = fields.transform("client", |value, _| Ok(quote!(&(#value))))?;
@@ -444,14 +496,14 @@ fn reserve_rows(input: TokenStream) -> syn::Result<TokenStream> {
 /// One ordered descriptor operation, retaining caller spans and evaluation order.
 enum Entry {
     /// Pure local bindings stay in the inert description's ordinary Rust block.
-    Local(Box<Stmt>),
+    Local(#[doc = "Native local declaration retained in the description block."] Box<Stmt>),
     /// Named configuration is evaluated once at its declared position.
-    Field(Ident, Box<Expr>),
+    Field(#[doc = "Configuration field name with its original diagnostic span."] Ident, #[doc = "Selected field expression evaluated at this position."] Box<Expr>),
     /// Ordered call-shaped operation with native typed expressions.
-    Call(Ident, Vec<Expr>),
+    Call(#[doc = "Operation name with its original diagnostic span."] Ident, #[doc = "Ordered native arguments supplied to the operation."] Vec<Expr>),
 }
 /// Parsed statement/mutation configuration; effectful construction is never inferred.
-struct Description(Vec<Entry>);
+struct Description(#[doc = "Configuration and operation entries in source evaluation order."] Vec<Entry>);
 impl Parse for Description {
     /// Parse only known descriptor shapes; semantic diagnostics retain original field spans.
     fn parse(input: ParseStream<'_>) -> syn::Result<Self> {
@@ -603,18 +655,7 @@ fn mutation(input: TokenStream, path: &TokenStream, update: bool) -> syn::Result
                         "WHERE must follow all assignments",
                     ));
                 }
-                arity(&name, &values, 2)?;
-                let [column, value] = values.as_slice() else {
-                    return Err(syn::Error::new(name.span(), "expected column and value"));
-                };
-                literal_identifier(column)?;
-                if let Expr::Lit(literal) = column
-                    && let syn::Lit::Str(column) = &literal.lit
-                    && !columns.insert(column.value())
-                {
-                    return Err(syn::Error::new(column.span(), "duplicate mutation column"));
-                }
-                body.push(quote!(let #builder = #builder.value(#column, #value);));
+                body.push(mutation_assignment(&name, &values, &mut columns, &builder)?);
                 count += 1;
             }
             Entry::Call(name, values) if name == "where" && update => {
@@ -672,6 +713,37 @@ fn mutation(input: TokenStream, path: &TokenStream, update: bool) -> syn::Result
     Ok(quote!({#(#body)* #finish}))
 }
 
+/// Validate and lower a mutation assignment using the selected row binding.
+fn mutation_assignment(
+    name: &Ident,
+    values: &[Expr],
+    columns: &mut std::collections::HashSet<String>,
+    builder: &Ident,
+) -> syn::Result<TokenStream> {
+    arity(name, values, 2)?;
+    let [column, value] = values else {
+        return Err(syn::Error::new(name.span(), "expected column and value"));
+    };
+    literal_identifier(column)?;
+    if let Expr::Lit(literal) = column
+        && let syn::Lit::Str(column) = &literal.lit
+        && !columns.insert(column.value())
+    {
+        return Err(syn::Error::new(column.span(), "duplicate mutation column"));
+    }
+    Ok(quote!(let #builder = #builder.value(#column, #value);))
+}
+
+/// Unqualified native row helper identities eligible for row-step lowering.
+const ROW_HELPERS: &[&str] = &[
+    "column",
+    "optional_column",
+    "native_column",
+    "refine",
+    "validate",
+    "choice_text",
+];
+
 /// Rewrites only D05-local operations while preserving ordinary nested callbacks/items/macros.
 struct RowLocals {
     /// Hygienic renamed extension path.
@@ -695,15 +767,7 @@ impl Fold for RowLocals {
                     return Expr::Call(call);
                 };
                 let name = segment.ident.to_string();
-                if matches!(
-                    name.as_str(),
-                    "column"
-                        | "optional_column"
-                        | "native_column"
-                        | "refine"
-                        | "validate"
-                        | "choice_text"
-                ) {
+                if ROW_HELPERS.contains(&name.as_str()) {
                     let path = &self.path;
                     let Some(segment) = function.path.segments.first() else {
                         return Expr::Call(call);
@@ -725,45 +789,83 @@ impl Fold for RowLocals {
 }
 /// Lower D05 row bodies through the shared context callback and owned row-program carrier.
 fn row_program(input: TokenStream, path: &TokenStream) -> syn::Result<TokenStream> {
+    let mut step_tokens = input.clone().into_iter();
+    if matches!((step_tokens.next(), step_tokens.next()),
+        (Some(proc_macro2::TokenTree::Ident(mode)), Some(proc_macro2::TokenTree::Punct(separator)))
+        if mode == "step" && separator.as_char() == ';')
+    {
+        let call = syn::parse2::<syn::ExprCall>(step_tokens.collect())?;
+        return row_step(call, path);
+    }
+    let mut prefix = input.clone().into_iter();
+    let mut storage = None;
+    let input = match (prefix.next(), prefix.next()) {
+        (Some(proc_macro2::TokenTree::Ident(mode)), Some(proc_macro2::TokenTree::Group(args)))
+            if mode == "capacity" && args.delimiter() == proc_macro2::Delimiter::Parenthesis =>
+        {
+            if !matches!(prefix.next(), Some(proc_macro2::TokenTree::Punct(end)) if end.as_char() == ';')
+            {
+                return Err(syn::Error::new(
+                    mode.span(),
+                    "row capacity requires a trailing semicolon",
+                ));
+            }
+            let args = Punctuated::<Expr, Token![,]>::parse_terminated.parse2(args.stream())?;
+            if args.len() != 4 {
+                return Err(syn::Error::new(
+                    mode.span(),
+                    "row capacity expects memory, region, runs and scoped execution",
+                ));
+            }
+            let mut args = args.into_iter();
+            let memory = args
+                .next()
+                .ok_or_else(|| syn::Error::new(mode.span(), "missing row memory"))?;
+            let region = args
+                .next()
+                .ok_or_else(|| syn::Error::new(mode.span(), "missing row region"))?;
+            let runs = args
+                .next()
+                .ok_or_else(|| syn::Error::new(mode.span(), "missing row run capacity"))?;
+            let execution = args.next().ok_or_else(|| {
+                syn::Error::new(mode.span(), "missing row scoped execution capability")
+            })?;
+            storage = Some((memory, region, runs, execution));
+            prefix.collect()
+        }
+        _ => input,
+    };
     let mut tokens = input.clone().into_iter();
     if matches!((tokens.next(), tokens.next()),
         (Some(proc_macro2::TokenTree::Ident(name)), Some(proc_macro2::TokenTree::Punct(colon)))
         if name == "project_with_env" && colon.as_char() == ':')
     {
-        let input = syn::parse2::<crate::callback_expand::Input>(input)?;
-        input.mode(&[], "default")?;
-        let mut fields = input.fields;
-        let project = fields.role(
-            "project_with_env",
-            2,
-            crate::domain_expand::BodyCategory::Native,
-        )?;
-        return fields.finish_inferred(
-            quote!(A, R, F),
-            &[("project_with_env", quote!(F))],
-            quote!(#path::RowDecoder<A, R>),
-            quote!(A: Send + 'static, R: Send + Sync + 'static,
-                F: Fn(&#path::sqlx::TursoRow, &R) -> ::core::result::Result<A, #path::RowError> + Send + Sync + 'static),
-            quote!(#path::RowDecoder::pure_with_env(#project)),
-        );
+        return row_project_with_env(input, storage.is_some(), path);
     }
     let mut tokens = input.clone().into_iter();
     if matches!((tokens.next(), tokens.next()),
         (Some(proc_macro2::TokenTree::Ident(name)), Some(proc_macro2::TokenTree::Punct(colon)))
         if name == "project" && colon.as_char() == ':')
     {
+        return row_project(input, storage.is_some(), path);
+    }
+    let mut factory_tokens = input.clone().into_iter();
+    if matches!((factory_tokens.next(), factory_tokens.next()),
+        (Some(proc_macro2::TokenTree::Ident(name)), Some(proc_macro2::TokenTree::Punct(colon)))
+        if name == "factory" && colon.as_char() == ':')
+    {
+        let (memory, region, runs, execution) = storage.ok_or_else(|| {
+            syn::Error::new(
+                Span::call_site(),
+                "row factory requires capacity(memory, region, runs, execution);",
+            )
+        })?;
         let input = syn::parse2::<crate::callback_expand::Input>(input)?;
         input.mode(&[], "default")?;
         let mut fields = input.fields;
-        let project = fields.role("project", 1, crate::domain_expand::BodyCategory::Native)?;
-        return fields.finish_inferred(
-            quote!(A, R, F),
-            &[("project", quote!(F))],
-            quote!(#path::RowDecoder<A, R>),
-            quote!(A: Send + 'static, R: Send + Sync + 'static,
-                F: Fn(&#path::sqlx::TursoRow) -> ::core::result::Result<A, #path::RowError> + Send + Sync + 'static),
-            quote!(#path::RowDecoder::pure(#project)),
-        );
+        let factory = fields.role("factory", 1, crate::domain_expand::BodyCategory::Native)?;
+        return fields
+            .finish(quote!(#path::RowDecoder::from_program(&(#memory), #region, #runs, &(#execution), #factory)));
     }
     let statements = syn::parse::Parser::parse2(syn::Block::parse_within, input)?;
     let mut locals = RowLocals { path: path.clone() };
@@ -771,10 +873,115 @@ fn row_program(input: TokenStream, path: &TokenStream) -> syn::Result<TokenStrea
         .into_iter()
         .map(|statement| locals.fold_stmt(statement))
         .collect();
-    Ok(crate::context_expand::expand(
-        statements,
-        quote!(#path::RowDecoder::from_program),
-    ))
+    let (memory, region, runs, execution) = storage.ok_or_else(|| {
+        syn::Error::new(
+            Span::call_site(),
+            "row programs require capacity(memory, region, runs, execution); before their body",
+        )
+    })?;
+    let callback = crate::context_expand::reusable_row_callback(statements);
+    Ok(
+        quote!(#path::RowDecoder::from_program(&(#memory), #region, #runs, &(#execution), #callback)),
+    )
+}
+
+/// Lower only recognized native row-helper calls, retaining their generic arguments.
+fn row_step(call: syn::ExprCall, path: &TokenStream) -> syn::Result<TokenStream> {
+    let valid =
+        if let Expr::Path(function) = call.func.as_ref() {
+            function.qself.is_none()
+                && function.path.leading_colon.is_none()
+                && function.path.segments.len() == 1
+                && function.path.segments.first().is_some_and(|segment| {
+                    ROW_HELPERS.contains(&segment.ident.to_string().as_str())
+                })
+        } else {
+            false
+        };
+    if !valid {
+        return Err(syn::Error::new_spanned(
+            &call.func,
+            "row step requires one unqualified native row helper",
+        ));
+    }
+    let output = RowLocals { path: path.clone() }.fold_expr(Expr::Call(call));
+    Ok(quote!(#output))
+}
+
+/// Lower row projection with an explicitly selected environment-aware callback.
+fn row_project_with_env(
+    input: TokenStream,
+    has_storage: bool,
+    path: &TokenStream,
+) -> syn::Result<TokenStream> {
+    let input = syn::parse2::<crate::callback_expand::Input>(input)?;
+    input.mode(&[], "default")?;
+    let mut fields = input.fields;
+    let project = fields.role(
+        "project_with_env",
+        2,
+        crate::domain_expand::BodyCategory::Native,
+    )?;
+    if has_storage {
+        return Err(syn::Error::new(
+            Span::call_site(),
+            "projection storage uses memory and region fields",
+        ));
+    }
+    if fields.contains("memory") {
+        let memory = fields.transform("memory", |value, _| Ok(quote!(&(#value))))?;
+        let region = fields.transform("region", |value, _| Ok(quote!(#value)))?;
+        return fields.finish_inferred(quote!(A, R, F), &[("project_with_env", quote!(F)), ("memory", quote!(&#path::__private::effect::memory::PreparedMemory<'static>)), ("region", quote!(#path::__private::effect::memory::RegionId))],
+            quote!(::core::result::Result<#path::RowDecoder<A, R>, #path::__private::effect::memory::MemoryError>),
+            quote!(A: Send + 'static, R: Send + Sync + 'static, F: Fn(&#path::sqlx::TursoRow, &R) -> ::core::result::Result<A, #path::RowError> + Send + Sync + 'static),
+            quote!(#path::RowDecoder::pure_with_env_in(#memory, #region, #project)));
+    }
+    fields.finish_inferred(
+        quote!(A, R),
+        &[(
+            "project_with_env",
+            quote!(fn(&#path::sqlx::TursoRow, &R) -> ::core::result::Result<A, #path::RowError>),
+        )],
+        quote!(#path::RowDecoder<A, R>),
+        quote!(A: Send + 'static, R: Send + Sync + 'static),
+        quote!(#path::RowDecoder::pure_with_env(#project)),
+    )
+}
+
+/// Lower row projection using the selected row and projection callback.
+fn row_project(
+    input: TokenStream,
+    has_storage: bool,
+    path: &TokenStream,
+) -> syn::Result<TokenStream> {
+    let input = syn::parse2::<crate::callback_expand::Input>(input)?;
+    input.mode(&[], "default")?;
+    let mut fields = input.fields;
+    let project = fields.role("project", 1, crate::domain_expand::BodyCategory::Native)?;
+    if has_storage {
+        return Err(syn::Error::new(
+            Span::call_site(),
+            "projection storage uses memory and region fields",
+        ));
+    }
+    if fields.contains("memory") {
+        let memory = fields.transform("memory", |value, _| Ok(quote!(&(#value))))?;
+        let region = fields.transform("region", |value, _| Ok(quote!(#value)))?;
+        return fields.finish_inferred(quote!(A, R, F), &[("project", quote!(F)), ("memory", quote!(&#path::__private::effect::memory::PreparedMemory<'static>)), ("region", quote!(#path::__private::effect::memory::RegionId))],
+            quote!(::core::result::Result<#path::RowDecoder<A, R>, #path::__private::effect::memory::MemoryError>),
+            quote!(A: Send + 'static, R: Send + Sync + 'static, F: Fn(&#path::sqlx::TursoRow) -> ::core::result::Result<A, #path::RowError> + Send + Sync + 'static),
+            quote!(#path::RowDecoder::pure_in(#memory, #region, #project)));
+    }
+    fields.finish_inferred(
+        quote!(A, R),
+        &[(
+            "project",
+            quote!(fn(&#path::sqlx::TursoRow) -> ::core::result::Result<A, #path::RowError>),
+        )],
+        quote!(#path::RowDecoder<A, R>),
+        quote!(A: Send + 'static, R: Send + Sync + 'static),
+        quote!(#path::RowDecoder::pure(#project)),
+    )
 }
 
 /// Projection grammar keeps selection, handle and body evaluation distinct and inert.
@@ -785,7 +992,7 @@ struct WithInput {
     inline: Option<(syn::Pat, Vec<Stmt>)>,
 }
 impl Parse for WithInput {
-    /// Parse named select/handle/project/on_error/errors/effect/run and inline run |client| { body }.
+    /// Parse named `select/handle/project/on_error/errors/effect/run` and inline run |client| { body }.
     fn parse(input: ParseStream<'_>) -> syn::Result<Self> {
         let mut fields = Vec::new();
         let mut inline = None;
@@ -896,8 +1103,10 @@ fn with_sql(input: TokenStream, path: &TokenStream) -> syn::Result<TokenStream> 
         // provide_some retains the caller's outer R and execution context.
         // Its captures move once through the existing core callback lowering.
         let selection: Stmt = parse_quote!(let #arg = #path::__private::effect::Effect::service(|client: &#path::SqlClient| client.clone())?;);
-        let statements = std::iter::once(selection).chain(statements).collect();
-        let program = crate::extension_support::effect_body_once(statements, path);
+        let statements = std::iter::once(selection)
+            .chain(statements)
+            .collect::<Vec<_>>();
+        let program = crate::extension_support::effect_body_once(&statements, path);
         quote!(#path::sql_with(#select, #program))
     };
     let result = match errors {
@@ -907,10 +1116,19 @@ fn with_sql(input: TokenStream, path: &TokenStream) -> syn::Result<TokenStream> 
     Ok(quote!({ #(#body)* #result }))
 }
 
+/// Native SQL operation names accepted by the operation dispatcher.
 const NATIVE_OPERATIONS: &[&str] = &[
-    "connection_operation", "transaction_operation", "reserve_transaction_operation",
-    "run_transaction_operation", "kernel_connection", "kernel_transaction", "session_native",
-    "open", "migrator", "migrate_initialize", "migrate_up",
+    "connection_operation",
+    "transaction_operation",
+    "reserve_transaction_operation",
+    "run_transaction_operation",
+    "kernel_connection",
+    "kernel_transaction",
+    "session_native",
+    "open",
+    "migrator",
+    "migrate_initialize",
+    "migrate_up",
 ];
 
 /// Read a native role in receiver/argument order. Its expression stays within
@@ -935,8 +1153,9 @@ fn native_operation(input: ParseStream<'_>, path: &TokenStream) -> syn::Result<T
     let (owner, method, argument) = match mode.to_string().as_str() {
         "open" => {
             let memory = native_field(input, "memory")?;
+            let recipes = native_field(input, "recipes")?;
             let pool = native_field(input, "pool")?;
-            return Ok(quote!(#path::SqlClient::open(#memory, #pool)));
+            return Ok(quote!(#path::SqlClient::open(#memory,#recipes, #pool)));
         }
         "migrator" => {
             let kernel = native_field(input, "kernel")?;
@@ -952,7 +1171,12 @@ fn native_operation(input: ParseStream<'_>, path: &TokenStream) -> syn::Result<T
         "kernel_connection" => ("kernel", "with_connection", Some("body")),
         "kernel_transaction" => ("kernel", "transaction", Some("body")),
         "session_native" => ("session", "with_native", Some("body")),
-        _ => return Err(syn::Error::new(mode.span(), "unsupported native SQL operation")),
+        _ => {
+            return Err(syn::Error::new(
+                mode.span(),
+                "unsupported native SQL operation",
+            ));
+        }
     };
     let receiver = native_field(input, owner)?;
     let argument = argument.map(|name| native_field(input, name)).transpose()?;
@@ -962,13 +1186,23 @@ fn native_operation(input: ParseStream<'_>, path: &TokenStream) -> syn::Result<T
 
 /// Select an existing typed SQL operation while retaining its receiver, ownership and effect context.
 fn operation(input: TokenStream, path: &TokenStream) -> syn::Result<TokenStream> {
-    use crate::domain_expand::BodyCategory;
     let input: crate::callback_expand::Input = syn::parse2(input)?;
     let mode = input.mode(
         &[
-            "execute", "query", "first", "first_prepared", "scalar", "session", "native",
-            "transaction", "transaction_once", "savepoint", "savepoint_once", "fold",
-            "fold_effect", "batch",
+            "execute",
+            "query",
+            "first",
+            "first_prepared",
+            "scalar",
+            "session",
+            "native",
+            "transaction",
+            "transaction_once",
+            "savepoint",
+            "savepoint_once",
+            "fold",
+            "fold_effect",
+            "batch",
         ],
         "",
     )?;
@@ -991,10 +1225,28 @@ fn operation(input: TokenStream, path: &TokenStream) -> syn::Result<TokenStream>
             quote!(#method)
         }
     };
-    let output = match mode.as_str() {
+    let output = operation_output(&mode, &mut fields, &receiver, &method, path)?;
+    fields.finish(output)
+}
+
+/// Emit the selected SQL operation with its typed callback and scope boundaries.
+fn operation_output(
+    mode: &str,
+    fields: &mut crate::domain_expand::Fields,
+    receiver: &TokenStream,
+    method: &TokenStream,
+    path: &TokenStream,
+) -> syn::Result<TokenStream> {
+    use crate::domain_expand::BodyCategory;
+    Ok(match mode {
         "execute" | "scalar" => {
             let statement = fields.take("statement")?;
-            quote!(#receiver #method(#statement))
+            if mode == "execute" && fields.contains("storage") {
+                let storage = fields.take("storage")?;
+                quote!(#receiver #method(#storage,#statement))
+            } else {
+                quote!(#receiver #method(#statement))
+            }
         }
         "batch" => {
             let statements = fields.take("statements")?;
@@ -1003,7 +1255,17 @@ fn operation(input: TokenStream, path: &TokenStream) -> syn::Result<TokenStream>
         "query" | "first" | "first_prepared" => {
             let statement = fields.take("statement")?;
             let decoder = fields.take("decoder")?;
-            quote!(#receiver #method(#statement, #decoder))
+            if mode == "query" && fields.contains("memory") {
+                let memory = fields.take("memory")?;
+                if fields.contains("storage") {
+                    let storage = fields.take("storage")?;
+                    quote!(#receiver #method(#statement, #decoder, #memory, #storage))
+                } else {
+                    quote!(#receiver #method(#statement, #decoder, #memory))
+                }
+            } else {
+                quote!(#receiver #method(#statement, #decoder))
+            }
         }
         "fold" | "fold_effect" => {
             let statement = fields.take("statement")?;
@@ -1012,9 +1274,15 @@ fn operation(input: TokenStream, path: &TokenStream) -> syn::Result<TokenStream>
             let step = fields.role(
                 "step",
                 2,
-                if mode == "fold_effect" { BodyCategory::Effect } else { BodyCategory::Native },
+                if mode == "fold_effect" {
+                    BodyCategory::Effect
+                } else {
+                    BodyCategory::Native
+                },
             )?;
-            quote!(#receiver #method(#statement, #decoder, #initial, #step))
+            let storage = fields.take("storage")?;
+            let execution = fields.take("execution")?;
+            quote!(#receiver #method(#storage, #execution, #statement, #decoder, #initial, #step))
         }
         "native" => {
             let body = fields.transform("body", |expr, inline| {
@@ -1041,7 +1309,11 @@ fn operation(input: TokenStream, path: &TokenStream) -> syn::Result<TokenStream>
             } else {
                 quote!(#path::SqlTransaction)
             };
-            let factory = if mode.ends_with("_once") { quote!(FnOnce) } else { quote!(Fn) };
+            let factory = if mode.ends_with("_once") {
+                quote!(FnOnce)
+            } else {
+                quote!(Fn)
+            };
             let body = fields.transform("body", |expr, inline| {
                 let callback = if inline {
                     sql_scope_body(expr, path)?
@@ -1062,30 +1334,39 @@ fn operation(input: TokenStream, path: &TokenStream) -> syn::Result<TokenStream>
             })?;
             quote!(#receiver #method(#body))
         }
-    };
-    fields.finish(output)
+    })
 }
 
 /// Keep owned input and captures in each invocation's typed Effect body.
 fn sql_scope_body(expr: Expr, path: &TokenStream) -> syn::Result<TokenStream> {
     let Expr::Closure(closure) = expr else {
-        return Err(syn::Error::new_spanned(expr, "SQL body requires one closure parameter"));
+        return Err(syn::Error::new_spanned(
+            expr,
+            "SQL body requires one closure parameter",
+        ));
     };
-    if closure.inputs.len() != 1 || closure.asyncness.is_some()
+    if closure.inputs.len() != 1
+        || closure.asyncness.is_some()
         || !matches!(closure.output, syn::ReturnType::Default)
     {
-        return Err(syn::Error::new_spanned(closure, "SQL body requires one parameter and a braced Effect body"));
+        return Err(syn::Error::new_spanned(
+            closure,
+            "SQL body requires one parameter and a braced Effect body",
+        ));
     }
     let Expr::Block(block) = *closure.body else {
-        return Err(syn::Error::new_spanned(closure.body, "SQL Effect body must be braced"));
+        return Err(syn::Error::new_spanned(
+            closure.body,
+            "SQL Effect body must be braced",
+        ));
     };
     let inputs = closure.inputs;
-    let body = crate::extension_support::effect_body_once(block.block.stmts, path);
+    let body = crate::extension_support::effect_body_once(&block.block.stmts, path);
     Ok(quote!(move |#inputs| #body))
 }
 
 /// Dispatch only the five approved SQL entry points through the existing shared proc-macro registry.
-pub(crate) fn expand(name: &str, input: TokenStream) -> syn::Result<TokenStream> {
+pub fn expand(name: &str, input: TokenStream) -> syn::Result<TokenStream> {
     let path = crate::extension_support::crate_path("effect-sql")?;
     match name {
         "sql" if matches!(input.clone().into_iter().next(), Some(proc_macro2::TokenTree::Ident(mode)) if mode == "prepared_rows") => {
@@ -1124,12 +1405,14 @@ pub(crate) fn expand(name: &str, input: TokenStream) -> syn::Result<TokenStream>
         "sql" if matches!(input.clone().into_iter().next(), Some(proc_macro2::TokenTree::Ident(mode)) if mode == "prepared_statement") => {
             prepared_statement(input, &path)
         }
-        "sql" if matches!(input.clone().into_iter().next(), Some(proc_macro2::TokenTree::Ident(mode))
+        "sql"
+            if matches!(input.clone().into_iter().next(), Some(proc_macro2::TokenTree::Ident(mode))
             if NATIVE_OPERATIONS.contains(&mode.to_string().as_str())) =>
         {
             (|stream: ParseStream<'_>| native_operation(stream, &path)).parse2(input)
         }
-        "sql" if matches!(input.clone().into_iter().next(), Some(proc_macro2::TokenTree::Ident(mode))
+        "sql"
+            if matches!(input.clone().into_iter().next(), Some(proc_macro2::TokenTree::Ident(mode))
             if matches!(mode.to_string().as_str(), "execute" | "query" | "first" | "first_prepared"
                 | "scalar" | "session" | "native" | "transaction" | "transaction_once"
                 | "savepoint" | "savepoint_once" | "fold" | "fold_effect" | "batch")) =>
@@ -1142,5 +1425,68 @@ pub(crate) fn expand(name: &str, input: TokenStream) -> syn::Result<TokenStream>
         "row" => row_program(input, &path),
         "sql_with" => with_sql(input, &path),
         _ => Err(syn::Error::new(Span::call_site(), "unknown SQL macro")),
+    }
+}
+
+/// Regression checks for row-helper identity, generic arguments and callback preservation.
+#[cfg(test)]
+mod row_step_tests {
+    use super::*;
+    /// Verify program construction requires capacity and retains the native factory callback.
+    #[test]
+    fn program_requires_explicit_capacity_and_preserves_factory_callback() -> syn::Result<()> {
+        assert!(row_program(quote!(native_column::<i64, ()>(0)?), &quote!(sql_api)).is_err());
+        assert!(row_program(quote!(capacity(memory, region); 7), &quote!(sql_api)).is_err());
+        assert!(row_program(quote!(capacity(memory, region, 1) 7), &quote!(sql_api)).is_err());
+        let output = row_program(
+            quote!(capacity(memory, region, 1, execution); factory: move |context| unrelated::factory(context),),
+            &quote!(sql_api),
+        )?;
+        assert!(output.to_string().contains("RowDecoder :: from_program"));
+        assert!(
+            output
+                .to_string()
+                .contains("unrelated :: factory (context)")
+        );
+        Ok(())
+    }
+    /// Verify row-step lowering preserves explicit generic arguments on native helpers.
+    #[test]
+    fn step_preserves_native_helper_type_arguments() -> syn::Result<()> {
+        let output = row_program(quote!(step; native_column::<i64, ()>(0)), &quote!(sql_api))?;
+        assert!(
+            output
+                .to_string()
+                .contains("sql_api :: __private :: native_column :: < i64 , () >")
+        );
+        Ok(())
+    }
+    /// Verify qualified and unrelated constructors cannot enter native row-helper lowering.
+    #[test]
+    fn step_rejects_qualified_and_unrelated_constructors() {
+        assert!(
+            row_program(
+                quote!(step; unrelated::validate(1, check)),
+                &quote!(sql_api)
+            )
+            .is_err()
+        );
+        assert!(row_program(quote!(step; ::native_column(0)), &quote!(sql_api)).is_err());
+        assert!(row_program(quote!(step; other(0)), &quote!(sql_api)).is_err());
+    }
+    /// Verify user callbacks retain their own operations through row-step lowering.
+    #[test]
+    fn step_does_not_relabel_user_callback_operations() -> syn::Result<()> {
+        let output = row_program(
+            quote!(step; validate(7, move |value| unrelated::validate(value))),
+            &quote!(sql_api),
+        )?;
+        assert!(
+            output
+                .to_string()
+                .contains("move | value | unrelated :: validate (value)")
+        );
+        assert!(!output.to_string().contains("__private :: unrelated"));
+        Ok(())
     }
 }

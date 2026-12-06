@@ -1,3 +1,5 @@
+//! Neomorphic badge markup built on the unstyled component contracts.
+
 #![allow(non_snake_case)]
 #![allow(clippy::needless_pass_by_value)]
 
@@ -8,6 +10,7 @@ use maud::{Markup, html};
 
 pub use base::BadgeProps;
 
+/// Registry entries identifying the renderers exported by this module.
 pub const COMPONENTS: &[ComponentInfo] = &[
     ComponentInfo {
         family: "neomorphism",
@@ -67,15 +70,11 @@ pub const COMPONENTS: &[ComponentInfo] = &[
 ];
 
 #[must_use]
+/// Clones the base properties and merges component classes with the caller's classes.
 fn addNeomorphClasses(props: &BadgeProps) -> BadgeProps {
     let mut props = props.clone();
     let neomorph_class = match props.variant {
         shared::VARIANT_PRIMARY | shared::VARIANT_SECONDARY => "neomorph-badge",
-        shared::VARIANT_DESTRUCTIVE
-        | shared::VARIANT_SUCCESS
-        | shared::VARIANT_WARNING
-        | shared::VARIANT_INFO
-        | shared::VARIANT_OUTLINE => "neomorph-flat-sm",
         _ => "neomorph-flat-sm",
     };
     props.class = shared::build_classes(&[neomorph_class, props.class.as_str()]);
@@ -83,23 +82,27 @@ fn addNeomorphClasses(props: &BadgeProps) -> BadgeProps {
 }
 
 #[must_use]
+/// Renders `Badge` using the base markup with this family's styling applied.
 pub fn Badge(props: &BadgeProps, children: Markup) -> Markup {
     let neo_props = addNeomorphClasses(props);
     base::Badge(&neo_props, children)
 }
 
 #[must_use]
+/// Renders `BadgeWithIcon` using the base markup with this family's styling applied.
 pub fn BadgeWithIcon(props: &BadgeProps, children: Markup) -> Markup {
     let neo_props = addNeomorphClasses(props);
     base::BadgeWithIcon(&neo_props, children)
 }
 
 #[must_use]
+/// Renders `BadgeGroup` using the base markup with this family's styling applied.
 pub fn BadgeGroup(class: impl Into<String>, children: Markup) -> Markup {
     base::BadgeGroup(class, children)
 }
 
 #[must_use]
+/// Renders `DotBadge` using the base markup with this family's styling applied.
 pub fn DotBadge(variant: &'static str, class: impl Into<String>) -> Markup {
     let class = class.into();
     base::DotBadge(
@@ -109,6 +112,7 @@ pub fn DotBadge(variant: &'static str, class: impl Into<String>) -> Markup {
 }
 
 #[must_use]
+/// Computes build gradient badge classes for the component's markup or client-side bindings.
 fn buildGradientBadgeClasses(from: &str, to: &str, size: &str, class: &str) -> String {
     shared::build_classes(&[
         "inline-flex items-center gap-1.5 font-medium rounded-full",
@@ -119,6 +123,7 @@ fn buildGradientBadgeClasses(from: &str, to: &str, size: &str, class: &str) -> S
 }
 
 #[must_use]
+/// Renders primary badge markup. Selects the `VARIANT_PRIMARY` visual variant.
 pub fn PrimaryBadge(size: &'static str, pill: bool, class: &str, children: Markup) -> Markup {
     Badge(
         &BadgeProps::default()
@@ -131,6 +136,7 @@ pub fn PrimaryBadge(size: &'static str, pill: bool, class: &str, children: Marku
 }
 
 #[must_use]
+/// Renders success badge markup. Selects the `VARIANT_SUCCESS` visual variant.
 pub fn SuccessBadge(size: &'static str, pill: bool, class: &str, children: Markup) -> Markup {
     Badge(
         &BadgeProps::default()
@@ -143,6 +149,7 @@ pub fn SuccessBadge(size: &'static str, pill: bool, class: &str, children: Marku
 }
 
 #[must_use]
+/// Renders warning badge markup. Selects the `VARIANT_WARNING` visual variant.
 pub fn WarningBadge(size: &'static str, pill: bool, class: &str, children: Markup) -> Markup {
     Badge(
         &BadgeProps::default()
@@ -155,6 +162,7 @@ pub fn WarningBadge(size: &'static str, pill: bool, class: &str, children: Marku
 }
 
 #[must_use]
+/// Renders info badge markup. Selects the `VARIANT_INFO` visual variant.
 pub fn InfoBadge(size: &'static str, pill: bool, class: &str, children: Markup) -> Markup {
     Badge(
         &BadgeProps::default()
@@ -167,6 +175,7 @@ pub fn InfoBadge(size: &'static str, pill: bool, class: &str, children: Markup) 
 }
 
 #[must_use]
+/// Renders destructive badge markup. Selects the `VARIANT_DESTRUCTIVE` visual variant.
 pub fn DestructiveBadge(size: &'static str, pill: bool, class: &str, children: Markup) -> Markup {
     Badge(
         &BadgeProps::default()
@@ -179,11 +188,13 @@ pub fn DestructiveBadge(size: &'static str, pill: bool, class: &str, children: M
 }
 
 #[must_use]
+/// Renders gradient badge markup.
 pub fn GradientBadge(label: &str, from: &str, to: &str) -> Markup {
     html! { span class=(buildGradientBadgeClasses(from, to, shared::SIZE_MD, "")) { (label) } }
 }
 
 #[must_use]
+/// Renders gradient badge with icon markup.
 pub fn GradientBadgeWithIcon(label: &str, from: &str, to: &str, icon: Markup) -> Markup {
     html! {
         span class=(buildGradientBadgeClasses(from, to, shared::SIZE_MD, "")) {
@@ -194,9 +205,11 @@ pub fn GradientBadgeWithIcon(label: &str, from: &str, to: &str, icon: Markup) ->
 }
 
 #[cfg(test)]
+/// Rendering and property contract checks for this module.
 mod tests {
     use super::*;
     use maud::html;
+    /// Asserts no placeholder markers in rendered HTML, reporting the output on failure.
     fn assert_no_placeholder_markers(html: &str) {
         assert!(
             !html.contains("data-family="),
@@ -213,6 +226,7 @@ mod tests {
     }
 
     #[test]
+    /// Verifies registry matches neomorphism source components.
     fn registry_matches_neomorphism_source_components() {
         assert_eq!(COMPONENTS.len(), 11);
         assert!(
@@ -274,6 +288,7 @@ mod tests {
     }
 
     #[test]
+    /// Verifies neomorphism only components render html without generated stub markers.
     fn neomorphism_only_components_render_html_without_generated_stub_markers() {
         let props = BadgeProps::default()
             .with_variant(shared::VARIANT_OUTLINE)

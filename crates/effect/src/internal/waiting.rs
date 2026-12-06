@@ -5,15 +5,18 @@ use crate::memory::{Bytes, FixedVector, MemoryError, PreparedMemory, RegionId};
 /// The actual slot of one queued entry, not a counter or runtime-provider ID.
 /// A caller must check its retained entry identity before removing a reused slot.
 #[derive(Clone, Copy)]
-pub(crate) struct Position(usize);
+pub struct Position(#[doc = "Index into the owning slot table."] usize);
 
 /// Typed entry used by internal waiting.
 ///
 /// # Type parameters
 /// - `T`: Value or item type.
-struct Entry<T> {
+pub struct Entry<T> {
+    /// Previous record in the linked sequence.
     previous: Option<Position>,
+    /// Continuation or linked record reached after this state.
     next: Option<Position>,
+    /// Owned value or retained view used by this state.
     value: T,
 }
 
@@ -21,9 +24,11 @@ struct Entry<T> {
 ///
 /// # Type parameters
 /// - `T`: Value or item type.
-enum Slot<T> {
-    Occupied(Entry<T>),
-    Vacant(Option<Position>),
+pub enum Slot<T> {
+    /// A live waiting entry carrying its value and linked-list neighbors.
+    Occupied(#[doc = "Entry owned by the waiting queue until removal."] Entry<T>),
+    /// An unused slot carrying the next available position in the free list.
+    Vacant(#[doc = "Next free position, if any."] Option<Position>),
 }
 
 impl<T> Slot<T> {
@@ -56,68 +61,128 @@ impl<T> Slot<T> {
     }
 }
 
-/// Safe indexed FIFO links. Head/tail/neighbor positions are derived only from
-/// occupied slots; free positions come only from removed entries. First removal
-/// and cancellation unlink are constant-time without unsafe pointers or a scan
-/// of other waiters. Ordinary insertion can grow its vector; prepared insertion uses a fixed
-/// caller-provisioned capacity. Both retain backing until the list is dropped.
-///
-/// # Type parameters
-/// - `T`: Value or item type.
-enum Storage<T> {
-    Ordinary(Vec<Slot<T>>),
-    Prepared(FixedVector<'static, Slot<T>>),
+/// Nominal storage keeps slot representation private to the waiter module.
+pub struct OrdinarySlots<T>(#[doc = "Growable table of occupied and reusable slots."] Vec<Slot<T>>);
+/// Fixed-capacity prepared backing for an indexed waiting queue.
+pub struct PreparedSlots<T>(#[doc = "Fixed-capacity table admitted before the queue is used."] FixedVector<'static, Slot<T>>);
+/// Borrowed access to the concrete slot table used by the indexed waiting queue.
+pub trait SlotStorage<T> {
+    /// Borrow the slot table without changing entry ownership or queue links.
+    fn as_slice(&self) -> &[Slot<T>];
+    /// Borrow the slot table exclusively to update entries and their queue links.
+    fn as_mut_slice(&mut self) -> &mut [Slot<T>];
 }
-
-impl<T> Storage<T> {
+impl<T> SlotStorage<T> for OrdinarySlots<T> {
+    /// Borrow the initialized entries as a slice.
     fn as_slice(&self) -> &[Slot<T>] {
-        match self {
-            Self::Ordinary(v) => v.as_slice(),
-            Self::Prepared(v) => v.as_slice(),
-        }
+        self.0.as_slice()
     }
+    /// Borrow the initialized entries exclusively.
     fn as_mut_slice(&mut self) -> &mut [Slot<T>] {
-        match self {
-            Self::Ordinary(v) => v.as_mut_slice(),
-            Self::Prepared(v) => v.as_mut_slice(),
-        }
+        self.0.as_mut_slice()
     }
 }
-
-pub(crate) struct Waiting<T> {
-    entries: Storage<T>,
-    free: Option<Position>,
-    first: Option<Position>,
-    last: Option<Position>,
-    len: usize,
+impl<T> SlotStorage<T> for PreparedSlots<T> {
+    /// Borrow the initialized entries as a slice.
+    fn as_slice(&self) -> &[Slot<T>] {
+        self.0.as_slice()
+    }
+    /// Borrow the initialized entries exclusively.
+    fn as_mut_slice(&mut self) -> &mut [Slot<T>] {
+        self.0.as_mut_slice()
+    }
 }
+/// Indexed FIFO links over either ordinary or caller-prepared storage.
+/// Free positions come only from removed entries; cancellation never allocates.
+pub struct Waiting<T, S = OrdinarySlots<T>> {
+    /// Table storing queued or provisioned entries.
+    entries: S,
+    /// First free position, if one is available.
+    free: Option<Position>,
+    /// First admitted component in execution order.
+    first: Option<Position>,
+    /// Last position in the current linked sequence.
+    last: Option<Position>,
+    /// Number of currently occupied elements.
+    len: usize,
+    /// Tracks type relationships without storing an additional value.
+    marker: std::marker::PhantomData<fn() -> T>,
+}
+/// Indexed FIFO waiting queue using explicitly prepared slot storage.
+pub type PreparedWaiting<T> = Waiting<T, PreparedSlots<T>>;
 
 impl<T> Default for Waiting<T> {
-    ///
-    /// # Returns
-    /// Type: `Self`.
+    /// Create an empty queue using ordinary storage.
     fn default() -> Self {
         Self {
-            entries: Storage::Ordinary(Vec::new()),
+            entries: OrdinarySlots(Vec::new()),
             free: None,
             first: None,
             last: None,
-            len: usize::default(),
+            len: 0,
+            marker: std::marker::PhantomData,
         }
     }
 }
-
 impl<T> Waiting<T> {
-    /// # Type parameters
-    /// - `T`: Value or item type.
-    ///
-    /// # Returns
-    /// Type: `bool`.
-    /// Returns whether the requested condition holds.
+    /// Append a waiter to the ordinary queue, reusing a vacant slot when possible.
+    pub(crate) fn push_back(&mut self, value: T) -> Position {
+        let position = self.vacant_position();
+        self.insert(position, value, |entries, entry| entries.0.push(entry))
+    }
+}
+impl<T> PreparedWaiting<T> {
+    /// Prepare the backing needed by this operation before it starts.
+    pub(crate) fn prepare(
+        memory: &PreparedMemory<'static>,
+        region: RegionId,
+        capacity: usize,
+    ) -> Result<Self, MemoryError> {
+        Ok(Self {
+            entries: PreparedSlots(FixedVector::prepare(memory.allocator(region)?, capacity)?),
+            free: None,
+            first: None,
+            last: None,
+            len: 0,
+            marker: std::marker::PhantomData,
+        })
+    }
+    /// Compute the bytes needed for the prepared waiting slots.
+    pub(crate) fn payload_bytes(capacity: usize) -> Result<Bytes, MemoryError> {
+        let layout = std::alloc::Layout::array::<Slot<T>>(capacity)
+            .map_err(|_| MemoryError::InvalidLayout)?;
+        Ok(Bytes::new(layout.size()))
+    }
+    /// Append to the prepared queue or return the original value on capacity refusal.
+    pub(crate) fn try_push_back(&mut self, value: T) -> Result<Position, (MemoryError, T)> {
+        let position = self.vacant_position();
+        if position.0 == self.entries.0.len() && self.entries.0.len() == self.entries.0.capacity() {
+            return Err((MemoryError::NoSlot, value));
+        }
+        Ok(self.insert(position, value, |entries, entry| {
+            entries.0.push_reserved(entry);
+        }))
+    }
+    /// Insert an entry whose separate physical admission guarantees a free slot.
+    /// The resource pool retains one distinct admitted resource outside its idle
+    /// queue until this transfer; both shutdown queues have that same width.
+    pub(crate) fn push_reserved(&mut self, value: T) -> Position {
+        let position = self.vacant_position();
+        self.insert(position, value, |entries, entry| {
+            entries.0.push_reserved(entry);
+        })
+    }
+}
+impl<T, S: SlotStorage<T>> Waiting<T, S> {
+    /// Check whether the waiting queue has a live head entry.
     pub(crate) const fn is_empty(&self) -> bool {
         self.first.is_none()
     }
-    /// The first queued value without disturbing FIFO order.
+    /// Return the current number of retained entries.
+    pub(crate) const fn len(&self) -> usize {
+        self.len
+    }
+    /// Borrow the first live queue entry without removing it.
     pub(crate) fn front(&self) -> Option<&T> {
         self.first
             .and_then(|position| self.entries.as_slice().get(position.0))
@@ -133,50 +198,9 @@ impl<T> Waiting<T> {
             Some(&entry.value)
         })
     }
-    /// # Type parameters
-    /// - `T`: Value or item type.
-    ///
-    /// # Returns
-    /// Type: `usize`.
-    pub(crate) const fn len(&self) -> usize {
-        self.len
-    }
-    /// # Type parameters
-    /// - `T`: Value or item type.
-    ///
-    /// # Parameters
-    /// - `value` (`T`): Value read, transformed, encoded, or stored by this operation.
-    ///
-    /// # Returns
-    /// Type: `Position`.
-    pub(crate) fn prepare(
-        memory: &PreparedMemory<'static>,
-        region: RegionId,
-        capacity: usize,
-    ) -> Result<Self, MemoryError> {
-        Ok(Self {
-            entries: Storage::Prepared(FixedVector::prepare(memory.allocator(region)?, capacity)?),
-            free: None,
-            first: None,
-            last: None,
-            len: 0,
-        })
-    }
-    pub(crate) fn payload_bytes(capacity: usize) -> Result<Bytes, MemoryError> {
-        let layout = std::alloc::Layout::array::<Slot<T>>(capacity)
-            .map_err(|_| MemoryError::InvalidLayout)?;
-        Ok(Bytes::new(layout.size()))
-    }
-    // Existing ordinary callers construct only the unbounded ordinary variant.
-    #[allow(clippy::unreachable)]
-    pub(crate) fn push_back(&mut self, value: T) -> Position {
-        match self.try_push_back(value) {
-            Ok(position) => position,
-            Err(_) => unreachable!("ordinary waiting storage cannot reject insertion"),
-        }
-    }
-    pub(crate) fn try_push_back(&mut self, value: T) -> Result<Position, (MemoryError, T)> {
-        let position = match self.free {
+    /// Choose the first reusable position or the next slot at the end of the table.
+    fn vacant_position(&self) -> Position {
+        match self.free {
             Some(position)
                 if matches!(
                     self.entries.as_slice().get(position.0),
@@ -186,13 +210,15 @@ impl<T> Waiting<T> {
                 position
             }
             _ => Position(self.entries.as_slice().len()),
-        };
-        if let Storage::Prepared(entries) = &self.entries
-            && position.0 == entries.len()
-            && entries.len() == entries.capacity()
-        {
-            return Err((MemoryError::NoSlot, value));
         }
+    }
+    /// Link an entry at the queue tail, reusing a vacant slot when available.
+    fn insert(
+        &mut self,
+        position: Position,
+        value: T,
+        append: impl FnOnce(&mut S, Slot<T>),
+    ) -> Position {
         if let Some(Slot::Vacant(next)) = self.entries.as_slice().get(position.0) {
             self.free = *next;
         }
@@ -204,10 +230,7 @@ impl<T> Waiting<T> {
         if let Some(slot) = self.entries.as_mut_slice().get_mut(position.0) {
             *slot = entry;
         } else {
-            match &mut self.entries {
-                Storage::Ordinary(entries) => entries.push(entry),
-                Storage::Prepared(entries) => entries.push_reserved(entry),
-            }
+            append(&mut self.entries, entry);
         }
         if let Some(last) = self
             .last
@@ -220,9 +243,8 @@ impl<T> Waiting<T> {
         }
         self.last = Some(position);
         self.len += std::num::NonZeroUsize::MIN.get();
-        Ok(position)
+        position
     }
-
     /// # Type parameters
     /// - `T`: Value or item type.
     ///
@@ -293,13 +315,16 @@ impl<T> Waiting<T> {
     }
 }
 
+/// Queue invariants for removing and reusing occupied slots.
 #[cfg(test)]
 mod tests {
     use std::collections::VecDeque;
     use std::sync::Arc;
 
+    /// Verify that removing a middle waiter and reusing its slot preserves FIFO order.
     #[test]
     fn indexed_waiting_links_preserve_order_through_middle_removal_and_slot_reuse() {
+        /// Finite queue size used to exercise slot reuse.
         const ENTRIES: usize = 10_000; // A finite high-water/reuse workload, not a queue capacity default.
         let mut list = super::Waiting::default();
         assert!(list.is_empty());

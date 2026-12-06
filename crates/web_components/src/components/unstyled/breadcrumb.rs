@@ -1,9 +1,12 @@
+//! Breadcrumb markup, configuration, and rendering helpers.
+
 #![allow(non_snake_case)]
 
 use crate::components::{ComponentInfo, shared};
 use maud::{Markup, html};
 use std::collections::BTreeMap;
 
+/// Registry entries identifying the renderers exported by this module.
 pub const COMPONENTS: &[ComponentInfo] = &[
     ComponentInfo {
         family: "unstyled",
@@ -48,15 +51,22 @@ pub const COMPONENTS: &[ComponentInfo] = &[
 ];
 
 #[derive(Clone, Debug, Eq, PartialEq)]
+/// Configuration for rendering breadcrumb markup.
 pub struct BreadcrumbProps {
+    /// Separator used when rendering this component.
     pub separator: String,
+    /// Upper limit for items.
     pub max_items: i32,
+    /// Additional CSS classes merged into the rendered element's class list.
     pub class: String,
+    /// Additional named HTML attributes available to the renderer.
     pub attributes: BTreeMap<String, String>,
+    /// Accessible name supplied to assistive technology.
     pub aria_label: String,
 }
 
 impl Default for BreadcrumbProps {
+    /// Creates the initial property values with `max_items = 0`.
     fn default() -> Self {
         Self {
             separator: "/".to_string(),
@@ -69,45 +79,56 @@ impl Default for BreadcrumbProps {
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
+/// Configuration for rendering breadcrumb item markup.
 pub struct BreadcrumbItemProps {
+    /// Navigation destination emitted on the rendered link.
     pub href: String,
+    /// Whether the calendar cell belongs to the displayed month.
     pub current: bool,
+    /// Additional CSS classes merged into the rendered element's class list.
     pub class: String,
+    /// Additional named HTML attributes available to the renderer.
     pub attributes: BTreeMap<String, String>,
 }
 
 impl BreadcrumbProps {
     #[must_use]
+    /// Sets `separator` and returns the updated properties.
     pub fn with_separator(mut self, value: impl Into<String>) -> Self {
         self.separator = value.into();
         self
     }
 
     #[must_use]
+    /// Sets `max_items` and returns the updated properties.
     pub const fn with_max_items(mut self, value: i32) -> Self {
         self.max_items = value;
         self
     }
 
     #[must_use]
+    /// Sets `class` and returns the updated properties. Additional CSS classes merged into the rendered element's class list.
     pub fn with_class(mut self, value: impl Into<String>) -> Self {
         self.class = value.into();
         self
     }
 
     #[must_use]
+    /// Adds or replaces one named attribute and returns the updated properties.
     pub fn with_attribute(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
         self.attributes.insert(name.into(), value.into());
         self
     }
 
     #[must_use]
+    /// Sets `aria_label` and returns the updated properties. Accessible name supplied to assistive technology.
     pub fn with_aria_label(mut self, value: impl Into<String>) -> Self {
         self.aria_label = value.into();
         self
     }
 
     #[must_use]
+    /// Computes classes from `class`.
     pub fn build_classes(&self) -> String {
         shared::build_classes(&[
             "flex items-center space-x-2 text-sm text-muted-foreground",
@@ -116,6 +137,7 @@ impl BreadcrumbProps {
     }
 
     #[must_use]
+    /// Builds attributes from component configuration and supplied attribute values.
     pub fn build_attributes(&self) -> BTreeMap<String, String> {
         self.attributes.clone()
     }
@@ -123,30 +145,35 @@ impl BreadcrumbProps {
 
 impl BreadcrumbItemProps {
     #[must_use]
+    /// Sets `href` and returns the updated properties. Navigation destination emitted on the rendered link.
     pub fn with_href(mut self, value: impl Into<String>) -> Self {
         self.href = value.into();
         self
     }
 
     #[must_use]
+    /// Sets `current` and returns the updated properties. Whether the calendar cell belongs to the displayed month.
     pub const fn with_current(mut self, value: bool) -> Self {
         self.current = value;
         self
     }
 
     #[must_use]
+    /// Sets `class` and returns the updated properties. Additional CSS classes merged into the rendered element's class list.
     pub fn with_class(mut self, value: impl Into<String>) -> Self {
         self.class = value.into();
         self
     }
 
     #[must_use]
+    /// Adds or replaces one named attribute and returns the updated properties.
     pub fn with_attribute(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
         self.attributes.insert(name.into(), value.into());
         self
     }
 
     #[must_use]
+    /// Computes classes from `current`, `class`.
     pub fn build_classes(&self) -> String {
         shared::build_classes(&[
             "hover:text-foreground transition-colors duration-150",
@@ -160,6 +187,7 @@ impl BreadcrumbItemProps {
     }
 
     #[must_use]
+    /// Builds attributes from component configuration and supplied attribute values.
     pub fn build_attributes(&self) -> BTreeMap<String, String> {
         let mut attrs = self.attributes.clone();
         if self.current {
@@ -170,6 +198,7 @@ impl BreadcrumbItemProps {
 }
 
 #[must_use]
+/// Returns breadcrumb aria label for the current component configuration.
 pub fn resolveBreadcrumbAriaLabel(props: &BreadcrumbProps) -> String {
     if props.aria_label.is_empty() {
         "Breadcrumb".to_string()
@@ -179,7 +208,9 @@ pub fn resolveBreadcrumbAriaLabel(props: &BreadcrumbProps) -> String {
 }
 
 #[must_use]
-pub fn Breadcrumb(props: &BreadcrumbProps, children: Markup) -> Markup {
+/// Renders breadcrumb markup.
+pub fn Breadcrumb(props: &BreadcrumbProps, children: impl std::borrow::Borrow<Markup>) -> Markup {
+    let children = children.borrow();
     let attrs = props.build_attributes();
     html! {
         nav
@@ -196,7 +227,12 @@ pub fn Breadcrumb(props: &BreadcrumbProps, children: Markup) -> Markup {
 }
 
 #[must_use]
-pub fn BreadcrumbItem(props: &BreadcrumbItemProps, children: Markup) -> Markup {
+/// Renders breadcrumb item markup.
+pub fn BreadcrumbItem(
+    props: &BreadcrumbItemProps,
+    children: impl std::borrow::Borrow<Markup>,
+) -> Markup {
+    let children = children.borrow();
     let attrs = props.build_attributes();
     html! {
         li class="flex items-center space-x-2" {
@@ -224,6 +260,7 @@ pub fn BreadcrumbItem(props: &BreadcrumbItemProps, children: Markup) -> Markup {
 }
 
 #[must_use]
+/// Renders breadcrumb separator markup.
 pub fn BreadcrumbSeparator(separator: &str) -> Markup {
     html! {
         li class="flex items-center" role="presentation" aria-hidden="true" {
@@ -233,6 +270,7 @@ pub fn BreadcrumbSeparator(separator: &str) -> Markup {
 }
 
 #[must_use]
+/// Renders breadcrumb ellipsis markup.
 pub fn BreadcrumbEllipsis() -> Markup {
     html! {
         li class="flex items-center" role="presentation" aria-hidden="true" {
@@ -242,6 +280,7 @@ pub fn BreadcrumbEllipsis() -> Markup {
 }
 
 #[must_use]
+/// Renders simple breadcrumb markup.
 pub fn SimpleBreadcrumb(
     separator: &str,
     aria_label: &str,
@@ -258,6 +297,7 @@ pub fn SimpleBreadcrumb(
 }
 
 #[must_use]
+/// Renders breadcrumb link markup.
 pub fn BreadcrumbLink(href: &str, class: &str, children: Markup) -> Markup {
     BreadcrumbItem(
         &BreadcrumbItemProps::default()
@@ -269,6 +309,7 @@ pub fn BreadcrumbLink(href: &str, class: &str, children: Markup) -> Markup {
 }
 
 #[must_use]
+/// Renders breadcrumb current markup.
 pub fn BreadcrumbCurrent(class: &str, children: Markup) -> Markup {
     BreadcrumbItem(
         &BreadcrumbItemProps::default()
@@ -279,6 +320,7 @@ pub fn BreadcrumbCurrent(class: &str, children: Markup) -> Markup {
 }
 
 #[must_use]
+/// Renders breadcrumb with separator markup.
 pub fn BreadcrumbWithSeparator(
     props: &BreadcrumbItemProps,
     separator: &str,
@@ -294,10 +336,12 @@ pub fn BreadcrumbWithSeparator(
 }
 
 #[cfg(test)]
+/// Rendering and property contract checks for this module.
 mod tests {
     use super::*;
 
     #[test]
+    /// Verifies helpers cover defaults classes attrs aria and item state.
     fn helpers_cover_defaults_classes_attrs_aria_and_item_state() {
         let props = BreadcrumbProps::default();
         assert_eq!(props.separator, "/");
@@ -337,6 +381,7 @@ mod tests {
     }
 
     #[test]
+    /// Verifies breadcrumb renders nav items separators and escaping.
     fn breadcrumb_renders_nav_items_separators_and_escaping() {
         let html = Breadcrumb(
             &BreadcrumbProps::default()
@@ -369,6 +414,7 @@ mod tests {
     }
 
     #[test]
+    /// Verifies convenience components render expected html.
     fn convenience_components_render_expected_html() {
         let simple = SimpleBreadcrumb("/", "Trail", "small", html! { "Body" }).into_string();
         assert_eq!(

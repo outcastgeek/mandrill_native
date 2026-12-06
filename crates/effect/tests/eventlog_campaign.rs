@@ -44,6 +44,7 @@ impl HasAtomicProjectionStore<usize> for Environment {
     }
 }
 
+/// Advances the seeded xorshift generator for event-log workload choices.
 fn next(state: &mut u64) -> u64 {
     *state ^= *state << 13;
     *state ^= *state >> 7;
@@ -51,6 +52,7 @@ fn next(state: &mut u64) -> u64 {
     *state
 }
 
+/// Reads an unsigned integer at the requested event-log configuration path.
 fn number(config: &JsonValue, path: &[&str]) -> Result<u64, String> {
     path.iter()
         .try_fold(config, |value, field| {
@@ -173,6 +175,7 @@ impl Model {
 }
 
 #[test]
+/// Verify configured journal histories agree with an independent state model.
 fn configured_journal_histories_match_independent_model() -> Result<(), Box<dyn std::error::Error>>
 {
     let configured = std::env::var_os("EFFECT_CAMPAIGN_CONFIG")

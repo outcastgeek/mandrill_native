@@ -389,10 +389,7 @@ fn translate_builder_key<C>(
     if key.is_empty() {
         return String::new();
     }
-    match translate_key {
-        Some(translate) => translate(context, key),
-        None => key.to_owned(),
-    }
+    translate_key.map_or_else(|| key.to_owned(), |translate| translate(context, key))
 }
 
 /// The English fallback sentence for one issue.

@@ -23,7 +23,7 @@ pub struct Database {
 }
 impl Database {
     /// Acquire an isolated real native database using the declared finite scenario policy.
-    pub async fn open() -> Result<Self, SqlError> {
+    pub async fn open(recipes: effect::memory::FramePool<'static>) -> Result<Self, SqlError> {
         let stamp = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_err(|_| SqlError::Configuration("fixture clock precedes epoch".into()))?
@@ -44,7 +44,7 @@ impl Database {
             .connect_with(options)
             .await?;
         Ok(Self {
-            client: SqlClient::new(pool.clone()),
+            client: SqlClient::new(pool.clone(), recipes),
             pool,
             directory,
         })

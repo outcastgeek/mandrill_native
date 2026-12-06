@@ -1,3 +1,5 @@
+extern crate effect as fx;
+
 use effect::{
     CleanupFailure, Defect, DefectKind, Effect, Exit, Finalization, LibraryDefect, PrimaryOutcome,
 };
@@ -26,7 +28,11 @@ struct PanicPayload;
 const LIBRARY_CONDITION: &Defect = &Defect::library(LibraryDefect::RunDriverDropped);
 const LIBRARY_KIND: DefectKind = LIBRARY_CONDITION.kind();
 
+#[path = "support/owned_run_frames.rs"]
+mod owned_run_frames;
+
 #[test]
+/// Checks that library defect identity is available through typed construction and inspection.
 fn typed_library_conditions_are_constructible_and_inspectable_at_compile_time() {
     assert_eq!(
         LIBRARY_KIND,
@@ -39,6 +45,7 @@ fn typed_library_conditions_are_constructible_and_inspectable_at_compile_time() 
 }
 
 #[test]
+/// Checks that matching diagnostic text cannot make an ordinary defect report a different origin.
 fn diagnostic_text_cannot_impersonate_a_library_failure_or_panic() {
     let library = Defect::from(LibraryDefect::ResourceScopeEnded);
     let custom = Defect::new(library.message());
@@ -58,6 +65,7 @@ fn diagnostic_text_cannot_impersonate_a_library_failure_or_panic() {
 }
 
 #[test]
+/// Checks that an opaque panic payload retains its identity across callback execution.
 fn a_non_string_panic_has_a_typed_identity_through_the_real_callback_boundary() {
     let program: Effect<(), Expected> =
         effect_sync! { body: || std::panic::resume_unwind(Box::new(PanicPayload)), };
@@ -73,6 +81,7 @@ fn a_non_string_panic_has_a_typed_identity_through_the_real_callback_boundary() 
 }
 
 #[test]
+/// Checks that finalization and error conversion retain the defect's original typed identity.
 fn typed_defect_identity_survives_finalization_and_error_mapping() {
     let body: Effect<(), Expected> = effect_resource! {
     acquire: effect_sync! { body: { let __dsl_value = (); move || __dsl_value }, }, release: |(), _| {
@@ -93,13 +102,19 @@ fn typed_defect_identity_survives_finalization_and_error_mapping() {
 }
 
 #[test]
+/// Checks that consuming an observer twice yields the library's typed defect.
 fn a_consumed_observer_reports_a_typed_library_defect() {
     let (driver, mut observer) = {
         let __dsl_program: Effect<(), Expected> =
             effect_sync! { body: { let __dsl_value = (); move || __dsl_value }, };
         __dsl_program
     }
-    .owned_run(Arc::new(()));
+    .try_owned_run_with_frames(
+        Arc::new(()),
+        owned_run_frames::frames(),
+        owned_run_frames::unexpected_capacity,
+    )
+    .expect("owned-run handles");
     block_on(driver);
     assert_eq!(block_on(&mut observer), Exit::Success(()));
     let mut context = Context::from_waker(Waker::noop());

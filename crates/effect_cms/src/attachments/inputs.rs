@@ -44,9 +44,9 @@
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
-use effect_server::ByteFormData;
 use crate::commands::InputBytes;
 use crate::validation::trim_unicode_whitespace;
+use effect_server::ByteFormData;
 
 use super::items::{
     MEDIA_ATTACHMENT_ROLE_DOWNLOAD, MEDIA_ATTACHMENT_ROLE_GALLERY, MEDIA_ATTACHMENT_ROLE_HERO,
@@ -98,9 +98,14 @@ pub fn form_values_with_fallback<'a>(
     let Some(form) = form else {
         return &[];
     };
-    let primary_values = form.values.get(primary.as_bytes()).map_or(&[][..], Vec::as_slice);
+    let primary_values = form
+        .values
+        .get(primary.as_bytes())
+        .map_or(&[][..], Vec::as_slice);
     if primary_values.is_empty() {
-        form.values.get(fallback.as_bytes()).map_or(&[][..], Vec::as_slice)
+        form.values
+            .get(fallback.as_bytes())
+            .map_or(&[][..], Vec::as_slice)
     } else {
         primary_values
     }
@@ -125,38 +130,62 @@ pub fn collect_media_attachment_inputs(
 ) -> Vec<MediaAttachmentInput> {
     let columns = AttachmentColumns::new(form);
     let count = columns.len();
-    let mut collected: Vec<(i64, usize, MediaAttachmentInput)> = Vec::with_capacity(count);
+    let mut collected: Vec<(u64, usize, MediaAttachmentInput)> = Vec::with_capacity(count);
     for index in 0..count {
         // The item is constructed completely — which invokes the caller's role
         // normalizer — before a blank asset identity is skipped.
         let item = MediaAttachmentInput {
-            asset_id: InputBytes::from(trim_unicode_whitespace(slice_string_value(columns.asset_ids, index))),
+            asset_id: InputBytes::from(trim_unicode_whitespace(slice_string_value(
+                columns.asset_ids,
+                index,
+            ))),
             role: normalize_role_with(slice_string_value(columns.roles, index), normalize_role),
-            title_override: InputBytes::from(trim_unicode_whitespace(slice_string_value(columns.title_overrides, index))),
-            caption: InputBytes::from(trim_unicode_whitespace(slice_string_value(columns.captions, index))),
-            alt_override: InputBytes::from(trim_unicode_whitespace(slice_string_value(columns.alt_overrides, index))),
+            title_override: InputBytes::from(trim_unicode_whitespace(slice_string_value(
+                columns.title_overrides,
+                index,
+            ))),
+            caption: InputBytes::from(trim_unicode_whitespace(slice_string_value(
+                columns.captions,
+                index,
+            ))),
+            alt_override: InputBytes::from(trim_unicode_whitespace(slice_string_value(
+                columns.alt_overrides,
+                index,
+            ))),
         };
         if item.asset_id.is_empty() {
             continue;
         }
-        let position =
-            parse_attachment_position(slice_string_value(columns.positions, index), index as i64);
+        let parsed = parse_attachment_position(slice_string_value(columns.positions, index), -1);
+        let position = if parsed >= 0 {
+            parsed.unsigned_abs()
+        } else {
+            index as u64
+        };
         collected.push((position, index, item));
     }
     collected.sort_by(|left, right| left.0.cmp(&right.0).then_with(|| left.1.cmp(&right.1)));
     collected.into_iter().map(|(_, _, item)| item).collect()
 }
 
+/// Borrowed repeated form columns, retaining each column's own length and order.
 pub(super) struct AttachmentColumns<'a> {
+    /// Asset identities from the primary field or its legacy fallback.
     pub(super) asset_ids: &'a [Vec<u8>],
+    /// Unparsed sort positions corresponding to attachment rows.
     pub(super) positions: &'a [Vec<u8>],
+    /// Unnormalized role bytes corresponding to attachment rows.
     pub(super) roles: &'a [Vec<u8>],
+    /// Optional title replacements in repeated-field order.
     pub(super) title_overrides: &'a [Vec<u8>],
+    /// Optional captions in repeated-field order.
     pub(super) captions: &'a [Vec<u8>],
+    /// Optional alternative-text replacements in repeated-field order.
     pub(super) alt_overrides: &'a [Vec<u8>],
 }
 
 impl<'a> AttachmentColumns<'a> {
+    /// Select each primary column independently, using its legacy name only when empty.
     pub(super) fn new(form: Option<&'a ByteFormData>) -> Self {
         let asset_ids =
             form_values_with_fallback(form, "attachment_ids[]", "media_attachment_asset_id");
@@ -172,9 +201,17 @@ impl<'a> AttachmentColumns<'a> {
             form_values_with_fallback(form, "attachment_captions[]", "media_attachment_caption");
         let alt_overrides =
             form_values_with_fallback(form, "attachment_alts[]", "media_attachment_alt_override");
-        Self { asset_ids, positions, roles, title_overrides, captions, alt_overrides }
+        Self {
+            asset_ids,
+            positions,
+            roles,
+            title_overrides,
+            captions,
+            alt_overrides,
+        }
     }
 
+    /// Return the longest column length so rows with missing cells remain addressable.
     pub(super) fn len(&self) -> usize {
         [
             self.asset_ids.len(),
@@ -183,10 +220,12 @@ impl<'a> AttachmentColumns<'a> {
             self.title_overrides.len(),
             self.captions.len(),
             self.alt_overrides.len(),
-        ].into_iter().max().unwrap_or(0)
+        ]
+        .into_iter()
+        .max()
+        .unwrap_or(0)
     }
 }
-
 
 /// Derive deduplicated attachment inputs from presented form items.
 ///
@@ -207,11 +246,11 @@ pub fn media_attachment_inputs_from_items(
             continue;
         }
         inputs.push(MediaAttachmentInput {
-            asset_id: asset_id.to_owned().into(),
+            asset_id,
             role: normalize_role_with(item.role.as_bytes(), normalize_role),
-            title_override: item.title_override.trim().to_owned().into(),
-            caption: item.caption.trim().to_owned().into(),
-            alt_override: item.alt_override.trim().to_owned().into(),
+            title_override: item.title_override.trim(),
+            caption: item.caption.trim(),
+            alt_override: item.alt_override.trim(),
         });
     }
     dedupe_media_attachment_inputs(&inputs, normalize_role)
@@ -253,11 +292,11 @@ pub fn dedupe_media_attachment_inputs(
         if asset_id.is_empty() {
             continue;
         }
-        if !seen.insert(asset_id.to_owned()) {
+        if !seen.insert(asset_id.clone()) {
             continue;
         }
         deduped.push(MediaAttachmentInput {
-            asset_id: asset_id.to_owned().into(),
+            asset_id,
             role: normalize_role_with(item.role.as_bytes(), normalize_role),
             title_override: item.title_override.clone(),
             caption: item.caption.clone(),
@@ -293,15 +332,15 @@ pub fn attach_asset_ids_to_attachment_inputs(
     if role == hero {
         let Some(selected) = asset_ids
             .iter()
-            .map(|asset_id| asset_id.trim())
+            .map(crate::commands::InputBytes::trim)
             .find(|asset_id| !asset_id.is_empty())
         else {
             return current;
         };
         let mut next = Vec::with_capacity(current.len() + 1);
         next.push(MediaAttachmentInput {
-            asset_id: selected.to_owned().into(),
-            role: hero.clone().into(),
+            asset_id: selected.clone(),
+            role: hero.clone(),
             ..MediaAttachmentInput::default()
         });
         for mut item in current {
@@ -309,7 +348,7 @@ pub fn attach_asset_ids_to_attachment_inputs(
                 continue;
             }
             if item.role == hero {
-                item.role = gallery.clone().into();
+                item.role = gallery.clone();
             }
             next.push(item);
         }
@@ -323,7 +362,7 @@ pub fn attach_asset_ids_to_attachment_inputs(
             continue;
         }
         next.push(MediaAttachmentInput {
-            asset_id: asset_id.to_owned().into(),
+            asset_id,
             role: role.clone(),
             ..MediaAttachmentInput::default()
         });
@@ -359,7 +398,7 @@ pub fn promote_attachment_input(
     let Some(mut selected) = current.get(index).cloned() else {
         return current;
     };
-    selected.role = hero.clone().into();
+    selected.role = hero.clone();
     let mut next = Vec::with_capacity(current.len());
     next.push(selected);
     for (position, mut item) in current.into_iter().enumerate() {
@@ -367,7 +406,7 @@ pub fn promote_attachment_input(
             continue;
         }
         if item.role == hero {
-            item.role = gallery.clone().into();
+            item.role = gallery.clone();
         }
         next.push(item);
     }
@@ -427,8 +466,8 @@ pub fn media_selected_asset_ids(form: Option<&ByteFormData>) -> Vec<InputBytes> 
         if id.is_empty() {
             continue;
         }
-        if seen.insert(id.to_owned()) {
-            ids.push(id.to_owned());
+        if seen.insert(id.clone()) {
+            ids.push(id);
         }
     }
     ids
@@ -444,10 +483,21 @@ pub fn media_selected_asset_ids(form: Option<&ByteFormData>) -> Vec<InputBytes> 
 #[must_use]
 pub fn media_shortcode(asset_id: impl AsRef<[u8]>, role: impl AsRef<[u8]>) -> InputBytes {
     let asset_id = trim_unicode_whitespace(asset_id.as_ref());
-    if asset_id.is_empty() { return InputBytes::default(); }
+    if asset_id.is_empty() {
+        return InputBytes::default();
+    }
     let role = trim_unicode_whitespace(role.as_ref());
     let role = if role.is_empty() { b"inline" } else { role };
-    InputBytes::from([b"[media id=\"".as_slice(), asset_id, b"\" role=", role, b"]"].concat())
+    InputBytes::from(
+        [
+            b"[media id=\"".as_slice(),
+            asset_id,
+            b"\" role=",
+            role,
+            b"]",
+        ]
+        .concat(),
+    )
 }
 
 /// The configured hero role, or the declared `hero` name.
@@ -466,10 +516,10 @@ fn media_attachment_gallery_role(options: &MediaAttachmentRoleOptions) -> String
 /// consumer-defined role is preserved (trimmed) when no normalizer and no
 /// [`normalize_media_attachment_role`] defaulting is involved.
 fn normalize_role_with(raw: &[u8], normalize_role: Option<RoleNormalizerRef<'_>>) -> InputBytes {
-    match normalize_role {
-        Some(normalize_role) => normalize_role(raw).trim().to_owned(),
-        None => InputBytes::from(trim_unicode_whitespace(raw)),
-    }
+    normalize_role.map_or_else(
+        || InputBytes::from(trim_unicode_whitespace(raw)),
+        |normalize_role| normalize_role(raw).trim(),
+    )
 }
 
 /// Parse a trimmed signed integer position, falling back to the original index.
@@ -478,7 +528,10 @@ fn normalize_role_with(raw: &[u8], normalize_role: Option<RoleNormalizerRef<'_>>
 /// row's original index, so neither a negative position nor a rejected value
 /// reorders the row ahead of the parsed ones.
 pub(super) fn parse_attachment_position(raw: &[u8], fallback: i64) -> i64 {
-    match std::str::from_utf8(trim_unicode_whitespace(raw)).ok().and_then(|value| value.parse::<i64>().ok()) {
+    match std::str::from_utf8(trim_unicode_whitespace(raw))
+        .ok()
+        .and_then(|value| value.parse::<i64>().ok())
+    {
         Some(value) if value >= 0 => value,
         _ => fallback,
     }

@@ -5,30 +5,56 @@ use super::QUEUES;
 use std::ptr::NonNull;
 use std::thread::ThreadId;
 
+/// Lifecycle phase governing valid transitions for this owner.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Phase {
+    /// Primary payload phase or owner.
     Payload,
+    /// Retire or retain the footer after the primary payload phase.
     Footer,
+    /// Release the retained value or execute its registered cleanup.
     Release,
 }
-pub(crate) struct DestructionNode {
+/// Prepared destruction record retaining payload retirement links and release state.
+pub struct DestructionNode {
+    /// Continuation or linked record reached after this state.
     next: Option<NonNull<Self>>,
+    /// Next registered root in the prepared drain list.
     root_next: Option<NonNull<Self>>,
+    /// Children retained by this owner.
     children: Option<NonNull<Self>>,
+    /// Last currently linked child.
     last_child: Option<NonNull<Self>>,
+    /// Parent identity or owner linked to this operation.
     parent: Option<NonNull<Self>>,
+    /// Currently active batch or lane.
     active: Option<NonNull<Self>>,
+    /// Whether this record is currently being released.
     releasing: bool,
+    /// Children queued while a release callback is executing.
     released_children: Option<NonNull<Self>>,
+    /// Tail of the children queued during release.
     last_released_child: Option<NonNull<Self>>,
+    /// Current phase of the ownership transition.
     phase: Phase,
+    /// Thread identity that owns this ordinary drain registration.
     thread: Option<ThreadId>,
+    /// Execution context retained across this operation.
     context: *mut (),
+    /// Typed callback used to destroy the initialized payload.
     destroy: unsafe fn(NonNull<Self>),
+    /// Typed callback that retires the payload footer.
     footer: unsafe fn(NonNull<Self>),
+    /// Release callback or reserved release state for the acquired value.
     release: unsafe fn(NonNull<Self>),
 }
+// SAFETY: an owned, unlinked node carries only opaque pointer metadata and
+// callbacks. No safe operation dereferences those pointers. enqueue_prepared
+// requires stable, retained storage through release, so queued nodes cannot be
+// moved and callbacks execute only under that unsafe contract.
+unsafe impl Send for DestructionNode {}
 impl DestructionNode {
+    /// Initialize an empty instance of the corresponding control state.
     pub(crate) const fn new(
         destroy: unsafe fn(NonNull<Self>),
         footer: unsafe fn(NonNull<Self>),
@@ -52,14 +78,23 @@ impl DestructionNode {
             release,
         }
     }
-    pub(crate) fn set_context(&mut self, context: *mut ()) {
+    /// Store the callback context on the node before it is enqueued.
+    pub(crate) const fn set_context(&mut self, context: *mut ()) {
         self.context = context;
     }
+    /// Return a live destruction node's callback context.
+    ///
+    /// # Safety
+    /// The node must remain initialized and retained while accessing its context.
     pub(crate) unsafe fn context(node: NonNull<Self>) -> *mut () {
         // SAFETY: caller retains the initialized node; immutable callback context.
         unsafe { (*node.as_ptr()).context }
     }
 }
+/// Link the exclusively held, unlinked node into its prepared drain list.
+///
+/// # Safety
+/// The caller must hold the queue gate and own an unlinked, live node.
 unsafe fn append(
     head: *mut Option<NonNull<DestructionNode>>,
     tail: *mut Option<NonNull<DestructionNode>>,
@@ -81,14 +116,15 @@ unsafe fn append(
 /// A releasing descendant may free its own node. Collect its reentrant children
 /// on the still-live root, then put them BEFORE the parent's remaining siblings.
 struct ReleaseChildren {
+    /// Root record that owns this invocation and its runtime state.
     root: NonNull<DestructionNode>,
+    /// Parent identity or owner linked to this operation.
     parent: NonNull<DestructionNode>,
 }
 impl Drop for ReleaseChildren {
+    /// Retire any resources or registrations still held by this owner.
     fn drop(&mut self) {
-        let _lock = QUEUES
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _lock = QUEUES.lock();
         // SAFETY: root and parent remain retained through this release callback,
         // including unwind. No link to the potentially freed descendant is read.
         unsafe {
@@ -107,21 +143,33 @@ impl Drop for ReleaseChildren {
         }
     }
 }
+/// Drives retirement of the queued payloads for the current owner.
 struct Drain {
+    /// Root record that owns this invocation and its runtime state.
     root: NonNull<DestructionNode>,
+    /// Whether this entry is still registered with its owner.
     registered: bool,
 }
+/// Next destruction phase selected by the prepared drain.
 enum Action {
-    Payload(NonNull<DestructionNode>),
-    Footer(NonNull<DestructionNode>),
-    Release(NonNull<DestructionNode>, NonNull<DestructionNode>),
+    /// Invoke the current node's payload destructor.
+    Payload(#[doc = "Retained node selected for payload destruction."] NonNull<DestructionNode>),
+    /// Invoke the footer once the payload and its children have retired.
+    Footer(#[doc = "Retained node selected for footer destruction."] NonNull<DestructionNode>),
+    /// Release the current node's backing and continue at its parent.
+    Release(
+        /// Node whose backing can now be released.
+        NonNull<DestructionNode>,
+        /// Parent retained for the next traversal step.
+        NonNull<DestructionNode>,
+    ),
+    /// Complete this drain or execution phase.
     Finish,
 }
 impl Drain {
+    /// Advance to the next retained item or transition.
     fn next(&self) -> Action {
-        let _lock = QUEUES
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _lock = QUEUES.lock();
         // SAFETY: registered root retains every active ancestor. All links and
         // phase changes are serialized; phase advances BEFORE invoking user Drop.
         unsafe {
@@ -156,39 +204,43 @@ impl Drain {
             }
         }
     }
+    /// Process the queued work and retire entries as they complete.
     fn drain(&mut self) {
+        let mut failures = crate::defect::CleanupUnwinds::new();
         loop {
             match self.next() {
                 Action::Payload(node) => {
                     // SAFETY: active node is uniquely queued and retained.
-                    unsafe { ((*node.as_ptr()).destroy)(node) };
+                    failures.capture(|| unsafe { ((*node.as_ptr()).destroy)(node) });
                 }
                 Action::Footer(node) => {
                     // SAFETY: payload and its complete descendant tree are retired;
                     // footer callback has its own once-only initialized state.
-                    unsafe { ((*node.as_ptr()).footer)(node) };
+                    failures.capture(|| unsafe { ((*node.as_ptr()).footer)(node) });
                 }
                 Action::Release(node, parent) => {
-                    let _children = ReleaseChildren {
+                    let children = ReleaseChildren {
                         root: self.root,
                         parent,
                     };
                     // SAFETY: callbacks are copied before releasing possibly all
                     // backing; no later access to node occurs, including on unwind.
-                    unsafe { ((*node.as_ptr()).release)(node) };
+                    failures.capture(|| unsafe { ((*node.as_ptr()).release)(node) });
+                    // Restore reentrant descendants before selecting another action.
+                    drop(children);
                 }
                 Action::Finish => {
-                    self.finish();
+                    failures.capture(|| self.finish());
+                    failures.finish();
                     return;
                 }
             }
         }
     }
+    /// Complete this phase and transfer its outcome or backing.
     fn finish(&mut self) {
         {
-            let mut queues = QUEUES
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut queues = QUEUES.lock();
             let mut current = queues.prepared;
             let mut previous: Option<NonNull<DestructionNode>> = None;
             // SAFETY: registered root is live until unlink; links under QUEUES.
@@ -215,22 +267,30 @@ impl Drain {
     }
 }
 impl Drop for Drain {
+    /// Retire any resources or registrations still held by this owner.
     fn drop(&mut self) {
         if self.registered {
-            // Continue phase/descendant retirement on one unwind. A second user
-            // destructor panic retains ordinary Rust double-panic semantics.
+            // Structural fallback only: ordinary callback failures are captured
+            // until finish unlinks this root and clears registered. If entered
+            // during an unrelated unwind, cleanup preserves that primary failure.
             self.drain();
         }
     }
 }
 /// Caller has installed its actual static owner in stable queued storage. Both
 /// payload and footer callbacks clear their live flags before invoking Drop.
-pub(crate) unsafe fn enqueue_prepared(node: NonNull<DestructionNode>) {
+///
+/// # Safety
+/// The caller must exclusively own an initialized, unlinked node and retain its
+/// storage at a fixed address until its release callback relinquishes the owner.
+/// The node must not be moved or accessed outside the queue/drain protocol while
+/// queued. Its callbacks and context must remain valid on the enqueue/drain thread,
+/// including any deferred descendant retirement. Only the release callback may
+/// relinquish the retained owner, after payload and footer retirement completes.
+pub unsafe fn enqueue_prepared(node: NonNull<DestructionNode>) {
     let thread = std::thread::current().id();
     {
-        let mut queues = QUEUES
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut queues = QUEUES.lock();
         let mut current = queues.prepared;
         // SAFETY: caller owns unlinked node; all queue writes under QUEUES.
         unsafe {
@@ -273,4 +333,76 @@ pub(crate) unsafe fn enqueue_prepared(node: NonNull<DestructionNode>) {
         registered: true,
     };
     drain.drain();
+}
+
+/// Retirement-order checks for panicking prepared payloads and footers.
+#[cfg(test)]
+mod cleanup_tests {
+    use crate::memory::{Bytes, MemoryError, MemoryPlan, Partition, RegionId, RetainedFrameValue};
+    use std::alloc::Layout;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    /// Test payload that records drop order before panicking.
+    struct PanickingPart {
+        /// Registered order used to process these records.
+        order: Arc<AtomicUsize>,
+        /// Decimal digit appended by the drop-order test fixture.
+        digit: usize,
+        /// Failure or diagnostic message retained by this state.
+        message: &'static str,
+    }
+    impl Drop for PanickingPart {
+        /// Retire any resources or registrations still held by this owner.
+        fn drop(&mut self) {
+            let prior = self.order.load(Ordering::SeqCst);
+            self.order.store(prior * 10 + self.digit, Ordering::SeqCst);
+            std::panic::resume_unwind(Box::new(self.message));
+        }
+    }
+
+    /// Verify that panic during payload or footer destruction preserves retirement order and returns the backing.
+    #[test]
+    fn prepared_frame_payload_and_footer_panics_retire_in_order_and_return_backing()
+    -> Result<(), MemoryError> {
+        let region = RegionId(0);
+        let bytes = Bytes::new(64 * 1024);
+        let partitions = [Partition {
+            id: region,
+            capacity: bytes,
+        }];
+        let memory = MemoryPlan::new(bytes, &partitions)?
+            .metadata(region)?
+            .prepare()?;
+        let frames = memory.frames(
+            region,
+            1,
+            Layout::new::<RetainedFrameValue<PanickingPart, PanickingPart>>(),
+        )?;
+        let order = Arc::new(AtomicUsize::new(0));
+        let frame = frames
+            .reserve::<RetainedFrameValue<PanickingPart, PanickingPart>>()?
+            .retain_parts(
+                PanickingPart {
+                    order: Arc::clone(&order),
+                    digit: 1,
+                    message: "payload panic",
+                },
+                PanickingPart {
+                    order: Arc::clone(&order),
+                    digit: 2,
+                    message: "footer panic",
+                },
+            );
+        let failure = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(frame)));
+        assert!(matches!(failure, Err(payload)
+            if payload.downcast_ref::<&str>() == Some(&"payload panic")));
+        assert_eq!(order.load(Ordering::SeqCst), 12);
+        assert_eq!(frames.active(), 0);
+        let reused = frames.reserve::<RetainedFrameValue<PanickingPart, PanickingPart>>()?;
+        drop(reused);
+        assert_eq!(frames.active(), 0);
+        assert_eq!(order.load(Ordering::SeqCst), 12);
+        Ok(())
+    }
 }

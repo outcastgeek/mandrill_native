@@ -1,13 +1,11 @@
 //! Borrowed equality between a managed subtree and native schema metadata.
 use super::{JsonValue, PreparedJsonKind, PreparedJsonValue, SchemaIssue, SchemaIssueKind};
-fn invalid() -> SchemaIssue {
+/// Constructs the existing invalid-definition issue for an inconsistent schema or consumed internal state.
+const fn invalid() -> SchemaIssue {
     SchemaIssue::new(SchemaIssueKind::InvalidDefinition)
 }
 /// Compare without copying either representation or changing object ordering.
-pub(crate) fn equals(
-    value: PreparedJsonValue<'_>,
-    literal: &JsonValue,
-) -> Result<bool, SchemaIssue> {
+pub fn equals(value: PreparedJsonValue<'_>, literal: &JsonValue) -> Result<bool, SchemaIssue> {
     Ok(match (value.kind().ok_or_else(invalid)?, literal) {
         (PreparedJsonKind::Null, JsonValue::Null) => true,
         (PreparedJsonKind::Bool(a), JsonValue::Bool(b)) => a == *b,
@@ -59,7 +57,7 @@ pub(crate) fn equals(
 
 /// Numeric-aware equality for managed encoded values, independent of lexical
 /// literal equality. Recursive traversal retains both borrowed document owners.
-pub(crate) fn numeric_structural_equal(
+pub fn numeric_structural_equal(
     left: PreparedJsonValue<'_>,
     right: PreparedJsonValue<'_>,
 ) -> Result<bool, SchemaIssue> {

@@ -43,6 +43,9 @@ pub struct PreferencePolicy {
 }
 impl PreferencePolicy {
     /// Validate a positive admission duration before acquiring any worker.
+    ///
+    /// # Errors
+    /// Returns a definition error if the queue offer deadline is zero.
     pub fn validate(self) -> Result<Self, LocalizationError> {
         if self.offer_deadline.is_zero() {
             return Err(LocalizationError::Definition(
@@ -64,17 +67,32 @@ pub struct PreferenceJob<U: Send + Sync + 'static> {
 #[must_use]
 pub enum PreferenceError<W: Send + 'static> {
     /// Selected writer failed; details are never automatically sent to HTTP.
-    Writer(SharedValue<W>),
+    Writer(
+        /// Retained writer used to persist the preference update.
+        SharedValue<W>,
+    ),
     /// Core queue closed or rejected ownership.
-    Queue(QueueError),
+    Queue(
+        /// Error produced by the preference queue.
+        QueueError,
+    ),
     /// Bounded offer deadline expired.
     TimedOut,
     /// Immediate core offer admission failed.
-    Admission(AdmissionError),
+    Admission(
+        /// Reason the worker could not admit this operation.
+        AdmissionError,
+    ),
     /// Policy was rejected before worker acquisition.
-    Definition(LocalizationError),
+    Definition(
+        /// Localization error from resolving the preference definition.
+        LocalizationError,
+    ),
     /// The selected prepared preference workspace declined the operation.
-    Memory(MemoryError),
+    Memory(
+        /// Prepared memory error from retaining or publishing the update.
+        MemoryError,
+    ),
 }
 /// Local submission acknowledgment, not a persistence durability claim.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -94,24 +112,35 @@ pub struct PreferenceStatus<U: Send + Sync + 'static, W: Send + 'static> {
     /// Last expected writer failure retained as a shared typed owner.
     pub failure: Option<SharedValue<W>>,
 }
-impl<U: Send + Sync + 'static, W: Send + 'static> Clone for PreferenceStatus<U, W> {
+impl<U: Send + Sync + 'static, W: Send + 'static> PreferenceStatus<U, W> {
     /// Share immutable jobs/failures without requiring U/W Clone.
-    fn clone(&self) -> Self {
-        Self {
+    ///
+    /// # Errors
+    /// Returns the actual memory refusal if the retained writer failure cannot be shared.
+    pub fn try_clone(&self) -> Result<Self, MemoryError> {
+        Ok(Self {
             persisted: self.persisted.clone(),
-            failure: self.failure.clone(),
-        }
+            failure: self
+                .failure
+                .as_ref()
+                .map(SharedValue::try_clone)
+                .transpose()?,
+        })
     }
 }
 
 /// One independently prepared locale preference queue and its retained writer errors.
 #[must_use]
 pub struct PreparedLocalePreferences<U: Send + Sync + 'static, W: Send + 'static> {
+    /// Uniquely acquirable prepared preference queue shared by its scoped worker.
     queue: Mutex<Option<PreparedJobQueue<U>>>,
+    /// Prepared shared cells retaining selected writer errors.
     failures: PreparedSharedValuePool<W>,
+    /// Explicit queue, offer and shutdown bounds selected at preparation.
     policy: PreferencePolicy,
 }
 
+/// Shared prepared queue retaining owned preference jobs until consumed or discarded.
 type PreparedJobQueue<U> = Arc<PreparedQueue<PreferenceJob<U>>>;
 
 impl<U: Send + Sync + 'static, W: Send + 'static> PreparedLocalePreferences<U, W> {
@@ -119,6 +148,9 @@ impl<U: Send + Sync + 'static, W: Send + 'static> PreparedLocalePreferences<U, W
     ///
     /// In addition to `retained_failures`, reserve slots for the current status
     /// and the next write. Cleanup and panic storage are supplied independently.
+    ///
+    /// # Errors
+    /// Returns a layout or arithmetic error if queue or retained-failure backing cannot be represented.
     pub fn storage_bytes(
         policy: PreferencePolicy,
         retained_failures: NonZeroUsize,
@@ -134,6 +166,9 @@ impl<U: Send + Sync + 'static, W: Send + 'static> PreparedLocalePreferences<U, W
     }
 
     /// Prepare the physical jobs and offer/take controls for one hosted worker.
+    ///
+    /// # Errors
+    /// Returns the actual layout, arithmetic, or regional allocation refusal while provisioning the queue and failures.
     pub fn prepare(
         memory: &PreparedMemory<'static>,
         region: RegionId,
@@ -160,6 +195,7 @@ impl<U: Send + Sync + 'static, W: Send + 'static> PreparedLocalePreferences<U, W
         })
     }
 
+    /// Compute queue payload capacity including buffered offers, suspended producers, the writer and last-success status.
     fn capacity(policy: PreferencePolicy) -> Result<PreparedQueueCapacity, MemoryError> {
         let producers = policy.maximum_offers.get();
         // Besides buffered/suspending offers, one item can be in the writer
@@ -177,6 +213,7 @@ impl<U: Send + Sync + 'static, W: Send + 'static> PreparedLocalePreferences<U, W
         })
     }
 
+    /// Add two internal failure owners to the caller-selected retained-failure capacity with checked arithmetic.
     fn failure_slots(retained_failures: NonZeroUsize) -> Result<usize, MemoryError> {
         retained_failures
             .get()
@@ -185,12 +222,15 @@ impl<U: Send + Sync + 'static, W: Send + 'static> PreparedLocalePreferences<U, W
     }
 }
 
+/// Preference job retained by ordinary shared ownership or a prepared queue item lease.
 enum OwnedJob<U: Send + Sync + 'static> {
     Ordinary(Arc<PreferenceJob<U>>),
     Prepared(PreparedQueueItem<PreferenceJob<U>>),
 }
 impl<U: Send + Sync + 'static> Deref for OwnedJob<U> {
+    /// Original user/culture preference job retained by the selected queue owner.
     type Target = PreferenceJob<U>;
+    /// Borrow the original preference job while its selected owner remains live.
     fn deref(&self) -> &Self::Target {
         match self {
             Self::Ordinary(job) => job,
@@ -199,25 +239,31 @@ impl<U: Send + Sync + 'static> Deref for OwnedJob<U> {
     }
 }
 
+/// Last acknowledged preference job and most recently retained writer failure.
 struct State<U: Send + Sync + 'static, W: Send + 'static> {
+    /// Last acknowledged preference job retained for deduplication and status.
     persisted: Option<OwnedJob<U>>,
+    /// Last retained writer failure, preventing successful-write deduplication until cleared.
     failure: Option<SharedValue<W>>,
 }
 
+/// Selected bounded preference queue and its matching producer admission resources.
 enum JobQueue<U: Send + Sync + 'static> {
     Ordinary(AsyncQueue<Arc<PreferenceJob<U>>>, ProviderAdmission),
     Prepared(PreparedJobQueue<U>),
 }
-impl<U: Send + Sync + 'static> Clone for JobQueue<U> {
-    fn clone(&self) -> Self {
-        match self {
-            Self::Ordinary(queue, permit) => Self::Ordinary(queue.clone(), permit.clone()),
+impl<U: Send + Sync + 'static> JobQueue<U> {
+    /// Retain the same preference queue and producer admission without copying user payloads.
+    fn try_clone(&self) -> Result<Self, MemoryError> {
+        Ok(match self {
+            Self::Ordinary(queue, permit) => Self::Ordinary(queue.clone(), permit.try_clone()?),
             Self::Prepared(queue) => Self::Prepared(queue.clone()),
-        }
+        })
     }
 }
 
 impl<U: Send + Sync + 'static> JobQueue<U> {
+    /// Await one preference job using the selected queue path while preserving cancellation and queue cleanup outcomes.
     fn take<W: Send + 'static, R: Send + Sync + 'static>(
         &self,
     ) -> Effect<OwnedJob<U>, PreferenceError<W>, R> {
@@ -252,6 +298,7 @@ impl<U: Send + Sync + 'static> JobQueue<U> {
         }
     }
 
+    /// Apply the explicitly selected discard shutdown to the existing queue owner.
     fn close<W: Send + 'static, R: Send + Sync + 'static>(
         &self,
         shutdown: PreferenceShutdown,
@@ -281,6 +328,7 @@ impl<U: Send + Sync + 'static> JobQueue<U> {
     }
 }
 
+/// Race queue progress with cancellation while preserving the queue operation's complete Exit.
 async fn await_queue<A>(
     cancelled: impl Future<Output = ()>,
     queue: impl Future<Output = Exit<A, QueueError>>,
@@ -303,19 +351,23 @@ pub struct LocalePreferences<U: Send + Sync + 'static, W: Send + 'static> {
     queue: JobQueue<U>,
     /// Protected last acknowledgment/failure; short synchronous updates only.
     status: Arc<Mutex<State<U, W>>>,
+    /// Optional physical queue and error backing retained by this preference owner.
     prepared: Option<Arc<PreparedLocalePreferences<U, W>>>,
     /// Deliberate local admission/shutdown policy.
     policy: PreferencePolicy,
 }
-impl<U: Send + Sync + 'static, W: Send + 'static> Clone for LocalePreferences<U, W> {
+impl<U: Send + Sync + 'static, W: Send + 'static> LocalePreferences<U, W> {
     /// Share the same queue and worker, never acquire another background task.
-    fn clone(&self) -> Self {
-        Self {
-            queue: self.queue.clone(),
+    ///
+    /// # Errors
+    /// Returns the actual memory refusal if ordinary queue admission cannot be retained.
+    pub fn try_clone(&self) -> Result<Self, MemoryError> {
+        Ok(Self {
+            queue: self.queue.try_clone()?,
             status: self.status.clone(),
             prepared: self.prepared.clone(),
             policy: self.policy,
-        }
+        })
     }
 }
 impl<U: Send + Sync + 'static, W: Send + 'static> LocalePreferences<U, W> {
@@ -358,6 +410,41 @@ impl<U: Send + Sync + 'static, W: Send + 'static> LocalePreferences<U, W> {
         )
     }
 
+    /// Validate policy and acquire its ordinary queue or uniquely take the selected prepared queue.
+    fn open_queue(
+        policy: PreferencePolicy,
+        prepared: Option<&Arc<PreparedLocalePreferences<U, W>>>,
+    ) -> Result<Self, PreferenceError<W>> {
+        let policy = policy.validate().map_err(PreferenceError::Definition)?;
+        let queue = match prepared {
+            None => JobQueue::Ordinary(
+                AsyncQueue::new(QueueCapacity::Bounded(policy.buffered)),
+                ProviderAdmission::new(AdmissionCapacity::Bounded(policy.maximum_offers)),
+            ),
+            Some(storage) => {
+                let mut slot = storage
+                    .queue
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let queue = slot
+                    .take()
+                    .ok_or(PreferenceError::Memory(MemoryError::Busy))?;
+                drop(slot);
+                JobQueue::Prepared(queue)
+            }
+        };
+        Ok(Self {
+            queue,
+            status: Arc::new(Mutex::new(State {
+                persisted: None,
+                failure: None,
+            })),
+            prepared: prepared.cloned(),
+            policy,
+        })
+    }
+
+    /// Acquire the queue and fork its writer in the supplied scope after registering explicit shutdown cleanup.
     fn scoped_with<E, R>(
         scope: Scope<E>,
         policy: PreferencePolicy,
@@ -376,24 +463,7 @@ impl<U: Send + Sync + 'static, W: Send + 'static> LocalePreferences<U, W> {
         let initial_inject = inject.clone();
         let open = effect_try_sync! {
             body: move || {
-                let policy = policy.validate().map_err(PreferenceError::Definition)?;
-                let queue = match &prepared {
-                    None => JobQueue::Ordinary(
-                        AsyncQueue::new(QueueCapacity::Bounded(policy.buffered)),
-                        ProviderAdmission::new(AdmissionCapacity::Bounded(policy.maximum_offers)),
-                    ),
-                    Some(storage) => {
-                        let mut queue = storage.queue.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-                        let queue = queue.take().ok_or(PreferenceError::Memory(MemoryError::Busy))?;
-                        JobQueue::Prepared(queue)
-                    }
-                };
-                Ok(Self {
-                    queue,
-                    status: Arc::new(Mutex::new(State { persisted: None, failure: None })),
-                    prepared: prepared.clone(),
-                    policy,
-                })
+                Self::open_queue(policy, prepared.as_ref())
             },
             on_error: move |error| initial_inject(error),
         };
@@ -401,146 +471,230 @@ impl<U: Send + Sync + 'static, W: Send + 'static> LocalePreferences<U, W> {
         bind;
         program: open,
         body: move |preferences: Self| {
-                    let queue = preferences.queue.clone();
+                    let queue = match preferences.queue.try_clone() {
+                        Ok(queue) => queue,
+                        Err(error) => return effect::effect_from_result! { once; result: Err(inject(PreferenceError::Memory(error))), },
+                    };
+                    let fork_scope = match scope.try_clone() {
+                        Ok(scope) => scope,
+                        Err(error) => return effect::effect_from_result! { once; result: Err(inject(PreferenceError::Memory(error))), },
+                    };
+                    let worker_preferences = match preferences.try_clone() {
+                        Ok(preferences) => preferences,
+                        Err(error) => return effect::effect_from_result! { once; result: Err(inject(PreferenceError::Memory(error))), },
+                    };
                     let shutdown_inject = inject.clone();
                     let close = effect_finalizer! {
         scope: scope, body: effect_map_error! {
             program: queue.close(policy.shutdown), map: move |error| shutdown_inject(error), },
         };
-                    let worker_preferences = preferences.clone();
                     let writer = writer.clone();
                     let same_user = same_user.clone();
                     let worker_inject = inject.clone();
-                    let worker = effect_future! {
-                        exit_with_context; body: move |env: Arc<R>, context| {
-                        let preferences = worker_preferences.clone();
-                        let writer = writer.clone();
-                        let same_user = same_user.clone();
-                        let inject = worker_inject.clone();
-                        async move {
-                            loop {
-                                let job = match effect::effect! {
-                                    run_in_context;
-                                    context: context,
-                                    program: effect! { queue_take; queue: preferences.queue, },
-                                    environment: env.clone(),
-                                }.await {
-                                    Exit::Success(job) => job,
-                                    Exit::Fail(PreferenceError::Queue(QueueError::Shutdown)) => return Exit::Success(()),
-                                    Exit::Fail(error) => return Exit::Fail(inject(error)),
-                                    Exit::Die(defect) => return Exit::Die(defect),
-                                    Exit::Interrupted => return Exit::Interrupted,
-                                    Exit::FinalizationFailed(failure) => {
-                                        return Exit::<(), _>::FinalizationFailed(failure)
-                                            .map_error(|error| inject(error));
-                                    }
-                                };
-                                let previous_user = {
-                                    let status = preferences
-                                        .status
-                                        .lock()
-                                        .unwrap_or_else(std::sync::PoisonError::into_inner);
-                                    status.persisted.as_ref()
-                                        .filter(|previous| status.failure.is_none() && previous.culture == job.culture)
-                                        .map(|previous| previous.user.clone())
-                                };
-                                if previous_user.is_some_and(|previous| same_user(&previous, &job.user)) {
-                                    continue;
-                                }
-                                let error_cell = match &preferences.prepared {
-                                    Some(storage) => match storage.failures.reserve() {
-                                        Ok(cell) => Some(cell),
-                                        Err(error) => return Exit::Fail(inject(PreferenceError::Memory(error))),
-                                    },
-                                    None => None,
-                                };
-                                match effect::effect! {
-                                    run_in_context;
-                                    context: context,
-                                    program: writer(job.user.clone(), job.culture.clone()),
-                                    environment: env.clone(),
-                                }
-                                    .await
-                                {
-                                    Exit::Success(()) => {
-                                        let retired = {
-                                            let mut status = preferences
-                                            .status
-                                            .lock()
-                                            .unwrap_or_else(std::sync::PoisonError::into_inner);
-                                            (status.persisted.replace(job), status.failure.take())
-                                        };
-                                        drop(retired);
-                                    }
-                                    Exit::Fail(error) => {
-                                        let error = match error_cell {
-                                            Some(cell) => cell.publish(error),
-                                            None => SharedValue::new(error),
-                                        };
-                                        let retired = preferences
-                                            .status
-                                            .lock()
-                                            .unwrap_or_else(std::sync::PoisonError::into_inner)
-                                            .failure.replace(error);
-                                        drop(retired);
-                                    }
-                                    Exit::Die(defect) => return Exit::Die(defect),
-                                    Exit::Interrupted => return Exit::Interrupted,
-                                    Exit::FinalizationFailed(failure) => {
-                                        return Exit::<(), _>::FinalizationFailed(failure).map_error(
-                                            |error| {
-                                                inject(PreferenceError::Writer(SharedValue::new(error)))
-                                            },
-                                        );
-                                    }
-                                }
-                            }
-                        }
-                    }, };
-                    let scope = scope.clone();
+                    let worker = Self::preference_worker(worker_preferences, writer, same_user, worker_inject);
+                    let scope = fork_scope;
+                    let inject = inject.clone();
                     effect! {
          bind;
          program: close,
          body: move |()| {
-                        let preferences = preferences.clone();
-                        effect_map! { program: effect::effect_scope! { fork; scope: scope, program: worker.clone(), }, map: move |_| preferences.clone(), }
+                        let publication = match preferences.try_clone() {
+                            Ok(preferences) => preferences,
+                            Err(error) => return effect::effect_from_result! { once; result: Err(inject(PreferenceError::Memory(error))), },
+                        };
+                        let scope = match scope.try_clone() {
+                            Ok(scope) => scope,
+                            Err(error) => return effect::effect_from_result! { once; result: Err(inject(PreferenceError::Memory(error))), },
+                        };
+                        let worker = worker.clone();
+                        let inject = inject.clone();
+                        effect! {
+                            let publication = publication.try_clone().map_err(|error| inject(PreferenceError::Memory(error)));
+                            let worker = worker.clone();
+                            let scope = scope.try_clone().map_err(|error| inject(PreferenceError::Memory(error)));
+                            let publication = effect::effect_from_result! { once; result: publication, }?;
+                            let scope = effect::effect_from_result! { once; result: scope, }?;
+                            effect::effect_scope! { fork; scope: scope, program: worker, }?;
+                            publication
+                        }
                     },
          }
             },
          }
     }
+    /// Consume preference jobs serially, apply the selected writer and retain acknowledgment or failure status.
+    fn preference_worker<E, R>(
+        worker_preferences: Self,
+        writer: Arc<impl Fn(Arc<U>, CultureId) -> Effect<(), W, R> + Send + Sync + 'static>,
+        same_user: Arc<impl Fn(&U, &U) -> bool + Send + Sync + 'static>,
+        worker_inject: Arc<impl Fn(PreferenceError<W>) -> E + Send + Sync + 'static>,
+    ) -> Effect<(), E, R>
+    where
+        E: Send + 'static,
+        R: HasTaskSpawner + Send + Sync + 'static,
+    {
+        effect_future! {
+            exit_with_context; body: move |env: Arc<R>, context| {
+            let preferences = worker_preferences.try_clone();
+            let writer = writer.clone();
+            let same_user = same_user.clone();
+            let inject = worker_inject.clone();
+            async move {
+                let preferences = match preferences {
+                    Ok(preferences) => preferences,
+                    Err(error) => return Exit::Fail(inject(PreferenceError::Memory(error))),
+                };
+                loop {
+                    let job = match effect::effect! {
+                        run_in_context;
+                        context: context,
+                        program: effect! { queue_take; queue: preferences.queue, },
+                        environment: env.clone(),
+                    }.await {
+                        Exit::Success(job) => job,
+                        Exit::Fail(PreferenceError::Queue(QueueError::Shutdown)) => return Exit::Success(()),
+                        Exit::Fail(error) => return Exit::Fail(inject(error)),
+                        Exit::Die(defect) => return Exit::Die(defect),
+                        Exit::Interrupted => return Exit::Interrupted,
+                        Exit::FinalizationFailed(failure) => {
+                            return Exit::<(), _>::FinalizationFailed(failure)
+                                .map_error(|error| inject(error));
+                        }
+                    };
+                    let previous_user = preferences.previous_user(&job);
+                    if previous_user.is_some_and(|previous| same_user(&previous, &job.user)) {
+                        continue;
+                    }
+                    let error_cell = match &preferences.prepared {
+                        Some(storage) => match storage.failures.reserve() {
+                            Ok(cell) => Some(cell),
+                            Err(error) => return Exit::Fail(inject(PreferenceError::Memory(error))),
+                        },
+                        None => None,
+                    };
+                    match effect::effect! {
+                        run_in_context;
+                        context: context,
+                        program: writer(job.user.clone(), job.culture.clone()),
+                        environment: env.clone(),
+                    }
+                        .await
+                    {
+                        Exit::Success(()) => {
+                            preferences.record_persisted(job);
+                        }
+                        Exit::Fail(error) => {
+                            let error = match error_cell {
+                                Some(cell) => cell.publish(error),
+                                None => SharedValue::new(error),
+                            };
+                            let retired = preferences
+                                .status
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                .failure.replace(error);
+                            drop(retired);
+                        }
+                        Exit::Die(defect) => return Exit::Die(defect),
+                        Exit::Interrupted => return Exit::Interrupted,
+                        Exit::FinalizationFailed(failure) => {
+                            return Exit::<(), _>::FinalizationFailed(failure).map_error(
+                                |error| {
+                                    inject(PreferenceError::Writer(SharedValue::new(error)))
+                                },
+                            );
+                        }
+                    }
+                }
+            }
+        }, }
+    }
+
+    /// Retain the last persisted user for the same culture when no writer failure is present;
+    /// the caller's selected identity comparison decides whether the write is redundant.
+    fn previous_user(&self, job: &PreferenceJob<U>) -> Option<Arc<U>> {
+        let status = self
+            .status
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        status
+            .persisted
+            .as_ref()
+            .filter(|previous| status.failure.is_none() && previous.culture == job.culture)
+            .map(|previous| previous.user.clone())
+    }
+
+    /// Publish a successfully written preference job as the retained acknowledged status.
+    fn record_persisted(&self, job: OwnedJob<U>) {
+        let retired = {
+            let mut status = self
+                .status
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            (status.persisted.replace(job), status.failure.take())
+        };
+        drop(retired);
+    }
+
     /// Move one immutable job through bounded immediate/queue admission. Busy is
     /// never presented as a persisted preference; queue shutdown stays typed.
     pub fn submit<R: HasClock + HasTaskSpawner + Send + Sync + 'static>(
         &self,
+        storage: &effect::EffectConstruction<R, PreferenceError<W>>,
+        execution: &effect::PreparedScopedExecution<PreferenceError<W>>,
         user: Arc<U>,
         culture: CultureId,
     ) -> Effect<PreferenceSubmission, PreferenceError<W>, R> {
         match &self.queue {
             JobQueue::Ordinary(queue, offers) => {
-                self.submit_ordinary(queue.clone(), offers.clone(), user, culture)
+                let offers = match offers.try_clone() {
+                    Ok(offers) => offers,
+                    Err(error) => {
+                        return effect::effect_from_result! { once; storage: storage, result: Err(PreferenceError::Memory(error)), };
+                    }
+                };
+                self.submit_ordinary(storage, execution, queue.clone(), offers, user, culture)
             }
-            JobQueue::Prepared(queue) => {
-                prepared_offer(queue.clone(), user, culture, self.policy.offer_deadline)
-            }
+            JobQueue::Prepared(queue) => prepared_offer(
+                storage,
+                execution,
+                queue.clone(),
+                user,
+                culture,
+                self.policy.offer_deadline,
+            ),
         }
     }
 
+    /// Offer an owned preference job under the selected ordinary producer admission and clock policy.
     fn submit_ordinary<R: HasClock + HasTaskSpawner + Send + Sync + 'static>(
         &self,
+        storage: &effect::EffectConstruction<R, PreferenceError<W>>,
+        execution: &effect::PreparedScopedExecution<PreferenceError<W>>,
         queue: AsyncQueue<Arc<PreferenceJob<U>>>,
         offers: ProviderAdmission,
         user: Arc<U>,
         culture: CultureId,
     ) -> Effect<PreferenceSubmission, PreferenceError<W>, R> {
+        let authority = match (|| storage.capture((storage.try_clone()?, execution.try_clone()?)))()
+        {
+            Ok(authority) => authority,
+            Err(error) => {
+                return effect::effect_from_result! {
+                    once; storage: storage, result: Err(PreferenceError::Memory(error)),
+                };
+            }
+        };
         let job = Arc::new(PreferenceJob { user, culture });
         let deadline = self.policy.offer_deadline;
-        effect_recover! {
+        let program = effect_recover! {
             program: crate::admission::independent(
-            offers,
+            &offers,
             move || {
                 effect_map! {
                     program: effect_timeout! {
+                    storage: &authority.value().0,
+                    execution: &authority.value().1,
                     program: effect_map_error! {
                     program: effect! {
                         queue_offer_with;
@@ -565,10 +719,15 @@ impl<U: Send + Sync + 'static, W: Send + 'static> LocalePreferences<U, W> {
                 AdmissionError::Closed | AdmissionError::Overflow,
             )
             | PreferenceError::Definition(_) | PreferenceError::Memory(_)) => effect::effect_from_result! { once; result: Err(error), },
-        }, }
+        }, };
+        drop(offers);
+        program
     }
     /// Read protected immutable status without retaining request-scoped capabilities.
-    pub fn status(&self) -> PreferenceStatus<U, W> {
+    ///
+    /// # Errors
+    /// Returns the actual memory refusal if the retained writer failure cannot be shared.
+    pub fn status(&self) -> Result<PreferenceStatus<U, W>, MemoryError> {
         let status = self
             .status
             .lock()
@@ -580,14 +739,21 @@ impl<U: Send + Sync + 'static, W: Send + 'static> LocalePreferences<U, W> {
                 culture: job.culture.clone(),
             }),
         });
-        PreferenceStatus {
+        Ok(PreferenceStatus {
             persisted,
-            failure: status.failure.clone(),
-        }
+            failure: status
+                .failure
+                .as_ref()
+                .map(SharedValue::try_clone)
+                .transpose()?,
+        })
     }
 }
 
+/// Offer one owned job through prepared queue storage and preserve its refusal or cleanup outcome.
 fn prepared_offer<U, W, R>(
+    storage: &effect::EffectConstruction<R, PreferenceError<W>>,
+    execution: &effect::PreparedScopedExecution<PreferenceError<W>>,
     queue: PreparedJobQueue<U>,
     user: Arc<U>,
     culture: CultureId,
@@ -623,6 +789,8 @@ where
     };
     effect_recover! {
         program: effect_timeout! {
+            storage: storage,
+            execution: execution,
             program: submit,
             duration: deadline,
             on_timeout: || PreferenceError::TimedOut,

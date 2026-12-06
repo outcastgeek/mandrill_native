@@ -107,22 +107,15 @@ impl<E: Send + 'static, R: Send + Sync + 'static> Default for PrincipalAccessGua
 /// The state is private: only this owner's flow constructs an outcome, and the
 /// denial response can be taken exactly once by consuming it.
 pub struct AccessOutcome<E: Send + 'static, R: Send + Sync + 'static> {
-    state: AccessOutcomeState<E, R>,
+    state: Result<AccessAdmission, Reply<E, R>>,
 }
 
-/// The private outcome payload.
-///
-/// The denial variant owns the reply, which is larger than the two marker variants;
-/// the outcome is moved once per check, so the size difference is not a cost worth an
-/// extra allocation.
-#[allow(clippy::large_enum_variant)]
-enum AccessOutcomeState<E: Send + 'static, R: Send + Sync + 'static> {
+/// The two successful admission classifications.
+enum AccessAdmission {
     /// The rule admitted the principal.
     Allowed,
     /// The surface is public, so no rule ran.
     Bypassed,
-    /// The principal was missing or denied, and this response is the outcome.
-    Denied(Reply<E, R>),
 }
 
 impl<E, R> AccessOutcome<E, R>
@@ -132,50 +125,48 @@ where
 {
     /// Whether the rule admitted the principal.
     #[must_use]
-    pub fn is_allowed(&self) -> bool {
-        matches!(self.state, AccessOutcomeState::Allowed)
+    pub const fn is_allowed(&self) -> bool {
+        matches!(self.state, Ok(AccessAdmission::Allowed))
     }
 
     /// Whether the check was skipped because the surface is public.
     #[must_use]
-    pub fn is_bypassed(&self) -> bool {
-        matches!(self.state, AccessOutcomeState::Bypassed)
+    pub const fn is_bypassed(&self) -> bool {
+        matches!(self.state, Ok(AccessAdmission::Bypassed))
     }
 
     /// Whether the caller may continue with the protected work.
     #[must_use]
-    pub fn proceeds(&self) -> bool {
-        !matches!(self.state, AccessOutcomeState::Denied(_))
+    pub const fn proceeds(&self) -> bool {
+        matches!(
+            self.state,
+            Ok(AccessAdmission::Allowed | AccessAdmission::Bypassed)
+        )
     }
 
     /// Take the denial response, when access was not granted.
     #[must_use]
     pub fn into_response(self) -> Option<Reply<E, R>> {
-        match self.state {
-            AccessOutcomeState::Denied(reply) => Some(reply),
-            AccessOutcomeState::Allowed | AccessOutcomeState::Bypassed => None,
-        }
+        self.state.err()
     }
 
     /// An allowed outcome.
-    fn allowed() -> Self {
+    const fn allowed() -> Self {
         Self {
-            state: AccessOutcomeState::Allowed,
+            state: Ok(AccessAdmission::Allowed),
         }
     }
 
     /// A bypassed outcome.
-    fn bypassed() -> Self {
+    const fn bypassed() -> Self {
         Self {
-            state: AccessOutcomeState::Bypassed,
+            state: Ok(AccessAdmission::Bypassed),
         }
     }
 
     /// A denied outcome carrying the response.
-    fn denied(reply: Reply<E, R>) -> Self {
-        Self {
-            state: AccessOutcomeState::Denied(reply),
-        }
+    const fn denied(reply: Reply<E, R>) -> Self {
+        Self { state: Err(reply) }
     }
 }
 
@@ -212,17 +203,17 @@ fn forbidden_status() -> BodyStatus {
 /// Render the configured response, or the plain status-text fallback.
 fn render_access_response<E, R>(
     request: &Request,
-    response: &Option<AccessResponse<E, R>>,
+    response: Option<&AccessResponse<E, R>>,
     fallback: BodyStatus,
 ) -> Effect<Reply<E, R>, E, R>
 where
     E: Send + 'static,
     R: Send + Sync + 'static,
 {
-    match response {
-        Some(render) => render(request),
-        None => effect_sync! { body: move || fallback_status_reply(fallback), },
-    }
+    response.map_or_else(
+        || effect_sync! { body: move || fallback_status_reply(fallback), },
+        |render| render(request),
+    )
 }
 
 /// Run one principal access check.
@@ -237,30 +228,37 @@ where
     E: Send + 'static,
     R: Send + Sync + 'static,
 {
-    let request_for_reservation = request.clone();
-    let request = request.clone();
-    let explicit = options.principal.clone();
-    let can_access = options.can_access.clone();
-    let render_forbidden = options.render_forbidden.clone();
+    let request_for_reservation = match request.try_clone() {
+        Ok(request) => request,
+        Err(error) => return effect::effect_die! { defect: effect::Defect::from(error), },
+    };
+    let request = match request.try_clone() {
+        Ok(request) => request,
+        Err(error) => return effect::effect_die! { defect: effect::Defect::from(error), },
+    };
+    let explicit = options.principal;
+    let can_access = options.can_access;
+    let render_forbidden = options.render_forbidden;
     let resolver = Arc::clone(resolver);
     let work = prepared.clone();
     let program = effect! {
-        // The factory closure is reusable, so every value a nested step closure
-        // captures is first copied into a factory-local slot. A nested step then
-        // takes the slot, never the factory's own required input.
-        let request = request.clone();
+        let explicit = explicit.clone();
         let can_access = can_access.clone();
         let resolver = resolver.clone();
         let unauthenticated = unauthenticated.clone();
         let render_forbidden = render_forbidden.clone();
         let resolver_for_lookup = resolver.clone();
-        let request_for_lookup = request.clone();
         let can_access_for_rule = can_access.clone();
-        let request_for_forbidden = request.clone();
         let forbidden_for_render = render_forbidden.clone();
-        let request_for_unauthorized = request.clone();
         let unauthorized_for_render = unauthenticated.clone();
         let work = work.clone();
+        // The factory closure is reusable, so every value a nested step closure
+        // captures is first copied into a factory-local slot. A nested step then
+        // takes the slot, never the factory's own required input.
+        let request = match request.try_clone() { Ok(request) => request, Err(error) => effect::effect_die! { defect: effect::Defect::from(error), }? };
+        let request_for_lookup = match request.try_clone() { Ok(request) => request, Err(error) => effect::effect_die! { defect: effect::Defect::from(error), }? };
+        let request_for_forbidden = match request.try_clone() { Ok(request) => request, Err(error) => effect::effect_die! { defect: effect::Defect::from(error), }? };
+        let request_for_unauthorized = match request.try_clone() { Ok(request) => request, Err(error) => effect::effect_die! { defect: effect::Defect::from(error), }? };
         let resolved = match explicit.as_ref() {
             Some(principal) => Some(principal.clone()),
             None => {
@@ -270,19 +268,16 @@ where
         };
         let outcome = if let Some(principal) = resolved {
             if let Some(work) = &work {
-                let checked = work.check_principal(&principal).map_err(|error| (work.on_capacity)(error));
+                let checked = work.check_principal(&principal).map_err(|error| work.capacity_error(error));
                 effect_try_sync! { once; body: move || checked, }?;
             }
-            let allowed = match &can_access_for_rule {
-                Some(rule) => rule(&principal),
-                None => true,
-            };
+            let allowed = can_access_for_rule.as_ref().is_none_or(|rule| rule(&principal));
             if allowed {
                 AccessOutcome::allowed()
             } else {
                 let reply = render_access_response(
                     &request_for_forbidden,
-                    &forbidden_for_render,
+                    forbidden_for_render.as_ref(),
                     forbidden_status(),
                 )?;
                 AccessOutcome::denied(reply)
@@ -290,7 +285,7 @@ where
         } else {
             let reply = render_access_response(
                 &request_for_unauthorized,
-                &unauthorized_for_render,
+                unauthorized_for_render.as_ref(),
                 unauthorized_status(),
             )?;
             AccessOutcome::denied(reply)
@@ -300,11 +295,11 @@ where
     let Some(prepared) = prepared else {
         return program;
     };
-    let on_capacity = prepared.on_capacity.clone();
+    let error_mapper = Arc::clone(&prepared);
     effect_using! {
         acquire: effect_try_sync! {
             body: move || prepared.reserve(&request_for_reservation),
-            on_error: move |error| on_capacity(error),
+            on_error: move |error| error_mapper.capacity_error(error),
         },
         body: move |_| program.clone(),
     }

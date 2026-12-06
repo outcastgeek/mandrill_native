@@ -1,8 +1,7 @@
 //! Fixed, move-only batches of prepared SQL statements.
 use crate::{
     PreparedSqlRows, PreparedSqlRowsBuilder, PreparedSqlRowsCapacity, PreparedSqlRowsPool,
-    PreparedSqlStatement, SqlError, SqlStatement,
-    statement::MaterializationCharge,
+    PreparedSqlStatement, SqlError, SqlStatement, statement::MaterializationCharge,
 };
 use effect::memory::{Admission, Bytes, MemoryError, PreparedMemory, RegionId};
 
@@ -15,8 +14,11 @@ pub struct PreparedSqlBatchCapacity {
     pub statements_per_batch: usize,
 }
 impl PreparedSqlBatchCapacity {
-    /// Actual region vector demand; statement backing, caller Arc and allocator
+    /// Actual region vector demand; statement backing, caller `Arc` and allocator
     /// overhead/rounding are separately owned.
+    ///
+    /// # Errors
+    /// Returns a memory error if the requested batch storage layout or byte count overflows.
     pub fn demand(self) -> Result<Bytes, MemoryError> {
         PreparedSqlRowsCapacity {
             outputs: self.batches,
@@ -27,19 +29,25 @@ impl PreparedSqlBatchCapacity {
 }
 /// Startup-prepared batch vectors, distinct from statement storage.
 pub struct PreparedSqlBatchPool {
+    /// Exclusive fixed vector retaining batch entries or their builder state.
     rows: PreparedSqlRowsPool<BatchEntry>,
 }
 /// Exclusive batch builder.
 pub struct PreparedSqlBatchBuilder {
+    /// Exclusive fixed vector retaining batch entries or their builder state.
     rows: PreparedSqlRowsBuilder<BatchEntry>,
 }
 /// Ordered owned batch retaining each actual prepared statement.
 pub struct PreparedSqlBatch {
+    /// Exclusive fixed vector retaining batch entries or their builder state.
     rows: PreparedSqlRows<BatchEntry>,
 }
+/// Track each input's prepared source, materialization charge, and eventual native statement.
 enum BatchEntry {
     Prepared {
+        /// Prepared statement owner kept live through materialized native execution.
         source: PreparedSqlStatement,
+        /// Optional preadmitted materialization charge awaiting transfer to native retention.
         charge: Option<MaterializationCharge>,
     },
     Materialized(SqlStatement),
@@ -53,6 +61,9 @@ pub struct PreparedSqlBatchItem<A> {
 }
 impl PreparedSqlBatchPool {
     /// Prepare every batch vector at startup.
+    ///
+    /// # Errors
+    /// Returns a memory error if the batch layout is invalid or the selected region cannot prepare every vector.
     pub fn prepare(
         memory: &PreparedMemory<'static>,
         region: RegionId,
@@ -64,11 +75,17 @@ impl PreparedSqlBatchPool {
     }
     /// Couple each batch vector slot to one Slots work unit. Contained
     /// statements may independently select their own admission.
+    ///
+    /// # Errors
+    /// Returns `MemoryError::UnsupportedRunContract` unless the admission resource uses slot units.
     pub fn with_admission(mut self, admission: Admission<'static, 1>) -> Result<Self, MemoryError> {
         self.rows = self.rows.with_admission(admission)?;
         Ok(self)
     }
     /// Claim one actual empty batch vector.
+    ///
+    /// # Errors
+    /// Returns a memory error if vector checkout or the selected work admission refuses capacity.
     pub fn reserve(&self) -> Result<PreparedSqlBatchBuilder, MemoryError> {
         Ok(PreparedSqlBatchBuilder {
             rows: self.rows.reserve()?,
@@ -77,19 +94,18 @@ impl PreparedSqlBatchPool {
 }
 impl PreparedSqlBatchBuilder {
     /// Retain one statement or return the original when full.
-    #[expect(
-        clippy::unreachable,
-        reason = "the builder inserts only prepared entries"
-    )]
+    ///
+    /// # Errors
+    /// Returns the original statement unchanged when the batch vector has no remaining capacity.
     pub fn try_push(
         &mut self,
         statement: PreparedSqlStatement,
     ) -> Result<(), PreparedSqlStatement> {
-        match self.rows.try_push(BatchEntry::Prepared { source: statement, charge: None }) {
-            Ok(()) => Ok(()),
-            Err(BatchEntry::Prepared { source, .. }) => Err(source),
-            Err(BatchEntry::Materialized(_)) => unreachable!("builder inserts prepared statements"),
-        }
+        self.rows
+            .try_push_mapped(statement, |source| BatchEntry::Prepared {
+                source,
+                charge: None,
+            })
     }
     /// Number of retained statements.
     #[must_use]
@@ -129,6 +145,7 @@ impl PreparedSqlBatch {
         clippy::result_large_err,
         reason = "retains owned SQL diagnostics without an extra heap allocation"
     )]
+    /// Reserve every unclaimed charge; on refusal release all charges so retry is coherent.
     pub(crate) fn reserve_materializations(&mut self) -> Result<(), SqlError> {
         let result = self.reserve_unclaimed_materializations();
         if result.is_err() {
@@ -145,9 +162,13 @@ impl PreparedSqlBatch {
         clippy::result_large_err,
         reason = "retains owned SQL diagnostics without an extra heap allocation"
     )]
+    /// Acquire only missing materialization charges in input order.
     fn reserve_unclaimed_materializations(&mut self) -> Result<(), SqlError> {
         for index in 0..self.rows.len() {
-            let entry = self.rows.get_mut(index).ok_or(SqlError::Memory(MemoryError::InvalidLayout))?;
+            let entry = self
+                .rows
+                .get_mut(index)
+                .ok_or(SqlError::Memory(MemoryError::InvalidLayout))?;
             if let BatchEntry::Prepared { source, charge } = entry
                 && charge.is_none()
             {
@@ -161,6 +182,7 @@ impl PreparedSqlBatch {
         clippy::result_large_err,
         reason = "retains owned SQL diagnostics without an extra heap allocation"
     )]
+    /// Admit materialization for the whole batch before converting any statement.
     pub(crate) fn materialize_all(&mut self) -> Result<(), SqlError> {
         self.reserve_materializations()?;
         self.materialize_reserved_all()
@@ -170,10 +192,7 @@ impl PreparedSqlBatch {
         clippy::result_large_err,
         reason = "retains owned SQL diagnostics without an extra heap allocation"
     )]
-    #[expect(
-        clippy::unreachable,
-        reason = "replacement follows a prepared-entry match"
-    )]
+    /// Convert admitted entries in order, moving source ownership into native statement retention.
     pub(crate) fn materialize_reserved_all(&mut self) -> Result<(), SqlError> {
         for index in 0..self.rows.len() {
             let entry = self
@@ -187,12 +206,13 @@ impl PreparedSqlBatch {
                     (BatchEntry::Prepared { source, .. }, BatchEntry::Materialized(native)) => {
                         native.retention.prepared_source = Some(source);
                     }
-                    _ => unreachable!("prepared entry replaced by materialized entry"),
+                    _ => return Err(SqlError::Memory(MemoryError::UnsupportedRunContract)),
                 }
             }
         }
         Ok(())
     }
+    /// Move out the first materialized statement; an unmaterialized entry produces no statement.
     pub(crate) fn take_first(&mut self) -> Option<SqlStatement> {
         match self.rows.take_first()? {
             BatchEntry::Materialized(native) => Some(native),

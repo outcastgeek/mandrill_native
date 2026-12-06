@@ -21,12 +21,15 @@ pub struct PreparedTraceCapacity {
 impl PreparedTraceCapacity {
     /// Region payload bytes, including the snapshot pool and each complete backing buffer.
     /// Region allocation headers and alignment are additional.
+    ///
+    /// # Errors
+    /// Returns a memory error if snapshot metadata or combined buffer storage demand overflows.
     pub fn storage_bytes(self) -> Result<Bytes, MemoryError> {
         SlotPool::<Buffer<'static>>::storage_bytes(self.snapshots)?
             .checked_add(self.buffer_bytes()?.checked_mul(self.snapshots)?)
     }
 
-    fn buffer_bytes(self) -> Result<Bytes, MemoryError> {
+    const fn buffer_bytes(self) -> Result<Bytes, MemoryError> {
         self.bytes_per_snapshot
             .checked_add(Bytes::new(LENGTH_BYTES))
     }
@@ -41,6 +44,9 @@ pub struct PreparedTracePool {
 
 impl PreparedTracePool {
     /// Provision the actual snapshot backing before sealing the selected memory.
+    ///
+    /// # Errors
+    /// Returns a memory error if the buffer size overflows or the selected region cannot provide the snapshot buffers and slot table.
     pub fn prepare(
         memory: &PreparedMemory<'static>,
         region: RegionId,
@@ -54,6 +60,9 @@ impl PreparedTracePool {
     }
 
     /// Retain this bank without provisioning another one.
+    ///
+    /// # Errors
+    /// Returns a memory error if retaining the snapshot pool fails.
     pub fn try_clone(&self) -> Result<Self, MemoryError> {
         Ok(Self {
             snapshots: self.snapshots.try_clone()?,
@@ -63,6 +72,9 @@ impl PreparedTracePool {
 
     /// Copy the trace text into one admitted snapshot while borrowing the source.
     /// The result does not retain the source map or its string owners.
+    ///
+    /// # Errors
+    /// Returns a memory error if no snapshot slot is available or the span/annotation data exceeds the configured key or byte capacity.
     pub fn try_capture(&self, trace: &TraceContext) -> Result<PreparedTraceContext, MemoryError> {
         self.pack(
             trace.span.as_ref().map(super::SpanId::as_str),
@@ -75,6 +87,9 @@ impl PreparedTracePool {
 
     /// Capture borrowed text directly. Annotations are visited in key order;
     /// when a key occurs more than once the last supplied value is retained.
+    ///
+    /// # Errors
+    /// Returns a memory error if no snapshot slot is available or the span and distinct annotations exceed the configured key or byte capacity.
     pub fn try_store(
         &self,
         span: Option<&str>,
@@ -92,6 +107,79 @@ impl PreparedTracePool {
             Some(next)
         });
         self.pack(span, ordered)
+    }
+
+    /// Merge a borrowed execution context with explicit overlays. Later overlay
+    /// entries replace earlier entries and inherited values; keys remain ordered.
+    ///
+    /// # Errors
+    /// Returns a memory error if no snapshot slot is available or the merged span and annotations exceed the configured key or byte capacity.
+    pub fn try_store_with_context(
+        &self,
+        inherited: Option<&TraceContext>,
+        annotations: &[(&str, &str)],
+    ) -> Result<PreparedTraceContext, MemoryError> {
+        let mut previous = None;
+        let ordered = std::iter::from_fn(move || {
+            let inherited_pairs = inherited.into_iter().flat_map(|trace| {
+                trace
+                    .annotations
+                    .iter()
+                    .map(|(key, value)| (key.as_ref(), value.as_ref()))
+            });
+            let next_key = inherited_pairs
+                .chain(annotations.iter().copied())
+                .map(|(key, _)| key)
+                .filter(|key| previous.is_none_or(|previous| *key > previous))
+                .min()?;
+            let value = annotations
+                .iter()
+                .rev()
+                .find_map(|(key, value)| (*key == next_key).then_some(*value))
+                .or_else(|| {
+                    inherited.and_then(|trace| trace.annotations.get(next_key).map(AsRef::as_ref))
+                })?;
+            previous = Some(next_key);
+            Some((next_key, value))
+        });
+        self.pack(
+            inherited.and_then(|trace| trace.span.as_ref().map(super::SpanId::as_str)),
+            ordered,
+        )
+    }
+
+    /// Admit regional output before calling a redactor. Failed writes prevent
+    /// publication even when the callback ignores their error.
+    ///
+    /// # Errors
+    /// Returns a memory error if snapshot admission or any annotation write fails, including a write error ignored by the callback. Failed output is not published.
+    pub fn try_write<T>(
+        &self,
+        span: Option<&str>,
+        write: impl FnOnce(&mut PreparedTraceAnnotations<'_>) -> T,
+    ) -> Result<(PreparedTraceContext, T), MemoryError> {
+        let mut storage = self.snapshots.try_checkout()?;
+        storage.clear();
+        storage.extend_from_slice(&span.map_or(NO_SPAN, str::len).to_ne_bytes())?;
+        if let Some(span) = span {
+            storage.extend_from_slice(span.as_bytes())?;
+        }
+        let mut output = PreparedTraceAnnotations {
+            storage: &mut storage,
+            maximum: self.annotations,
+            count: 0,
+            failure: None,
+        };
+        let result = write(&mut output);
+        if let Some(error) = output.failure {
+            return Err(error);
+        }
+        Ok((
+            PreparedTraceContext {
+                bytes: storage.share(),
+            },
+            result,
+        ))
     }
 
     fn pack<'a>(
@@ -127,6 +215,45 @@ impl PreparedTracePool {
     }
 }
 
+/// Checked regional destination for a prepared annotation redactor. No values
+/// are published after a refused write, including errors ignored by callbacks.
+pub struct PreparedTraceAnnotations<'a> {
+    storage: &'a mut Buffer<'static>,
+    maximum: usize,
+    count: usize,
+    failure: Option<MemoryError>,
+}
+
+impl PreparedTraceAnnotations<'_> {
+    /// Append one redacted pair, retaining caller order and duplicate entries.
+    ///
+    /// # Errors
+    /// Returns the previous write failure, or a memory error if adding the pair exceeds the configured annotation count or byte capacity.
+    pub fn push(&mut self, key: &str, value: &str) -> Result<(), MemoryError> {
+        if let Some(error) = self.failure {
+            return Err(error);
+        }
+        let result = (|| {
+            if self.count == self.maximum {
+                return Err(MemoryError::CapacityExceeded {
+                    resource: 0,
+                    requested: self.count.saturating_add(1),
+                    available: self.maximum,
+                    control: false,
+                });
+            }
+            append_text(self.storage, key)?;
+            append_text(self.storage, value)?;
+            self.count += 1;
+            Ok(())
+        })();
+        if let Err(error) = result {
+            self.failure = Some(error);
+        }
+        result
+    }
+}
+
 fn append_text(buffer: &mut Buffer<'_>, text: &str) -> Result<(), MemoryError> {
     buffer.extend_from_slice(&text.len().to_ne_bytes())?;
     buffer.extend_from_slice(text.as_bytes())
@@ -147,6 +274,9 @@ pub struct PreparedTraceContext {
 
 impl PreparedTraceContext {
     /// Obtain a checked retained copy of this snapshot's backing owner.
+    ///
+    /// # Errors
+    /// Returns a memory error if retaining the shared snapshot buffer fails.
     pub fn try_clone(&self) -> Result<Self, MemoryError> {
         Ok(Self {
             bytes: self.bytes.try_clone()?,
@@ -173,10 +303,7 @@ impl PreparedTraceContext {
 
     /// Borrow the stored annotations in key order.
     pub fn annotations(&self) -> impl Iterator<Item = (&str, &str)> {
-        let mut bytes = self
-            .parts()
-            .map(|(_, annotations)| annotations)
-            .unwrap_or_default();
+        let mut bytes = self.parts().map_or_default(|(_, annotations)| annotations);
         std::iter::from_fn(move || Some((take_text(&mut bytes)?, take_text(&mut bytes)?)))
     }
 

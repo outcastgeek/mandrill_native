@@ -10,6 +10,7 @@ use std::num::NonZeroUsize;
 
 /// Prepared current value and its associated bounded change hub.
 pub struct PreparedSubscriptionRef<T: Send + Sync + 'static> {
+    /// Physical current-value hub shared with change subscriptions.
     hub: PreparedPubSub<T>,
 }
 /// Atomic current snapshot and unique subscription close authority.
@@ -24,11 +25,17 @@ pub struct PreparedSubscriptionSet<
     T: Send + Sync + 'static,
     F: FnOnce() -> Result<T, PubSubError> + Send + 'static,
 > {
+    /// Admission acquired before the new value factory may run.
     publication: PreparedPublication<T>,
+    /// Single-use factory producing the next current value.
     factory: F,
 }
 impl<T: Send + Sync + 'static> PreparedSubscriptionRef<T> {
     /// Report the physical hub demand, with separately reported startup Arc controls.
+    ///
+    /// # Errors
+    ///
+    /// Propagates selected hub policy, layout and arithmetic demand failures.
     pub fn demand(
         capacity: NonZeroUsize,
         overflow: PubSubOverflow,
@@ -46,6 +53,11 @@ impl<T: Send + Sync + 'static> PreparedSubscriptionRef<T> {
     }
     /// Prepare the entire hub and reserve its initial cell before consuming `initial`.
     /// A physical or policy refusal returns the original value.
+    ///
+    /// # Errors
+    ///
+    /// Returns hub policy, memory or diagnostic-storage preparation refusal
+    /// together with the original initial value.
     #[allow(clippy::result_large_err)]
     pub fn prepare(
         memory: &PreparedMemory<'static>,
@@ -71,25 +83,49 @@ impl<T: Send + Sync + 'static> PreparedSubscriptionRef<T> {
         Ok(Self { hub })
     }
     /// Fallibly retain this same prepared reference.
+    ///
+    /// # Errors
+    ///
+    /// Returns checked regional ownership refusal. The original reference and
+    /// its current value remain unchanged.
     pub fn try_clone(&self) -> Result<Self, MemoryError> {
         Ok(Self {
             hub: self.hub.try_clone()?,
         })
     }
     /// Retain the current value without cloning T.
+    ///
+    /// # Errors
+    ///
+    /// Propagates the hub's current-value retention or closed-state refusal.
     pub fn read_now(&self) -> Result<PreparedPayloadView<T>, PreparedPubSubError> {
         self.hub.current()
     }
     /// Observe current and register changes under the same publication gate.
+    ///
+    /// # Errors
+    ///
+    /// Propagates subscription/current-value admission refusal before returning
+    /// the atomic snapshot and registered change stream.
     pub fn subscribe_now(&self) -> Result<PreparedSubscriptionSnapshot<T>, PreparedPubSubError> {
         let (current, changes) = self.hub.subscribe_current()?;
         Ok(PreparedSubscriptionSnapshot { current, changes })
     }
     /// Reserve the physical publication and fanout before a delayed set factory.
+    ///
+    /// # Errors
+    ///
+    /// Returns the selected publication/fanout admission refusal before any
+    /// replacement factory is invoked.
     pub fn admit_set(&self) -> Result<PreparedPublication<T>, MemoryError> {
         self.hub.admit_publication()
     }
     /// Reserve the publication before moving a replacement into its factory.
+    ///
+    /// # Errors
+    ///
+    /// Returns the publication admission refusal with the original replacement
+    /// value. No update is published on admission refusal.
     #[allow(clippy::result_large_err, clippy::type_complexity)]
     pub fn set(
         &self,
@@ -108,6 +144,11 @@ impl<T: Send + Sync + 'static> PreparedSubscriptionRef<T> {
         })
     }
     /// Reserve publication and fanout owners before invoking the factory.
+    ///
+    /// # Errors
+    ///
+    /// Returns the publication admission refusal with the original factory.
+    /// The factory is not invoked on admission refusal.
     #[allow(clippy::result_large_err, clippy::type_complexity)]
     pub fn set_with<F: FnOnce() -> T + Send + 'static>(
         &self,
@@ -126,6 +167,11 @@ impl<T: Send + Sync + 'static> PreparedSubscriptionRef<T> {
         })
     }
     /// First shutdown mode wins, preserving the hub's existing lifecycle.
+    ///
+    /// # Errors
+    ///
+    /// Propagates the hub's checked shutdown preparation refusal. Repeated
+    /// shutdown returns the hub's existing closed-state result.
     pub fn shutdown_now(&self, mode: PubSubShutdown) -> Result<bool, MemoryError> {
         self.hub.shutdown_now(mode)
     }
@@ -134,6 +180,11 @@ impl<T: Send + Sync + 'static, F: FnOnce() -> Result<T, PubSubError> + Send + 's
     PreparedSubscriptionSet<T, F>
 {
     /// Attach a physically admitted cancellation listener; refusal retains this set.
+    ///
+    /// # Errors
+    ///
+    /// Returns cancellation-listener or publication-run admission refusal with
+    /// this complete set, preserving its factory for the caller.
     #[allow(clippy::result_large_err)]
     pub fn run(
         self,
@@ -159,6 +210,7 @@ impl<T: Send + Sync + 'static, F: FnOnce() -> Result<T, PubSubError> + Send + 's
     }
     // The existing trusted contract forbids user callbacks/reentry under the gate.
     #[allow(dead_code)] // Invoked by the prepared metadata integration in a later increment.
+    /// Run with a trusted metadata-only guard under the atomic publication gate.
     pub(crate) fn run_guarded_with_context<
         E: Send + 'static,
         G: Fn(&T) -> bool + Send + 'static,
@@ -172,6 +224,7 @@ impl<T: Send + Sync + 'static, F: FnOnce() -> Result<T, PubSubError> + Send + 's
     }
     // Commit hooks share the same trusted, metadata-only gate contract.
     #[allow(dead_code)]
+    /// Commit trusted metadata under the same atomic gate as value publication.
     pub(crate) fn run_commit_with_context<E: Send + 'static, G: Fn(&T) + Send + 'static>(
         self,
         context: crate::internal::runtime::prepared_graph::FutureContext<E>,

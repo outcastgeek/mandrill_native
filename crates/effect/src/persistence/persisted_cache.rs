@@ -18,7 +18,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 /// The cache's process-local single flight and the backing store have separate
-/// lifetimes. Sharing the backing store does not coordinate cache misses across
+/// lifetimes.
+///
+/// Sharing the backing store does not coordinate cache misses across
 /// processes, or between two independently constructed cache instances.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CorruptCacheRecord {
@@ -134,7 +136,7 @@ where
     _errors: PhantomData<fn() -> (Backend, ClockError)>,
 }
 
-impl<K, A, E, Backend, ClockError, D> Clone for PersistedCache<K, A, E, Backend, ClockError, D>
+impl<K, A, E, Backend, ClockError, D> PersistedCache<K, A, E, Backend, ClockError, D>
 where
     K: Send + Sync + 'static,
     A: Send + 'static,
@@ -146,13 +148,18 @@ where
     ///
     /// # Returns
     /// Type: `Self`.
-    fn clone(&self) -> Self {
-        Self {
-            memory: self.memory.clone(),
+    ///
+    /// # Errors
+    ///
+    /// Returns a memory refusal if retained regional ownership cannot be copied.
+    /// The original owner and its stored value remain unchanged.
+    pub fn try_clone(&self) -> Result<Self, crate::memory::MemoryError> {
+        Ok(Self {
+            memory: self.memory.try_clone()?,
             definition: self.definition.clone(),
             gate: self.gate.clone(),
             _errors: PhantomData,
-        }
+        })
     }
 }
 
@@ -247,13 +254,12 @@ where
         let key = Arc::new(key);
         let identity_key = Arc::clone(&key);
         let definition = self.definition.clone();
-        let memory = self.memory.clone();
+        let memory = crate::cache::CacheCapture::new(&self.memory);
         let gate = self.gate.clone();
         {
-            let __dsl_program = effect_try_sync! { body: move || definition.key(&identity_key).map(|key| key.into_bytes()), on_error: |error| SharedValue::new(PersistedCacheError::Identity(error)), };
+            let __dsl_program = effect_try_sync! { body: move || definition.key(&identity_key).map(super::super::primary_key::StableKey::into_bytes), on_error: |error| SharedValue::new(PersistedCacheError::Identity(error)), };
             effect! {
-                        let __dsl_program = __dsl_program.clone(); let gate = gate.clone(); let key = key.clone(); let memory = memory.clone(); let identity = __dsl_program?; {
-                        let memory = memory.clone();
+                        let __dsl_program = __dsl_program.clone(); let gate = gate.clone(); let key = key.clone(); let checked_memory = memory.retained_exit(); let memory = crate::effect! { from_exit_once; exit: checked_memory, }?; let identity = __dsl_program?; {
                         let key = Arc::clone(&key);
                         let identity_for_memory = Arc::clone(&identity);
                         effect_resource! {
@@ -299,19 +305,18 @@ where
         let key = Arc::new(key);
         let identity_key = Arc::clone(&key);
         let definition = self.definition.clone();
-        let memory = self.memory.clone();
+        let memory = crate::cache::CacheCapture::new(&self.memory);
         let gate = self.gate.clone();
         {
             let __dsl_program = effect_try_sync! {
             body: move || {
                 definition
                     .key(&identity_key)
-                    .map(|value| value.into_bytes())
+                    .map(super::super::primary_key::StableKey::into_bytes)
             }, on_error: |error| SharedValue::new(PersistedCacheError::Identity(error)), };
             effect! {
-                            let __dsl_program = __dsl_program.clone(); let gate = gate.clone(); let key = key.clone(); let memory = memory.clone(); let identity = __dsl_program?; {
+                            let __dsl_program = __dsl_program.clone(); let gate = gate.clone(); let key = key.clone(); let checked_memory = memory.retained_exit(); let memory = crate::effect! { from_exit_once; exit: checked_memory, }?; let identity = __dsl_program?; {
                         let key = Arc::clone(&key);
-                        let memory = memory.clone();
                         let removal_key = Arc::clone(&identity);
                         let identity_for_memory = Arc::clone(&identity);
                         effect_resource! {
@@ -323,7 +328,7 @@ where
                                     request: Arc::clone(&key),
                                     identity: Arc::clone(&identity_for_memory),
                                 })); effect! {
-                                    let removal_key = removal_key.clone(); let _ = __dsl_program.clone()?; {
+                                    let removal_key = removal_key.clone(); let () = __dsl_program.clone()?; {
                                     let key = Arc::clone(&removal_key);
                                     {
                                         let __dsl_program = service! { env: |env: &R| env.key_value_store(), }; effect! {
@@ -406,8 +411,7 @@ where
     R::Clock: WallClock<Error = W>,
 {
     {
-        let __dsl_program =
-            effect_map_error! { program: crate::effect! { wall_now; }, map: PersistedCacheError::Clock, };
+        let __dsl_program = effect_map_error! { program: crate::effect! { wall_now; }, map: PersistedCacheError::Clock, };
         effect! {
         let application = application.clone(); let definition = definition.clone(); let key = key.clone(); let now = __dsl_program.clone()?; {
             let key_for_read = Arc::clone(&key);
@@ -581,7 +585,7 @@ where
         let __dsl_program = effect_map_error! {
         program: crate::effect! { either; program: application, }, map: PersistedCacheError::Domain, };
         effect! {
-                   let __dsl_program = __dsl_program.clone(); let definition = definition.clone(); let key = key.clone(); let outcome = __dsl_program.clone()?; (move || {
+                   let __dsl_program = __dsl_program.clone(); let definition = definition.clone(); let key = key.clone(); let outcome = __dsl_program?; (move || {
                    if outcome.is_err() && !policy.persist_failures {
                        return crate::effect_from_result! { once; result: outcome.map_err(PersistedCacheError::Domain), };
                    }
@@ -622,10 +626,7 @@ where
                                    ), };
                                }
                            };
-                           let expires_at = match policy
-                               .persistent_ttl
-                               .map(|ttl| now.checked_add(ttl))
-                               .transpose()
+                           let expires_at = match cache_expiry(now, policy.persistent_ttl)
                            {
                                Ok(value) => value,
                                Err(error) => {
@@ -648,8 +649,9 @@ where
                                    .lock()
                                    .unwrap_or_else(std::sync::PoisonError::into_inner)
                                    .take();
-                               match outcome {
-                                   Some(outcome) => {
+                               outcome.map_or_else(|| {
+                                       crate::effect_from_result! { once; result: Err(PersistedCacheError::InputConsumed), }
+                                   }, |outcome| {
                                        let completed = std::sync::Mutex::new(Some(outcome));
                                        effect! {
         bind;
@@ -665,23 +667,23 @@ where
                                                    .lock()
                                                    .unwrap_or_else(std::sync::PoisonError::into_inner)
                                                    .take();
-                                               match result {
-                                                   Some(result) => crate::effect_from_result! { once; result: result.map_err(PersistedCacheError::Domain), },
-                                                   None => crate::effect_from_result! { once; result: Err(
-                                                       PersistedCacheError::InputConsumed,
-                                                   ), },
-                                               }
+                                               result.map_or_else(|| { crate::effect_from_result! { once; result: Err(
+                                                   PersistedCacheError::InputConsumed,
+                                               ), } }, |result| { crate::effect_from_result! { once; result: result.map_err(PersistedCacheError::Domain), } })
                                            },
         }
-                                   }
-                                   None => {
-                                       crate::effect_from_result! { once; result: Err(PersistedCacheError::InputConsumed), }
-                                   }
-                               }
+                                   })
                            },
         }
                        },
         }
                })()? }
     }
+}
+
+fn cache_expiry(
+    now: crate::UtcMillis,
+    ttl: Option<Duration>,
+) -> Result<Option<crate::UtcMillis>, TimeError> {
+    ttl.map(|ttl| now.checked_add(ttl)).transpose()
 }

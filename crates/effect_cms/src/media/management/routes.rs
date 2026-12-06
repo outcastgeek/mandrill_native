@@ -8,11 +8,13 @@
 use effect::{Effect, Fiber, HasClock, HasConsole, HasTaskSpawner, Scope};
 use effect_server::Router;
 
+pub(super) type RegisteredMediaRoutes<E, R, X> = (RegisteredRoutes<E, R>, Option<Fiber<(), X>>);
+
 use crate::definitions::{
     RESOURCE_AUX_ROUTE_ATTACHMENT_MUTATE, RESOURCE_AUX_ROUTE_INLINE_CREATE,
     RESOURCE_AUX_ROUTE_INLINE_PREVIEW, RESOURCE_AUX_ROUTE_PICKER, RESOURCE_AUX_ROUTE_PICKER_ATTACH,
-    RESOURCE_AUX_ROUTE_SHORTCODE, RESOURCE_KIND_MEDIA, Registry, ResourceAuxRoute, ResourceDefinition,
-    ResourceKind, ResourceRouteSet, find_resource_definition,
+    RESOURCE_AUX_ROUTE_SHORTCODE, RESOURCE_KIND_MEDIA, Registry, ResourceAuxRoute,
+    ResourceDefinition, ResourceKind, ResourceRouteSet, find_resource_definition,
 };
 use crate::routing::{
     AccessControl, ManagedRoute, ManagedRouteError, ManagedStartError, PermissionMode,
@@ -206,7 +208,8 @@ pub fn media_management_route_names_from_registry(
     resources: Option<&(dyn Registry + Send + Sync)>,
     kind: &ResourceKind,
 ) -> MediaManagementRouteNames {
-    let Some(definition) = resources.and_then(|resources| find_resource_definition(Some(resources), kind))
+    let Some(definition) =
+        resources.and_then(|resources| find_resource_definition(Some(resources), kind))
     else {
         return MediaManagementRouteNames::default();
     };
@@ -247,9 +250,9 @@ pub fn media_asset_store_runtime_routes_from_registry(
     resources: Option<&(dyn Registry + Send + Sync)>,
     kind: &ResourceKind,
 ) -> MediaAssetStoreRuntimeRoutes {
-    media_asset_store_runtime_routes_from_management_routes(&media_management_route_names_from_registry(
-        resources, kind,
-    ))
+    media_asset_store_runtime_routes_from_management_routes(
+        &media_management_route_names_from_registry(resources, kind),
+    )
 }
 
 /// Project management route names into runtime route names.
@@ -289,6 +292,31 @@ pub fn default_media_management_route_paths() -> MediaManagementRouteNames {
     }
 }
 
+fn management_route<E: Send + 'static, R: Send + Sync + 'static>(
+    name: &str,
+    path: &str,
+    method: &str,
+    handler: Option<RouteHandler<E, R>>,
+    permissions: &[String],
+) -> Option<ManagedRoute<E, R>> {
+    let handler = handler?;
+    if name.is_empty() || path.is_empty() {
+        return None;
+    }
+    let route = ManagedRoute {
+        name: name.to_owned(),
+        method: method.to_owned(),
+        pattern: path.to_owned(),
+        handler: Some(handler),
+        permissions: permissions.to_vec(),
+        permission_mode: PermissionMode::default(),
+        display_name: String::new(),
+        description: String::new(),
+        category: RESOURCE_KIND_MEDIA.to_owned(),
+    };
+    Some(route)
+}
+
 /// Register the management routes in the source order.
 ///
 /// # Errors
@@ -312,24 +340,7 @@ where
                      handler: Option<RouteHandler<E, R>>,
                      permissions: &[String]|
      -> Result<(), ManagedRouteError> {
-        let Some(handler) = handler else {
-            return Ok(());
-        };
-        if name.is_empty() || path.is_empty() {
-            return Ok(());
-        }
-        let route = ManagedRoute {
-            name: name.to_owned(),
-            method: method.to_owned(),
-            pattern: path.to_owned(),
-            handler: Some(handler),
-            permissions: permissions.to_vec(),
-            permission_mode: PermissionMode::default(),
-            display_name: String::new(),
-            description: String::new(),
-            category: RESOURCE_KIND_MEDIA.to_owned(),
-        };
-        routes.push(route);
+        admit_management_route(&mut routes, name, path, method, handler, permissions);
         Ok(())
     };
     admit(
@@ -416,20 +427,37 @@ where
         handlers.attachment_mutate.clone(),
         &permissions.attachment_mutate,
     )?;
-    Ok(Service::new(crate::routing::Options { access: access.clone(), routes }))
+    Ok(Service::new(crate::routing::Options {
+        access: access.clone(),
+        routes,
+    }))
+}
+
+fn admit_management_route<E: Send + 'static, R: Send + Sync + 'static>(
+    routes: &mut Vec<ManagedRoute<E, R>>,
+    name: &str,
+    path: &str,
+    method: &str,
+    handler: Option<RouteHandler<E, R>>,
+    permissions: &[String],
+) {
+    if let Some(route) = management_route(name, path, method, handler, permissions) {
+        routes.push(route);
+    }
 }
 
 /// Mount routes and start synchronization in the consumer's application scope.
 pub fn register_media_management_routes<E, R, X>(
     service: &Service<E, R>,
+    execution: &crate::routing::RouteExecution<R, X>,
     owner: &Scope<X>,
     router: Option<Router<E, R>>,
     mounter: Option<&crate::routing::ManagedRouteMounter<E, R>>,
-) -> Effect<(RegisteredRoutes<E, R>, Option<Fiber<(), X>>), X, R>
+) -> Effect<RegisteredMediaRoutes<E, R, X>, X, R>
 where
     E: std::fmt::Display + Send + 'static,
     R: HasClock + HasConsole + HasTaskSpawner + Send + Sync + 'static,
     X: From<ManagedStartError<E>> + Send + Sync + 'static,
 {
-    crate::cms! { register_routes; service: service, scope: owner, router: router, mounter: mounter, }
+    crate::cms! { register_routes; service: service, execution: execution, scope: owner, router: router, mounter: mounter, }
 }

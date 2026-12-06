@@ -3,6 +3,9 @@
 //! flush completes; cleanup frames remain separately admitted physical owners.
 //! Ordinary interpreter/context/listener/stdout domains are still separate: this
 //! is not the full prepared web-service/512 MiB application from the plan.
+#[path = "support/program_memory.rs"]
+mod program_memory;
+
 use effect::memory::{
     Admission, BackedAdmission, CapacityUnit, Memory, MemoryError, RegionId, ResourceCapacity,
     RunFrames, SlotPool, Text, TextLease,
@@ -40,7 +43,9 @@ impl std::fmt::Display for ReceiptError {
 }
 impl std::error::Error for ReceiptError {}
 
-fn receipt(total_cents: u32) -> Effect<BackedAdmission<'static, 1, TextLease<'static>>, ReceiptError, Cafe> {
+fn receipt(
+    total_cents: u32,
+) -> Effect<BackedAdmission<'static, 1, TextLease<'static>>, ReceiptError, Cafe> {
     effect! {
         let total_cents = effect_future! {
             prepared; body: move |_cancel| async move { total_cents },
@@ -65,6 +70,7 @@ fn receipt(total_cents: u32) -> Effect<BackedAdmission<'static, 1, TextLease<'st
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let backing = program_memory::initialize(64 * 1024 * 1024)?;
     let scope_limits = PreparedScopeLimits {
         finalizers: 4,
         segments: 1,
@@ -75,7 +81,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         total: 192 KiB, mode: prepared, metadata: metadata,
         partition metadata: 32 KiB, partition receipts: 128 KiB,
     }?;
-    let prepared = configuration.prepare()?;
+    let prepared = configuration.prepare_in(backing)?;
     let metadata = RegionId::named("metadata");
     let payload = RegionId::named("receipts");
     let receipts = prepared.texts(payload, 8, 1024.into())?;

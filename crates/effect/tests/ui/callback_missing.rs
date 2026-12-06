@@ -1,7 +1,6 @@
-use fx::codec;
-use mandrill_effect as fx;
+use effect::codec;
 fn main() {
-    let _: fx::PureCodec<usize, usize> = codec! {
+    let _: effect::PureCodec<usize, usize> = codec! {
         pure; decode |n: &usize| { Ok(*n) },
     };
 }

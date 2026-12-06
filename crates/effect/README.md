@@ -162,7 +162,7 @@ boundary and uses the same `Effect<A, E, R>` kernel and environment capabilities
 | RPC | `rpc_operation!`, `rpc_stream_operation!`, `rpc_protocol!`, `rpc_stream_protocol!`, `rpc_middleware!`, `rpc_stream_middleware!` | Typed handler calls, protocol handling and full session serving. |
 | Reactivity | `atom!`, `reactive_source!`, `reactive_derived!`, `reactive_query!`, `reactive_bridge!`, `hydration!` | Tracked `AtomProgram::evaluate`, atom refresh and hydration export/import. |
 | Cluster | `entity_resource!`, `entity!`, `cluster!`, `singleton!`, `cluster_schedule!` | Resource acquisition/activation under an explicit owner and scope, existing fenced dispatch and singleton run. |
-| Events | `event!`, `handled_event!`, `event_group!`, `projection!` | EventLog execution and atomic projection advance. |
+| Events | `event!`, `handled_event!`, `event_group!`, `projection!` | `EventLog` execution and atomic projection advance. |
 | Restricted coordination | `transaction!`, `workflow!`, `activity!`, `workflow_definition!`, `activity_definition!` | Atomic journal execution or recorded durable workflow/activity execution. |
 
 Inline callback fields omit the colon (`handler |request| { ... }`) to request
@@ -173,22 +173,78 @@ evaluate runtime fields and list entries once in written order. Construction val
 not execute effectful bodies. Native match guards remain intact.
 
 ```rust
-use effect::{Effect, Stream, service, stream};
+use effect::{Effect, EffectConstruction, Stream, service, stream};
+use effect::memory::{Bytes, FramePool, MemoryError, MemoryPlan, Partition, RegionId, RunFrames};
 use std::sync::Arc;
-
-fn increment<R: Send + Sync + 'static>(value: i64) -> Effect<i64, (), R> {
-    Effect::sync_once(move || value + 1)
+struct Environment { recipes: FramePool<'static> }
+fn increment(
+    storage: &EffectConstruction<Environment, MemoryError>, value: i64,
+) -> Effect<i64, MemoryError, Environment> {
+    Effect::sync_once_with_storage(storage, move || value + 1)
 }
-let selected: Effect<i64, (), ()> = service! {
-    select: |_: &()| 4i64,
-    run |service| { increment(*service)? },
+# fn main() -> Result<(), MemoryError> {
+let region = RegionId(0);
+let partitions = [Partition { id: region, capacity: Bytes::new(8 * 1024 * 1024) }];
+let memory = MemoryPlan::new(Bytes::new(8 * 1024 * 1024), &partitions)?
+    .metadata(region)?.alignment(64)?.prepare()?;
+let layout = std::alloc::Layout::from_size_align(8192, 64)
+    .map_err(|_| MemoryError::InvalidLayout)?;
+let environment = Arc::new(Environment { recipes: memory.frames(region, 32, layout)? });
+let frames = RunFrames::new(memory.frames(region, 256, layout)?, memory.frames(region, 128, layout)?)?
+    .with_cancellation(&memory, region, 16, 16)?;
+let storage = Arc::new(EffectConstruction::from_environment(
+    &*environment, |env| &env.recipes, |error| error,
+)?);
+let cleanup = effect::PreparedCleanupConfig::new(
+    effect::PreparedCleanupPool::<MemoryError>::prepare(&memory, region, 24, 12)?,
+    memory.frames(region, 24, effect::PreparedCleanupPool::<MemoryError>::frame_layout())?,
+);
+let panics = effect::PreparedPanicPool::prepare(&memory, region, effect::PreparedPanicConfig {
+    slots: 16, bytes_per_message: Bytes::new(128), overflow: effect::PanicMessageOverflow::Utf8Prefix,
+})?;
+let scopes = effect::effect_scope! { prepare_pool; memory: &memory, metadata: region, scopes: 3,
+    limits: effect::PreparedScopeLimits { finalizers: 4, segments: 4 },
+    callbacks: memory.frames(region, 16, layout)?, cleanup: cleanup.try_clone()?, panic_diagnostics: panics.try_clone()?, }?;
+let execution = effect::effect_scope! { prepare_execution; scopes: &scopes, frames: &frames, }?;
+let producer_layout = std::alloc::Layout::from_size_align(32768, 64)
+    .map_err(|_| MemoryError::InvalidLayout)?;
+let stream_memory = effect::StreamBodyMemory::prepare(
+    &memory, region, std::num::NonZeroUsize::MIN, producer_layout, &cleanup, &scopes, &panics,
+).expect("prepared stream-body memory");
+let output = effect::PreparedChunkPool::prepare(
+    &memory, region, std::num::NonZeroUsize::MIN, std::num::NonZeroUsize::MIN.saturating_add(2),
+)?;
+let _sealed = memory.seal();
+let selected_storage = Arc::clone(&storage);
+let selected: Effect<i64, MemoryError, Environment> = service! {
+    storage: &*storage, scopes: &scopes, select: |_: &Environment| 4i64,
+    run |service| {
+        let selected_storage = Arc::clone(&selected_storage);
+        increment(&selected_storage, *service)?
+    },
 };
-assert_eq!(futures_executor::block_on(selected.run(Arc::new(()))), effect::Exit::Success(5));
-let values: Stream<i64, (), ()> = stream! {
-    for value in 0..2 { yield increment(value)?; }
-    yield_from!(Stream::from_iterable(|| [3].into_iter()));
+assert_eq!(futures_executor::block_on(selected.run_with_frames(Arc::clone(&environment), frames.try_clone()?)), effect::Exit::Success(5));
+let stream_storage = Arc::clone(&storage);
+let values: Stream<i64, MemoryError, Environment> = stream! {
+    body; storage: &*storage, memory: &stream_memory, body: {
+        let storage = Arc::clone(&stream_storage);
+        for value in 0..2 { yield increment(&storage, value)?; }
+        yield_from!(Stream::from_iterable(|| [3].into_iter()));
+    },
 };
-assert_eq!(futures_executor::block_on(values.run_collect(Some(3)).run(Arc::new(()))), effect::Exit::Success(vec![1, 2, 3]));
+let values = match futures_executor::block_on(
+    values.run_collect(&storage, &execution, &output, Some(3)).run_with_frames(environment, frames),
+) {
+    effect::Exit::Success(values) => values,
+    effect::Exit::Fail(error) => return Err(error),
+    effect::Exit::Die(defect) => panic!("prepared stream defect: {defect:?}"),
+    effect::Exit::Interrupted => panic!("prepared stream interrupted"),
+    effect::Exit::FinalizationFailed(error) => panic!("prepared stream cleanup: {error:?}"),
+};
+assert_eq!(values.into_iter().collect::<Vec<_>>(), vec![1, 2, 3]);
+# Ok(())
+# }
+
 ```
 
 Stream bodies are pull driven. Resource binds survive yields and release at
@@ -252,7 +308,7 @@ currently enforce this custom macro-input rule.
 | [Read phone messages](examples/phone_order_status.rs) | A supplied finite native status feed is consumed through peer close. Add `-- --accepted` for an already accepted socket. | Checked socket ownership and pull-driven consumption. |
 | [Issue recorded pickup labels](examples/prepare_coffee_orders.rs) | Maya's two-cup request issues labels once; the same recorded pickup is returned twice. | Workflow/activity recording and replay. |
 | [Deliver one queued ticket](examples/queue_coffee_orders.rs) | Nora's ticket 106 produces pickup instructions and acknowledgement; the next claim is empty. | Persisted queue, durable delivery and recorded result. |
-| [Resolve pickup tickets](examples/resolve_pickup_tickets.rs) | Stored tickets 104/105 return their customer/cup data; 999 returns UnknownTicket. | Batched resolver requests with ordered per-request outcomes. |
+| [Resolve pickup tickets](examples/resolve_pickup_tickets.rs) | Stored tickets 104/105 return their customer/cup data; 999 returns `UnknownTicket`. | Batched resolver requests with ordered per-request outcomes. |
 | [Return a cancelled reservation](examples/reserve_cancelled_order.rs) | Stock 8 becomes 6 after reserving two cups, then 8 after compensation; replay leaves it at 8. | Atomic stock modification and recorded compensation. |
 | [File the closing checklist](examples/close_coffee_shop.rs) | Ticket 104's recorded two cups appear in the inspection and scheduled 17:00 UTC checklist. | Resource-aware addressed entities, calendar planning and a closing lease. |
 | [Issue receipts and total sales](examples/coffee_shop_receipts.rs) | Maya/Lee receive 950/325-cent receipts; the default view reports three cups/$12.75. `-- --book` selects the detailed receipt book. | Journal commits and raw/typed projection views. |
@@ -319,9 +375,12 @@ use effect::{Defect, Effect, Exit, HasTaskSpawner, Scope, SharedExit};
 struct Document(Vec<u8>); // No Clone implementation.
 struct LoadError; // No Clone implementation.
 
-fn load<R>() -> Effect<SharedExit<Document, LoadError>, LoadError, R>
+fn load<R>(
+    storage: &effect::EffectConstruction<R, LoadError>,
+    execution: &effect::PreparedScopedExecution<LoadError>,
+) -> Effect<SharedExit<Document, LoadError>, LoadError, R>
 where R: HasTaskSpawner + Send + Sync + 'static {
-    Scope::scoped(|scope| {
+    Scope::scoped(storage, execution, |scope| {
         scope.fork(Effect::sync(|| Document(Vec::new())))
             .flat_map(|fiber| fiber.await_exit_shared())
     })
@@ -378,10 +437,15 @@ struct Document(Vec<u8>); // No Clone.
 struct Size(Cell<usize>); // Neither Clone nor Sync.
 struct ReadError;
 
-fn sizes<R>(limit: NonZeroUsize, documents: Arc<[Document]>)
+fn sizes<R>(
+    storage: &effect::EffectConstruction<R, ReadError>,
+    execution: &effect::PreparedScopedExecution<ReadError>,
+    limit: NonZeroUsize,
+    documents: Arc<[Document]>,
+)
     -> Effect<Vec<Size>, ReadError, R>
 where R: HasTaskSpawner + Send + Sync + 'static {
-    Effect::for_each_concurrent_shared(limit, documents, |document| {
+    Effect::for_each_concurrent_shared(storage, execution, limit, documents, |document| {
         let size = document.0.len();
         Effect::sync(move || Size(Cell::new(size)))
     })
@@ -596,9 +660,28 @@ of either the resource or an expected error. `Release` is a single-use cleanup
 description: its sync and future factories can consume the acquired resource.
 
 ```rust
-use effect::{Effect, Exit, Release, ResourceBinding, effect};
+use effect::{Effect, Exit, Release, ResourceBinding, effect, effect_die};
 use std::sync::{Arc, atomic::{AtomicUsize, Ordering}};
 
+# use effect::memory::{Bytes, MemoryPlan, Partition, RegionId, RunFrames};
+# let region = RegionId(0);
+# let budget = Bytes::new(8 * 1024 * 1024);
+# let memory = MemoryPlan::new(budget, &[Partition { id: region, capacity: budget }]).unwrap()
+#     .metadata(region).unwrap().alignment(64).unwrap().prepare().unwrap();
+# let layout = std::alloc::Layout::from_size_align(8192, 64).unwrap();
+# let recipes = memory.frames(region, 64, layout).unwrap();
+# let frames = RunFrames::new(memory.frames(region, 256, layout).unwrap(), memory.frames(region, 128, layout).unwrap()).unwrap()
+#     .with_cancellation(&memory, region, 16, 16).unwrap();
+# let cleanup = effect::PreparedCleanupConfig::new(
+#     effect::PreparedCleanupPool::<()>::prepare(&memory, region, 24, 16).unwrap(),
+#     memory.frames(region, 24, effect::PreparedCleanupPool::<()>::frame_layout()).unwrap(),
+# );
+# let scopes = effect::effect_scope! { prepare_pool; memory: &memory, metadata: region, scopes: 4,
+#     limits: effect::PreparedScopeLimits { finalizers: 8, segments: 4 },
+#     callbacks: memory.frames(region, 32, layout).unwrap(), cleanup: cleanup, }.unwrap();
+let _storage: effect::EffectConstruction<(), ()> =
+    effect::effect! { construction; pool: &recipes, on_capacity: |_| (), }.unwrap();
+let _execution = effect::effect_scope! { prepare_execution; scopes: &scopes, frames: &frames, }.unwrap();
 let released = Arc::new(AtomicUsize::new(0));
 let witness = Arc::clone(&released);
 let program: Effect<usize, (), ()> = effect! {
@@ -614,11 +697,15 @@ let program: Effect<usize, (), ()> = effect! {
             })
         },
     )?;
-    let length = resource.access(String::len)?;
+    let length = match resource.with(String::len) {
+        Ok(length) => length,
+        Err(defect) => effect_die! { defect: defect, }?,
+    };
     length
 };
 
-let (driver, observer) = program.owned_run(Arc::new(()));
+// `frames` is the host's RunFrames with work, cleanup and cancellation storage.
+let (driver, observer) = program.try_owned_run_with_frames(Arc::new(()), frames, |_| ()).unwrap();
 // The host owns and polls the driver. It can retain it even if observation ends.
 futures_executor::block_on(driver);
 assert_eq!(futures_executor::block_on(observer), Exit::Success(8));
@@ -635,7 +722,8 @@ primary outcome. `ensuring` awaits protected cleanup for every started outcome;
 run still starts no work. `on_interrupt` awaits protected cleanup only when the
 primary outcome is interrupted.
 
-`ResourceValue::access` produces an Effect performing short synchronous access.
+`ResourceValue::access(&construction, callback)` uses explicit construction storage
+to produce an Effect performing short synchronous access.
 It reports a closed handle as a defect. `with` provides direct synchronous
 access returning `Result`; neither allows a borrowed reference to escape.
 Cloning or returning the access handle does not extend resource lifetime.
@@ -643,8 +731,10 @@ Copy owned data while accessing the resource; do not block, await release, or
 duplicate a native ownership obligation inside the access callback. Resource
 values currently require `Send + Sync`, without a `Clone` requirement.
 
-`owned_run` and `owned_run_cancellable` return a `RunDriver` and a single-consumer
-`RunObserver`. The host must poll the driver through settlement; the observer
+`try_owned_run_with_frames` and `try_owned_run_cancellable_with_frames` admit a
+`RunDriver` and a single-consumer `RunObserver` using caller-owned work frames.
+Admission returns `MemoryError` if it cannot reserve the future or shared exit.
+The host polls the driver through settlement. The observer
 receives the exit, including non-Clone/non-Sync payloads. Dropping the observer
 does not stop the driver. Cancelling an owned run uses the same source in `R`.
 Dropping the driver early reports an ownership-loss defect to its observer and
@@ -660,10 +750,29 @@ effects or fresh single-use releases. Each registration retains its environment;
 one scope can include finalizers registered under different provided environments.
 
 ```rust
-use effect::{Effect, Exit, Release, Scope, effect};
+use effect::{Effect, Exit, Release, Scope, effect, effect_die};
 use std::sync::Arc;
 
-let program: Effect<usize, String> = Scope::scoped(|scope| {
+# use effect::memory::{Bytes, MemoryPlan, Partition, RegionId, RunFrames};
+# let region = RegionId(0);
+# let budget = Bytes::new(8 * 1024 * 1024);
+# let memory = MemoryPlan::new(budget, &[Partition { id: region, capacity: budget }]).unwrap()
+#     .metadata(region).unwrap().alignment(64).unwrap().prepare().unwrap();
+# let layout = std::alloc::Layout::from_size_align(8192, 64).unwrap();
+# let recipes = memory.frames(region, 64, layout).unwrap();
+# let frames = RunFrames::new(memory.frames(region, 256, layout).unwrap(), memory.frames(region, 128, layout).unwrap()).unwrap()
+#     .with_cancellation(&memory, region, 16, 16).unwrap();
+# let cleanup = effect::PreparedCleanupConfig::new(
+#     effect::PreparedCleanupPool::<String>::prepare(&memory, region, 24, 16).unwrap(),
+#     memory.frames(region, 24, effect::PreparedCleanupPool::<String>::frame_layout()).unwrap(),
+# );
+# let scopes = effect::effect_scope! { prepare_pool; memory: &memory, metadata: region, scopes: 4,
+#     limits: effect::PreparedScopeLimits { finalizers: 8, segments: 4 },
+#     callbacks: memory.frames(region, 32, layout).unwrap(), cleanup: cleanup, }.unwrap();
+let storage: effect::EffectConstruction<(), String> =
+    effect::effect! { construction; pool: &recipes, on_capacity: |error| error.to_string(), }.unwrap();
+let execution = effect::effect_scope! { prepare_execution; scopes: &scopes, frames: &frames, }.unwrap();
+let program: Effect<usize, String> = Scope::scoped(&storage, &execution, |scope| {
     let acquisition = scope.acquire(
         Effect::sync(|| String::from("scoped")),
         |value| Release::from_future(move |masked| async move {
@@ -674,11 +783,14 @@ let program: Effect<usize, String> = Scope::scoped(|scope| {
     effect! {
         let acquisition = acquisition.clone();
         let handle = acquisition?;
-        let size = handle.access(String::len)?;
-        if size > 0 { Effect::succeed(size)? } else { 0 }
+        let size = match handle.with(String::len) {
+            Ok(size) => size,
+            Err(defect) => effect_die! { defect: defect, }?,
+        };
+        size
     }
 });
-assert_eq!(futures_executor::block_on(program.run(Arc::new(()))), Exit::Success(6));
+assert_eq!(futures_executor::block_on(program.run_with_frames(Arc::new(()), frames)), Exit::Success(6));
 ```
 
 The scope awaits finalizers in reverse registration order even after a release
@@ -786,15 +898,36 @@ let parse = ParsePolicy {
 let codec = Arc::new(json_i64().into_effect::<(), ()>().configured(SchemaPolicy {
     parse, json_depth: depth, string_length: bytes, integer_digits: bytes, pattern_steps: bytes,
 }).unwrap());
+# use effect::memory::{Bytes, MemoryPlan, Partition, RegionId, RunFrames};
+# let region = RegionId(0);
+# let budget = Bytes::new(8 * 1024 * 1024);
+# let memory = MemoryPlan::new(budget, &[Partition { id: region, capacity: budget }]).unwrap()
+#     .metadata(region).unwrap().alignment(64).unwrap().prepare().unwrap();
+# let layout = std::alloc::Layout::from_size_align(8192, 64).unwrap();
+# let recipes = memory.frames(region, 64, layout).unwrap();
+# let frames = RunFrames::new(memory.frames(region, 256, layout).unwrap(), memory.frames(region, 128, layout).unwrap()).unwrap()
+#     .with_cancellation(&memory, region, 16, 16).unwrap();
+# let cleanup = effect::PreparedCleanupConfig::new(
+#     effect::PreparedCleanupPool::<SchemaIssue>::prepare(&memory, region, 24, 16).unwrap(),
+#     memory.frames(region, 24, effect::PreparedCleanupPool::<SchemaIssue>::frame_layout()).unwrap(),
+# );
+# let scopes = effect::effect_scope! { prepare_pool; memory: &memory, metadata: region, scopes: 4,
+#     limits: effect::PreparedScopeLimits { finalizers: 8, segments: 4 },
+#     callbacks: memory.frames(region, 32, layout).unwrap(), cleanup: cleanup, }.unwrap();
+let storage: effect::EffectConstruction<(), SchemaIssue> =
+    effect::effect! { construction; pool: &recipes, on_capacity: |error| panic!("schema fixture exhausted storage: {error}"), }.unwrap();
+let _execution = effect::effect_scope! { prepare_execution; scopes: &scopes, frames: &frames, }.unwrap();
 let program: Effect<i64, SchemaIssue> = effect! {
+    storage: &storage; scopes: &scopes;
     let codec = codec.clone();
     let mut total = 0;
     for text in ["20", "22"] {
-        total += effect_schema_parse! { codec: codec.as_ref(), text: text }?;
+        let value = effect_schema_parse! { codec: codec.as_ref(), text: text }?;
+        total += value;
     }
     total
 };
-assert!(matches!(futures_executor::block_on(program.run(Arc::new(()))), Exit::Success(42)));
+assert!(matches!(futures_executor::block_on(program.run_with_frames(Arc::new(()), frames)), Exit::Success(42)));
 ```
 
 `Layer` constructs dependencies within a scope and provides their environment
@@ -954,7 +1087,7 @@ writer fail before invoking callbacks; callers can explicitly choose the
 ordinary JSON-tree encoder. UTF-8 parsing is strict and duplicate JSON fields
 follow the declared policy.
 
-The existing SchemaBinary identity and format version are unchanged.
+The existing `SchemaBinary` identity and format version are unchanged.
 `SchemaBinary::effect_codec` adapts typed effectful directions to that format.
 Its existing numeric representation rejects exact JSON numbers that cannot be
 represented losslessly; it does not coerce newly supported arbitrary decimal
@@ -1091,7 +1224,7 @@ exhaustive matches; registration identity is checked under the graph gate.
 ### Native extension café consumers
 
 These stories keep application identities and caller policies visible. SQL,
-Server and Identity finish their demonstrated workflow and exit. Web and OTel
+Server and Identity finish their demonstrated workflow and exit. Web and `OTel`
 serve until Ctrl-C; their outer owners then join host/resource and provider
 shutdown. Run from the workspace root on Rust 1.100.0:
 
@@ -1099,7 +1232,7 @@ shutdown. Run from the workspace root on Rust 1.100.0:
 | --- | --- |
 | [Correct a saved price](../effect_sql/examples/cafe_orders.rs) | Enter a flat white at 400 cents, correct it to 425, then reload `ready=false`. SQL statement/row blocks preserve bound values, strict decoding and the transaction owner. |
 | [Retrieve a saved order](../effect_server/examples/serve_cafe_orders.rs) | Customer 7 requests saved order 42; the finite native HTTP exchange prints authorized HTML and JSON. Endpoint, representation, route and pipeline blocks retain request/body ownership. |
-| [Save a receipt preference](../effect_server_identity/examples/customer_account.rs) | Register a fresh Maya alias, verify its password with native Identity, then save/reload `email_receipts=true`. Store/component blocks select the real SQLx store and native security policies. |
+| [Save a receipt preference](../effect_server_identity/examples/customer_account.rs) | Register a fresh Maya alias, verify its password with native Identity, then save/reload `email_receipts=true`. Store/component blocks select the real `SQLx` store and native security policies. |
 | [Sign in and collect an order](../effect_server_web/examples/README.md) | Open the local café page, sign in through native Identity, view your own ready order and confirm collection. Owner-bound SQL records collection once and retains Collected on reload; the public menu and operational probes remain available. |
 | [Replay a recorded timeline](../effect_otel/examples/watch_order_progress.rs) | Caller-provided `elapsed_ms,status` records become SSE updates with native spans. Choose one inline, extracted or body writer; Ctrl-C joins host/provider cleanup. |
 | [Wait for either outlet](../effect_otel/examples/await_pickup.rs) | Two actual ticket-status files show current availability, then identify the first ready outlet or return a wait-window error. Native I/O, concurrent snapshots, polling/retry schedules, race and timeout use the existing Tokio providers. |
@@ -1187,11 +1320,10 @@ let program = intake.flat_map(|names| {
                 };
                 let corrected = effect_recover! {
                     program: validated,
-                    recover |reason| {
-                        let correction = confirmed_correction.clone();
-                        match correction {
-                            Some(name) => pickup_name(name)?,
-                            None => Effect::fail_with(move || reason)?,
+                    recover: move |reason| {
+                        match confirmed_correction.clone() {
+                            Some(name) => pickup_name(name),
+                            None => Effect::fail_with(move || reason),
                         }
                     },
                 };
@@ -1251,12 +1383,13 @@ fn write_receipt() -> Effect<(), ReceiptError, ReceiptTarget> {
             acquire: effect_try_sync! {
                 once; body { File::options().write(true).create_new(true).open(path).map_err(ReceiptError::Io) },
             },
-            body |file: ResourceValue<File>| {
-                let result = file.access(|file| {
-                    let mut file = file;
-                    file.write_all(b"104,Maya,950\n")
-                })?;
-                Effect::from_result_once(result.map_err(ReceiptError::Io))?;
+            body: |file: ResourceValue<File>| effect_try_sync! {
+                once; body: move || {
+                    file.with(|file: &File| {
+                        let mut file = file;
+                        file.write_all(b"104,Maya,950\n")
+                    }).map_err(ReceiptError::Native)?.map_err(ReceiptError::Io)
+                },
             },
             release |file: File, _primary| {
                 effect_try_sync! { once; body { file.sync_all().map_err(ReceiptError::Io) }, }
@@ -1270,25 +1403,46 @@ fn read_receipt() -> Effect<String, ReceiptError, PathBuf> {
         let path = service! { env |path: &PathBuf| { path.clone() }, }?;
         effect_using! {
             acquire: effect_try_sync! { once; body { File::open(path).map_err(ReceiptError::Io) }, },
-            body |file: ResourceValue<File>| {
-                let text = file.access(|file| {
-                    let mut file = file; let mut text = String::new();
-                    file.read_to_string(&mut text).map(|_| text)
-                })?;
-                Effect::from_result_once(text.map_err(ReceiptError::Io))?
+            body: |file: ResourceValue<File>| effect_try_sync! {
+                once; body: move || {
+                    file.with(|file: &File| {
+                        let mut file = file; let mut text = String::new();
+                        file.read_to_string(&mut text).map(|_| text)
+                    }).map_err(ReceiptError::Native)?.map_err(ReceiptError::Io)
+                },
             },
         }?
     }
 }
+# use effect::memory::{Bytes, MemoryPlan, Partition, RegionId, RunFrames};
+# let region = RegionId(0);
+# let budget = Bytes::new(8 * 1024 * 1024);
+# let memory = MemoryPlan::new(budget, &[Partition { id: region, capacity: budget }]).unwrap()
+#     .metadata(region).unwrap().alignment(64).unwrap().prepare().unwrap();
+# let layout = std::alloc::Layout::from_size_align(8192, 64).unwrap();
+# let recipes = memory.frames(region, 64, layout).unwrap();
+# let frames = RunFrames::new(memory.frames(region, 256, layout).unwrap(), memory.frames(region, 128, layout).unwrap()).unwrap()
+#     .with_cancellation(&memory, region, 16, 16).unwrap();
+# let cleanup = effect::PreparedCleanupConfig::new(
+#     effect::PreparedCleanupPool::<ReceiptError>::prepare(&memory, region, 24, 16).unwrap(),
+#     memory.frames(region, 24, effect::PreparedCleanupPool::<ReceiptError>::frame_layout()).unwrap(),
+# );
+# let panics = effect::PreparedPanicPool::prepare(&memory, region, effect::PreparedPanicConfig {
+#     slots: 16, bytes_per_message: Bytes::new(256), overflow: effect::PanicMessageOverflow::Utf8Prefix,
+# }).unwrap();
+# let scopes = effect::effect_scope! { prepare_pool; memory: &memory, metadata: region, scopes: 4,
+#     limits: effect::PreparedScopeLimits { finalizers: 8, segments: 4 },
+#     callbacks: memory.frames(region, 32, layout).unwrap(), cleanup: cleanup, panic_diagnostics: panics, }.unwrap();
+let storage: effect::EffectConstruction<ReceiptHost, ReceiptError> =
+    effect::effect! { construction; pool: &recipes, on_capacity: |error| panic!("receipt fixture exhausted storage: {error}"), }.unwrap();
+let execution = effect::effect_scope! { prepare_execution; scopes: &scopes, frames: &frames, }.unwrap();
 let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
 let path = std::env::temp_dir().join(format!("effect-receipt-{}-{nonce}.csv", std::process::id()));
 let host = Arc::new(ReceiptHost { path: path.clone() });
 let writer: Layer<ReceiptHost, ReceiptError, ReceiptTarget> = layer! {
-    build |_scope| {
-        service! { env |host: &ReceiptHost| { ReceiptTarget { path: host.path.clone() } }, }?
-    },
+    build: |_| service! { env: |host: &ReceiptHost| ReceiptTarget { path: host.path.clone() }, },
 };
-let commit = effect_with_layer! { layer: writer, program: write_receipt() };
+let commit = effect_with_layer! { storage: &storage, execution: &execution, layer: writer, program: write_receipt(), };
 let commit = effect_uninterruptible! { program: commit };
 let interrupted_path = path.clone();
 let commit = effect_on_interrupt! {
@@ -1299,15 +1453,19 @@ let reader = effect_provide_some! {
 };
 let cleanup_check = path.clone();
 let export: Effect<String, ReceiptError, ReceiptHost> = effect_scope! {
-    body |scope: Scope<ReceiptError>| {
+    storage: &storage, execution: &execution,
+    body: move |scope: Scope<ReceiptError>| {
         let commit = commit.clone(); let reader = reader.clone(); let path = path.clone();
+        effect! {
+        let commit = commit.clone(); let reader = reader.clone(); let path = path.clone(); let scope = scope.clone();
         effect_finalizer! { scope: scope, body { let path = path.clone(); remove_receipt(path)?; }, }?;
         effect_sandbox! { program: commit, defect |defect| { ReceiptError::Native(defect) }, }?;
         reader?
+        }
     },
 };
 let provided = effect_provided! { environment: host, program: export };
-assert!(matches!(block_on(provided.run(Arc::new(()))), Exit::Success(csv) if csv == "104,Maya,950\n"));
+assert!(matches!(block_on(provided.run_with_frames(Arc::new(()), frames)), Exit::Success(csv) if csv == "104,Maya,950\n"));
 assert!(!cleanup_check.exists());
 ```
 
@@ -1342,6 +1500,25 @@ returns 2375 cents ($23.75).
 use effect::{Exit, Sink, Stream, sink, stream};
 use futures_executor::block_on;
 use std::sync::Arc;
+# use effect::memory::{Bytes, MemoryPlan, Partition, RegionId, RunFrames};
+# let region = RegionId(0);
+# let budget = Bytes::new(8 * 1024 * 1024);
+# let memory = MemoryPlan::new(budget, &[Partition { id: region, capacity: budget }]).unwrap()
+#     .metadata(region).unwrap().alignment(64).unwrap().prepare().unwrap();
+# let layout = std::alloc::Layout::from_size_align(8192, 64).unwrap();
+# let recipes = memory.frames(region, 64, layout).unwrap();
+# let frames = RunFrames::new(memory.frames(region, 256, layout).unwrap(), memory.frames(region, 128, layout).unwrap()).unwrap()
+#     .with_cancellation(&memory, region, 16, 16).unwrap();
+# let cleanup = effect::PreparedCleanupConfig::new(
+#     effect::PreparedCleanupPool::<&'static str>::prepare(&memory, region, 24, 16).unwrap(),
+#     memory.frames(region, 24, effect::PreparedCleanupPool::<&'static str>::frame_layout()).unwrap(),
+# );
+# let scopes = effect::effect_scope! { prepare_pool; memory: &memory, metadata: region, scopes: 4,
+#     limits: effect::PreparedScopeLimits { finalizers: 8, segments: 4 },
+#     callbacks: memory.frames(region, 32, layout).unwrap(), cleanup: cleanup, }.unwrap();
+let storage: effect::EffectConstruction<(), &'static str> =
+    effect::effect! { construction; pool: &recipes, on_capacity: |_| "receipt storage refused", }.unwrap();
+let execution = effect::effect_scope! { prepare_execution; scopes: &scopes, frames: &frames, }.unwrap();
 let purchases: Stream<usize, &'static str, ()> = stream! {
     iterable { [2usize, 3].into_iter() },
 };
@@ -1349,14 +1526,14 @@ let total: Sink<usize, usize, &'static str, ()> = sink! {
     fold; initial { 0usize },
     step |total, cups| { total + cups * 475 },
 };
-assert_eq!(block_on(total.run(purchases).run(Arc::new(()))), Exit::Success(2375));
+assert_eq!(block_on(total.run(&storage, &execution, purchases).run_with_frames(Arc::new(()), frames)), Exit::Success(2375));
 ```
 
 The [saved-order recipe](examples/save_coffee_order.rs) uses pure codecs for the
 persisted draft and directional effectful codecs for the online form. Absent size
 selects the café's actual default; quantity zero produces business feedback before
 the corrected two-cup order is stored. Configured parsing retains its declared
-JSON, schema, pattern and issue budgets. Contextual callbacks forward ParseContext;
+JSON, schema, pattern and issue budgets. Contextual callbacks forward `ParseContext`;
 AST metadata alone grants no validator or writer witness. Recursive and lazy codec
 constructors retain their existing ownership/budget contracts.
 
@@ -1367,6 +1544,6 @@ restored stock unchanged. Stable IDs, codecs and parse limits identify those
 recorded operations, without starting an inner Effect run.
 
 [Basket checkout](examples/live_coffee_basket.rs) maps tracked-read failures,
-reserves stock atomically and commits a restock. SoldOut rejection leaves the
+reserves stock atomically and commits a restock. `SoldOut` rejection leaves the
 journal's stock unchanged; tracked reads and transaction transitions remain in
 their respective interpreters.

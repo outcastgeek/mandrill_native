@@ -21,7 +21,9 @@ use maud::Markup;
 use serde::ser::{SerializeSeq, SerializeStruct};
 use serde::{Serialize, Serializer};
 
-use crate::attachments::{MediaAttachmentFormItem, MediaAttachmentManagerProps, MediaSurfaceMounts};
+use crate::attachments::{
+    MediaAttachmentFormItem, MediaAttachmentManagerProps, MediaSurfaceMounts,
+};
 use crate::definitions::{
     Registry, ResourceFieldKey, ResourceFieldKind, ResourceFormDefinition,
     ResourceFormFieldDefinition, ResourceRouteSet, ResourceSectionKey, find_resource_definition,
@@ -29,9 +31,7 @@ use crate::definitions::{
 };
 use crate::localization::TranslateKeyFunc;
 use crate::routing::{ManagementBreadcrumbVM, translate};
-use crate::validation::{
-    ValidationIssueVM, clone_validation_issue_vms,
-};
+use crate::validation::{ValidationIssueVM, clone_validation_issue_vms};
 
 use super::localized_tabs::{
     LocalizedMediaToolsProps, LocalizedTab, LocalizedTabsAuthoringProps, LocalizedTabsProps,
@@ -156,7 +156,7 @@ pub struct ResourceFormSectionVM {
 }
 
 /// The rendered form status.
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct FormStatusVM {
     /// The outcome code.
     pub code: crate::validation::ValidationCode,
@@ -218,9 +218,13 @@ pub type BreadcrumbVM = ManagementBreadcrumbVM;
 // components (panel/after-helpers, normalizer, request) are not contract data.
 
 /// Serialize one declared open-vocabulary value as its exact text.
-struct VocabularyText<'a, T: AsRef<str>>(&'a T);
+struct VocabularyText<'a, T: AsRef<str>>(
+    /// Vocabulary member serialized using its declared string spelling.
+    &'a T
+);
 
 impl<T: AsRef<str>> Serialize for VocabularyText<'_, T> {
+    /// Writes the exact text of the open-vocabulary member.
     fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
     where
         S: Serializer,
@@ -230,9 +234,13 @@ impl<T: AsRef<str>> Serialize for VocabularyText<'_, T> {
 }
 
 /// Serialize the management breadcrumb contract value.
-struct BreadcrumbContract<'a>(&'a ManagementBreadcrumbVM);
+struct BreadcrumbContract<'a>(
+    /// Borrowed breadcrumb used to publish dashboard and current-page labels.
+    &'a ManagementBreadcrumbVM
+);
 
 impl Serialize for BreadcrumbContract<'_> {
+    /// Writes the dashboard route and breadcrumb labels with published field names.
     fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
     where
         S: Serializer,
@@ -247,9 +255,13 @@ impl Serialize for BreadcrumbContract<'_> {
 }
 
 /// Serialize the resource route-set contract value.
-struct RouteSetContract<'a>(&'a ResourceRouteSet);
+struct RouteSetContract<'a>(
+    /// Borrowed route identities supplied to the page contract.
+    &'a ResourceRouteSet
+);
 
 impl Serialize for RouteSetContract<'_> {
+    /// Writes resource routes and copies the auxiliary route entries into serializable values.
     fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
     where
         S: Serializer,
@@ -275,9 +287,13 @@ impl Serialize for RouteSetContract<'_> {
 }
 
 /// Serialize the offered submit-action contract values.
-struct SubmitActionsContract<'a>(&'a [crate::commands::SubmitActionVM]);
+struct SubmitActionsContract<'a>(
+    /// Borrowed submit actions in their existing display order.
+    &'a [crate::commands::SubmitActionVM]
+);
 
 impl Serialize for SubmitActionsContract<'_> {
+    /// Writes each supplied submit action as one sequence entry.
     fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
     where
         S: Serializer,
@@ -291,9 +307,13 @@ impl Serialize for SubmitActionsContract<'_> {
 }
 
 /// Serialize one submit-action contract value.
-struct SubmitActionContract<'a>(&'a crate::commands::SubmitActionVM);
+struct SubmitActionContract<'a>(
+    /// Borrowed action and label supplied to the contract encoder.
+    &'a crate::commands::SubmitActionVM
+);
 
 impl Serialize for SubmitActionContract<'_> {
+    /// Writes the action vocabulary value and button label.
     fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
     where
         S: Serializer,
@@ -306,9 +326,13 @@ impl Serialize for SubmitActionContract<'_> {
 }
 
 /// Serialize the localized-widget contract values.
-struct WidgetsContract<'a>(&'a [crate::definitions::LocalizedWidgetVM]);
+struct WidgetsContract<'a>(
+    /// Borrowed localized widget declarations in their configured order.
+    &'a [crate::definitions::LocalizedWidgetVM]
+);
 
 impl Serialize for WidgetsContract<'_> {
+    /// Writes the widget declarations as an ordered sequence.
     fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
     where
         S: Serializer,
@@ -322,9 +346,13 @@ impl Serialize for WidgetsContract<'_> {
 }
 
 /// Serialize one localized-widget contract value.
-struct WidgetContract<'a>(&'a crate::definitions::LocalizedWidgetVM);
+struct WidgetContract<'a>(
+    /// Borrowed widget identity and localization scope.
+    &'a crate::definitions::LocalizedWidgetVM
+);
 
 impl Serialize for WidgetContract<'_> {
+    /// Writes a localized widget's key and scope.
     fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
     where
         S: Serializer,
@@ -337,9 +365,13 @@ impl Serialize for WidgetContract<'_> {
 }
 
 /// Serialize a validation-issue list, using the contract's explicit null absence.
-struct ValidationIssuesContract<'a>(&'a [ValidationIssueVM]);
+struct ValidationIssuesContract<'a>(
+    /// Borrowed issues whose absence is represented as an explicit null.
+    &'a [ValidationIssueVM]
+);
 
 impl Serialize for ValidationIssuesContract<'_> {
+    /// Writes null for an empty issue set and serializes nonempty issues in order.
     fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
     where
         S: Serializer,
@@ -356,9 +388,13 @@ impl Serialize for ValidationIssuesContract<'_> {
 }
 
 /// Serialize one localized validation-issue contract value.
-struct ValidationIssueContract<'a>(&'a ValidationIssueVM);
+struct ValidationIssueContract<'a>(
+    /// Borrowed issue whose field references use the published contract spelling.
+    &'a ValidationIssueVM
+);
 
 impl Serialize for ValidationIssueContract<'_> {
+    /// Writes the path, field references and message for a validation issue.
     fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
     where
         S: Serializer,
@@ -381,9 +417,13 @@ impl Serialize for ValidationIssueContract<'_> {
 /// panel/after-helper components are render-only values with no contract data, so they
 /// are omitted; a populated authoring/media-tools value and a non-empty tab list are
 /// encoded as nested objects/arrays.
-struct LocalizedTabsContract<'a>(&'a LocalizedTabsProps);
+struct LocalizedTabsContract<'a>(
+    /// Borrowed render model whose serializable members form the localized-tab contract.
+    &'a LocalizedTabsProps
+);
 
 impl Serialize for LocalizedTabsContract<'_> {
+    /// Writes the localized fields and any populated authoring, media or tab data.
     fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
     where
         S: Serializer,
@@ -410,9 +450,13 @@ impl Serialize for LocalizedTabsContract<'_> {
 }
 
 /// Serialize one localized-tabs authoring contract value.
-struct AuthoringPropsContract<'a>(&'a LocalizedTabsAuthoringProps);
+struct AuthoringPropsContract<'a>(
+    /// Borrowed authoring state and presentation text for localized tabs.
+    &'a LocalizedTabsAuthoringProps
+);
 
 impl Serialize for AuthoringPropsContract<'_> {
+    /// Writes translation availability, checkbox state and translation status labels.
     fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
     where
         S: Serializer,
@@ -450,9 +494,13 @@ impl Serialize for AuthoringPropsContract<'_> {
 ///
 /// The request is a render-only transport value, not contract data, so it is omitted;
 /// every string identity and a non-empty attachment list are encoded.
-struct MediaToolsContract<'a>(&'a LocalizedMediaToolsProps);
+struct MediaToolsContract<'a>(
+    /// Borrowed attachment-tool data; the native request is render-only.
+    &'a LocalizedMediaToolsProps
+);
 
 impl Serialize for MediaToolsContract<'_> {
+    /// Writes the media tool's mount identities, action URL and any attachments.
     fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
     where
         S: Serializer,
@@ -468,19 +516,20 @@ impl Serialize for MediaToolsContract<'_> {
         state.serialize_field("Label", &self.0.label)?;
         state.serialize_field("OpenURL", &self.0.open_url)?;
         if !self.0.attachments.is_empty() {
-            state.serialize_field(
-                "Attachments",
-                &AttachmentItemsContract(&self.0.attachments),
-            )?;
+            state.serialize_field("Attachments", &AttachmentItemsContract(&self.0.attachments))?;
         }
         state.end()
     }
 }
 
 /// Serialize the localized-tab list.
-struct LocalizedTabsListContract<'a>(&'a [LocalizedTab]);
+struct LocalizedTabsListContract<'a>(
+    /// Borrowed tabs in their configured language order.
+    &'a [LocalizedTab]
+);
 
 impl Serialize for LocalizedTabsListContract<'_> {
+    /// Writes each tab as an entry in the localized-tab contract list.
     fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
     where
         S: Serializer,
@@ -494,9 +543,13 @@ impl Serialize for LocalizedTabsListContract<'_> {
 }
 
 /// Serialize one localized-tab contract value.
-struct LocalizedTabContract<'a>(&'a LocalizedTab);
+struct LocalizedTabContract<'a>(
+    /// Borrowed localized tab with validation and display data.
+    &'a LocalizedTab
+);
 
 impl Serialize for LocalizedTabContract<'_> {
+    /// Writes tab state, field values and any reported validation issues.
     fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
     where
         S: Serializer,
@@ -512,8 +565,14 @@ impl Serialize for LocalizedTabContract<'_> {
             state.serialize_field("Errors", &ValidationIssuesContract(&self.0.errors))?;
         }
         state.serialize_field("FieldKey", &self.0.field_key)?;
-        state.serialize_field("FieldValue", &crate::byte_text::encoding_text(self.0.field_value.as_bytes()))?;
-        state.serialize_field("FormatValue", &crate::byte_text::encoding_text(self.0.format_value.as_bytes()))?;
+        state.serialize_field(
+            "FieldValue",
+            &crate::byte_text::encoding_text(self.0.field_value.as_bytes()),
+        )?;
+        state.serialize_field(
+            "FormatValue",
+            &crate::byte_text::encoding_text(self.0.format_value.as_bytes()),
+        )?;
         state.serialize_field("FieldID", &self.0.field_id)?;
         state.serialize_field("FieldLabel", &self.0.field_label)?;
         state.end()
@@ -521,9 +580,13 @@ impl Serialize for LocalizedTabContract<'_> {
 }
 
 /// Serialize one media-attachment-manager contract value.
-struct MediaManagerContract<'a>(&'a MediaAttachmentManagerProps);
+struct MediaManagerContract<'a>(
+    /// Borrowed attachment manager with its mounts and actions.
+    &'a MediaAttachmentManagerProps
+);
 
 impl Serialize for MediaManagerContract<'_> {
+    /// Writes the manager's scope, owner, action URLs and optional attachments.
     fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
     where
         S: Serializer,
@@ -536,19 +599,20 @@ impl Serialize for MediaManagerContract<'_> {
         state.serialize_field("CreateURL", &self.0.create_url)?;
         state.serialize_field("MutationURL", &self.0.mutation_url)?;
         if !self.0.attachments.is_empty() {
-            state.serialize_field(
-                "Attachments",
-                &AttachmentItemsContract(&self.0.attachments),
-            )?;
+            state.serialize_field("Attachments", &AttachmentItemsContract(&self.0.attachments))?;
         }
         state.end()
     }
 }
 
 /// Serialize the media surface mount identities.
-struct SurfaceMountsContract<'a>(&'a MediaSurfaceMounts);
+struct SurfaceMountsContract<'a>(
+    /// Borrowed identities of the media surface's form and dialog mounts.
+    &'a MediaSurfaceMounts
+);
 
 impl Serialize for SurfaceMountsContract<'_> {
+    /// Writes the mount identifiers needed to target later media patches.
     fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
     where
         S: Serializer,
@@ -565,9 +629,13 @@ impl Serialize for SurfaceMountsContract<'_> {
 }
 
 /// Serialize the attachment form-item list.
-struct AttachmentItemsContract<'a>(&'a [MediaAttachmentFormItem]);
+struct AttachmentItemsContract<'a>(
+    /// Borrowed attachment records in their existing display order.
+    &'a [MediaAttachmentFormItem]
+);
 
 impl Serialize for AttachmentItemsContract<'_> {
+    /// Writes attachment records as an ordered sequence.
     fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
     where
         S: Serializer,
@@ -581,9 +649,13 @@ impl Serialize for AttachmentItemsContract<'_> {
 }
 
 /// Serialize one media attachment form-item contract value.
-struct AttachmentItemContract<'a>(&'a MediaAttachmentFormItem);
+struct AttachmentItemContract<'a>(
+    /// Borrowed attachment form item and its resolved presentation values.
+    &'a MediaAttachmentFormItem
+);
 
 impl Serialize for AttachmentItemContract<'_> {
+    /// Writes the stored and resolved attachment fields required by the form contract.
     fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
     where
         S: Serializer,
@@ -614,6 +686,7 @@ impl Serialize for AttachmentItemContract<'_> {
 
 /// Serialize the rendered form status as the published contract value.
 impl Serialize for FormStatusVM {
+    /// Writes the form's code, issue list, submission gate and rehydration state.
     fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
     where
         S: Serializer,
@@ -630,6 +703,7 @@ impl Serialize for FormStatusVM {
 
 /// Serialize one rendered field option as the published contract value.
 impl Serialize for ResourceFieldOptionVM {
+    /// Writes the submitted value, display label, selection marker and attributes.
     fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
     where
         S: Serializer,
@@ -645,6 +719,7 @@ impl Serialize for ResourceFieldOptionVM {
 
 /// Serialize one rendered field as the published contract value.
 impl Serialize for ResourceFieldVM {
+    /// Writes field identity and editor data, including any localized tabs or media manager.
     fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
     where
         S: Serializer,
@@ -683,6 +758,7 @@ impl Serialize for ResourceFieldVM {
 
 /// Serialize one rendered section as the published contract value.
 impl Serialize for ResourceFormSectionVM {
+    /// Writes the section identity, display text and ordered fields.
     fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
     where
         S: Serializer,
@@ -698,6 +774,7 @@ impl Serialize for ResourceFormSectionVM {
 
 /// Serialize the rendered form page as the published `#ResourceFormPageVM` value.
 impl Serialize for ResourceFormPageVM {
+    /// Writes the page contract, including routes, form actions and widgets.
     fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
     where
         S: Serializer,
@@ -732,11 +809,21 @@ pub fn build_resource_form_sections(
     }
     let section_count = definition.sections.len();
     let mut sections = Vec::with_capacity(section_count);
-    for section_index in 0..section_count {
-        let section_definition = definition.sections.with(|sections| sections[section_index].clone());
+    let mut section_index = 0;
+    while let Some(section_definition) = definition.sections.with(|sections| {
+        sections
+            .get(section_index)
+            .filter(|_| section_index < section_count)
+            .cloned()
+    }) {
+        section_index += 1;
         let mut section = ResourceFormSectionVM {
             key: section_definition.key.clone(),
-            title: translate(translate_key, request, section_definition.title_key.as_str()),
+            title: translate(
+                translate_key,
+                request,
+                section_definition.title_key.as_str(),
+            ),
             description: translate(
                 translate_key,
                 request,
@@ -744,8 +831,15 @@ pub fn build_resource_form_sections(
             ),
             fields: Vec::with_capacity(section_definition.fields.len()),
         };
-        for field_index in 0..section_definition.fields.len() {
-            let field_definition = section_definition.fields.with(|fields| fields[field_index].clone());
+        let field_count = section_definition.fields.len();
+        let mut field_index = 0;
+        while let Some(field_definition) = section_definition.fields.with(|fields| {
+            fields
+                .get(field_index)
+                .filter(|_| field_index < field_count)
+                .cloned()
+        }) {
+            field_index += 1;
             let field_state = state
                 .get(&canonical_form_field_state_key(&field_definition))
                 .cloned()
@@ -840,17 +934,18 @@ pub fn attach_validation_issues_to_form_sections(
     for section in &mut sections {
         for field in &mut section.fields {
             let matched = validation_issues_for_resource_field(field, issues);
-            if matched.is_empty() {
+            let Some(first) = matched.first() else {
                 continue;
-            }
+            };
             field.error = true;
             field.errors = clone_validation_issue_vms(&field.errors);
             field.errors.extend(matched.iter().cloned());
             if field.error_message.trim().is_empty() {
-                field.error_message = matched[0].message.clone();
+                field.error_message.clone_from(&first.message);
             }
             if let Some(localized_tabs) = field.localized_tabs.as_ref() {
-                let tabs = attach_validation_issues_to_localized_tabs(localized_tabs, field, &matched);
+                let tabs =
+                    attach_validation_issues_to_localized_tabs(localized_tabs, field, &matched);
                 field.localized_tabs = Some(Arc::new(tabs));
             }
         }
@@ -858,6 +953,7 @@ pub fn attach_validation_issues_to_form_sections(
     sections
 }
 
+/// Collects each issue that addresses the field by identity, name or path.
 fn validation_issues_for_resource_field(
     field: &ResourceFieldVM,
     issues: &[ValidationIssueVM],
@@ -892,6 +988,7 @@ fn validation_issues_for_resource_field(
     matched
 }
 
+/// Copies the tabs, adds matching issues and fills the first missing error summary.
 fn attach_validation_issues_to_localized_tabs(
     props: &LocalizedTabsProps,
     field: &ResourceFieldVM,
@@ -903,19 +1000,20 @@ fn attach_validation_issues_to_localized_tabs(
     let mut props = props.clone();
     for tab in &mut props.tabs {
         let matched = validation_issues_for_localized_tab(field, tab, issues);
-        if matched.is_empty() {
+        let Some(first) = matched.first() else {
             continue;
-        }
+        };
         tab.error = true;
         tab.errors = clone_validation_issue_vms(&tab.errors);
         tab.errors.extend(matched.iter().cloned());
         if tab.error_message.trim().is_empty() {
-            tab.error_message = matched[0].message.clone();
+            tab.error_message.clone_from(&first.message);
         }
     }
     props
 }
 
+/// Collects issues whose field candidates or paths identify this language tab.
 fn validation_issues_for_localized_tab(
     field: &ResourceFieldVM,
     tab: &LocalizedTab,
@@ -931,6 +1029,7 @@ fn validation_issues_for_localized_tab(
         .collect()
 }
 
+/// Checks candidate field names first, then looks for the tab language in the issue path.
 fn validation_issue_matches_localized_tab(
     field: &ResourceFieldVM,
     tab: &LocalizedTab,
@@ -951,6 +1050,7 @@ fn validation_issue_matches_localized_tab(
         .any(|issue_candidate| localized_path_matches_language(issue_candidate, lang))
 }
 
+/// Builds candidate tab field identities using each supported language separator.
 fn localized_tab_validation_candidates(field: &ResourceFieldVM, tab: &LocalizedTab) -> Vec<String> {
     let lang = tab.value.trim();
     let bases = compact_distinct_strings([
@@ -968,6 +1068,7 @@ fn localized_tab_validation_candidates(field: &ResourceFieldVM, tab: &LocalizedT
     compact_distinct_strings(candidates.iter().map(String::as_str))
 }
 
+/// Collects issue field names and the supported path-separator spellings.
 fn localized_tab_issue_candidates(issue: &ValidationIssueVM) -> Vec<String> {
     let mut candidates = compact_distinct_strings([
         issue.field_id.as_str(),
@@ -982,6 +1083,7 @@ fn localized_tab_issue_candidates(issue: &ValidationIssueVM) -> Vec<String> {
     compact_distinct_strings(candidates.iter().map(String::as_str))
 }
 
+/// Matches a tab field or a descendant path after trimming and case normalization.
 fn localized_validation_candidate_matches(tab_candidate: &str, issue_candidate: &str) -> bool {
     let tab_candidate = tab_candidate.trim().to_lowercase();
     let issue_candidate = issue_candidate.trim().to_lowercase();
@@ -996,6 +1098,7 @@ fn localized_validation_candidate_matches(tab_candidate: &str, issue_candidate: 
         || issue_candidate.starts_with(&format!("{tab_candidate}-"))
 }
 
+/// Checks whether a normalized validation path contains a language segment.
 fn localized_path_matches_language(path: &str, lang: &str) -> bool {
     let path = path.trim().to_lowercase();
     let lang = lang.trim().to_lowercase();
@@ -1024,10 +1127,12 @@ fn localized_path_matches_language(path: &str, lang: &str) -> bool {
     false
 }
 
+/// Copies the owned field-attribute map for an independently mutable view model.
 fn clone_string_map(source: &BTreeMap<String, String>) -> BTreeMap<String, String> {
     source.clone()
 }
 
+/// Copies form options, including their submission values, selection state and attributes.
 fn clone_field_options(source: &[ResourceFieldOptionVM]) -> Vec<ResourceFieldOptionVM> {
     if source.is_empty() {
         return Vec::new();
@@ -1043,6 +1148,7 @@ fn clone_field_options(source: &[ResourceFieldOptionVM]) -> Vec<ResourceFieldOpt
         .collect()
 }
 
+/// Trims candidates, drops empty values and retains the first spelling of each distinct value.
 fn compact_distinct_strings<'a>(values: impl IntoIterator<Item = &'a str>) -> Vec<String> {
     let mut result = Vec::new();
     let mut seen = std::collections::BTreeSet::new();
@@ -1059,6 +1165,7 @@ fn compact_distinct_strings<'a>(values: impl IntoIterator<Item = &'a str>) -> Ve
     result
 }
 
+/// Matches an exact resource field or a dot- or underscore-delimited descendant.
 fn validation_field_candidate_matches(field_candidate: &str, candidate: &str) -> bool {
     let field_candidate = field_candidate.trim();
     let candidate = candidate.trim();

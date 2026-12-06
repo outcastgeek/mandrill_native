@@ -1,9 +1,12 @@
+//! Autocomplete markup, configuration, and rendering helpers.
+
 #![allow(non_snake_case)]
 
 use crate::components::{ComponentInfo, shared};
 use maud::{Markup, html};
 use std::collections::BTreeMap;
 
+/// Registry entries identifying the renderers exported by this module.
 pub const COMPONENTS: &[ComponentInfo] = &[
     ComponentInfo {
         family: "unstyled",
@@ -28,15 +31,21 @@ pub const COMPONENTS: &[ComponentInfo] = &[
 ];
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
+/// Value describing option in component rendering.
 pub struct Option {
+    /// Visible label displayed alongside the component's value or control.
     pub label: String,
+    /// Current value used to render the component.
     pub value: String,
+    /// Description used when rendering this component.
     pub description: String,
+    /// Whether the control is rendered in its disabled state.
     pub disabled: bool,
 }
 
 impl Option {
     #[must_use]
+    /// Constructs this value from the supplied configuration.
     pub fn new(label: impl Into<String>, value: impl Into<String>) -> Self {
         Self {
             label: label.into(),
@@ -45,44 +54,87 @@ impl Option {
         }
     }
     #[must_use]
+    /// Sets `description` and returns the updated properties.
     pub fn with_description(mut self, value: impl Into<String>) -> Self {
         self.description = value.into();
         self
     }
     #[must_use]
+    /// Sets `disabled` and returns the updated properties. Whether the control is rendered in its disabled state.
     pub const fn with_disabled(mut self, value: bool) -> Self {
         self.disabled = value;
         self
     }
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct AutocompleteProps {
-    pub name: String,
-    pub id: String,
-    pub placeholder: String,
-    pub value: String,
-    pub datalist_id: String,
-    pub options: Vec<Option>,
-    pub size: &'static str,
-    pub disabled: bool,
-    pub required: bool,
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+/// Value describing autocomplete validation in component rendering.
+pub struct AutocompleteValidation {
+    /// Error content or state displayed by the component.
     pub error: bool,
-    pub error_message: String,
+    /// Whether to display error.
     pub show_error: bool,
-    pub full_width: bool,
-    pub class: String,
-    pub attributes: BTreeMap<String, String>,
-    pub aria_label: String,
-    pub aria_described_by: String,
+    /// Whether assistive technology should treat the field value as invalid.
     pub aria_invalid: bool,
+}
+
+impl Default for AutocompleteValidation {
+    /// Creates the initial property values with `error = false`, `show_error = true`, `aria_invalid = false`.
+    fn default() -> Self {
+        Self {
+            error: false,
+            show_error: true,
+            aria_invalid: false,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+/// Configuration for rendering autocomplete markup.
+pub struct AutocompleteProps {
+    /// Validation configuration used by the form or field.
+    pub validation: AutocompleteValidation,
+    /// Name used to identify this value in forms or component state.
+    pub name: String,
+    /// DOM identifier used to associate this element with labels and controls.
+    pub id: String,
+    /// Prompt displayed while the input has no value.
+    pub placeholder: String,
+    /// Current value used to render the component.
+    pub value: String,
+    /// DOM identifier for the datalist element or controlled region.
+    pub datalist_id: String,
+    /// Ordered options rendered by this component.
+    pub options: Vec<Option>,
+    /// Size token used to choose dimensions, spacing, or typography.
+    pub size: &'static str,
+    /// Whether the control is rendered in its disabled state.
+    pub disabled: bool,
+    /// Whether the form control requires a value for submission.
+    pub required: bool,
+    /// Validation message displayed for an invalid value.
+    pub error_message: String,
+    /// Whether the component stretches to the full width of its container.
+    pub full_width: bool,
+    /// Additional CSS classes merged into the rendered element's class list.
+    pub class: String,
+    /// Additional named HTML attributes available to the renderer.
+    pub attributes: BTreeMap<String, String>,
+    /// Accessible name supplied to assistive technology.
+    pub aria_label: String,
+    /// IDs of elements that provide an accessible description.
+    pub aria_described_by: String,
+    /// Hidden field name used when rendering this component.
     pub hidden_field_name: String,
+    /// DOM identifier for the hidden field element or controlled region.
     pub hidden_field_id: String,
 }
 
 impl Default for AutocompleteProps {
+    /// Creates the initial property values with `size = shared::SIZE_MD`, `disabled = false`, `required = false`, `full_width = false`.
     fn default() -> Self {
         Self {
+            validation: AutocompleteValidation::default(),
             name: String::new(),
             id: String::new(),
             placeholder: String::new(),
@@ -92,15 +144,12 @@ impl Default for AutocompleteProps {
             size: shared::SIZE_MD,
             disabled: false,
             required: false,
-            error: false,
             error_message: String::new(),
-            show_error: true,
             full_width: false,
             class: String::new(),
             attributes: BTreeMap::new(),
             aria_label: String::new(),
             aria_described_by: String::new(),
-            aria_invalid: false,
             hidden_field_name: String::new(),
             hidden_field_id: String::new(),
         }
@@ -109,93 +158,111 @@ impl Default for AutocompleteProps {
 
 impl AutocompleteProps {
     #[must_use]
+    /// Sets `name` and returns the updated properties. Name used to identify this value in forms or component state.
     pub fn with_name(mut self, value: impl Into<String>) -> Self {
         self.name = value.into();
         self
     }
     #[must_use]
+    /// Sets `id` and returns the updated properties. DOM identifier used to associate this element with labels and controls.
     pub fn with_id(mut self, value: impl Into<String>) -> Self {
         self.id = value.into();
         self
     }
     #[must_use]
+    /// Sets `placeholder` and returns the updated properties. Prompt displayed while the input has no value.
     pub fn with_placeholder(mut self, value: impl Into<String>) -> Self {
         self.placeholder = value.into();
         self
     }
     #[must_use]
+    /// Sets `value` and returns the updated properties. Current value used to render the component.
     pub fn with_value(mut self, value: impl Into<String>) -> Self {
         self.value = value.into();
         self
     }
     #[must_use]
+    /// Sets `datalist_id` and returns the updated properties.
     pub fn with_datalist_id(mut self, value: impl Into<String>) -> Self {
         self.datalist_id = value.into();
         self
     }
     #[must_use]
+    /// Sets `options` and returns the updated properties.
     pub fn with_options(mut self, value: Vec<Option>) -> Self {
         self.options = value;
         self
     }
     #[must_use]
+    /// Sets `size` and returns the updated properties. Size token used to choose dimensions, spacing, or typography.
     pub const fn with_size(mut self, value: &'static str) -> Self {
         self.size = value;
         self
     }
     #[must_use]
+    /// Sets `disabled` and returns the updated properties. Whether the control is rendered in its disabled state.
     pub const fn with_disabled(mut self, value: bool) -> Self {
         self.disabled = value;
         self
     }
     #[must_use]
+    /// Sets `required` and returns the updated properties. Whether the form control requires a value for submission.
     pub const fn with_required(mut self, value: bool) -> Self {
         self.required = value;
         self
     }
     #[must_use]
+    /// Sets `error_message` and returns the updated properties. Validation message displayed for an invalid value.
     pub fn with_error(mut self, error: bool, message: impl Into<String>) -> Self {
-        self.error = error;
+        self.validation.error = error;
         self.error_message = message.into();
-        self.aria_invalid = error;
+        self.validation.aria_invalid = error;
         self
     }
     #[must_use]
+    /// Sets `validation.show_error` and returns the updated properties.
     pub const fn with_show_error(mut self, value: bool) -> Self {
-        self.show_error = value;
+        self.validation.show_error = value;
         self
     }
     #[must_use]
+    /// Sets `full_width` and returns the updated properties. Whether the component stretches to the full width of its container.
     pub const fn with_full_width(mut self, value: bool) -> Self {
         self.full_width = value;
         self
     }
     #[must_use]
+    /// Sets `class` and returns the updated properties. Additional CSS classes merged into the rendered element's class list.
     pub fn with_class(mut self, value: impl Into<String>) -> Self {
         self.class = value.into();
         self
     }
     #[must_use]
+    /// Adds or replaces one named attribute and returns the updated properties.
     pub fn with_attribute(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
         self.attributes.insert(name.into(), value.into());
         self
     }
     #[must_use]
+    /// Sets `aria_label` and returns the updated properties. Accessible name supplied to assistive technology.
     pub fn with_aria_label(mut self, value: impl Into<String>) -> Self {
         self.aria_label = value.into();
         self
     }
     #[must_use]
+    /// Sets `aria_described_by` and returns the updated properties. IDs of elements that provide an accessible description.
     pub fn with_aria_described_by(mut self, value: impl Into<String>) -> Self {
         self.aria_described_by = value.into();
         self
     }
     #[must_use]
+    /// Sets `validation.aria_invalid` and returns the updated properties.
     pub const fn with_aria_invalid(mut self, value: bool) -> Self {
-        self.aria_invalid = value;
+        self.validation.aria_invalid = value;
         self
     }
     #[must_use]
+    /// Sets `hidden_field_name`, `hidden_field_id` and returns the updated properties.
     pub fn with_hidden_field(mut self, name: impl Into<String>, id: impl Into<String>) -> Self {
         self.hidden_field_name = name.into();
         self.hidden_field_id = id.into();
@@ -203,11 +270,12 @@ impl AutocompleteProps {
     }
 
     #[must_use]
+    /// Computes classes from `size`, `validation`, `full_width`, `class`.
     pub fn build_classes(&self) -> String {
         shared::build_classes(&[
             "w-full rounded-md border border-input bg-background px-3 py-2 text-sm ring-offset-background placeholder:text-muted-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 disabled:cursor-not-allowed disabled:opacity-50 transition-all duration-150",
             shared::input_size_classes(self.size),
-            if self.error {
+            if self.validation.error {
                 "border-destructive focus-visible:ring-destructive"
             } else {
                 ""
@@ -218,6 +286,7 @@ impl AutocompleteProps {
     }
 
     #[must_use]
+    /// Computes wrapper classes from `full_width`.
     pub fn build_wrapper_classes(&self) -> String {
         shared::build_classes(&[
             "relative inline-flex items-center",
@@ -226,6 +295,7 @@ impl AutocompleteProps {
     }
 
     #[must_use]
+    /// Returns datalist id for the current component configuration.
     pub fn get_datalist_id(&self) -> String {
         if !self.datalist_id.is_empty() {
             self.datalist_id.clone()
@@ -237,6 +307,7 @@ impl AutocompleteProps {
     }
 
     #[must_use]
+    /// Returns hidden field id for the current component configuration.
     pub fn get_hidden_field_id(&self) -> String {
         if !self.hidden_field_id.is_empty() {
             self.hidden_field_id.clone()
@@ -248,6 +319,7 @@ impl AutocompleteProps {
     }
 
     #[must_use]
+    /// Returns error id for the current component configuration.
     pub fn get_error_id(&self) -> String {
         if self.id.is_empty() {
             String::new()
@@ -257,6 +329,7 @@ impl AutocompleteProps {
     }
 
     #[must_use]
+    /// Builds attributes from component configuration and supplied attribute values.
     pub fn build_attributes(&self) -> BTreeMap<String, String> {
         let mut attrs = self.attributes.clone();
         if !self.aria_label.is_empty() {
@@ -268,26 +341,29 @@ impl AutocompleteProps {
                 self.aria_described_by.clone(),
             );
         }
-        if self.aria_invalid {
+        if self.validation.aria_invalid {
             attrs.insert("aria-invalid".to_string(), "true".to_string());
         }
         attrs
     }
 }
 
-fn optional(value: &str) -> std::option::Option<&str> {
+/// Computes optional for the component's markup or client-side bindings.
+const fn optional(value: &str) -> std::option::Option<&str> {
     if value.is_empty() { None } else { Some(value) }
 }
 
+/// Computes attr for the component's markup or client-side bindings.
 fn attr<'a>(attrs: &'a BTreeMap<String, String>, name: &str) -> std::option::Option<&'a str> {
     shared::attr_value(attrs, name)
 }
 
+/// Computes described by for the component's markup or client-side bindings.
 fn described_by<'a>(
     props: &'a AutocompleteProps,
     attrs: &'a BTreeMap<String, String>,
 ) -> std::option::Option<String> {
-    if props.error && !props.get_error_id().is_empty() {
+    if props.validation.error && !props.get_error_id().is_empty() {
         Some(props.get_error_id())
     } else {
         attr(attrs, "aria-describedby").map(str::to_string)
@@ -295,6 +371,7 @@ fn described_by<'a>(
 }
 
 #[must_use]
+/// Computes build options map signal for the component's markup or client-side bindings.
 pub fn buildOptionsMapSignal(signal_name: &str, options: &[Option]) -> String {
     let entries = options
         .iter()
@@ -311,6 +388,7 @@ pub fn buildOptionsMapSignal(signal_name: &str, options: &[Option]) -> String {
     format!("{{ {signal_name}: {{{entries}}} }}")
 }
 
+/// Computes json escape for the component's markup or client-side bindings.
 fn json_escape(value: &str) -> String {
     value
         .replace('\\', "\\\\")
@@ -320,15 +398,18 @@ fn json_escape(value: &str) -> String {
 }
 
 #[must_use]
+/// Renders autocomplete markup.
 pub fn Autocomplete(props: &AutocompleteProps) -> Markup {
     render_autocomplete(props, None)
 }
 
 #[must_use]
+/// Renders autocomplete with datastar markup.
 pub fn AutocompleteWithDatastar(props: &AutocompleteProps, signal_name: &str) -> Markup {
     render_autocomplete(props, Some(signal_name))
 }
 
+/// Render autocomplete for the component's rendered output.
 fn render_autocomplete(
     props: &AutocompleteProps,
     signal_name: std::option::Option<&str>,
@@ -375,7 +456,7 @@ fn render_autocomplete(
                 {}
             }
         }
-        @if props.error && props.show_error && !props.error_message.is_empty() {
+        @if props.validation.error && props.validation.show_error && !props.error_message.is_empty() {
             p id=(props.get_error_id()) class="mt-1 text-sm text-destructive" role="alert" {
                 (&props.error_message)
             }
@@ -384,6 +465,7 @@ fn render_autocomplete(
 }
 
 #[must_use]
+/// Renders autocomplete with label markup.
 pub fn AutocompleteWithLabel(
     props: &AutocompleteProps,
     label: impl Into<String>,
@@ -404,7 +486,7 @@ pub fn AutocompleteWithLabel(
                 }
             }
             (Autocomplete(props))
-            @if !helper_text.is_empty() && !props.error {
+            @if !helper_text.is_empty() && !props.validation.error {
                 p class="text-sm text-muted-foreground" { (&helper_text) }
             }
         }
@@ -412,6 +494,7 @@ pub fn AutocompleteWithLabel(
 }
 
 #[must_use]
+/// Renders autocomplete with datastar and label markup.
 pub fn AutocompleteWithDatastarAndLabel(
     props: &AutocompleteProps,
     signal_name: &str,
@@ -433,7 +516,7 @@ pub fn AutocompleteWithDatastarAndLabel(
                 }
             }
             (AutocompleteWithDatastar(props, signal_name))
-            @if !helper_text.is_empty() && !props.error {
+            @if !helper_text.is_empty() && !props.validation.error {
                 p class="text-sm text-muted-foreground" { (&helper_text) }
             }
         }
@@ -441,9 +524,11 @@ pub fn AutocompleteWithDatastarAndLabel(
 }
 
 #[cfg(test)]
+/// Rendering and property contract checks for this module.
 mod tests {
     use super::*;
 
+    /// Computes options for the component's markup or client-side bindings.
     fn options() -> Vec<Option> {
         vec![
             Option::new("<Alpha>", "a").with_description("First"),
@@ -454,10 +539,11 @@ mod tests {
     }
 
     #[test]
+    /// Verifies autocomplete helpers cover defaults ids attrs classes and json signal.
     fn autocomplete_helpers_cover_defaults_ids_attrs_classes_and_json_signal() {
         let props = AutocompleteProps::default();
         assert_eq!(props.size, shared::SIZE_MD);
-        assert!(props.show_error);
+        assert!(props.validation.show_error);
         assert_eq!(props.get_datalist_id(), "List");
         assert_eq!(props.get_hidden_field_id(), "Value");
         assert_eq!(props.get_error_id(), "");
@@ -531,6 +617,7 @@ mod tests {
     }
 
     #[test]
+    /// Verifies native autocomplete renders options hidden field errors and label variations.
     fn native_autocomplete_renders_options_hidden_field_errors_and_label_variations() {
         let props = AutocompleteProps::default()
             .with_name("city")
@@ -576,6 +663,7 @@ mod tests {
     }
 
     #[test]
+    /// Verifies datastar autocomplete renders signal map value only bind and label.
     fn datastar_autocomplete_renders_signal_map_value_only_bind_and_label() {
         let props = AutocompleteProps::default()
             .with_name("city")

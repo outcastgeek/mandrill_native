@@ -57,18 +57,16 @@ pub fn build_resource_detail_sections(
         let section = SectionVM {
             key: section_definition.key.clone(),
             title: first_detail_text(&[
-                value.map(|value| value.title.clone()).unwrap_or_default(),
+                value.map_or_default(|value| value.title.clone()),
                 translate_detail_key(request, translate, &section_definition.title_key),
             ]),
             description: first_detail_text(&[
-                value
-                    .map(|value| value.description.clone())
-                    .unwrap_or_default(),
+                value.map_or_default(|value| value.description.clone()),
                 translate_detail_key(request, translate, &section_definition.description_key),
             ]),
-            body: value.map(|value| value.body.clone()).unwrap_or_default(),
-            body_is_html: value.map(|value| value.body_is_html).unwrap_or(false),
-            items: value.map(|value| value.items.clone()).unwrap_or_default(),
+            body: value.map_or_default(|value| value.body.clone()),
+            body_is_html: value.is_some_and(|value| value.body_is_html),
+            items: value.map_or_default(|value| value.items.clone()),
             fields: detail_fields(
                 request,
                 &section_definition,
@@ -144,10 +142,10 @@ pub fn resource_detail_set_body_section(
 /// Resolve the state key for a declared detail field.
 #[must_use]
 pub fn resource_detail_field_state_key(field: &ResourceDetailFieldDefinition) -> String {
-    if !field.name.is_empty() {
-        field.name.clone()
-    } else {
+    if field.name.is_empty() {
         field.key.as_str().to_owned()
+    } else {
+        field.name.clone()
     }
 }
 
@@ -171,7 +169,11 @@ fn detail_fields(
     let mut fields = Vec::with_capacity(declared.len());
     for field in declared {
         let value = values
-            .and_then(|values| values.get(&resource_detail_field_state_key(&field)).cloned())
+            .and_then(|values| {
+                values
+                    .get(&resource_detail_field_state_key(&field))
+                    .cloned()
+            })
             .unwrap_or_default();
         if value.is_empty() {
             continue;
@@ -193,10 +195,10 @@ fn translate_detail_key(
     translate: Option<&TranslateKeyFunc<Request>>,
     key: &str,
 ) -> String {
-    match translate {
-        Some(translate) => translate(request, key),
-        None => key.trim().to_owned(),
-    }
+    translate.map_or_else(
+        || key.trim().to_owned(),
+        |translate| translate(request, key),
+    )
 }
 
 /// The first trimmed non-blank value.

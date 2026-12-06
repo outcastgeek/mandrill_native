@@ -16,7 +16,7 @@ use std::net::{IpAddr, SocketAddr};
 use std::num::{NonZeroU64, NonZeroUsize};
 use std::path::PathBuf;
 use std::sync::Arc;
-use tower_http::cors::{Any, CorsLayer};
+use tower_http::cors::{AllowHeaders, AllowMethods, AllowOrigin, Any, CorsLayer, ExposeHeaders};
 
 /// Prepared absolute HTTP(S) origin without credentials, path, query or fragment.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -25,6 +25,9 @@ pub struct CorsOrigin(HeaderValue);
 impl CorsOrigin {
     /// Validate an origin once before native serving. Opaque `null` and wildcards
     /// are separate policy choices rather than credentialed explicit origins.
+    ///
+    /// # Errors
+    /// Returns a configuration error for invalid origin syntax, authority, scheme, or header representation.
     pub fn new(value: &str) -> Result<Self, WebError> {
         let uri: Uri = value
             .parse()
@@ -42,7 +45,7 @@ impl CorsOrigin {
             return Err(WebError::Configuration("CORS origin".into()));
         }
         let canonical = format!("{}://{}", uri.scheme_str().unwrap_or(""), authority);
-        HeaderValue::from_str(&canonical)
+        HeaderValue::try_from(canonical)
             .map(Self)
             .map_err(|_| WebError::Configuration("CORS origin".into()))
     }
@@ -54,7 +57,10 @@ pub enum CorsOrigins {
     /// Public wildcard; incompatible with credentialed browser requests.
     Any,
     /// Nonempty prepared origins, checked for duplicates.
-    Explicit(Vec<CorsOrigin>),
+    Explicit(
+        /// Origins explicitly allowed by this policy.
+        Vec<CorsOrigin>,
+    ),
 }
 /// Validated native CORS selection; response/preflight handling uses Tower HTTP.
 #[derive(Clone)]
@@ -76,15 +82,18 @@ pub struct CorsPolicy {
 impl CorsPolicy {
     /// Reject wildcard credentials and empty/duplicate explicit origins. Methods,
     /// headers and exposure remain caller supplied; no permissive defaults appear.
+    ///
+    /// # Errors
+    /// Returns a configuration error for wildcard credentials, empty or duplicate explicit origins, empty methods, or invalid max-age.
     pub fn new(
-        origins: CorsOrigins,
+        mut origins: CorsOrigins,
         methods: Vec<Method>,
         headers: Vec<HeaderName>,
         expose: Vec<HeaderName>,
         credentials: bool,
         max_age: Option<std::time::Duration>,
     ) -> Result<Self, WebError> {
-        match &origins {
+        match &mut origins {
             CorsOrigins::Any if credentials => {
                 return Err(WebError::Configuration("wildcard CORS credentials".into()));
             }
@@ -93,11 +102,12 @@ impl CorsPolicy {
                 if values.is_empty() {
                     return Err(WebError::Configuration("empty CORS origins".into()));
                 }
-                let mut unique = std::collections::BTreeSet::new();
-                for value in values {
-                    if !unique.insert(value.0.as_bytes()) {
-                        return Err(WebError::Configuration("duplicate CORS origin".into()));
-                    }
+                values.sort_unstable_by(|left, right| left.0.as_bytes().cmp(right.0.as_bytes()));
+                if values
+                    .windows(2)
+                    .any(|pair| matches!(pair, [left, right] if left == right))
+                {
+                    return Err(WebError::Configuration("duplicate CORS origin".into()));
                 }
             }
         }
@@ -105,6 +115,13 @@ impl CorsPolicy {
             return Err(WebError::Configuration(
                 "CORS methods/max-age seconds".into(),
             ));
+        }
+        if credentials
+            && (matches!(methods.as_slice(), [method] if method.as_str() == "*")
+                || matches!(headers.as_slice(), [header] if header.as_str() == "*")
+                || matches!(expose.as_slice(), [header] if header.as_str() == "*"))
+        {
+            return Err(WebError::Configuration("wildcard CORS credentials".into()));
         }
         Ok(Self {
             origins,
@@ -119,15 +136,15 @@ impl CorsPolicy {
     /// route authentication so preflight follows the declared browser policy.
     pub fn native(&self) -> CorsLayer {
         let layer = CorsLayer::new()
-            .allow_methods(self.methods.clone())
-            .allow_headers(self.headers.clone())
-            .expose_headers(self.expose.clone())
+            .allow_methods(AllowMethods::list(self.methods.iter().cloned()))
+            .allow_headers(AllowHeaders::list(self.headers.iter().cloned()))
+            .expose_headers(ExposeHeaders::list(self.expose.iter().cloned()))
             .allow_credentials(self.credentials);
         let layer = match &self.origins {
             CorsOrigins::Any => layer.allow_origin(Any),
-            CorsOrigins::Explicit(origins) => {
-                layer.allow_origin(origins.iter().map(|o| o.0.clone()).collect::<Vec<_>>())
-            }
+            CorsOrigins::Explicit(origins) => layer.allow_origin(AllowOrigin::list(
+                origins.iter().map(|origin| origin.0.clone()),
+            )),
         };
         match self.max_age {
             Some(duration) => layer.max_age(duration),
@@ -162,12 +179,15 @@ pub struct ForwardedTransport {
     /// First untrusted client at the edge of the verified proxy suffix.
     pub client: IpAddr,
     /// Checked HTTP(S) scheme, when supplied by the trusted proxy.
-    pub scheme: Option<Arc<str>>,
+    pub scheme: Option<http::uri::Scheme>,
     /// Checked native host authority, when supplied by the trusted proxy.
     pub authority: Option<http::uri::Authority>,
 }
 impl TrustedForwarding {
     /// Require a nonempty explicit transport peer set and positive hop bound.
+    ///
+    /// # Errors
+    /// Returns a configuration error if trusted peers are empty or duplicated.
     pub fn new(
         peers: Vec<IpAddr>,
         hops: NonZeroUsize,
@@ -184,6 +204,9 @@ impl TrustedForwarding {
     }
     /// Accept forwarding only from a configured native socket peer. Parse from the
     /// right and stop at the first untrusted address, preventing forged left prefixes.
+    ///
+    /// # Errors
+    /// Returns metadata errors for malformed, repeated, excessive, or untrusted forwarding chains, schemes, or hosts.
     pub fn resolve(
         &self,
         peer: SocketAddr,
@@ -199,11 +222,13 @@ impl TrustedForwarding {
         let (client, scheme, authority) = match self.header {
             ForwardedHeader::Legacy => {
                 let chain = header_list(headers, "x-forwarded-for", self.hops)?;
-                let scheme = header_list(headers, "x-forwarded-proto", self.hops)?
-                    .next_back();
-                let authority = header_list(headers, "x-forwarded-host", self.hops)?
-                    .next_back();
-                (self.follow_chain(peer.ip(), chain.rev().map(Ok))?, scheme, authority)
+                let scheme = header_list(headers, "x-forwarded-proto", self.hops)?.next_back();
+                let authority = header_list(headers, "x-forwarded-host", self.hops)?.next_back();
+                (
+                    self.follow_chain(peer.ip(), chain.rev().map(Ok))?,
+                    scheme,
+                    authority,
+                )
             }
             ForwardedHeader::Standard => {
                 let entries = header_list(headers, "forwarded", self.hops)?;
@@ -216,16 +241,18 @@ impl TrustedForwarding {
                     .rev()
                     .map(|entry| forwarded_entry(entry).map(|value| value.client));
                 let client = self.follow_chain(peer.ip(), chain)?;
-                (client, last.and_then(|entry| entry.scheme), last.and_then(|entry| entry.authority))
+                (
+                    client,
+                    last.and_then(|entry| entry.scheme),
+                    last.and_then(|entry| entry.authority),
+                )
             }
         };
         let scheme = scheme
-            .map(|value| {
-                if matches!(value, "http" | "https") {
-                    Ok(Arc::from(value))
-                } else {
-                    Err(WebError::Metadata("forwarded scheme".into()))
-                }
+            .map(|value| match value {
+                "http" => Ok(http::uri::Scheme::HTTP),
+                "https" => Ok(http::uri::Scheme::HTTPS),
+                _ => Err(WebError::Metadata("forwarded scheme".into())),
             })
             .transpose()?;
         let authority = authority
@@ -245,6 +272,8 @@ impl TrustedForwarding {
         })
     }
 
+    /// Walk forwarded addresses only while each preceding hop is an explicitly
+    /// trusted peer; stop interpreting the chain at the first untrusted address.
     fn follow_chain<'a>(
         &self,
         mut client: IpAddr,
@@ -268,12 +297,18 @@ impl TrustedForwarding {
 }
 
 #[derive(Clone, Copy)]
+/// Borrowed validated fields from one Forwarded hop; the client field is required.
 struct ForwardedEntry<'a> {
+    /// Required forwarded client field after strict value syntax validation.
     client: &'a str,
+    /// Optional forwarded transport scheme supplied by this hop.
     scheme: Option<&'a str>,
+    /// Optional forwarded host authority supplied by this hop.
     authority: Option<&'a str>,
 }
 
+/// Parse one Forwarded hop, rejecting missing client identity, malformed pairs
+/// and duplicate recognized fields before returning borrowed values.
 fn forwarded_entry(entry: &str) -> Result<ForwardedEntry<'_>, WebError> {
     let mut client = None;
     let mut scheme = None;
@@ -298,7 +333,11 @@ fn forwarded_entry(entry: &str) -> Result<ForwardedEntry<'_>, WebError> {
         }
     }
     let client = client.ok_or_else(|| WebError::Metadata("Forwarded for".into()))?;
-    Ok(ForwardedEntry { client, scheme, authority })
+    Ok(ForwardedEntry {
+        client,
+        scheme,
+        authority,
+    })
 }
 /// Strict RFC token/quoted value handling. Supported address/host values never
 /// need quoted escapes; rejecting them prevents ambiguous proxy-chain parsing.
@@ -344,12 +383,17 @@ fn header_list<'a>(
     Ok(header_items(headers, name))
 }
 
+/// Iterate native comma-separated header items in their original wire-field order.
 fn header_items<'a>(
     headers: &'a HeaderMap,
     name: &'static str,
 ) -> impl DoubleEndedIterator<Item = &'a str> {
     headers.get_all(name).into_iter().flat_map(|header| {
-        header.to_str().ok().into_iter().flat_map(|value| value.split(',').map(str::trim))
+        header
+            .to_str()
+            .ok()
+            .into_iter()
+            .flat_map(|value| value.split(',').map(str::trim))
     })
 }
 /// Prepared HSTS policy. Max age is explicitly supplied in whole seconds.
@@ -365,6 +409,9 @@ pub struct HstsPolicy {
 }
 impl HstsPolicy {
     /// Select HSTS directives explicitly; preload requires includeSubDomains.
+    ///
+    /// # Errors
+    /// Returns a configuration error if preload is selected without subdomains.
     pub fn new(
         seconds: NonZeroU64,
         include_subdomains: bool,
@@ -382,15 +429,29 @@ impl HstsPolicy {
         })
     }
     /// Produce a native validated protocol field; apply only to selected secure transport.
+    ///
+    /// # Errors
+    /// Returns a configuration error if the rendered HSTS value cannot be represented as a native header.
     pub fn header(self) -> Result<HeaderValue, WebError> {
-        let mut value = format!("max-age={}", self.seconds);
-        if self.include_subdomains {
-            value.push_str("; includeSubDomains");
-        }
-        if self.preload {
-            value.push_str("; preload");
-        }
-        HeaderValue::from_str(&value).map_err(|_| WebError::Configuration("HSTS header".into()))
+        use std::io::Write;
+
+        const MAX_HEADER_BYTES: usize =
+            "max-age=18446744073709551615; includeSubDomains; preload".len();
+        let mut bytes = [0; MAX_HEADER_BYTES];
+        let mut remaining = &mut bytes[..];
+        let subdomains = if self.include_subdomains {
+            "; includeSubDomains"
+        } else {
+            ""
+        };
+        let preload = if self.preload { "; preload" } else { "" };
+        write!(remaining, "max-age={}{subdomains}{preload}", self.seconds)
+            .map_err(|_| WebError::Configuration("HSTS header".into()))?;
+        let length = MAX_HEADER_BYTES - remaining.len();
+        let bytes = bytes
+            .get(..length)
+            .ok_or_else(|| WebError::Configuration("HSTS header".into()))?;
+        HeaderValue::from_bytes(bytes).map_err(|_| WebError::Configuration("HSTS header".into()))
     }
 }
 /// Explicit browser header defaults. Selecting this policy emits the standardized
@@ -418,6 +479,9 @@ pub struct MethodOverride {
 }
 impl MethodOverride {
     /// Validate mutation-only override policy before serving.
+    ///
+    /// # Errors
+    /// Returns a configuration error for invalid override methods, header, or form field policy.
     pub fn new(
         allowed: Vec<Method>,
         header: HeaderName,
@@ -445,14 +509,22 @@ impl MethodOverride {
     }
     /// Physical bytes for one complete prepared fallback form. Use this size
     /// for the decoded slots shared by prepared Web requests and endpoints.
+    ///
+    /// # Errors
+    /// Returns the actual layout or arithmetic refusal if selected form storage cannot be represented.
     pub fn prepared_form_storage_bytes(
         &self,
     ) -> Result<Option<effect::memory::Bytes>, effect::memory::MemoryError> {
-        self.form.map(FormPolicy::prepared_storage_bytes).transpose()
+        self.form
+            .map(FormPolicy::prepared_storage_bytes)
+            .transpose()
     }
     /// Resolve the selected method with header precedence. Form fallback consumes
     /// only URL-encoded media through the existing compatible Request owner; other
     /// media remains unread, and duplicate/malformed native content types fail.
+    ///
+    /// # Errors
+    /// Returns native Server header, method, form-decoding, body-limit, or memory failure for an invalid override request.
     pub async fn resolve(
         &self,
         request: &Request,
@@ -473,20 +545,33 @@ impl MethodOverride {
                 .map_err(|_| effect_server::ServerError::Invalid("method override".into()))?;
             return self.allowed_method(value).map(Some);
         }
-        let Some(policy) = self.form else { return Ok(None) };
-        let content_type = request.singleton_header::<effect_server::native::headers::ContentType>()?;
-        if content_type.is_none() || !request.headers().get(http::header::CONTENT_TYPE)
-            .and_then(|value| value.to_str().ok())
-            .and_then(|value| value.split(';').next())
-            .is_some_and(|media| media.trim().eq_ignore_ascii_case("application/x-www-form-urlencoded"))
+        let Some(policy) = self.form else {
+            return Ok(None);
+        };
+        let content_type =
+            request.singleton_header::<effect_server::native::headers::ContentType>()?;
+        if content_type.is_none()
+            || !request
+                .headers()
+                .get(http::header::CONTENT_TYPE)
+                .and_then(|value| value.to_str().ok())
+                .and_then(|value| value.split(';').next())
+                .is_some_and(|media| {
+                    media
+                        .trim()
+                        .eq_ignore_ascii_case("application/x-www-form-urlencoded")
+                })
         {
             return Ok(None);
         }
-        request.with_form_value(policy, &self.field, |value| {
-            value.map(|value| self.allowed_method(value)).transpose()
-        }).await
+        request
+            .with_form_value(policy, &self.field, |value| {
+                value.map(|value| self.allowed_method(value)).transpose()
+            })
+            .await
     }
 
+    /// Parse an override method and require membership in the selected mutation allowlist.
     fn allowed_method(&self, value: &str) -> Result<Method, effect_server::ServerError> {
         let method = Method::from_bytes(value.as_bytes())
             .map_err(|_| effect_server::ServerError::Invalid("method override".into()))?;
@@ -580,6 +665,9 @@ impl<E: Send + 'static, R: Send + Sync + 'static> Security<E, R> {
     }
     /// Validate nonce capability, native static prefix and prereoute form/body-limit
     /// consistency before accepting traffic, without running request callbacks.
+    ///
+    /// # Errors
+    /// Returns a configuration error for missing nonce capability, inconsistent form/body bounds, or an invalid static asset prefix.
     pub fn validate(self) -> Result<Self, WebError> {
         if self.csp.as_ref().is_some_and(Csp::needs_nonce) && self.nonce.is_none() {
             return Err(WebError::Configuration("CSP nonce capability".into()));
@@ -596,13 +684,19 @@ impl<E: Send + 'static, R: Send + Sync + 'static> Security<E, R> {
             ));
         }
         if let Some(assets) = &self.static_files {
-            effect_server::route! { literal: &assets.prefix }
+            if assets.prefix.as_ref() == "/" {
+                return Err(WebError::Configuration("static asset prefix".into()));
+            }
+            effect_server::Route::validate_literal(&assets.prefix)
                 .map_err(|_| WebError::Configuration("static asset prefix".into()))?;
         }
         Ok(self)
     }
     /// Apply outer response fields to finite and short-circuit replies alike. Native
     /// streaming response wrapping uses the same metadata at the Server boundary.
+    ///
+    /// # Errors
+    /// Returns CSP nonce or header-rendering configuration failures while applying response policy.
     pub fn wrap_headers(
         &self,
         headers: &mut HeaderMap,
@@ -617,6 +711,9 @@ impl<E: Send + 'static, R: Send + Sync + 'static> Security<E, R> {
         )
     }
 
+    /// Apply selected outer response headers using caller-provided bounded renderers.
+    /// Repeated custom values replace existing names; HSTS is rendered only for
+    /// checked secure transport. Header capacity failures remain typed memory errors.
     pub(crate) fn wrap_headers_with(
         &self,
         headers: &mut HeaderMap,
@@ -627,22 +724,46 @@ impl<E: Send + 'static, R: Send + Sync + 'static> Security<E, R> {
         for name in self.headers.keys() {
             headers.remove(name);
             for value in self.headers.get_all(name) {
-                headers.append(name.clone(), value.clone());
+                headers
+                    .try_append(name.clone(), value.clone())
+                    .map_err(|_| {
+                        WebError::Memory(effect::memory::MemoryError::CollectionReservationFailed)
+                    })?;
             }
         }
         if let Some(defaults) = &self.browser_defaults {
-            headers.insert(
-                "x-content-type-options",
-                HeaderValue::from_static("nosniff"),
-            );
-            headers.insert("referrer-policy", defaults.referrer.clone());
-            headers.insert("x-frame-options", defaults.frame.clone());
+            headers
+                .try_insert(
+                    "x-content-type-options",
+                    HeaderValue::from_static("nosniff"),
+                )
+                .map_err(|_| {
+                    WebError::Memory(effect::memory::MemoryError::CollectionReservationFailed)
+                })?;
+            headers
+                .try_insert("referrer-policy", defaults.referrer.clone())
+                .map_err(|_| {
+                    WebError::Memory(effect::memory::MemoryError::CollectionReservationFailed)
+                })?;
+            headers
+                .try_insert("x-frame-options", defaults.frame.clone())
+                .map_err(|_| {
+                    WebError::Memory(effect::memory::MemoryError::CollectionReservationFailed)
+                })?;
         }
         if let Some(csp) = &self.csp {
-            headers.insert("content-security-policy", bind_csp(csp)?);
+            headers
+                .try_insert("content-security-policy", bind_csp(csp)?)
+                .map_err(|_| {
+                    WebError::Memory(effect::memory::MemoryError::CollectionReservationFailed)
+                })?;
         }
         if secure_transport && let Some(hsts) = bind_hsts()? {
-            headers.insert(http::header::STRICT_TRANSPORT_SECURITY, hsts);
+            headers
+                .try_insert(http::header::STRICT_TRANSPORT_SECURITY, hsts)
+                .map_err(|_| {
+                    WebError::Memory(effect::memory::MemoryError::CollectionReservationFailed)
+                })?;
         }
         Ok(())
     }

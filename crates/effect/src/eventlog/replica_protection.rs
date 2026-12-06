@@ -54,12 +54,13 @@ pub struct ProtectedReplicaPayload {
     pub ciphertext: Arc<[u8]>,
 }
 
-/// Optional session-bound payload protection. Implementations in R choose
-/// authentication/encryption, key lookup and nonce policy. The EventLog core
-/// neither assumes plaintext transport nor embeds a native crypto runtime.
-/// `seal` and `open` must authenticate the session identity and protection
-/// metadata together with the payload; a matching untrusted outer session
-/// field alone does not establish that binding.
+/// Optional session-bound payload protection.
+///
+/// Implementations in R choose authentication/encryption, key lookup and nonce
+/// policy. The `EventLog` core neither assumes plaintext transport nor embeds a
+/// native crypto runtime. `seal` and `open` must authenticate the session
+/// identity and protection metadata together with the payload; a matching
+/// untrusted outer session field alone does not establish that binding.
 pub trait ReplicaProtection: Send + Sync + 'static {
     /// Provider-specific failure type returned by this capability.
     type Error: Send + 'static;

@@ -1,18 +1,18 @@
-//! SQLx facade with the Turso driver included in ordinary `sqlx::` APIs.
+//! `SQLx` facade with the Turso driver included in ordinary `sqlx::` APIs.
 
 pub use sqlx_upstream::{
     Acquire, Arguments, AssertSqlSafe, Column, ColumnIndex, ColumnOrigin, ConnectOptions,
     Connection, Database, Decode, Describe, Either, Encode, Error, Execute, Executor, FromRow,
     IntoArguments, Pool, QueryBuilder, RawSql, Result, Row, SqlSafeStr, SqlStr, Statement,
     Transaction, Type, TypeInfo, Value, ValueRef, database, decode, encode, error, pool, prelude,
-    query_builder, raw_sql, spec_error, types,
+    query_builder, raw_sql, types,
 };
 
 pub use sqlx_core::query::{query, query_with};
 pub use sqlx_core::query_as::{query_as, query_as_with};
 pub use sqlx_core::query_scalar::{query_scalar, query_scalar_with};
 
-/// SQLx query types for every enabled backend, including Turso.
+/// `SQLx` query types for every enabled backend, including Turso.
 pub mod query {
     pub use sqlx_upstream::query::*;
 }
@@ -24,10 +24,14 @@ pub use sqlx_upstream::{
 
 #[doc(hidden)]
 pub use sqlx_upstream::{
-    __query_scalar_with_result, __query_with_result, __rt, _unstable, sqlx_macros, test_block_on,
+    __query_scalar_with_result, __query_with_result, __rt, _unstable, test_block_on,
 };
 
-/// SQLx checked-query type matching, available with the native macro feature.
+#[cfg(any(feature = "derive", feature = "macros"))]
+#[doc(hidden)]
+pub use sqlx_upstream::{spec_error, sqlx_macros};
+
+/// `SQLx` checked-query type matching, available with the native macro feature.
 #[doc(hidden)]
 #[cfg(feature = "macros")]
 pub use sqlx_upstream::ty_match;
@@ -70,9 +74,9 @@ pub use any::{Any, AnyConnection, AnyExecutor, AnyPool};
 
 #[cfg(feature = "any")]
 pub mod any {
-    //! Runtime-generic SQLx support including Turso.
+    //! Runtime-generic `SQLx` support including Turso.
 
-    use std::sync::Once;
+    use std::{error::Error, fmt, sync::OnceLock};
 
     #[allow(deprecated)]
     pub use sqlx_upstream::any::AnyKind;
@@ -83,12 +87,32 @@ pub mod any {
     };
     pub use sqlx_upstream::{AnyConnection, AnyPool};
 
-    /// Installs Turso and every enabled stock SQLx driver for `Any` dispatch.
-    pub fn install_default_drivers() {
-        static ONCE: Once = Once::new();
+    /// Another caller installed an `Any` driver registry before the defaults.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub struct DriversAlreadyInstalled;
 
-        ONCE.call_once(|| {
-            let result = install_drivers(&[
+    impl fmt::Display for DriversAlreadyInstalled {
+        fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+            formatter.write_str("SQLx Any drivers were already installed by another caller")
+        }
+    }
+
+    impl Error for DriversAlreadyInstalled {}
+
+    /// Installs Turso and every enabled stock `SQLx` driver for `Any` dispatch.
+    ///
+    /// Successful repeated and concurrent calls reuse the installed defaults.
+    ///
+    /// # Errors
+    /// Returns [`DriversAlreadyInstalled`] if another caller installed a registry
+    /// first. The existing registry remains unchanged, and subsequent calls
+    /// return the same error.
+    pub fn install_default_drivers() -> Result<(), DriversAlreadyInstalled> {
+        /// Cache the first default-registry installation result so concurrent and later callers agree.
+        static RESULT: OnceLock<Result<(), DriversAlreadyInstalled>> = OnceLock::new();
+
+        *RESULT.get_or_init(|| {
+            install_drivers(&[
                 sqlx_turso_core::TURSO_ANY_DRIVER,
                 #[cfg(feature = "mysql")]
                 sqlx_upstream::mysql::any::DRIVER,
@@ -96,12 +120,9 @@ pub mod any {
                 sqlx_upstream::postgres::any::DRIVER,
                 #[cfg(any(feature = "sqlite", feature = "sqlite-unbundled"))]
                 sqlx_upstream::sqlite::any::DRIVER,
-            ]);
-            assert!(
-                result.is_ok(),
-                "non-default SQLx Any drivers were already installed"
-            );
-        });
+            ])
+            .map_err(|_| DriversAlreadyInstalled)
+        })
     }
 }
 

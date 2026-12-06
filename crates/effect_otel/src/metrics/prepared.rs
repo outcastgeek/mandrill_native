@@ -9,10 +9,12 @@ use effect::{MetricDescriptor, MetricDomain, MetricKind, MetricLabels};
 use opentelemetry::KeyValue;
 use std::{alloc::Layout, num::NonZeroUsize, ops::Range, sync::Mutex};
 
+/// Shared lease retaining one admitted prepared metric label series.
 type SeriesOwner = SharedSlot<'static, Series>;
+/// Exclusive slot lease retaining an admitted native metric descriptor.
 type DescriptorOwner = SlotLease<'static, Descriptor>;
 
-/// Physical byte and label bounds for the prepared OTel metric registry.
+/// Physical byte and label bounds for the prepared `OTel` metric registry.
 #[derive(Clone, Copy, Debug)]
 pub struct PreparedOtelMetricCapacity {
     /// Additional series slots for simultaneous recording attempts and existing-series lookups.
@@ -24,6 +26,7 @@ pub struct PreparedOtelMetricCapacity {
 }
 
 impl PreparedOtelMetricCapacity {
+    /// Compute total prepared series slots from descriptor capacity and per-metric series policy.
     fn series_slots(self, policy: &MetricPolicy) -> Result<usize, MemoryError> {
         policy
             .descriptors
@@ -33,8 +36,13 @@ impl PreparedOtelMetricCapacity {
             .ok_or(MemoryError::ArithmeticOverflow)
     }
 
-    /// Checked regional bytes for names, units, tables, label text, and SDK handle arrays.
+    /// Checked regional bytes including the shared registry and its prepared tables.
+    ///
+    /// # Errors
+    /// Returns an invalid-layout or arithmetic-overflow error if the descriptor,
+    /// series, label, or registry backing cannot be represented.
     pub fn storage_bytes(self, policy: &MetricPolicy) -> Result<Bytes, MemoryError> {
+        /// Calculate slot-pool byte demand for the requested payload count.
         fn bytes<T>(items: usize) -> Result<Bytes, MemoryError> {
             Layout::array::<T>(items)
                 .map(|layout| Bytes::new(layout.size()))
@@ -55,22 +63,31 @@ impl PreparedOtelMetricCapacity {
         descriptors_storage
             .checked_add(SlotPool::<()>::storage_bytes(self.drafts.get())?)?
             .checked_add(SlotPool::<Series>::storage_bytes(series)?)?
-            .checked_add(label_storage.checked_mul(series)?)
+            .checked_add(label_storage.checked_mul(series)?)?
+            .checked_add(super::PreparedRegistryOwner::storage_bytes())
     }
 }
 
+/// Byte ranges identifying one label key and value in a prepared series record.
 struct Label {
+    /// Range identifying a staged attribute or header key in packed text.
     key: Range<usize>,
+    /// Retained application value, metadata payload, or staged value range.
     value: Range<usize>,
 }
 
+/// Prepared label text, native attributes, and ranges retained for an admitted metric series.
 pub(super) struct Series {
+    /// Packed UTF-8 text backing or text ranges retained by the record.
     text: Text<'static>,
+    /// Staged metric labels retained for series identity and native attributes.
     labels: FixedVector<'static, Label>,
+    /// Native attributes retained for an admitted metric series or telemetry record.
     attributes: FixedVector<'static, KeyValue>,
 }
 
 impl Series {
+    /// Provision the selected typed backing and control storage before publishing the adapter.
     fn prepare(
         memory: &PreparedMemory<'static>,
         region: RegionId,
@@ -84,6 +101,7 @@ impl Series {
         })
     }
 
+    /// Iterate the staged label keys and values without changing their backing storage.
     fn labels(&self) -> impl Iterator<Item = (&str, &str)> {
         let text = self.text.as_str();
         self.labels.as_slice().iter().map(move |label| {
@@ -94,17 +112,22 @@ impl Series {
         })
     }
 
+    /// Borrow admitted native attributes or charge the complete SDK attribute collection at ingress.
     pub(super) fn attributes(&self) -> &[KeyValue] {
         self.attributes.as_slice()
     }
 }
 
+/// Exclusive staged series record that can be published only after all labels fit.
 pub(super) struct SeriesDraft {
+    /// Admitted prepared record lease retained until publication or rollback.
     slot: SlotLease<'static, Series>,
+    /// Admission control retained until accepted work settles.
     _admission: SlotLease<'static, ()>,
 }
 
 impl SeriesDraft {
+    /// Stage the supplied labels or signal metadata in the selected bounded record before publication.
     pub(super) fn stage(&mut self, labels: &MetricLabels) -> Result<(), OtelMetricError> {
         if labels.as_map().len() > self.slot.labels.capacity() {
             return Err(OtelMetricError::CapacityReached);
@@ -126,6 +149,7 @@ impl SeriesDraft {
         Ok(())
     }
 
+    /// Initialize the reserved record and transfer it to its retained shared owner.
     fn publish(mut self) -> Result<(SeriesOwner, SeriesOwner), OtelMetricError> {
         let series = &mut *self.slot;
         let text = series.text.as_str();
@@ -145,23 +169,35 @@ impl SeriesDraft {
     }
 }
 
+/// Prepared metric identity and its bounded index of admitted label series.
 struct Descriptor {
+    /// Retained or borrowed native signal or metric name.
     name: [u8; super::NATIVE_NAME_MAX_BYTES],
+    /// Byte length delimiting the name in packed identity storage.
     name_len: usize,
+    /// Metric unit retained as part of the descriptor’s native identity.
     unit: [u8; super::NATIVE_UNIT_MAX_BYTES],
+    /// Byte length delimiting the unit in packed descriptor identity storage.
     unit_len: usize,
+    /// Runtime-neutral trace context associated with the selected native span.
     portable: Option<(MetricKind, MetricDomain)>,
+    /// Metric instrument kind retained as part of descriptor identity.
     definition_kind: NativeInstrumentKind,
+    /// Native duration unit selected for latency histogram observations.
     latency_unit: Option<super::LatencyUnit>,
+    /// Native provider object or runtime handle retained by the adapter.
     native: Option<NativeInstrument>,
+    /// Bounded retained metric label-series records for one descriptor.
     series: FixedVector<'static, SeriesOwner>,
 }
 
 impl Descriptor {
+    /// Borrow the metric name bytes retained by the descriptor.
     fn name(&self) -> &[u8] {
         self.name.get(..self.name_len).unwrap_or_default()
     }
 
+    /// Write the metric’s name, kind, and unit into the admitted descriptor storage.
     fn set_identity(
         &mut self,
         name: &str,
@@ -184,6 +220,7 @@ impl Descriptor {
         Ok(())
     }
 
+    /// Compare the requested metric identity with the descriptor’s retained name, kind, and unit.
     fn matches(
         &self,
         portable: Option<(MetricKind, MetricDomain)>,
@@ -195,6 +232,7 @@ impl Descriptor {
             && self.unit.get(..self.unit_len) == Some(definition.unit.as_bytes())
     }
 
+    /// Reuse a matching series or publish the staged series when this descriptor has spare capacity.
     fn admit_series(&mut self, draft: SeriesDraft) -> Result<SeriesOwner, OtelMetricError> {
         if let Some(series) = self
             .series
@@ -215,14 +253,20 @@ impl Descriptor {
     }
 }
 
+/// Selected ordinary or prepared metric identity and series admission registry.
 pub(super) struct Registry {
+    /// Bounded identity index or test counter retained for admission bookkeeping.
     entries: Mutex<FixedVector<'static, DescriptorOwner>>,
+    /// Bounded pool of admitted native metric descriptor records.
     descriptors: SlotPool<'static, Descriptor>,
+    /// Bounded retained metric label-series records for one descriptor.
     series: SlotPool<'static, Series>,
+    /// Pool of exclusive metric-series records available for staging.
     drafts: SlotPool<'static, ()>,
 }
 
 impl Registry {
+    /// Provision the selected typed backing and control storage before publishing the adapter.
     pub(super) fn prepare(
         memory: &PreparedMemory<'static>,
         region: RegionId,
@@ -259,6 +303,7 @@ impl Registry {
         })
     }
 
+    /// Reserve an exclusive series record before staging metric label content.
     pub(super) fn draft(&self) -> Result<SeriesDraft, OtelMetricError> {
         let admission = self.drafts.try_checkout().map_err(capacity_error)?;
         let mut slot = self.series.try_checkout().map_err(capacity_error)?;
@@ -271,6 +316,7 @@ impl Registry {
         })
     }
 
+    /// Admit the requested metric descriptor and staged series under the registry’s identity rules.
     pub(super) fn admit(
         &self,
         name: &str,
@@ -331,10 +377,12 @@ impl Registry {
             None
         };
         entry.native = Some(native.clone());
+        drop(entries);
         std::mem::DropGuard::dismiss(rollback);
         Ok((native, observation))
     }
 
+    /// Remove the unpublished descriptor reservation after native instrument construction fails.
     fn remove_pending(&self, name: &str) {
         let mut entries = self
             .entries
@@ -353,6 +401,7 @@ impl Registry {
     }
 }
 
+/// Translate physical storage refusal into the adapter’s bounded-capacity error.
 pub(super) const fn capacity_error(_: MemoryError) -> OtelMetricError {
     OtelMetricError::CapacityReached
 }

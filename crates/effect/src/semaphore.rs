@@ -1,9 +1,8 @@
 //! Cancellation-safe permits for bounded concurrency.
 
 use crate::internal::notification::notify_all;
-use crate::internal::runtime::{self, Step};
 use crate::{Cancellation, Defect, Effect, Exit, ResourceValue, Scope};
-use crate::{effect_scope_acquire, effect_sync, effect_try_sync};
+use crate::{effect_sync, effect_try_sync};
 use event_listener::Event;
 use futures_util::{FutureExt, future::select};
 use std::collections::BTreeMap;
@@ -15,6 +14,8 @@ use std::sync::{Arc, Mutex};
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 /// A typed failure to acquire or use a semaphore permit.
 pub enum SemaphoreError {
+    /// Caller-selected recipe or cleanup storage refused admission.
+    Memory(crate::memory::MemoryError),
     /// The initial permits failed validation.
     InvalidInitialPermits,
     /// The configured capacity bound was exceeded.
@@ -62,11 +63,152 @@ struct Inner {
     capacity: NonZeroUsize,
 }
 
+mod regional;
+pub use regional::SemaphoreMemory;
+
+/// One semaphore API with ordinary or explicitly provisioned FIFO controls.
+pub struct Semaphore {
+    backend: Backend,
+}
+enum Backend {
+    Ordinary(OrdinarySemaphore),
+    Regional(regional::RegionalHandle),
+}
+impl Semaphore {
+    /// Retain the selected owner, reporting bounded regional alias refusal.
+    ///
+    /// # Errors
+    /// Returns a memory error if retaining the selected regional owner fails.
+    pub fn try_clone(&self) -> Result<Self, crate::memory::MemoryError> {
+        Ok(Self {
+            backend: match &self.backend {
+                Backend::Ordinary(value) => Backend::Ordinary(value.clone()),
+                Backend::Regional(value) => Backend::Regional(value.try_clone()?),
+            },
+        })
+    }
+    #[must_use]
+    /// Create a semaphore with every permit initially available.
+    pub fn full(capacity: NonZeroUsize) -> Self {
+        Self {
+            backend: Backend::Ordinary(OrdinarySemaphore::full(capacity)),
+        }
+    }
+    ///
+    /// # Errors
+    /// Returns a semaphore error if the initially available permits exceed the declared capacity.
+    pub fn new(capacity: NonZeroUsize, initially_available: usize) -> Result<Self, SemaphoreError> {
+        OrdinarySemaphore::new(capacity, initially_available).map(|ordinary| Self {
+            backend: Backend::Ordinary(ordinary),
+        })
+    }
+    /// Create from preprovisioned physical controls; no preparation occurs here.
+    ///
+    /// # Errors
+    /// Returns a semaphore error if the initial permit count is invalid or the selected physical controls cannot be admitted.
+    pub fn new_with_memory(
+        initially_available: usize,
+        memory: &SemaphoreMemory,
+    ) -> Result<Self, SemaphoreError> {
+        memory.create(initially_available)
+    }
+    /// Describe construction of a semaphore with the supplied initial permit count.
+    pub fn make<R: Send + Sync + 'static>(
+        capacity: NonZeroUsize,
+        initially_available: usize,
+    ) -> Effect<Self, SemaphoreError, R> {
+        OrdinarySemaphore::make(capacity, initially_available)
+    }
+    #[must_use]
+    /// Return the fixed total number of permits.
+    pub fn capacity(&self) -> NonZeroUsize {
+        match &self.backend {
+            Backend::Ordinary(value) => value.capacity(),
+            Backend::Regional(value) => value.capacity(),
+        }
+    }
+    pub(crate) fn is_idle_indexed(&self) -> bool {
+        match &self.backend {
+            Backend::Ordinary(value) => value.is_idle_indexed(),
+            Backend::Regional(value) => value.is_idle_indexed(),
+        }
+    }
+    /// Observe the number of currently available permits.
+    pub fn available<R: Send + Sync + 'static>(&self) -> Effect<usize, SemaphoreError, R> {
+        match &self.backend {
+            Backend::Ordinary(value) => value.available(),
+            Backend::Regional(value) => regional::available(value),
+        }
+    }
+    /// Add available permits, rejecting a count beyond the fixed capacity.
+    pub fn add_permits<R: Send + Sync + 'static>(
+        &self,
+        count: NonZeroUsize,
+    ) -> Effect<(), SemaphoreError, R> {
+        match &self.backend {
+            Backend::Ordinary(value) => value.add_permits(count),
+            Backend::Regional(value) => regional::add_permits(value, count),
+        }
+    }
+    /// Acquire permits immediately, returning `None` when they are unavailable.
+    pub fn try_acquire<R: Send + Sync + 'static>(
+        &self,
+        count: NonZeroUsize,
+    ) -> Effect<Option<SemaphorePermit>, SemaphoreError, R> {
+        match &self.backend {
+            Backend::Ordinary(value) => value.try_acquire(count),
+            Backend::Regional(value) => regional::try_acquire(value, count),
+        }
+    }
+    /// Wait until the requested permits are available or the semaphore closes.
+    pub fn acquire<R: Send + Sync + 'static>(
+        &self,
+        count: NonZeroUsize,
+    ) -> Effect<SemaphorePermit, SemaphoreError, R> {
+        match &self.backend {
+            Backend::Ordinary(value) => value.acquire(count),
+            Backend::Regional(value) => regional::acquire(value, count),
+        }
+    }
+    /// Acquire permits and register their return in the supplied scope.
+    pub fn acquire_scoped<R: Send + Sync + 'static>(
+        &self,
+        scope: &Scope<SemaphoreError>,
+        storage: &crate::EffectConstruction<R, SemaphoreError>,
+        cleanup: &crate::PreparedCleanupConfig<SemaphoreError>,
+        count: NonZeroUsize,
+    ) -> Effect<ResourceValue<SemaphorePermit>, SemaphoreError, R> {
+        if let Backend::Ordinary(value) = &self.backend {
+            return value.acquire_scoped(scope, storage, cleanup, count);
+        }
+        crate::effect_scope_acquire! {future;storage: storage,cleanup: cleanup,scope: scope,
+            acquire: self.acquire(count),
+            release: |mut permit,_,_,_| {
+                let released=permit.release_now().map(|_|());
+                std::future::ready(match released {Ok(())=>Exit::Success(()),Err(error)=>Exit::Fail(error)})
+            },
+        }
+    }
+    /// Close admission, returning whether this call changed the open state.
+    pub fn close<R: Send + Sync + 'static>(&self) -> Effect<bool, SemaphoreError, R> {
+        match &self.backend {
+            Backend::Ordinary(value) => value.close(),
+            Backend::Regional(value) => regional::close(value),
+        }
+    }
+    pub(crate) fn close_now(&self) -> bool {
+        match &self.backend {
+            Backend::Ordinary(value) => value.close_now(),
+            Backend::Regional(value) => value.close_now(),
+        }
+    }
+}
+
 /// Runtime-neutral counting semaphore. Requests acquire in registration order;
 /// a large front request can intentionally hold later smaller requests. No
 /// executor, polling interval or admission batch is created by this type.
 #[derive(Clone)]
-pub struct Semaphore {
+struct OrdinarySemaphore {
     inner: Arc<Inner>,
 }
 
@@ -74,10 +216,11 @@ pub struct Semaphore {
 /// returns them once; no application value or error needs Clone.
 pub struct SemaphorePermit {
     inner: Option<Arc<Inner>>,
+    regional: Option<regional::RegionalPermit>,
     count: NonZeroUsize,
 }
 
-impl Semaphore {
+impl OrdinarySemaphore {
     #[must_use]
     /// Create a semaphore with every permit initially available.
     ///
@@ -143,8 +286,8 @@ impl Semaphore {
     pub fn make<R: Send + Sync + 'static>(
         capacity: NonZeroUsize,
         initially_available: usize,
-    ) -> Effect<Self, SemaphoreError, R> {
-        effect_try_sync! { body: move || Self::new(capacity, initially_available), on_error: |error| error, }
+    ) -> Effect<Semaphore, SemaphoreError, R> {
+        effect_try_sync! { body: move || Self::new(capacity, initially_available).map(|ordinary| Semaphore { backend: Backend::Ordinary(ordinary) }), on_error: |error| error, }
     }
 
     #[must_use]
@@ -269,8 +412,10 @@ impl Semaphore {
                 return Exit::Success(None);
             }
             state.available -= count.get();
+            drop(state);
             Exit::Success(Some(SemaphorePermit {
                 inner: Some(Arc::clone(&semaphore.inner)),
+                regional: None,
                 count,
             }))
         })
@@ -292,17 +437,21 @@ impl Semaphore {
         count: NonZeroUsize,
     ) -> Effect<SemaphorePermit, SemaphoreError, R> {
         let semaphore = self.clone();
-        Effect::new(move |_, context, finish| {
-            let semaphore = semaphore.clone();
-            Step::suspended(Box::pin(async move {
-                let outcome =
-                    AssertUnwindSafe(semaphore.acquire_owned(count, context.cancellation))
-                        .catch_unwind()
-                        .await
-                        .unwrap_or_else(|panic| Exit::Die(Defect::from_panic(panic)));
-                runtime::finish(finish, outcome)
-            }))
-        })
+        crate::effect_future! {
+            exit_with_context; body: move |_, native: crate::NativeContext| {
+                let semaphore = semaphore.clone();
+                let cancellation = native.cancellation().and_then(Cancellation::try_clone);
+                async move {
+                    let cancellation = match cancellation {
+                        Ok(cancellation) => cancellation,
+                        Err(error) => return Exit::Fail(SemaphoreError::Memory(error)),
+                    };
+                    AssertUnwindSafe(semaphore.acquire_owned(count, cancellation))
+                        .catch_unwind().await
+                        .unwrap_or_else(|panic| Exit::Die(Defect::from_panic(panic)))
+                }
+            },
+        }
     }
 
     /// Acquire the resource under a scope that owns its release.
@@ -320,12 +469,16 @@ impl Semaphore {
     pub fn acquire_scoped<R: Send + Sync + 'static>(
         &self,
         scope: &Scope<SemaphoreError>,
+        storage: &crate::EffectConstruction<R, SemaphoreError>,
+        cleanup: &crate::PreparedCleanupConfig<SemaphoreError>,
         count: NonZeroUsize,
     ) -> Effect<ResourceValue<SemaphorePermit>, SemaphoreError, R> {
-        effect_scope_acquire! {
-        scope: scope, acquire: self.acquire(count), release: |mut permit| {
-                    crate::Release::try_sync(move || permit.release_now().map(|_| ()))
-                },
+        crate::effect_scope_acquire! {future;storage: storage,cleanup: cleanup,scope: scope,
+            acquire: self.acquire(count),
+            release: |mut permit,_,_,_| {
+                let released=permit.release_now().map(|_|());
+                std::future::ready(match released {Ok(())=>Exit::Success(()),Err(error)=>Exit::Fail(error)})
+            },
         }
     }
 
@@ -399,6 +552,7 @@ impl Semaphore {
                 state.available -= count.get();
                 return Exit::Success(SemaphorePermit {
                     inner: Some(Arc::clone(&self.inner)),
+                    regional: None,
                     count,
                 });
             }
@@ -421,7 +575,7 @@ impl Semaphore {
                     .state
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
-                if cancellation.is_requested() {
+                let selected = if cancellation.is_requested() {
                     state.waiters.remove(&id);
                     Some(Exit::Interrupted)
                 } else if state.closed {
@@ -437,11 +591,14 @@ impl Semaphore {
                     state.available -= count.get();
                     Some(Exit::Success(SemaphorePermit {
                         inner: Some(Arc::clone(&self.inner)),
+                        regional: None,
                         count,
                     }))
                 } else {
                     None
-                }
+                };
+                drop(state);
+                selected
             };
             if let Some(result) = result {
                 registration.id = None;
@@ -475,8 +632,11 @@ impl Drop for WaitRegistration {
                 .waiters
                 .remove(&id)
                 .is_some();
-            if removed {
-                let _ = catch_unwind(AssertUnwindSafe(|| notify_all(&self.inner.changed)));
+            if removed
+                && let Err(payload) =
+                    catch_unwind(AssertUnwindSafe(|| notify_all(&self.inner.changed)))
+            {
+                crate::defect::retire_panic_payload(payload);
             }
         }
     }
@@ -487,7 +647,17 @@ impl SemaphorePermit {
     ///
     /// # Returns
     /// Type: `Result<bool, SemaphoreError>`.
+    ///
+    /// # Errors
+    /// Returns the selected backend's permit-return error, including `PermitAccountingViolation` if the return would overflow or exceed the issued count. The permit remains retained for retry.
     pub fn release_now(&mut self) -> Result<bool, SemaphoreError> {
+        if let Some(permit) = &mut self.regional {
+            let result = permit.release_now();
+            if result.is_ok() {
+                self.regional = None;
+            }
+            return result;
+        }
         let Some(inner) = self.inner.take() else {
             return Ok(false);
         };
@@ -516,6 +686,8 @@ impl Drop for SemaphorePermit {
     /// # Returns
     /// Type: `()`.
     fn drop(&mut self) {
-        let _ = catch_unwind(AssertUnwindSafe(|| self.release_now()));
+        if let Err(payload) = catch_unwind(AssertUnwindSafe(|| self.release_now())) {
+            crate::defect::retire_panic_payload(payload);
+        }
     }
 }

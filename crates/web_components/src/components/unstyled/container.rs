@@ -1,9 +1,12 @@
+//! Container markup, configuration, and rendering helpers.
+
 #![allow(non_snake_case)]
 
 use crate::components::{ComponentInfo, shared};
 use maud::{Markup, html};
 use std::collections::BTreeMap;
 
+/// Registry entries identifying the renderers exported by this module.
 pub const COMPONENTS: &[ComponentInfo] = &[
     ComponentInfo {
         family: "unstyled",
@@ -28,16 +31,24 @@ pub const COMPONENTS: &[ComponentInfo] = &[
 ];
 
 #[derive(Clone, Debug, Eq, PartialEq)]
+/// Configuration for rendering container markup.
 pub struct ContainerProps {
+    /// CSS max width used to size the rendered element.
     pub max_width: &'static str,
+    /// Padding used when rendering this component.
     pub padding: &'static str,
+    /// Whether to enable centered for this component.
     pub centered: bool,
+    /// Whether the container extends without its usual horizontal inset.
     pub full_bleed: bool,
+    /// Additional CSS classes merged into the rendered element's class list.
     pub class: String,
+    /// Additional named HTML attributes available to the renderer.
     pub attributes: BTreeMap<String, String>,
 }
 
 impl Default for ContainerProps {
+    /// Creates the initial property values with `centered = true`, `full_bleed = false`.
     fn default() -> Self {
         Self {
             max_width: "xl",
@@ -52,42 +63,49 @@ impl Default for ContainerProps {
 
 impl ContainerProps {
     #[must_use]
-    pub fn with_max_width(mut self, max_width: &'static str) -> Self {
+    /// Sets `max_width` and returns the updated properties.
+    pub const fn with_max_width(mut self, max_width: &'static str) -> Self {
         self.max_width = max_width;
         self
     }
 
     #[must_use]
-    pub fn with_padding(mut self, padding: &'static str) -> Self {
+    /// Sets `padding` and returns the updated properties.
+    pub const fn with_padding(mut self, padding: &'static str) -> Self {
         self.padding = padding;
         self
     }
 
     #[must_use]
+    /// Sets `centered` and returns the updated properties.
     pub const fn with_centered(mut self, centered: bool) -> Self {
         self.centered = centered;
         self
     }
 
     #[must_use]
+    /// Sets `full_bleed` and returns the updated properties. Whether the container extends without its usual horizontal inset.
     pub const fn with_full_bleed(mut self, full_bleed: bool) -> Self {
         self.full_bleed = full_bleed;
         self
     }
 
     #[must_use]
+    /// Sets `class` and returns the updated properties. Additional CSS classes merged into the rendered element's class list.
     pub fn with_class(mut self, class: impl Into<String>) -> Self {
         self.class = class.into();
         self
     }
 
     #[must_use]
+    /// Adds or replaces one named attribute and returns the updated properties.
     pub fn with_attribute(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
         self.attributes.insert(name.into(), value.into());
         self
     }
 
     #[must_use]
+    /// Computes classes from `full_bleed`, `max_width`, `padding`, `centered`, `class`.
     pub fn build_classes(&self) -> String {
         let max_width_class = if self.full_bleed {
             ""
@@ -96,7 +114,6 @@ impl ContainerProps {
                 "sm" => "max-w-screen-sm",
                 "md" => "max-w-screen-md",
                 "lg" => "max-w-screen-lg",
-                "xl" => "max-w-screen-xl",
                 "2xl" => "max-w-screen-2xl",
                 "full" => "max-w-full",
                 _ => "max-w-screen-xl",
@@ -105,7 +122,6 @@ impl ContainerProps {
         let padding_class = match self.padding {
             "none" => "",
             "sm" => "px-4 py-2",
-            "md" => "px-6 py-3 sm:px-8 sm:py-4",
             "lg" => "px-8 py-4 sm:px-12 sm:py-6",
             _ => "px-6 py-3 sm:px-8 sm:py-4",
         };
@@ -119,12 +135,19 @@ impl ContainerProps {
     }
 
     #[must_use]
+    /// Builds attributes from component configuration and supplied attribute values.
     pub fn build_attributes(&self) -> BTreeMap<String, String> {
         self.attributes.clone()
     }
 }
 
-fn render_tag(tag: &str, props: &ContainerProps, children: Markup) -> Markup {
+/// Render tag for the component's rendered output.
+fn render_tag(
+    tag: &str,
+    props: &ContainerProps,
+    children: impl std::borrow::Borrow<Markup>,
+) -> Markup {
+    let children = children.borrow();
     let classes = props.build_classes();
     let attrs = props.build_attributes();
 
@@ -201,33 +224,41 @@ fn render_tag(tag: &str, props: &ContainerProps, children: Markup) -> Markup {
 }
 
 #[must_use]
+/// Renders container markup.
 pub fn Container(props: &ContainerProps, children: Markup) -> Markup {
     render_tag("div", props, children)
 }
 
 #[must_use]
+/// Renders section markup.
 pub fn Section(props: &ContainerProps, children: Markup) -> Markup {
     render_tag("section", props, children)
 }
 
 #[must_use]
+/// Renders article markup.
 pub fn Article(props: &ContainerProps, children: Markup) -> Markup {
     render_tag("article", props, children)
 }
 
 #[must_use]
+/// Renders main markup.
 pub fn Main(props: &ContainerProps, children: Markup) -> Markup {
     render_tag("main", props, children)
 }
 
 #[cfg(test)]
+/// Rendering and property contract checks for this module.
 mod tests {
     use super::*;
 
+    /// Supported widths exercised by the rendering contract checks.
     const WIDTHS: &[&str] = &["sm", "md", "lg", "xl", "2xl", "full", "unknown"];
+    /// Supported paddings exercised by the rendering contract checks.
     const PADDINGS: &[&str] = &["none", "sm", "md", "lg", "unknown"];
 
     #[test]
+    /// Verifies default props match templ defaults.
     fn default_props_match_templ_defaults() {
         let props = ContainerProps::default();
         assert_eq!(props.max_width, "xl");
@@ -237,6 +268,7 @@ mod tests {
     }
 
     #[test]
+    /// Verifies build classes covers width padding center and full bleed combinations.
     fn build_classes_covers_width_padding_center_and_full_bleed_combinations() {
         for &width in WIDTHS {
             for &padding in PADDINGS {
@@ -267,6 +299,7 @@ mod tests {
     }
 
     #[test]
+    /// Verifies build attributes returns custom attributes.
     fn build_attributes_returns_custom_attributes() {
         let attrs = ContainerProps::default()
             .with_attribute("data-on:click", "$x = true")
@@ -275,6 +308,7 @@ mod tests {
     }
 
     #[test]
+    /// Verifies renders all semantic tags with actual attributes.
     fn renders_all_semantic_tags_with_actual_attributes() {
         let props = ContainerProps::default()
             .with_attribute("title", r#""Container" & more"#)

@@ -14,6 +14,7 @@ use effect::{Defect, Effect, Exit, HasClock, HasTaskSpawner, LibraryDefect, Prep
 use effect::{effect, effect_for_each_concurrent, effect_timeout};
 use effect_server::{endpoint, registered, reply, router};
 use std::io::{self, Write};
+use std::mem::ManuallyDrop;
 use std::num::NonZeroUsize;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -23,15 +24,24 @@ use std::time::Duration;
 #[must_use]
 pub enum AvailabilityError {
     /// Malformed/duplicate identity or missing readiness selection.
-    Definition(String),
+    Definition(
+        /// Diagnostic describing the invalid probe definition.
+        String,
+    ),
     /// Explicit per-probe deadline expired for this safe identity.
-    ProbeDeadline(String),
+    ProbeDeadline(
+        /// Name of the probe whose deadline elapsed.
+        String,
+    ),
     /// Explicit whole-collection deadline expired.
     CollectionDeadline,
     /// The selected native safe response writer rejected output.
     Output,
     /// The selected operational output storage refused admission or writing.
-    Memory(MemoryError),
+    Memory(
+        /// Prepared memory error while admitting the probe.
+        MemoryError,
+    ),
 }
 /// Probe responsibility; external dependencies belong in readiness, not shallow liveness.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -80,6 +90,9 @@ impl<E: Send + 'static, R: Send + Sync + 'static> Clone for Probe<E, R> {
 }
 impl<E: Send + 'static, R: Send + Sync + 'static> Probe<E, R> {
     /// Prepare a safe probe name without invoking its provider.
+    ///
+    /// # Errors
+    /// Returns a definition error for an empty probe name or one containing control characters.
     pub fn new(
         name: impl Into<Arc<str>>,
         role: ProbeRole,
@@ -99,6 +112,9 @@ impl<E: Send + 'static, R: Send + Sync + 'static> Probe<E, R> {
     }
     /// Explicit shallow process viability. This named path makes no claim about
     /// databases/dependencies; callers select their real application loop Effect.
+    ///
+    /// # Errors
+    /// Returns a definition error for an empty probe name or one containing control characters.
     pub fn process_liveness(
         name: impl Into<Arc<str>>,
         viable: Effect<bool, E, R>,
@@ -117,6 +133,9 @@ pub struct ProbeDeadlines {
 }
 impl ProbeDeadlines {
     /// Reject zero durations before any probe starts.
+    ///
+    /// # Errors
+    /// Returns a definition error if either collection deadline is zero.
     pub fn validate(self) -> Result<Self, AvailabilityError> {
         if self.per_probe.is_zero() || self.overall.is_zero() {
             return Err(AvailabilityError::Definition("probe deadlines".into()));
@@ -151,18 +170,26 @@ pub struct ProbeReport {
     pub signals: Vec<SignalReport>,
 }
 
+/// Prepared finite probe report list serialized during status updates.
 type ReportSlot = Mutex<FixedVector<'static, SignalReport>>;
+/// Prepared finite byte destinations for operational response encoding.
 type OutputSlots = SlotPool<'static, Buffer<'static>>;
 
 /// Independent operational headroom for report assembly and encoded replies.
 pub struct PreparedAvailability<E: Send + 'static> {
+    /// Prepared finite signal lists retained during probe collection.
     reports: SlotPool<'static, ReportSlot>,
+    /// Prepared finite report response destinations.
     output: Arc<OutputSlots>,
+    /// Prepared parallel collection capacity retaining full collection outcomes.
     cohorts: Arc<PreparedUnitCohorts<CollectionFailure<E>>>,
 }
 
 impl<E: Send + 'static> PreparedAvailability<E> {
     /// Layout bytes for the two physical pools, excluding allocator overhead.
+    ///
+    /// # Errors
+    /// Returns a layout or arithmetic error if report, output, or cohort backing cannot be represented.
     pub fn storage_bytes(
         calls: NonZeroUsize,
         probes: NonZeroUsize,
@@ -180,6 +207,9 @@ impl<E: Send + 'static> PreparedAvailability<E> {
     }
 
     /// Provision independent report and output slots before accepting traffic.
+    ///
+    /// # Errors
+    /// Returns the actual layout, arithmetic, or regional allocation refusal while provisioning the workspace.
     pub fn prepare(
         memory: &PreparedMemory<'static>,
         region: RegionId,
@@ -200,26 +230,25 @@ impl<E: Send + 'static> PreparedAvailability<E> {
     }
 }
 
-struct PreparedSignals(Option<SharedSlot<'static, ReportSlot>>);
-impl Clone for PreparedSignals {
-    #[allow(clippy::expect_used)] // Live handles share one bounded slot with Arc's representational limit.
-    fn clone(&self) -> Self {
-        Self(Some(
-            self.slot()
-                .try_clone()
-                .expect("availability report owner limit"),
-        ))
-    }
-}
+/// Shared prepared report list cleared by its final retained owner.
+struct PreparedSignals(ManuallyDrop<SharedSlot<'static, ReportSlot>>);
 impl PreparedSignals {
-    #[allow(clippy::expect_used)] // The slot is present until its owning handle drops.
+    /// Retain the same collected signal list, propagating prepared ownership refusal.
+    fn try_clone(&self) -> Result<Self, MemoryError> {
+        Ok(Self(ManuallyDrop::new(self.slot().try_clone()?)))
+    }
+
+    /// Borrow the prepared report slot retained by this signal owner.
     fn slot(&self) -> &SharedSlot<'static, ReportSlot> {
-        self.0.as_ref().expect("live availability report")
+        &self.0
     }
 }
 impl Drop for PreparedSignals {
+    /// Clear the signal list only when its final prepared owner retires.
     fn drop(&mut self) {
-        if let Some(mut slot) = self.0.take().and_then(SharedSlot::into_last) {
+        // SAFETY: this destructor takes the mandatory shared owner exactly once.
+        let slot = unsafe { ManuallyDrop::take(&mut self.0) };
+        if let Some(mut slot) = slot.into_last() {
             slot.get_mut()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .clear();
@@ -227,12 +256,21 @@ impl Drop for PreparedSignals {
     }
 }
 
-#[derive(Clone)]
+/// Ordinary or prepared shared ownership of the mutable finite probe report set.
 enum ReportSignals {
     Ordinary(Arc<Mutex<Vec<SignalReport>>>),
     Prepared(PreparedSignals),
 }
 impl ReportSignals {
+    /// Retain the same collected signal list, propagating prepared ownership refusal.
+    fn try_clone(&self) -> Result<Self, MemoryError> {
+        Ok(match self {
+            Self::Ordinary(signals) => Self::Ordinary(Arc::clone(signals)),
+            Self::Prepared(signals) => Self::Prepared(signals.try_clone()?),
+        })
+    }
+
+    /// Borrow the collected signal slice while its metadata lock prevents concurrent updates.
     fn with<T>(&self, use_signals: impl FnOnce(&[SignalReport]) -> T) -> T {
         match self {
             Self::Ordinary(signals) => use_signals(
@@ -250,6 +288,7 @@ impl ReportSignals {
         }
     }
 
+    /// Update the matching named probe report without adding unregistered signal names.
     fn record(&self, name: &str, state: SignalState) {
         let update = |signals: &mut [SignalReport]| {
             if let Some(report) = signals
@@ -275,6 +314,7 @@ impl ReportSignals {
         }
     }
 
+    /// Move ordinary reports or copy the finite prepared projection into an owned public report vector.
     fn into_ordinary(self) -> Vec<SignalReport> {
         match self {
             Self::Ordinary(signals) => std::mem::take(
@@ -287,27 +327,58 @@ impl ReportSignals {
     }
 }
 
+/// Collected service/role result retaining its selected finite signal report owner.
 struct CollectedReport {
+    /// Safe application-selected service identity in this report.
     service: Arc<str>,
+    /// Operational role selecting this probe collection.
     role: ProbeRole,
+    /// Collected traffic-readiness decision for the selected role.
     accepting_traffic: bool,
+    /// Whether collected signals indicate degraded operation.
     degraded: bool,
+    /// Finite named probe statuses retained through report rendering.
     signals: ReportSignals,
 }
-/// Private collection carrier retaining backend failures until classification.
-enum ProbeFailure<E> {
+/// Probe outcome channel used to provision caller-owned timeout scope storage.
+pub enum ProbeFailure<E> {
     /// Original expected provider error, not exposed through public report fields.
-    Expected(E),
+    Expected(
+        /// Expected application error returned by the health check.
+        E,
+    ),
     /// Named explicit deadline failure.
-    Deadline(Arc<str>),
+    Deadline(
+        /// Name of the probe whose deadline elapsed.
+        Arc<str>,
+    ),
+    /// Scope or interpreter admission refused the probe before it ran.
+    Memory(
+        /// Prepared memory error during the probe path.
+        MemoryError,
+    ),
 }
-enum CollectionFailure<E> {
-    Domain(E),
-    Deadline(E),
-    Memory(MemoryError),
+/// Collection outcome channel used to provision caller-owned scope storage.
+pub enum CollectionFailure<E> {
+    /// Original expected collection failure.
+    Domain(
+        /// Mapped application error from a probe.
+        E,
+    ),
+    /// Application-mapped collection deadline failure.
+    Deadline(
+        /// Application error returned by the deadline mapper.
+        E,
+    ),
+    /// Collection construction or execution backing was refused.
+    Memory(
+        /// Prepared memory error returned by probe admission.
+        MemoryError,
+    ),
 }
 
 impl<E> CollectionFailure<E> {
+    /// Restore the original domain/deadline error or apply the selected memory-error mapper.
     fn into_error(self, errors: &dyn Fn(AvailabilityError) -> E) -> E {
         match self {
             Self::Domain(error) | Self::Deadline(error) => error,
@@ -316,9 +387,23 @@ impl<E> CollectionFailure<E> {
     }
 }
 
+/// Caller-selected storage and execution for the two existing scope boundaries.
+pub struct AvailabilityScopes<E: Send + 'static, R: Send + Sync + 'static> {
+    /// Effect construction backing for the whole probe collection boundary.
+    pub collection_storage: effect::EffectConstruction<R, CollectionFailure<E>>,
+    /// Scope execution authority restoring collection outcomes and cleanup.
+    pub collection_execution: effect::PreparedScopedExecution<CollectionFailure<E>>,
+    /// Effect construction backing for each admitted individual probe.
+    pub probe_storage: effect::EffectConstruction<R, ProbeFailure<E>>,
+    /// Scope execution authority preserving each probe's typed outcome and cleanup.
+    pub probe_execution: effect::PreparedScopedExecution<ProbeFailure<E>>,
+}
+
 /// Inert complete operational policy; nonempty readiness is mandatory.
 #[must_use]
 pub struct Availability<E: Send + 'static, R: Send + Sync + 'static> {
+    /// Retained collection/probe construction authority or its original capture refusal.
+    scopes: Result<effect::memory::SharedFrameValue<AvailabilityScopes<E, R>>, MemoryError>,
     /// Prepared service identity shown by safe writers/application renderers.
     service: Arc<str>,
     /// Startup partitions keep the declaration order for each responsibility.
@@ -331,13 +416,20 @@ pub struct Availability<E: Send + 'static, R: Send + Sync + 'static> {
     errors: Arc<dyn Fn(AvailabilityError) -> E + Send + Sync>,
     /// Explicitly authorized operator registrations, absent unless selected.
     dashboard: Option<crate::dashboard::ProtectedDashboard<E, R>>,
+    /// Optional independently prepared finite operational response buffers.
     prepared_output: Option<Arc<SlotPool<'static, Buffer<'static>>>>,
+    /// Optional shared prepared collection and report backing.
     workspace: Option<Arc<PreparedAvailability<E>>>,
 }
 impl<E: Send + 'static, R: Send + Sync + 'static> Clone for Availability<E, R> {
     /// Share immutable definitions/callbacks without copying errors or spawning work.
     fn clone(&self) -> Self {
         Self {
+            scopes: self
+                .scopes
+                .as_ref()
+                .map_err(|error| *error)
+                .and_then(effect::memory::SharedFrameValue::try_clone),
             service: self.service.clone(),
             probes: self.probes.clone(),
             deadlines: self.deadlines,
@@ -351,7 +443,11 @@ impl<E: Send + 'static, R: Send + Sync + 'static> Clone for Availability<E, R> {
 }
 impl<E: Send + 'static, R: Send + Sync + 'static> Availability<E, R> {
     /// Validate service/probe identities and nonempty readiness before startup.
+    ///
+    /// # Errors
+    /// Returns a definition error for invalid or duplicate identities, missing readiness probes, or invalid deadlines.
     pub fn new(
+        scopes: AvailabilityScopes<E, R>,
         service: impl Into<Arc<str>>,
         errors: impl Fn(AvailabilityError) -> E + Send + Sync + 'static,
         probes: Vec<Probe<E, R>>,
@@ -407,7 +503,13 @@ impl<E: Send + 'static, R: Send + Sync + 'static> Availability<E, R> {
                 sample,
             });
         }
+        let storage = scopes
+            .collection_storage
+            .try_clone()
+            .map_err(AvailabilityError::Memory)?;
+        let scopes = storage.capture(scopes).map_err(AvailabilityError::Memory)?;
         Ok(Self {
+            scopes: Ok(scopes),
             service,
             probes: [health.into(), readiness.into(), liveness.into()],
             deadlines,
@@ -437,7 +539,10 @@ impl<E: Send + 'static, R: Send + Sync + 'static> Availability<E, R> {
         self
     }
     /// Mount the six reference aliases using existing Server registration. These
-    /// paths are protocol identities from effect.server_web, not operational quotas.
+    /// paths are protocol identities from `effect.server_web`, not operational quotas.
+    ///
+    /// # Errors
+    /// Returns native Server route, method, registration, or memory failure while constructing the aliases.
     pub fn routes(&self) -> Result<effect_server::Router<E, R>, effect_server::ServerError>
     where
         R: HasClock + HasTaskSpawner + effect_server::HasRequest,
@@ -487,6 +592,7 @@ impl<E: Send + 'static, R: Send + Sync + 'static> Availability<E, R> {
         }
     }
 
+    /// Run the selected probe cohort under the shared collection deadline and aggregate finite status.
     fn collect_report(&self, role: ProbeRole) -> Effect<CollectedReport, E, R>
     where
         R: HasClock + HasTaskSpawner,
@@ -496,6 +602,10 @@ impl<E: Send + 'static, R: Send + Sync + 'static> Availability<E, R> {
             exit_with_context; body: move |env: Arc<R>, context| {
                 let definition = definition.clone();
                 async move {
+                    let scopes = match &definition.scopes {
+                        Ok(scopes) => scopes.value(),
+                        Err(error) => return Exit::Fail((definition.errors)(AvailabilityError::Memory(*error))),
+                    };
                     let [health, readiness, liveness] = &definition.probes;
                     let selected = match role {
                         ProbeRole::Health => health,
@@ -506,7 +616,14 @@ impl<E: Send + 'static, R: Send + Sync + 'static> Availability<E, R> {
                         Ok(reports) => reports,
                         Err(error) => return Exit::Fail((definition.errors)(AvailabilityError::Memory(error))),
                     };
-                    let shared_reports = reports.clone();
+                    let shared_reports = match reports.try_clone() {
+                        Ok(reports) => reports,
+                        Err(error) => return Exit::Fail((definition.errors)(AvailabilityError::Memory(error))),
+                    };
+                    let collection_storage = match scopes.collection_storage.try_clone() {
+                        Ok(storage) => storage,
+                        Err(error) => return Exit::Fail((definition.errors)(AvailabilityError::Memory(error))),
+                    };
                     let observer = definition.clone();
                     let probes = selected.clone();
                     let errors = definition.errors.clone();
@@ -519,8 +636,12 @@ impl<E: Send + 'static, R: Send + Sync + 'static> Availability<E, R> {
                                 let Some(probe) = probes.get(index) else {
                                     return effect_die! { defect: Defect::from(LibraryDefect::ParallelResultMissing), };
                                 };
+                                let reports = match shared_reports.try_clone() {
+                                    Ok(reports) => reports,
+                                    Err(error) => return Effect::construction_refused(&collection_storage, error),
+                                };
                                 effect_map_error! {
-                                    program: observer.observe_probe(probe, shared_reports.clone()),
+                                    program: observer.observe_probe(probe, reports),
                                     map: CollectionFailure::Domain,
                                 }
                             },
@@ -529,17 +650,27 @@ impl<E: Send + 'static, R: Send + Sync + 'static> Availability<E, R> {
                         effect_map! {
                             program: effect_for_each_concurrent! {
                                 shared;
+                                storage: &scopes.collection_storage,
+                                execution: &scopes.collection_execution,
                                 concurrency: definition.parallelism,
                                 values: probes,
-                                body: move |probe| effect_map_error! {
-                                    program: observer.observe_probe(probe, shared_reports.clone()),
-                                    map: CollectionFailure::Domain,
+                                body: move |probe| {
+                                    let reports = match shared_reports.try_clone() {
+                                        Ok(reports) => reports,
+                                        Err(error) => return Effect::construction_refused(&collection_storage, error),
+                                    };
+                                    effect_map_error! {
+                                        program: observer.observe_probe(probe, reports),
+                                        map: CollectionFailure::Domain,
+                                    }
                                 },
                             },
                             map: |_| (),
                         }
                     };
                     let collection = effect_timeout! {
+                        storage: &scopes.collection_storage,
+                        execution: &scopes.collection_execution,
                         program: program,
                         duration: definition.deadlines.overall,
                         on_timeout: move || CollectionFailure::Deadline(errors(AvailabilityError::CollectionDeadline)),
@@ -568,6 +699,7 @@ impl<E: Send + 'static, R: Send + Sync + 'static> Availability<E, R> {
         }
     }
 
+    /// Reserve the finite report list before individual probe execution.
     fn reserve_reports(&self, probes: &[Probe<E, R>]) -> Result<ReportSignals, MemoryError> {
         let reports = probes.iter().map(|probe| SignalReport {
             name: probe.name.clone(),
@@ -592,17 +724,28 @@ impl<E: Send + 'static, R: Send + Sync + 'static> Availability<E, R> {
                 return Err(MemoryError::NoSlot);
             }
         }
-        Ok(ReportSignals::Prepared(PreparedSignals(Some(slot.share()))))
+        Ok(ReportSignals::Prepared(PreparedSignals(ManuallyDrop::new(
+            slot.share(),
+        ))))
     }
 
+    /// Execute one probe and record its named health state in the already reserved report set.
     fn observe_probe(&self, probe: &Probe<E, R>, reports: ReportSignals) -> Effect<(), E, R>
     where
         R: HasClock + HasTaskSpawner,
     {
+        let scopes = match &self.scopes {
+            Ok(scopes) => scopes.value(),
+            Err(error) => {
+                return effect::effect_from_result! { once; result: Err((self.errors)(AvailabilityError::Memory(*error))), };
+            }
+        };
         let name = probe.name.clone();
         let deadline_name = name.clone();
         let errors = self.errors.clone();
         let program = effect_timeout! {
+            storage: &scopes.probe_storage,
+            execution: &scopes.probe_execution,
             program: effect_map_error! { program: probe.sample.clone(), map: ProbeFailure::Expected, },
             duration: self.deadlines.per_probe,
             on_timeout: move || ProbeFailure::Deadline(deadline_name.clone()),
@@ -615,6 +758,7 @@ impl<E: Send + 'static, R: Send + Sync + 'static> Availability<E, R> {
                     Exit::Success(true) => SignalState::Available,
                     Exit::Success(false) | Exit::Fail(ProbeFailure::Expected(_)) => SignalState::Unavailable,
                     Exit::Fail(ProbeFailure::Deadline(_)) => SignalState::TimedOut,
+                    Exit::Fail(ProbeFailure::Memory(error)) => return effect::effect_from_result! { once; result: Err(errors(AvailabilityError::Memory(error))), },
                     Exit::Die(defect) => return effect_die! { defect: defect, },
                     Exit::Interrupted => return crate::restore_exit(Exit::Interrupted),
                     Exit::FinalizationFailed(failure) => {
@@ -622,6 +766,7 @@ impl<E: Send + 'static, R: Send + Sync + 'static> Availability<E, R> {
                         return crate::restore_exit(
                             Exit::<(), _>::FinalizationFailed(failure).map_error(move |error| match error {
                                 ProbeFailure::Expected(error) => error,
+                                ProbeFailure::Memory(error) => errors(AvailabilityError::Memory(error)),
                                 ProbeFailure::Deadline(name) => errors(AvailabilityError::ProbeDeadline(name.to_string())),
                             }),
                         );
@@ -674,15 +819,19 @@ impl<E: Send + 'static, R: Send + Sync + 'static> Availability<E, R> {
     }
 }
 
+/// Ordinary or prepared finite response encoder destination.
 enum ProbeOutput {
     Ordinary(Vec<u8>),
     Prepared {
+        /// Exclusive admitted response bytes for report encoding.
         buffer: BufferLease<'static>,
+        /// First bounded report-output memory refusal.
         failure: Option<MemoryError>,
     },
 }
 
 impl Write for ProbeOutput {
+    /// Append a complete report fragment within its selected output backing and retain capacity refusal.
     fn write(&mut self, input: &[u8]) -> io::Result<usize> {
         match self {
             Self::Ordinary(output) => output.extend_from_slice(input),
@@ -696,11 +845,13 @@ impl Write for ProbeOutput {
         Ok(input.len())
     }
 
+    /// Finish directly written in-memory output without an additional flush operation.
     fn flush(&mut self) -> io::Result<()> {
         Ok(())
     }
 }
 
+/// Render one collected report using the selected operational output pool.
 fn format_report<E: Send + 'static, R: Send + Sync + 'static>(
     report: &CollectedReport,
     mut output: ProbeOutput,
@@ -740,6 +891,7 @@ fn format_report<E: Send + 'static, R: Send + Sync + 'static>(
     })
 }
 
+/// Encode safe finite report metadata and signal states into the supplied writer.
 fn write_report(
     report: &CollectedReport,
     signals: &[SignalReport],
@@ -808,11 +960,14 @@ impl std::error::Error for AvailabilityError {}
 /// Prepared and checked nested operational descriptions retain their typed failure.
 pub trait IntoAvailability<E: Send + 'static, R: Send + Sync + 'static> {
     /// Resolve inert configuration before host startup, without sampling probes.
+    ///
+    /// # Errors
+    /// Returns the selected availability configuration failure without sampling probes.
     fn into_availability(self) -> Result<Availability<E, R>, AvailabilityError>;
 }
 impl<E: Send + 'static, R: Send + Sync + 'static> IntoAvailability<E, R> for Availability<E, R> {
     /// A previously checked description needs no provider work.
-    fn into_availability(self) -> Result<Availability<E, R>, AvailabilityError> {
+    fn into_availability(self) -> Result<Self, AvailabilityError> {
         Ok(self)
     }
 }
@@ -820,7 +975,7 @@ impl<E: Send + 'static, R: Send + Sync + 'static> IntoAvailability<E, R>
     for Result<Availability<E, R>, AvailabilityError>
 {
     /// Nested macro configuration errors remain typed startup failures.
-    fn into_availability(self) -> Result<Availability<E, R>, AvailabilityError> {
+    fn into_availability(self) -> Self {
         self
     }
 }

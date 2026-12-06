@@ -1,3 +1,5 @@
+//! Process-scoped database creation and cleanup for the `SQLx` test attribute.
+
 use std::path::PathBuf;
 
 use sqlx_core::{
@@ -8,6 +10,7 @@ use sqlx_core::{
 
 use crate::{Turso, TursoConnectOptions, TursoConnection, lifecycle::known_database_files};
 
+/// Base test directory; process-specific children isolate concurrent test binaries.
 const TEST_DATABASE_ROOT: &str = "/tmp/sqlx-turso/test-dbs";
 
 impl TestSupport for Turso {
@@ -31,18 +34,25 @@ impl TestSupport for Turso {
         remove_database_files(&PathBuf::from(db_name)).await
     }
 
-    async fn cleanup_test_dbs() -> Result<Option<usize>, Error> {
-        match std::fs::remove_dir_all(test_database_root()) {
-            Ok(()) => Ok(None),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
-            Err(error) => Err(Error::Io(error)),
-        }
+    fn cleanup_test_dbs() -> impl std::future::Future<Output = Result<Option<usize>, Error>> + Send
+    {
+        futures_util::FutureExt::map(std::future::ready(()), |()| {
+            match std::fs::remove_dir_all(test_database_root()) {
+                Ok(()) => Ok(None),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+                Err(error) => Err(Error::Io(error)),
+            }
+        })
     }
 
-    async fn snapshot(_conn: &mut TursoConnection) -> Result<FixtureSnapshot<Self>, Error> {
-        Err(Error::Protocol(
-            "SQLx fixture snapshot construction is not exposed by sqlx-core 0.9.0".to_owned(),
-        ))
+    fn snapshot(
+        conn: &mut TursoConnection,
+    ) -> impl std::future::Future<Output = Result<FixtureSnapshot<Self>, Error>> + Send + '_ {
+        futures_util::FutureExt::map(std::future::ready(conn), |_| {
+            Err(Error::Protocol(
+                "SQLx fixture snapshot construction is not exposed by sqlx-core 0.9.0".to_owned(),
+            ))
+        })
     }
 
     fn db_name(args: &TestArgs) -> String {
@@ -52,6 +62,7 @@ impl TestSupport for Turso {
     }
 }
 
+/// Derive a process-scoped database filename from the `SQLx` test path.
 fn test_database_path(test_path: &str) -> PathBuf {
     let mut path = test_database_root();
     for segment in test_path.split("::") {
@@ -61,29 +72,37 @@ fn test_database_path(test_path: &str) -> PathBuf {
     path
 }
 
+/// Select the current process's isolated directory beneath the shared test root.
 fn test_database_root() -> PathBuf {
     PathBuf::from(TEST_DATABASE_ROOT).join(std::process::id().to_string())
 }
 
-async fn remove_database_files(path: &std::path::Path) -> Result<(), Error> {
-    for file in known_database_files(path) {
-        match std::fs::remove_file(file) {
-            Ok(()) => {}
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => return Err(Error::Io(error)),
+/// Remove known database sidecars while preserving unrelated files and directories.
+fn remove_database_files(
+    path: &std::path::Path,
+) -> impl std::future::Future<Output = Result<(), Error>> + Send + '_ {
+    futures_util::FutureExt::map(std::future::ready(path), |path| {
+        for file in known_database_files(path) {
+            match std::fs::remove_file(file) {
+                Ok(()) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(Error::Io(error)),
+            }
         }
-    }
-    Ok(())
+        Ok(())
+    })
 }
 
 #[cfg(test)]
+/// Process-isolated test database naming and cleanup contracts.
 mod tests {
     use sqlx_core::testing::TestSupport;
 
     use super::{TEST_DATABASE_ROOT, Turso, test_database_path, test_database_root};
 
     #[test]
-    fn test_database_paths_are_scoped_to_the_current_process() {
+    /// Derive a process-scoped database filename from the `SQLx` test path.
+fn test_database_paths_are_scoped_to_the_current_process() {
         let root = test_database_root();
         assert_eq!(
             root,
@@ -93,6 +112,7 @@ mod tests {
     }
 
     #[tokio::test]
+    /// Verify that bulk cleanup leaves directories belonging to other processes untouched.
     async fn bulk_cleanup_preserves_other_process_directories() -> sqlx_core::Result<()> {
         let current_root = test_database_root();
         let sibling_root = std::path::Path::new(TEST_DATABASE_ROOT)

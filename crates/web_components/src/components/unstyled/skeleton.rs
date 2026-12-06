@@ -1,9 +1,13 @@
+//! Skeleton markup, configuration, and rendering helpers.
+
 #![allow(non_snake_case)]
 
 use crate::components::{ComponentInfo, shared};
 use maud::{Markup, html};
 use std::collections::BTreeMap;
+use std::fmt::Write as _;
 
+/// Registry entries identifying the renderers exported by this module.
 pub const COMPONENTS: &[ComponentInfo] = &[
     ComponentInfo {
         family: "unstyled",
@@ -53,17 +57,26 @@ pub const COMPONENTS: &[ComponentInfo] = &[
 ];
 
 #[derive(Clone, Debug, Eq, PartialEq)]
+/// Configuration for rendering skeleton markup.
 pub struct SkeletonProps {
+    /// Visual variant token used to choose colors and emphasis.
     pub variant: &'static str,
+    /// CSS width used to size the rendered element.
     pub width: String,
+    /// CSS height used to size the rendered element.
     pub height: String,
+    /// Whether animation classes are applied to the rendered indicator.
     pub animated: bool,
+    /// Lines used when rendering this component.
     pub lines: i32,
+    /// Additional CSS classes merged into the rendered element's class list.
     pub class: String,
+    /// Additional named HTML attributes available to the renderer.
     pub attributes: BTreeMap<String, String>,
 }
 
 impl Default for SkeletonProps {
+    /// Creates the initial property values with `animated = true`, `lines = 1`.
     fn default() -> Self {
         Self {
             variant: "rectangle",
@@ -79,48 +92,56 @@ impl Default for SkeletonProps {
 
 impl SkeletonProps {
     #[must_use]
-    pub fn with_variant(mut self, variant: &'static str) -> Self {
+    /// Sets `variant` and returns the updated properties. Visual variant token used to choose colors and emphasis.
+    pub const fn with_variant(mut self, variant: &'static str) -> Self {
         self.variant = variant;
         self
     }
 
     #[must_use]
+    /// Sets `width` and returns the updated properties.
     pub fn with_width(mut self, width: impl Into<String>) -> Self {
         self.width = width.into();
         self
     }
 
     #[must_use]
+    /// Sets `height` and returns the updated properties.
     pub fn with_height(mut self, height: impl Into<String>) -> Self {
         self.height = height.into();
         self
     }
 
     #[must_use]
+    /// Sets `animated` and returns the updated properties. Whether animation classes are applied to the rendered indicator.
     pub const fn with_animated(mut self, animated: bool) -> Self {
         self.animated = animated;
         self
     }
 
     #[must_use]
+    /// Sets `lines` and returns the updated properties.
     pub const fn with_lines(mut self, lines: i32) -> Self {
         self.lines = lines;
         self
     }
 
     #[must_use]
+    /// Sets `class` and returns the updated properties. Additional CSS classes merged into the rendered element's class list.
     pub fn with_class(mut self, class: impl Into<String>) -> Self {
         self.class = class.into();
         self
     }
 
     #[must_use]
+    /// Adds or replaces one named attribute and returns the updated properties.
     pub fn with_attribute(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
         self.attributes.insert(name.into(), value.into());
         self
     }
 
     #[must_use]
+    /// Computes classes from `variant`, `animated`, `class`.
     pub fn build_classes(&self) -> String {
         let variant_class = match self.variant {
             "text" => "rounded",
@@ -137,6 +158,7 @@ impl SkeletonProps {
     }
 
     #[must_use]
+    /// Builds attributes from component configuration and supplied attribute values.
     pub fn build_attributes(&self) -> BTreeMap<String, String> {
         let mut attrs = self.attributes.clone();
         attrs.insert("role".to_string(), "status".to_string());
@@ -146,6 +168,7 @@ impl SkeletonProps {
     }
 
     #[must_use]
+    /// Returns style for the current component configuration.
     pub fn get_style(&self) -> String {
         let mut style = String::new();
         if self.variant == "circle" {
@@ -156,10 +179,10 @@ impl SkeletonProps {
             }
         } else {
             if !self.width.is_empty() {
-                style.push_str(&format!("width: {}; ", self.width));
+                let _ = write!(style, "width: {}; ", self.width);
             }
             if !self.height.is_empty() {
-                style.push_str(&format!("height: {};", self.height));
+                let _ = write!(style, "height: {};", self.height);
             }
         }
         style
@@ -167,16 +190,17 @@ impl SkeletonProps {
 }
 
 #[must_use]
-pub fn columnsClass(cols: i32) -> &'static str {
+/// Computes columns class for the component's markup or client-side bindings.
+pub const fn columnsClass(cols: i32) -> &'static str {
     match cols {
         1 => "1",
         2 => "2",
-        3 => "3",
         4 => "4",
         _ => "3",
     }
 }
 
+/// Computes skeleton div for the component's markup or client-side bindings.
 fn skeleton_div(props: &SkeletonProps, include_attrs: bool) -> Markup {
     let attrs = props.build_attributes();
     html! {
@@ -193,6 +217,7 @@ fn skeleton_div(props: &SkeletonProps, include_attrs: bool) -> Markup {
 }
 
 #[must_use]
+/// Renders skeleton markup.
 pub fn Skeleton(props: &SkeletonProps) -> Markup {
     if props.variant == "text" && props.lines > 1 {
         let attrs = props.build_attributes();
@@ -216,6 +241,7 @@ pub fn Skeleton(props: &SkeletonProps) -> Markup {
 }
 
 #[must_use]
+/// Renders skeleton text markup.
 pub fn SkeletonText(lines: i32, animated: bool, class: impl Into<String>) -> Markup {
     Skeleton(
         &SkeletonProps::default()
@@ -229,6 +255,7 @@ pub fn SkeletonText(lines: i32, animated: bool, class: impl Into<String>) -> Mar
 }
 
 #[must_use]
+/// Renders skeleton circle markup.
 pub fn SkeletonCircle(size: impl Into<String>, animated: bool, class: impl Into<String>) -> Markup {
     let size = size.into();
     Skeleton(
@@ -242,6 +269,7 @@ pub fn SkeletonCircle(size: impl Into<String>, animated: bool, class: impl Into<
 }
 
 #[must_use]
+/// Renders skeleton rectangle markup.
 pub fn SkeletonRectangle(
     width: impl Into<String>,
     height: impl Into<String>,
@@ -259,6 +287,7 @@ pub fn SkeletonRectangle(
 }
 
 #[must_use]
+/// Renders skeleton card markup.
 pub fn SkeletonCard(animated: bool, class: impl Into<String>) -> Markup {
     let class = class.into();
     html! {
@@ -278,6 +307,7 @@ pub fn SkeletonCard(animated: bool, class: impl Into<String>) -> Markup {
 }
 
 #[must_use]
+/// Renders skeleton table markup.
 pub fn SkeletonTable(rows: i32, animated: bool, class: impl Into<String>) -> Markup {
     let class = class.into();
     html! {
@@ -295,6 +325,7 @@ pub fn SkeletonTable(rows: i32, animated: bool, class: impl Into<String>) -> Mar
 }
 
 #[must_use]
+/// Renders skeleton list markup.
 pub fn SkeletonList(items: i32, animated: bool, class: impl Into<String>) -> Markup {
     let class = class.into();
     html! {
@@ -313,6 +344,7 @@ pub fn SkeletonList(items: i32, animated: bool, class: impl Into<String>) -> Mar
 }
 
 #[must_use]
+/// Renders skeleton line markup.
 pub fn SkeletonLine(width: impl Into<String>, animated: bool, class: impl Into<String>) -> Markup {
     Skeleton(
         &SkeletonProps::default()
@@ -326,6 +358,7 @@ pub fn SkeletonLine(width: impl Into<String>, animated: bool, class: impl Into<S
 }
 
 #[must_use]
+/// Renders skeleton stats markup.
 pub fn SkeletonStats(columns: i32, animated: bool, class: impl Into<String>) -> Markup {
     let class = class.into();
     html! {
@@ -341,9 +374,11 @@ pub fn SkeletonStats(columns: i32, animated: bool, class: impl Into<String>) -> 
 }
 
 #[cfg(test)]
+/// Rendering and property contract checks for this module.
 mod tests {
     use super::*;
 
+    /// Supported variants exercised by the rendering contract checks.
     const VARIANTS: &[(&str, &str)] = &[
         ("text", "rounded"),
         ("circle", "rounded-full"),
@@ -352,6 +387,7 @@ mod tests {
     ];
 
     #[test]
+    /// Verifies default props match go defaults.
     fn default_props_match_go_defaults() {
         let props = SkeletonProps::default();
         assert_eq!(props.variant, "rectangle");
@@ -362,6 +398,7 @@ mod tests {
     }
 
     #[test]
+    /// Verifies helper methods cover variants animation attributes styles and columns.
     fn helper_methods_cover_variants_animation_attributes_styles_and_columns() {
         for &(variant, variant_class) in VARIANTS {
             for animated in [false, true] {
@@ -424,6 +461,7 @@ mod tests {
     }
 
     #[test]
+    /// Verifies skeleton renders single and multiline text variations.
     fn skeleton_renders_single_and_multiline_text_variations() {
         let single =
             Skeleton(&SkeletonProps::default().with_attribute("title", "One")).into_string();
@@ -444,6 +482,7 @@ mod tests {
     }
 
     #[test]
+    /// Verifies skeleton convenience shapes render expected styles and animation.
     fn skeleton_convenience_shapes_render_expected_styles_and_animation() {
         assert!(
             SkeletonText(2, false, "txt")
@@ -479,6 +518,7 @@ mod tests {
     }
 
     #[test]
+    /// Verifies composite skeletons render expected counts and labels.
     fn composite_skeletons_render_expected_counts_and_labels() {
         let card = SkeletonCard(true, "card").into_string();
         assert!(card.contains(r#"aria-label="Loading card""#));

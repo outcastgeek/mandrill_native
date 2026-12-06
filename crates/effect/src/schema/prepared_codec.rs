@@ -30,6 +30,9 @@ pub trait PreparedCodec<
         false
     }
     /// Validate a borrowed default without encoding or consuming it.
+    ///
+    /// # Errors
+    /// Returns the mapped `MissingValidator` issue by default. Implementations return their independent validation or active-context error.
     fn validate_default_ref(
         &self,
         _value: &A,
@@ -56,11 +59,11 @@ pub trait PreparedCodec<
     /// Independently validate and return the same owned value, without replaying the encoder.
     fn validate(
         self: Arc<Self>,
-        _value: A,
-        _context: Option<ParseContext>,
+        value: A,
+        context: Option<ParseContext>,
     ) -> impl Description<Value = A, Error = Self::Error, Env = EncodeEnv> {
         crate::effect_prepare! { description; program: effect_try_sync! { once; body: move || {
-            let _owned = (_value, _context);
+            let _owned = (value, context);
             Err::<A, _>(
                 self.map_schema_issue(SchemaIssue::new(SchemaIssueKind::MissingValidator)),
             )
@@ -87,19 +90,25 @@ where
     DecodeEnv: Send + Sync + 'static,
     EncodeEnv: Send + Sync + 'static,
 {
+    /// Declared application failure channel selected for this prepared codec.
     type Error = SchemaIssue;
+    /// Borrows the encoded-side schema metadata retained with this typed codec.
     fn ast(&self) -> &SchemaAst {
-        PureCodec::ast(self)
+        Self::ast(self)
     }
+    /// Applies the explicit schema-to-application error mapper without converting unrelated application failures.
     fn map_schema_issue(&self, issue: SchemaIssue) -> Self::Error {
         issue
     }
+    /// Reports whether this composition has genuine independent borrowed validation for its required children.
     fn has_validator(&self) -> bool {
         self.has_type_validator()
     }
+    /// Reports whether defaults can be checked with independent borrowed validation rather than encoding fallback.
     fn has_default_validator(&self) -> bool {
         self.has_type_validator()
     }
+    /// Checks a borrowed default using the selected independent witness and active invocation context.
     fn validate_default_ref(
         &self,
         value: &A,
@@ -107,9 +116,11 @@ where
     ) -> Result<(), Self::Error> {
         self.validate_in_ref(value, context)
     }
+    /// Reports whether this composition has genuine direct JSON-writing witnesses for its required children.
     fn has_writer(&self) -> bool {
-        PureCodec::has_writer(self)
+        Self::has_writer(self)
     }
+    /// Decodes selected child input into typed values while preserving invocation context and located schema failures.
     fn decode(
         self: Arc<Self>,
         value: Encoded,
@@ -119,6 +130,7 @@ where
             body: move || self.decode_in_ref(&value, context.as_ref()),
         }, }
     }
+    /// Encodes typed values into the selected owned representation while respecting omission and child failure paths.
     fn encode(
         self: Arc<Self>,
         value: A,
@@ -128,6 +140,7 @@ where
             body: move || self.encode_in_ref(&value, context.as_ref()),
         }, }
     }
+    /// Checks borrowed typed values through independent validators without synthesizing encoded output.
     fn validate(
         self: Arc<Self>,
         value: A,
@@ -137,13 +150,14 @@ where
             body: move || { self.validate_in_ref(&value, context.as_ref())?; Ok(value) },
         }, }
     }
+    /// Writes the typed value through genuine direct witnesses using the caller's existing writer ownership.
     fn write(
         self: Arc<Self>,
         value: A,
         mut writer: JsonWriter,
     ) -> impl Description<Value = JsonWriter, Error = Self::Error, Env = EncodeEnv> {
         crate::effect_prepare! { description; program: effect_try_sync! { once; body: move || {
-            if !PureCodec::has_writer(&self) {
+            if !Self::has_writer(&self) {
                 return Err(SchemaIssue::new(SchemaIssueKind::MissingWriter));
             }
             self.write_into(&value, &mut writer)?;
@@ -157,8 +171,11 @@ where
 /// Mapping occurs inside each lazy leaf. This does not convert errors between
 /// already constructed graphs or change the ordinary `PureCodec` methods.
 pub struct PreparedPureCodec<A, Encoded, X, F> {
+    /// Retained typed child codec invoked after local admission and shape checks.
     codec: PureCodec<A, Encoded>,
+    /// Explicit conversion of schema issues into the application error channel.
     map: F,
+    /// Compile-time application, encoded, future, or environment type witness without an extra runtime payload.
     marker: std::marker::PhantomData<fn() -> X>,
 }
 
@@ -191,19 +208,25 @@ where
     DecodeEnv: Send + Sync + 'static,
     EncodeEnv: Send + Sync + 'static,
 {
+    /// Declared application failure channel selected for this prepared codec.
     type Error = X;
+    /// Borrows the encoded-side schema metadata retained with this typed codec.
     fn ast(&self) -> &SchemaAst {
         self.codec.ast()
     }
+    /// Applies the explicit schema-to-application error mapper without converting unrelated application failures.
     fn map_schema_issue(&self, issue: SchemaIssue) -> X {
         (self.map)(issue)
     }
+    /// Reports whether this composition has genuine independent borrowed validation for its required children.
     fn has_validator(&self) -> bool {
         self.codec.has_type_validator()
     }
+    /// Reports whether defaults can be checked with independent borrowed validation rather than encoding fallback.
     fn has_default_validator(&self) -> bool {
         self.codec.has_type_validator()
     }
+    /// Checks a borrowed default using the selected independent witness and active invocation context.
     fn validate_default_ref(
         &self,
         value: &A,
@@ -213,9 +236,11 @@ where
             .validate_in_ref(value, context)
             .map_err(&self.map)
     }
+    /// Reports whether this composition has genuine direct JSON-writing witnesses for its required children.
     fn has_writer(&self) -> bool {
         self.codec.has_writer()
     }
+    /// Decodes selected child input into typed values while preserving invocation context and located schema failures.
     fn decode(
         self: Arc<Self>,
         value: Encoded,
@@ -225,6 +250,7 @@ where
             body: move || self.codec.decode_in_ref(&value, context.as_ref()).map_err(&self.map),
         }, }
     }
+    /// Encodes typed values into the selected owned representation while respecting omission and child failure paths.
     fn encode(
         self: Arc<Self>,
         value: A,
@@ -234,6 +260,7 @@ where
             body: move || self.codec.encode_in_ref(&value, context.as_ref()).map_err(&self.map),
         }, }
     }
+    /// Checks borrowed typed values through independent validators without synthesizing encoded output.
     fn validate(
         self: Arc<Self>,
         value: A,
@@ -244,6 +271,7 @@ where
             Ok(value)
         }, }, }
     }
+    /// Writes the typed value through genuine direct witnesses using the caller's existing writer ownership.
     fn write(
         self: Arc<Self>,
         value: A,

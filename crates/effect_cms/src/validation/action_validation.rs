@@ -50,7 +50,10 @@ use crate::definitions::{
     UnknownResourceKind,
 };
 use crate::forms::PreparedMergedForms;
-use crate::queries::{PreparedDetailLimits, PreparedListLimits, QueryService, ResourceDetailQuery, ResourceListQuery, check_request_bytes};
+use crate::queries::{
+    PreparedDetailLimits, PreparedListLimits, QueryService, ResourceDetailQuery, ResourceListQuery,
+    check_request_bytes,
+};
 
 use super::bindings::Options;
 use super::result::{
@@ -62,18 +65,34 @@ use super::result::{
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum ActionValidationError {
     /// The resource kind is not registered.
-    UnknownResource(UnknownResourceKind),
+    UnknownResource(
+        /// Unregistered resource-kind lookup failure.
+        UnknownResourceKind,
+    ),
     /// A malformed or incomplete request.
-    InvalidRequest(String),
+    InvalidRequest(
+        /// Diagnostic detail describing the malformed request.
+        String,
+    ),
     /// An action the definition does not declare.
-    UnsupportedAction(ResourceAction),
+    UnsupportedAction(
+        /// Action identifier absent from the resource definition.
+        ResourceAction,
+    ),
     /// A list-query filter key the definition does not declare.
-    UnsupportedFilter(ResourceFilterKey),
+    UnsupportedFilter(
+        /// Filter key absent from the resource definition.
+        ResourceFilterKey,
+    ),
     /// A list-query value outside the declared allowed values.
-    InvalidFilter(String),
+    InvalidFilter(
+        /// Diagnostic detail describing the disallowed filter value.
+        String,
+    ),
 }
 
 impl ActionValidationError {
+    /// Construct a malformed-request contract failure from its diagnostic detail.
     fn invalid_request(detail: impl Into<String>) -> Self {
         Self::InvalidRequest(detail.into())
     }
@@ -103,9 +122,15 @@ impl Error for ActionValidationError {}
 #[derive(Clone, Debug)]
 pub enum ActionValidationCause<E> {
     /// A workflow contract failure.
-    Contract(ActionValidationError),
+    Contract(
+        /// Original action-validation contract failure.
+        ActionValidationError,
+    ),
     /// A consumer-supplied validator failure.
-    Consumer(E),
+    Consumer(
+        /// Original consumer-supplied validator failure.
+        E,
+    ),
 }
 
 impl<E> fmt::Display for ActionValidationCause<E>
@@ -148,7 +173,7 @@ impl ActionValidationAccepted {
 
     /// The accepted result.
     #[must_use]
-    pub fn result(&self) -> &ValidationResult {
+    pub const fn result(&self) -> &ValidationResult {
         &self.result
     }
 
@@ -174,13 +199,13 @@ impl<E> ActionValidationRejected<E> {
 
     /// The invalid-form result.
     #[must_use]
-    pub fn result(&self) -> &ValidationResult {
+    pub const fn result(&self) -> &ValidationResult {
         &self.result
     }
 
     /// The rejection cause.
     #[must_use]
-    pub fn cause(&self) -> &ActionValidationCause<E> {
+    pub const fn cause(&self) -> &ActionValidationCause<E> {
         &self.cause
     }
 }
@@ -195,13 +220,13 @@ pub struct ActionValidationStopped<E> {
 impl<E> ActionValidationStopped<E> {
     /// The result that failed validation.
     #[must_use]
-    pub fn result(&self) -> &ValidationResult {
+    pub const fn result(&self) -> &ValidationResult {
         &self.result
     }
 
     /// The result-validator failure.
     #[must_use]
-    pub fn cause(&self) -> &E {
+    pub const fn cause(&self) -> &E {
         &self.cause
     }
 }
@@ -210,17 +235,26 @@ impl<E> ActionValidationStopped<E> {
 #[derive(Clone)]
 pub enum ActionValidationOutcome<E> {
     /// The action input was accepted.
-    Accepted(ActionValidationAccepted),
+    Accepted(
+        /// Accepted input identity and its validation result.
+        ActionValidationAccepted,
+    ),
     /// The action input was rejected with an invalid-form result.
-    Rejected(ActionValidationRejected<E>),
+    Rejected(
+        /// Optional input identity, invalid-form result, and original rejection cause.
+        ActionValidationRejected<E>,
+    ),
     /// The result validator stopped publication.
-    Stopped(ActionValidationStopped<E>),
+    Stopped(
+        /// Unpublished validation result and the consumer result-validator failure.
+        ActionValidationStopped<E>,
+    ),
 }
 
 impl<E> ActionValidationOutcome<E> {
     /// The projected validation result.
     #[must_use]
-    pub fn result(&self) -> &ValidationResult {
+    pub const fn result(&self) -> &ValidationResult {
         match self {
             Self::Accepted(accepted) => accepted.result(),
             Self::Rejected(rejected) => rejected.result(),
@@ -266,18 +300,25 @@ impl<E> ActionValidationOutcome<E> {
 pub enum PreparedActionValidationOutcome<E> {
     /// Accepted input and its validation report.
     Accepted {
+        /// Command input identity retained when decoding reached that stage.
         input: CommandInputHandle,
+        /// Prepared validation report retaining its region-backed result lease.
         result: super::PreparedValidationResult,
     },
     /// Rejected input, report and original rejection cause.
     Rejected {
+        /// Command input identity retained when decoding reached that stage.
         input: Option<CommandInputHandle>,
+        /// Prepared validation report retaining its region-backed result lease.
         result: super::PreparedValidationResult,
+        /// Original failure responsible for rejection or stopped publication.
         cause: ActionValidationCause<E>,
     },
     /// The result validator stopped publication.
     Stopped {
+        /// Prepared validation report retaining its region-backed result lease.
         result: super::PreparedValidationResult,
+        /// Original failure responsible for rejection or stopped publication.
         cause: E,
     },
 }
@@ -286,11 +327,18 @@ pub enum PreparedActionValidationOutcome<E> {
 #[derive(Debug)]
 pub enum PreparedActionValidationError<E> {
     /// Admission or result storage refused the operation.
-    Memory(MemoryError),
+    Memory(
+        /// Original prepared admission or publication refusal.
+        MemoryError,
+    ),
     /// The existing validation workflow failed.
-    Validation(ActionValidationCause<E>),
+    Validation(
+        /// Original contract or consumer validation cause.
+        ActionValidationCause<E>,
+    ),
 }
 
+/// Publish the closed action-validation result into an already admitted prepared result reservation.
 fn prepare_action_outcome<E>(
     outcome: ActionValidationOutcome<E>,
     reservation: super::ValidationResultReservation,
@@ -298,7 +346,10 @@ fn prepare_action_outcome<E>(
     Ok(match outcome {
         ActionValidationOutcome::Accepted(accepted) => {
             let (input, result) = accepted.into_parts();
-            PreparedActionValidationOutcome::Accepted { input, result: reservation.publish(result)? }
+            PreparedActionValidationOutcome::Accepted {
+                input,
+                result: reservation.publish(result)?,
+            }
         }
         ActionValidationOutcome::Rejected(rejected) => PreparedActionValidationOutcome::Rejected {
             input: rejected.input,
@@ -321,10 +372,15 @@ pub struct ActionValidationService<E: Send + 'static, R: Send + Sync + 'static> 
     prepared_input: Option<Arc<PreparedValidationInput<E>>>,
 }
 
-pub(crate) struct PreparedValidationInput<E> {
+/// Prepared form workspace, query limits, and typed capacity mapper used before action validation.
+pub struct PreparedValidationInput<E> {
+    /// Shared prepared merged form owner selected for validation input.
     pub(crate) storage: Arc<PreparedMergedForms>,
+    /// List-query limits applied during prepared input admission.
     pub(crate) list: PreparedListLimits,
+    /// Detail-query limits applied during prepared input admission.
     pub(crate) detail: PreparedDetailLimits,
+    /// Map server/query admission refusal into the consumer error family.
     pub(crate) on_capacity: Arc<dyn Fn(ServerError) -> E + Send + Sync>,
 }
 
@@ -375,6 +431,9 @@ where
     /// `translate` is accepted when widgets are declared or when the definition
     /// lists it; every other action is accepted exactly when the definition lists
     /// it.
+    ///
+    /// # Errors
+    /// Returns an unknown-resource error or `UnsupportedAction` if the resource does not admit the action.
     pub fn validate_action(
         &self,
         kind: &ResourceKind,
@@ -395,6 +454,9 @@ where
     }
 
     /// Validate an admitted list query against the definition's filters.
+    ///
+    /// # Errors
+    /// Returns an unknown-resource error or a query/filter validation error for the resource definition.
     pub fn validate_list_query(
         &self,
         kind: &ResourceKind,
@@ -446,14 +508,17 @@ where
         R: Send + Sync + 'static,
     {
         let service = self.clone();
-        let request = request.cloned();
+        let request = match request.map(Request::try_clone).transpose() {
+            Ok(request) => request,
+            Err(error) => return effect::effect_die! { defect: effect::Defect::from(error), },
+        };
         let kind = kind.clone();
         let action = action.clone();
         effect! {
             let service = service.clone();
-            let request = request.clone();
             let kind = kind.clone();
             let action = action.clone();
+            let request = match request.as_ref().map(Request::try_clone).transpose() { Ok(request) => request, Err(error) => effect::effect_die! { defect: effect::Defect::from(error), }? };
             match service.validate_action(&kind, &action) {
                 Err(error) => service.rejected(
                     None,
@@ -497,15 +562,20 @@ where
         results: Arc<super::PreparedValidationResults>,
     ) -> Effect<PreparedActionValidationOutcome<E>, PreparedActionValidationError<E>, R> {
         let service = self.clone();
-        let request = request.cloned();
+        let request = match request.map(Request::try_clone).transpose() {
+            Ok(request) => request,
+            Err(error) => {
+                return effect::effect_from_result! { once; result: Err(PreparedActionValidationError::Memory(error)), };
+            }
+        };
         let kind = kind.clone();
         let action = action.clone();
         effect! {
             let service = service.clone();
-            let request = request.clone();
             let kind = kind.clone();
             let action = action.clone();
             let results = results.clone();
+            let request = match request.as_ref().map(Request::try_clone).transpose() { Ok(request) => request, Err(error) => effect::effect_from_result! { once; result: Err(PreparedActionValidationError::Memory(error)), }? };
             let reservation = effect_try_sync! {
                 body { results.reserve() }, on_error: PreparedActionValidationError::Memory,
             }?;
@@ -530,15 +600,12 @@ where
     where
         R: Send + Sync + 'static,
     {
-        match &self.prepared_input {
-            Some(prepared) => build_prepared_command_input(
-                self.queries.clone(), request, kind, action, self.form_policy, prepared.clone()
-            ),
-            None => effect_map_error! {
-                program: build_command_input(self.queries.clone(), request, kind, action, self.form_policy),
-                map: ActionValidationCause::Contract,
-            },
-        }
+        self.prepared_input.as_ref().map_or_else(|| effect_map_error! {
+            program: build_command_input(self.queries.clone(), request, kind, action, self.form_policy),
+            map: ActionValidationCause::Contract,
+        }, |prepared| build_prepared_command_input(
+            self.queries.clone(), request, kind, action, self.form_policy, prepared.clone()
+        ))
     }
 
     fn finish_effect(
@@ -553,25 +620,29 @@ where
     {
         let service = self.clone();
         let input_handle = input.clone();
-        let request = request.cloned();
+        let request = match request.map(Request::try_clone).transpose() {
+            Ok(request) => request,
+            Err(error) => return effect::effect_die! { defect: effect::Defect::from(error), },
+        };
         let kind = kind.clone();
         let action = action.clone();
         effect! {
             let service = service.clone();
             let input = input.clone();
             let input_handle = input_handle.clone();
-            let request = request.clone();
             let kind = kind.clone();
             let action = action.clone();
             let guard_service = service.clone();
             let guard_input = input_handle.clone();
             let guard_kind = kind.clone();
             let guard_action = action.clone();
+            let captured_request = request.as_ref().map(Request::try_clone).transpose();
             let early = effect_ref! {
                 in_place;
-                reference: input.clone(),
+                reference: input,
                 modify: move |value| guard_service.finish_in_place(value, guard_input.clone(), &guard_kind, &guard_action),
             }?;
+            let request = match captured_request { Ok(request) => request, Err(error) => effect::effect_die! { defect: effect::Defect::from(error), }? };
             if let Some(outcome) = early {
                 outcome
             } else if let Some(validator) = service.options.bindings.get(&kind, &action) {
@@ -619,15 +690,15 @@ where
                 )),
             ));
         }
-        if let Some(validate) = self.options.validators.command_input.as_ref() {
-            if let Err(error) = validate(input) {
-                return Some(self.rejected(
-                    Some(input_handle),
-                    action,
-                    ValidationCode::from(CODE_INVALID_REQUEST),
-                    ActionValidationCause::Consumer(error),
-                ));
-            }
+        if let Some(validate) = self.options.validators.command_input.as_ref()
+            && let Err(error) = validate(input)
+        {
+            return Some(self.rejected(
+                Some(input_handle),
+                action,
+                ValidationCode::from(CODE_INVALID_REQUEST),
+                ActionValidationCause::Consumer(error),
+            ));
         }
 
         None
@@ -639,13 +710,13 @@ where
         action: &ResourceAction,
     ) -> ActionValidationOutcome<E> {
         let result = success_validation_result(action.clone());
-        if let Some(validate) = self.options.validators.validation_result.as_ref() {
-            if let Err(error) = validate(&result) {
-                return ActionValidationOutcome::Stopped(ActionValidationStopped {
-                    result,
-                    cause: error,
-                });
-            }
+        if let Some(validate) = self.options.validators.validation_result.as_ref()
+            && let Err(error) = validate(&result)
+        {
+            return ActionValidationOutcome::Stopped(ActionValidationStopped {
+                result,
+                cause: error,
+            });
         }
         ActionValidationOutcome::Accepted(ActionValidationAccepted {
             input: input_handle,
@@ -668,13 +739,13 @@ where
                 invalid_validation_result_from_error(action.clone(), code, Some(error))
             }
         };
-        if let Some(validate) = self.options.validators.validation_result.as_ref() {
-            if let Err(error) = validate(&result) {
-                return ActionValidationOutcome::Stopped(ActionValidationStopped {
-                    result,
-                    cause: error,
-                });
-            }
+        if let Some(validate) = self.options.validators.validation_result.as_ref()
+            && let Err(error) = validate(&result)
+        {
+            return ActionValidationOutcome::Stopped(ActionValidationStopped {
+                result,
+                cause: error,
+            });
         }
         ActionValidationOutcome::Rejected(ActionValidationRejected {
             input,
@@ -797,6 +868,7 @@ where
 }
 
 /// Build with an optional already initialized merged form owned by the caller.
+///
 /// A supplied map is authoritative, including mutations and prior partial results;
 /// neither body nor query form parsing is repeated. Query admission is unchanged.
 pub fn build_command_input_from_form<R>(
@@ -811,35 +883,39 @@ where
     R: Send + Sync + 'static,
 {
     let initialized_form = initialized_form.map(Arc::new);
-    let request = request.cloned();
+    let request = match request.map(Request::try_clone).transpose() {
+        Ok(request) => request,
+        Err(error) => return effect::effect_die! { defect: effect::Defect::from(error), },
+    };
     let kind = kind.clone();
     let action = action.clone();
     effect! {
         let initialized_form = initialized_form.clone();
-        let request = request.clone();
         let kind = kind.clone();
         let action = action.clone();
         let query_service = query_service.clone();
+        let request = match request.as_ref().map(Request::try_clone).transpose() { Ok(request) => request, Err(error) => effect::effect_die! { defect: effect::Defect::from(error), }? };
         let request = match request {
             Some(request) => request,
             None => failed_value::<Request, R>("request is nil")?,
         };
-        let form_request = request.clone();
-        let (body, query_values) = match initialized_form.as_ref() {
-            Some(form) => (Some(ByteFormData { values: form.values.clone() }), BTreeMap::new()),
+        let (body, query_values, request) = match initialized_form.as_ref() {
+            Some(form) => (Some(ByteFormData { values: form.values.clone() }), BTreeMap::new(), request),
             None => {
-                let body_request = form_request.clone();
+                let body_capture = request.try_clone();
+                let query_capture = request.try_clone();
+                let body_request = match body_capture { Ok(request) => request, Err(error) => effect::effect_die! { defect: effect::Defect::from(error), }? };
+                let query_request = match query_capture { Ok(request) => request, Err(error) => effect::effect_die! { defect: effect::Defect::from(error), }? };
                 let body = effect_try_future! {
                     once;
                     body: move |_| async move { read_validation_body(&body_request, form_policy).await },
                     on_error: |error| ActionValidationError::invalid_request(format!("parse form: {error}")),
                 }?;
-                let query_request = form_request.clone();
                 let query_values = effect_try_sync! {
                     once;
                     body: move || query_form_values(&query_request),
                 }?;
-                (body, query_values)
+                (body, query_values, request)
             }
         };
         let list_query = match query_service.as_ref() {
@@ -872,19 +948,22 @@ where
     E: Send + 'static,
     R: Send + Sync + 'static,
 {
-    let request = request.cloned();
+    let request = match request.map(Request::try_clone).transpose() {
+        Ok(request) => request,
+        Err(error) => return effect::effect_die! { defect: effect::Defect::from(error), },
+    };
     let kind = kind.clone();
     let action = action.clone();
     let capacity = prepared.on_capacity.clone();
     effect_try_future! {
         body: move |_| {
             let prepared = prepared.clone();
-            let request = request.clone();
+            let request = request.as_ref().map(Request::try_clone).transpose();
             let kind = kind.clone();
             let action = action.clone();
             let queries = queries.clone();
             async move {
-                let request = request.ok_or_else(|| ServerError::Invalid("request is nil".into()))?;
+                let request = request.map_err(ServerError::Memory)?.ok_or_else(|| ServerError::Invalid("request is nil".into()))?;
                 check_request_bytes(&request, prepared.list.request.min(prepared.detail.request))?;
                 let form = prepared.storage.read_validation(&request, form_policy).await?;
                 if let Some(diagnostic) = form.validation_diagnostic() {
@@ -934,26 +1013,28 @@ pub fn form_values<R>(
 where
     R: Send + Sync + 'static,
 {
-    let request = request.cloned();
+    let request = match request.map(Request::try_clone).transpose() {
+        Ok(request) => request,
+        Err(error) => return effect::effect_die! { defect: effect::Defect::from(error), },
+    };
     effect! {
-        let request = request.clone();
+        let request = match request.as_ref().map(Request::try_clone).transpose() { Ok(request) => request, Err(error) => effect::effect_die! { defect: effect::Defect::from(error), }? };
         match request {
             None => BTreeMap::new(),
             Some(request) => {
-                let body_request = request.clone();
+                let body_request = match request.try_clone() { Ok(request) => request, Err(error) => effect::effect_die! { defect: effect::Defect::from(error), }? };
                 let body = effect_try_future! {
                     once;
                     body: move |_| async move { read_validation_body(&body_request, form_policy).await },
                     on_error: |error| ActionValidationError::invalid_request(format!("parse form: {error}")),
                 };
                 let body = effect! { either; program: body, }?;
-                match body {
-                    Ok(body) => match query_form_values(&request) {
-                        Ok(query_values) => untrimmed_form_values(body.as_ref(), &query_values),
-                        Err(_) => BTreeMap::new(),
-                    },
-                    Err(_) => BTreeMap::new(),
-                }
+                body.map_or_else(|_| BTreeMap::new(), |body| {
+                    query_form_values(&request).map_or_else(
+                        |_| BTreeMap::new(),
+                        |query_values| untrimmed_form_values(body.as_ref(), &query_values),
+                    )
+                })
             }
         }
     }
@@ -1068,10 +1149,9 @@ fn merged_form_values(
     merged
         .into_iter()
         .map(|(key, values)| {
-            let value = values
-                .first()
-                .map(|value| InputBytes::from(trim_unicode_whitespace(value.as_bytes())))
-                .unwrap_or_default();
+            let value = values.first().map_or_default(|value| {
+                InputBytes::from(trim_unicode_whitespace(value.as_bytes()))
+            });
             (key, value)
         })
         .collect()
@@ -1113,23 +1193,30 @@ fn merged_values(
 ///
 /// Only a valid text rune that is whitespace is removed. An invalid byte sequence
 /// is preserved as a non-whitespace boundary.
-pub(crate) fn trim_unicode_whitespace(bytes: &[u8]) -> &[u8] {
-    let mut start = 0_usize;
-    while let Some((character, size)) = first_text_rune(&bytes[start..]) {
-        if character.is_whitespace() {
-            start += size;
-        } else {
+pub fn trim_unicode_whitespace(bytes: &[u8]) -> &[u8] {
+    let mut trimmed = bytes;
+    while let Some((character, size)) = first_text_rune(trimmed) {
+        if !character.is_whitespace() {
             break;
         }
+        let Some((_, tail)) = trimmed.split_at_checked(size) else {
+            break;
+        };
+        trimmed = tail;
     }
-    let mut end = bytes.len();
-    while end > start {
-        match last_text_rune(&bytes[start..end]) {
-            Some((character, size)) if character.is_whitespace() => end -= size,
-            _ => break,
+    while let Some((character, size)) = last_text_rune(trimmed) {
+        if !character.is_whitespace() {
+            break;
         }
+        let Some(end) = trimmed.len().checked_sub(size) else {
+            break;
+        };
+        let Some((head, _)) = trimmed.split_at_checked(end) else {
+            break;
+        };
+        trimmed = head;
     }
-    &bytes[start..end]
+    trimmed
 }
 
 fn first_text_rune(bytes: &[u8]) -> Option<(char, usize)> {
@@ -1141,7 +1228,7 @@ fn first_text_rune(bytes: &[u8]) -> Option<(char, usize)> {
         if bytes.len() < width {
             break;
         }
-        if let Ok(text) = std::str::from_utf8(&bytes[..width]) {
+        if let Ok(text) = std::str::from_utf8(bytes.get(..width)?) {
             let mut characters = text.chars();
             if let (Some(character), None) = (characters.next(), characters.next()) {
                 return Some((character, width));
@@ -1160,7 +1247,7 @@ fn last_text_rune(bytes: &[u8]) -> Option<(char, usize)> {
         if bytes.len() < width {
             break;
         }
-        if let Ok(text) = std::str::from_utf8(&bytes[bytes.len() - width..]) {
+        if let Ok(text) = std::str::from_utf8(bytes.get(bytes.len().checked_sub(width)?..)?) {
             let mut characters = text.chars();
             if let (Some(character), None) = (characters.next(), characters.next()) {
                 return Some((character, width));

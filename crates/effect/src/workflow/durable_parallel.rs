@@ -4,13 +4,15 @@ use super::{
     ActivityRunError, HasWorkflowEngine, RecordedRace, WorkflowActivity, WorkflowActivityId,
     WorkflowEngine, WorkflowRaceId, WorkflowRunId,
 };
-use crate::{Effect, HasTaskSpawner};
+use crate::internal::runtime;
+use crate::memory::MetadataLock;
+use crate::{Effect, Exit, HasTaskSpawner};
 use crate::{
-    effect, effect_all_concurrent, effect_map, effect_map_error, effect_provide_some, effect_race,
-    effect_sync, effect_try_sync, service,
+    effect, effect_for_each_concurrent, effect_map, effect_map_error, effect_provide_some,
+    effect_race, effect_sync, effect_try_sync, service,
 };
 use std::num::{NonZeroU32, NonZeroUsize};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 /// Type alias for engine error in workflow durable parallel.
 ///
@@ -177,10 +179,7 @@ where
                     let __dsl_program = __dsl_program.clone(); let next_branch = next_branch.clone(); let run = run.clone(); let result = __dsl_program?; match result {
                     Err(_) if policy.retry_domain_errors && attempt < policy.max_attempts => {
                         let next = attempt.get().checked_add(1).and_then(NonZeroU32::new);
-                        match next {
-                            Some(next) => retry_step(run.clone(), next_branch.clone(), policy, next),
-                            None => effect_try_sync! { once; body: { let __dsl_result = Err(DurableRetryError::AttemptExhausted); /* SchemaIssue retains prepared children; boxing would allocate. */ #[allow(clippy::result_large_err)] move || __dsl_result }, on_error: ::core::convert::identity, },
-                        }
+                        next.map_or_else(|| { effect_try_sync! { once; body: { let __dsl_result = Err(DurableRetryError::AttemptExhausted); /* SchemaIssue retains prepared children; boxing would allocate. */ #[allow(clippy::result_large_err)] move || __dsl_result }, on_error: ::core::convert::identity, } }, |next| { retry_step(run.clone(), next_branch.clone(), policy, next) })
                     }
                     other => effect_sync! { once; body: move || other, },
                 }? }
@@ -233,7 +232,7 @@ where
     ///
     /// # Returns
     /// Type: `&WorkflowActivityId`.
-    pub fn id(&self) -> &WorkflowActivityId {
+    pub const fn id(&self) -> &WorkflowActivityId {
         &self.activity.id
     }
 
@@ -301,6 +300,8 @@ impl DurableParallel {
     /// Type: `Effect<BranchResults<A, E>, DurableRetryError<EngineError<R>, BodyError>, R>`.
     /// Returns a lazy `Effect` with the declared success, error, and environment types.
     pub fn all_retry<A, E, BodyError, R>(
+        storage: &crate::EffectConstruction<R, DurableRetryError<EngineError<R>, BodyError>>,
+        execution: &crate::PreparedScopedExecution<DurableRetryError<EngineError<R>, BodyError>>,
         run: WorkflowRunId,
         concurrency: NonZeroUsize,
         policy: DurableRetryPolicy,
@@ -312,11 +313,12 @@ impl DurableParallel {
         BodyError: Send + 'static,
         R: HasWorkflowEngine + HasTaskSpawner + Send + Sync + 'static,
     {
-        let programs = branches
-            .into_iter()
-            .map(|branch| DurableRetry::run(run.clone(), branch, policy))
-            .collect();
-        effect_all_concurrent! { concurrency: concurrency, items: programs, }
+        effect_for_each_concurrent! {
+            storage: storage, execution: execution, concurrency: concurrency, values: branches,
+            body: move |branch: &DurableBranch<A, E, BodyError, R>| {
+                DurableRetry::run(run.clone(), branch.clone(), policy)
+            },
+        }
     }
 
     /// Run bounded branches through the user's task-spawning capability.
@@ -339,6 +341,8 @@ impl DurableParallel {
     /// Type: `Effect<BranchResults<A, E>, DurableParallelError<EngineError<R>, BodyError>, R>`.
     /// Returns a lazy `Effect` with the declared success, error, and environment types.
     pub fn all<A, E, BodyError, R>(
+        storage: &crate::EffectConstruction<R, DurableParallelError<EngineError<R>, BodyError>>,
+        execution: &crate::PreparedScopedExecution<DurableParallelError<EngineError<R>, BodyError>>,
         run: WorkflowRunId,
         attempt: NonZeroU32,
         concurrency: NonZeroUsize,
@@ -350,19 +354,18 @@ impl DurableParallel {
         BodyError: Send + 'static,
         R: HasWorkflowEngine + HasTaskSpawner + Send + Sync + 'static,
     {
-        let programs = branches
-            .into_iter()
-            .map(|branch| {
+        effect_for_each_concurrent! {
+            storage: storage, execution: execution, concurrency: concurrency, values: branches,
+            body: move |branch: &DurableBranch<A, E, BodyError, R>| {
                 let activity = branch.id().clone();
                 effect_map_error! {
-                    program: branch
+                    program: branch.clone()
                     .into_effect(run.clone(), attempt), map: move |source| DurableParallelError::Branch {
                         activity: activity.clone(),
                         source,
                     }, }
-            })
-            .collect();
-        effect_all_concurrent! { concurrency: concurrency, items: programs, }
+            },
+        }
     }
 }
 
@@ -424,6 +427,8 @@ impl DurableRace {
     /// Type: `Effect<Result<A, E>, DurableRaceError<EngineError<R>, BodyError>, R>`.
     /// Returns a lazy `Effect` with the declared success, error, and environment types.
     pub fn first<A, E, BodyError, R>(
+        storage: &crate::EffectConstruction<R, DurableRaceError<EngineError<R>, BodyError>>,
+        execution: &crate::PreparedScopedExecution<DurableRaceError<EngineError<R>, BodyError>>,
         run: WorkflowRunId,
         race: WorkflowRaceId,
         attempt: NonZeroU32,
@@ -464,10 +469,13 @@ impl DurableRace {
             let id = right_id.clone();
             move |result| (id.clone(), result)
         }, };
+        let selected_race = effect_race! {storage:storage,execution:execution,program:left_program.clone(),right:right_program.clone(),};
+        let retain = effect! { retain_construction; storage: storage, };
         {
             let __dsl_program = service! { env: |env: &R| env.workflow_engine(), };
             effect! {
-                let __dsl_program = __dsl_program.clone(); let left_id = left_id.clone(); let left_program = left_program.clone(); let race = race.clone(); let right_id = right_id.clone(); let right_program = right_program.clone(); let run = run.clone(); let engine = __dsl_program.clone()?; {
+                let __dsl_program = __dsl_program.clone(); let left_id = left_id.clone(); let left_program = left_program.clone(); let selected_race=selected_race.clone(); let race = race.clone(); let right_id = right_id.clone(); let right_program = right_program.clone(); let run = run.clone(); let retain = retain.clone(); let engine = __dsl_program?; {
+                let selected_race=selected_race.clone();
                 let left = left_program.clone();
                 let right = right_program.clone();
                 let run = run.clone();
@@ -479,15 +487,15 @@ impl DurableRace {
                     program: effect_map_error! {
                     program: engine
                     .inspect_race(run.clone(), race.clone()), map: DurableRaceError::Engine, }, project: |_: &R| (), }; effect! {
-                        let __dsl_program = __dsl_program.clone(); let engine = engine.clone(); let left = left.clone(); let left_id = left_id.clone(); let race = race.clone(); let right = right.clone(); let right_id = right_id.clone(); let run = run.clone(); let recorded = __dsl_program.clone()?; match recorded {
+                        let __dsl_program = __dsl_program.clone(); let engine = engine.clone(); let left = left.clone(); let selected_race=selected_race.clone(); let left_id = left_id.clone(); let race = race.clone(); let right = right.clone(); let right_id = right_id.clone(); let run = run.clone(); let retain = retain.clone(); let recorded = __dsl_program?; match recorded {
                         Some(recorded) if recorded.attempt != attempt => {
                             effect_try_sync! { once; body: { let __dsl_result = Err(DurableRaceError::RecordedAttemptMismatch); /* SchemaIssue retains prepared children; boxing would allocate. */ #[allow(clippy::result_large_err)] move || __dsl_result }, on_error: ::core::convert::identity, }
                         }
                         Some(recorded) if recorded.winner == left_id => {
-                            effect_map! { program: left.clone(), map: |(_, result)| result, }
+                            effect_map! { program: left, map: |(_, result)| result, }
                         }
                         Some(recorded) if recorded.winner == right_id => {
-                            effect_map! { program: right.clone(), map: |(_, result)| result, }
+                            effect_map! { program: right, map: |(_, result)| result, }
                         }
                         Some(_) => {
                             effect_try_sync! { once; body: { let __dsl_result = Err(DurableRaceError::RecordedWinnerUnknown); /* SchemaIssue retains prepared children; boxing would allocate. */ #[allow(clippy::result_large_err)] move || __dsl_result }, on_error: ::core::convert::identity, }
@@ -497,39 +505,34 @@ impl DurableRace {
                             let run = run.clone();
                             let race = race.clone();
                             {
-                                let __dsl_program = effect_race! { program: left.clone(), right: right.clone(), }; effect! {
-                                let __dsl_program = __dsl_program.clone(); let engine = engine.clone(); let race = race.clone(); let run = run.clone(); let (winner , result) = __dsl_program.clone()?; {
+                                let __dsl_program = selected_race.clone(); effect! {
+                                let __dsl_program = __dsl_program.clone(); let engine = engine.clone(); let race = race.clone(); let run = run.clone(); let retain = retain.clone(); let selected = retain?; let (winner , result) = __dsl_program.clone()?; {
                                     let record = RecordedRace {
                                         identity: race.clone(),
                                         winner,
                                         attempt,
                                     };
-                                    let result = Arc::new(Mutex::new(Some(result)));
+                                    let result = MetadataLock::new(Some(result));
                                     let race_on_error = race.clone();
                                     let expected = record.clone();
                                     {
-                                        let __dsl_program = effect_provide_some! {
+                                        let recording = effect_provide_some! {
                                         program: effect_map_error! {
                                         program: engine
                                         .record_race(run.clone(), record), map: move |source| DurableRaceError::UncertainWinner {
                                             race: race_on_error.clone(),
                                             source,
-                                        }, }, project: |_: &R| (), }; effect! {
-                                            let __dsl_program = __dsl_program.clone(); let expected = expected.clone(); let result = result.clone(); let stored = __dsl_program.clone()?; (move || {
-                                            if stored != expected {
-                                                return effect_try_sync! {
-                                                    once; body: {
-                                                    let __dsl_result = Err(
-                                                    DurableRaceError::RecordedWinnerMismatch,
-                                                ); /* SchemaIssue retains prepared children; boxing would allocate. */ #[allow(clippy::result_large_err)] move || __dsl_result }, on_error: ::core::convert::identity, };
-                                            }
-                                            let result = result
-                                                .lock()
-                                                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                                                .take()
-                                                .ok_or(DurableRaceError::InputConsumed);
-                                            effect_try_sync! { once; body: { let __dsl_result = result; /* SchemaIssue retains prepared children; boxing would allocate. */ #[allow(clippy::result_large_err)] move || __dsl_result }, on_error: ::core::convert::identity, }
-                                        })()? } }
+                                        }, }, project: |_: &R| (), };
+                                        recording.fold_exit_with_storage(&selected, move |outcome, _, _, finish| {
+                                            let outcome = match outcome.into_failure() {
+                                                Ok(stored) if stored == expected => result.with(Option::take)
+                                                    .map_or(Exit::Fail(DurableRaceError::InputConsumed), Exit::Success),
+                                                Ok(_) => Exit::Fail(DurableRaceError::RecordedWinnerMismatch),
+                                                Err(failure) => failure,
+                                            };
+                                            runtime::finish(finish, outcome)
+                                        })
+                                    }
                                 }? } }
                         }
                     }? } }

@@ -40,7 +40,7 @@ const KEY_TYPES: &[&str] = &["string", "int", "bool"];
 const SAVE_MODES: &[&str] = &["patch", "replacement"];
 
 /// Validate one already-trimmed relation declaration for `source`.
-pub(crate) fn validate_relation_definition(
+pub fn validate_relation_definition(
     source: &ResourceKind,
     value: &ResourceRelationDefinition,
 ) -> Result<(), RelationError> {
@@ -82,34 +82,7 @@ pub(crate) fn validate_relation_definition(
     }
     validate_keys(&value.keys).map_err(|detail| identity_error(source, value, detail))?;
 
-    let mut tags: BTreeSet<&str> = BTreeSet::new();
-    for target in &value.targets {
-        if target.tag.trim().is_empty()
-            || target.target.as_str().is_empty()
-            || target.keys.is_empty()
-        {
-            return Err(identity_error(
-                source,
-                value,
-                "tagged targets require distinct tags, target identities and keys",
-            ));
-        }
-        if !tags.insert(target.tag.as_str()) {
-            return Err(identity_error(
-                source,
-                value,
-                "tagged targets require distinct tags, target identities and keys",
-            ));
-        }
-        validate_keys(&target.keys).map_err(|detail| {
-            RelationError::new(format!(
-                "relation {}.{} target {}: {detail}",
-                source.as_str(),
-                value.name,
-                target.tag
-            ))
-        })?;
-    }
+    validate_tagged_targets(source, value)?;
 
     let mut seen: BTreeSet<&str> = BTreeSet::new();
     for operation in &value.operations {
@@ -163,6 +136,42 @@ pub(crate) fn validate_relation_definition(
             "removal operation is not declared",
         ));
     }
+    Ok(())
+}
+
+fn validate_tagged_targets(
+    source: &ResourceKind,
+    value: &ResourceRelationDefinition,
+) -> Result<(), RelationError> {
+    let mut tags: BTreeSet<&str> = BTreeSet::new();
+    for target in &value.targets {
+        if target.tag.trim().is_empty()
+            || target.target.as_str().is_empty()
+            || target.keys.is_empty()
+        {
+            return Err(identity_error(
+                source,
+                value,
+                "tagged targets require distinct tags, target identities and keys",
+            ));
+        }
+        if !tags.insert(target.tag.as_str()) {
+            return Err(identity_error(
+                source,
+                value,
+                "tagged targets require distinct tags, target identities and keys",
+            ));
+        }
+        validate_keys(&target.keys).map_err(|detail| {
+            RelationError::new(format!(
+                "relation {}.{} target {}: {detail}",
+                source.as_str(),
+                value.name,
+                target.tag
+            ))
+        })?;
+    }
+
     Ok(())
 }
 

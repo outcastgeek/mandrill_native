@@ -1,11 +1,18 @@
+//! Form markup, configuration, and rendering helpers.
+
 #![allow(non_snake_case)]
 
 use crate::components::{ComponentInfo, shared};
 use maud::{Markup, html};
 use std::collections::BTreeMap;
 
+/// Registry entries identifying the renderers exported by this module.
 pub const COMPONENTS: &[ComponentInfo] = &[
-    ComponentInfo { family: "unstyled", module: "form", name: "Fieldset" },
+    ComponentInfo {
+        family: "unstyled",
+        module: "form",
+        name: "Fieldset",
+    },
     ComponentInfo {
         family: "unstyled",
         module: "form",
@@ -34,24 +41,40 @@ pub const COMPONENTS: &[ComponentInfo] = &[
 ];
 
 #[derive(Clone, Debug, Eq, PartialEq)]
+/// Configuration for rendering form markup.
 pub struct FormProps {
+    /// Action associated with the component or form submission.
     pub action: String,
+    /// HTTP method used for form submission.
     pub method: String,
+    /// Datastar post used when rendering this component.
     pub datastar_post: String,
+    /// Datastar get used when rendering this component.
     pub datastar_get: String,
+    /// Datastar put used when rendering this component.
     pub datastar_put: String,
+    /// Datastar delete used when rendering this component.
     pub datastar_delete: String,
+    /// Datastar target used when rendering this component.
     pub datastar_target: String,
+    /// Enc type used when rendering this component.
     pub enc_type: String,
+    /// Whether to enable no validate for this component.
     pub no_validate: bool,
+    /// Whether to enable autocomplete for this component.
     pub autocomplete: bool,
+    /// Additional CSS classes merged into the rendered element's class list.
     pub class: String,
+    /// Additional named HTML attributes available to the renderer.
     pub attributes: BTreeMap<String, String>,
+    /// IDs of elements that provide the accessible name.
     pub aria_labelled_by: String,
+    /// IDs of elements that provide an accessible description.
     pub aria_described_by: String,
 }
 
 impl Default for FormProps {
+    /// Creates the initial property values with `no_validate = false`, `autocomplete = true`.
     fn default() -> Self {
         Self {
             action: String::new(),
@@ -74,95 +97,111 @@ impl Default for FormProps {
 
 impl FormProps {
     #[must_use]
+    /// Sets `action` and returns the updated properties. Action associated with the component or form submission.
     pub fn with_action(mut self, action: impl Into<String>) -> Self {
         self.action = action.into();
         self
     }
 
     #[must_use]
+    /// Sets `method` and returns the updated properties. HTTP method used for form submission.
     pub fn with_method(mut self, method: impl Into<String>) -> Self {
         self.method = method.into();
         self
     }
 
     #[must_use]
+    /// Sets `datastar_post` and returns the updated properties.
     pub fn with_datastar_post(mut self, url: impl Into<String>) -> Self {
         self.datastar_post = url.into();
         self
     }
 
     #[must_use]
+    /// Sets `datastar_get` and returns the updated properties.
     pub fn with_datastar_get(mut self, url: impl Into<String>) -> Self {
         self.datastar_get = url.into();
         self
     }
 
     #[must_use]
+    /// Sets `datastar_put` and returns the updated properties.
     pub fn with_datastar_put(mut self, url: impl Into<String>) -> Self {
         self.datastar_put = url.into();
         self
     }
 
     #[must_use]
+    /// Sets `datastar_delete` and returns the updated properties.
     pub fn with_datastar_delete(mut self, url: impl Into<String>) -> Self {
         self.datastar_delete = url.into();
         self
     }
 
     #[must_use]
+    /// Sets `datastar_target` and returns the updated properties.
     pub fn with_datastar_target(mut self, target: impl Into<String>) -> Self {
         self.datastar_target = target.into();
         self
     }
 
     #[must_use]
+    /// Sets `enc_type` and returns the updated properties.
     pub fn with_enc_type(mut self, enc_type: impl Into<String>) -> Self {
         self.enc_type = enc_type.into();
         self
     }
 
     #[must_use]
+    /// Sets `no_validate` and returns the updated properties.
     pub const fn with_no_validate(mut self, no_validate: bool) -> Self {
         self.no_validate = no_validate;
         self
     }
 
     #[must_use]
+    /// Sets `autocomplete` and returns the updated properties.
     pub const fn with_autocomplete(mut self, autocomplete: bool) -> Self {
         self.autocomplete = autocomplete;
         self
     }
 
     #[must_use]
+    /// Sets `class` and returns the updated properties. Additional CSS classes merged into the rendered element's class list.
     pub fn with_class(mut self, class: impl Into<String>) -> Self {
         self.class = class.into();
         self
     }
 
     #[must_use]
+    /// Adds or replaces one named attribute and returns the updated properties.
     pub fn with_attribute(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
         self.attributes.insert(name.into(), value.into());
         self
     }
 
     #[must_use]
+    /// Sets `aria_labelled_by` and returns the updated properties. IDs of elements that provide the accessible name.
     pub fn with_aria_labelled_by(mut self, value: impl Into<String>) -> Self {
         self.aria_labelled_by = value.into();
         self
     }
 
     #[must_use]
+    /// Sets `aria_described_by` and returns the updated properties. IDs of elements that provide an accessible description.
     pub fn with_aria_described_by(mut self, value: impl Into<String>) -> Self {
         self.aria_described_by = value.into();
         self
     }
 
     #[must_use]
+    /// Computes classes from `class`.
     pub fn build_classes(&self) -> String {
         shared::build_classes(&["form", self.class.as_str()])
     }
 
     #[must_use]
+    /// Builds attributes from component configuration and supplied attribute values.
     pub fn build_attributes(&self) -> BTreeMap<String, String> {
         let mut attrs = self.attributes.clone();
         if !self.datastar_post.is_empty() {
@@ -213,6 +252,7 @@ impl FormProps {
 }
 
 #[must_use]
+/// Computes build datastar action for the component's markup or client-side bindings.
 pub fn buildDatastarAction(method: &str, url: &str, target: &str) -> String {
     if target.is_empty() {
         format!("@{method}('{url}', {{contentType: 'form'}})")
@@ -221,16 +261,24 @@ pub fn buildDatastarAction(method: &str, url: &str, target: &str) -> String {
     }
 }
 
-fn render_form(props: &FormProps, csrf: Option<(&str, &str)>, children: Markup) -> Markup {
+/// Render form for the component's rendered output.
+fn render_form(
+    props: &FormProps,
+    csrf: Option<(&str, &str)>,
+    extra: &[(&str, &dyn maud::Render)],
+    children: impl std::borrow::Borrow<Markup>,
+) -> Markup {
+    let children = children.borrow();
     let attrs = props.build_attributes();
-    crate::html! {
+    let slots = crate::html_spread::AttributeSlots::default();
+    let markup = crate::html! {
         form
             action=[if props.action.is_empty() { None } else { Some(props.action.as_str()) }]
             method=(&props.method)
             class=(props.build_classes())
             novalidate[props.no_validate]
             autocomplete=(if props.autocomplete { "on" } else { "off" })
-                ..(&attrs)
+                data-web-components-spread=(slots.spread_rendered(crate::html_spread::override_attributes(&attrs, extra)))
         {
             @if let Some((token, field_name)) = csrf {
                 @if !token.is_empty() && !field_name.is_empty() {
@@ -239,25 +287,39 @@ fn render_form(props: &FormProps, csrf: Option<(&str, &str)>, children: Markup) 
             }
             (children)
         }
-    }
+    };
+    slots.finish(markup)
 }
 
 #[must_use]
+/// Renders form markup.
 pub fn Form(props: &FormProps, children: Markup) -> Markup {
-    render_form(props, None, children)
+    render_form(props, None, &[], children)
+}
+
+/// Render borrowed attributes through the same form output writer.
+#[must_use]
+pub fn FormWithAttributes(
+    props: &FormProps,
+    extra: &[(&str, &dyn maud::Render)],
+    children: Markup,
+) -> Markup {
+    render_form(props, None, extra, children)
 }
 
 #[must_use]
+/// Renders form with csrf markup.
 pub fn FormWithCSRF(
     props: &FormProps,
     csrf_token: &str,
     csrf_field_name: &str,
     children: Markup,
 ) -> Markup {
-    render_form(props, Some((csrf_token, csrf_field_name)), children)
+    render_form(props, Some((csrf_token, csrf_field_name)), &[], children)
 }
 
 #[must_use]
+/// Renders datastar form markup.
 pub fn DatastarForm(
     method: &str,
     url: &str,
@@ -292,7 +354,13 @@ pub fn DatastarForm(
 }
 
 #[must_use]
-pub fn FormDescription(id: &str, class: &str, children: Markup) -> Markup {
+/// Renders form description markup.
+pub fn FormDescription(
+    id: &str,
+    class: &str,
+    children: impl std::borrow::Borrow<Markup>,
+) -> Markup {
+    let children = children.borrow();
     html! {
         p id=[shared::optional_attr(id)]
           class=(format!("text-sm text-muted-foreground {class}")) {
@@ -302,6 +370,7 @@ pub fn FormDescription(id: &str, class: &str, children: Markup) -> Markup {
 }
 
 #[must_use]
+/// Computes get step class for the component's markup or client-side bindings.
 pub fn getStepClass(step: i32, current: i32) -> String {
     let base = "h-2 flex-1 rounded-full transition-colors duration-150";
     if step <= current {
@@ -312,6 +381,7 @@ pub fn getStepClass(step: i32, current: i32) -> String {
 }
 
 #[must_use]
+/// Format int for the component's rendered output.
 pub fn formatInt(n: i32) -> String {
     if (0..10).contains(&n) {
         char::from(b'0' + u8::try_from(n).unwrap_or(0)).to_string()
@@ -321,6 +391,7 @@ pub fn formatInt(n: i32) -> String {
 }
 
 #[must_use]
+/// Renders progress section markup.
 pub fn ProgressSection(current_step: i32, total_steps: i32, class: &str) -> Markup {
     html! {
         div class=(format!("flex items-center gap-2 mb-6 {class}")) {
@@ -335,10 +406,12 @@ pub fn ProgressSection(current_step: i32, total_steps: i32, class: &str) -> Mark
 }
 
 #[cfg(test)]
+/// Rendering and property contract checks for this module.
 mod tests {
     use super::*;
 
     #[test]
+    /// Verifies helpers build classes attributes actions and numbers.
     fn helpers_build_classes_attributes_actions_and_numbers() {
         assert_eq!(FormProps::default().build_classes(), "form");
         assert_eq!(
@@ -401,6 +474,7 @@ mod tests {
     }
 
     #[test]
+    /// Verifies form renders action method attrs datastar and children.
     fn form_renders_action_method_attrs_datastar_and_children() {
         let props = FormProps::default()
             .with_action("/save")
@@ -434,6 +508,7 @@ mod tests {
     }
 
     #[test]
+    /// Verifies csrf datastar description and progress variations render html.
     fn csrf_datastar_description_and_progress_variations_render_html() {
         let props = FormProps::default().with_action("/secure");
         let with_csrf = FormWithCSRF(
@@ -490,8 +565,18 @@ mod tests {
 }
 
 /// Field grouping with caller attributes retained by the shared Maud renderer.
-#[derive(Clone,Debug,Default)]
-pub struct FieldsetProps{pub disabled:bool,pub aria_invalid:String,pub attributes:BTreeMap<String,String>}
-pub fn Fieldset(props:&FieldsetProps,children:Markup)->Markup{
-    crate::html!{fieldset disabled[props.disabled] aria-invalid=[shared::optional_attr(&props.aria_invalid)] ..(&props.attributes) {(children)}}
+#[derive(Clone, Debug, Default)]
+pub struct FieldsetProps {
+    /// Whether the control is rendered in its disabled state.
+    pub disabled: bool,
+    /// Whether assistive technology should treat the field value as invalid.
+    pub aria_invalid: String,
+    /// Additional named HTML attributes available to the renderer.
+    pub attributes: BTreeMap<String, String>,
+}
+#[must_use]
+/// Renders fieldset markup.
+pub fn Fieldset(props: &FieldsetProps, children: impl std::borrow::Borrow<Markup>) -> Markup {
+    let children = children.borrow();
+    crate::html! {fieldset disabled[props.disabled] aria-invalid=[shared::optional_attr(&props.aria_invalid)] ..(&props.attributes) {(children)}}
 }

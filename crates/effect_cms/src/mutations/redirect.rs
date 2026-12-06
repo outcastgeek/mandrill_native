@@ -44,18 +44,11 @@ use crate::validation::ActionValidationService;
 
 use super::execution::{execute_with_optional_commands, recover_mutation_outcome};
 
-use super::{
-    Attempt, MutationFailure, RecoveryOptions,
-    execute_resource_mutation_with_recovery,
-};
+use super::{Attempt, MutationFailure, RecoveryOptions, execute_resource_mutation_with_recovery};
 
-/// The disposition of one resource mutation redirect run.
-pub enum MutationRedirectOutcome<E: Send + 'static, R: Send + Sync + 'static> {
-    /// The see-other redirect response for the applied mutation.
-    Redirect(Reply<E, R>),
-    /// A supplied recovery callback observed the outcome and no redirect is produced.
-    Recovered,
-}
+/// A lazy mutation redirect that returns no reply when recovery handled the outcome.
+pub type ResourceMutationRedirect<E, R> =
+    Effect<Option<Reply<MutationFailure<E>, R>>, MutationFailure<E>, R>;
 
 /// Preserves the mutation/response binding for one resource mutation.
 pub struct ResourceMutationRedirectOptions<E: Send + 'static, R: Send + Sync + 'static> {
@@ -127,18 +120,20 @@ impl<E: Send + 'static, R: Send + Sync + 'static> ResourceMutationRedirectOption
 ///
 /// See the module documentation for the sequence and the handled/redirect split.
 /// The redirect response shares the mutation failure error family.
+/// Returns `None` when recovery handled the outcome and no redirect is produced.
 pub fn handle_resource_mutation_redirect<E, R>(
     request: &Request,
     options: ResourceMutationRedirectOptions<E, R>,
-) -> Effect<MutationRedirectOutcome<MutationFailure<E>, R>, MutationFailure<E>, R>
+) -> ResourceMutationRedirect<E, R>
 where
     E: std::error::Error + Send + 'static,
     R: Send + Sync + 'static,
 {
-    let request = request.clone();
+    let request = match request.try_clone() {
+        Ok(request) => request,
+        Err(error) => return effect::effect_die! { defect: effect::Defect::from(error), },
+    };
     effect! {
-        let request = request.clone();
-        let mutation_request = request.clone();
         let kind = options.kind.clone();
         let action = options.action.clone();
         let attempt = options.attempt.clone();
@@ -147,6 +142,8 @@ where
         let route_path = options.route_path.clone();
         let validation = options.validation.clone();
         let commands = options.commands.clone();
+        let request = match request.try_clone() { Ok(request) => request, Err(error) => effect::effect_die! { defect: effect::Defect::from(error), }? };
+        let mutation_request = match request.try_clone() { Ok(request) => request, Err(error) => effect::effect_die! { defect: effect::Defect::from(error), }? };
         let (result, handled) = match attempt {
             Some(attempt) => {
                 execute_resource_mutation_with_recovery::<E, R>(attempt, recovery.clone())?
@@ -165,7 +162,7 @@ where
             },
         };
         if handled {
-            MutationRedirectOutcome::Recovered
+            None
         } else {
             let redirect = redirect_mutation_result::<MutationFailure<E>, R>(
                 result.as_ref(),
@@ -173,7 +170,7 @@ where
                 route_path,
             );
             let response = redirect(&request)?;
-            MutationRedirectOutcome::Redirect(response)
+            Some(response)
         }
     }
 }

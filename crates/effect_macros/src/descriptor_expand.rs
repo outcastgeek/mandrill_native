@@ -55,7 +55,7 @@ impl Parse for Field {
 }
 
 /// Retained descriptor fields with source ordering for richer domain construction.
-pub(crate) struct NamedFields {
+pub struct NamedFields {
     /// Field lookup supports mandatory/conflicting-field validation without runtime work.
     values: BTreeMap<String, Expr>,
     /// Original field order and explicit lowering markers.
@@ -99,6 +99,7 @@ impl NamedFields {
         syn::parse2(tokens)
     }
 
+    /// Test whether a descriptor field remains available for consumption.
     /// # Parameters
     /// - `name` (`&str`): Stable name used to register or locate this definition.
     ///
@@ -109,6 +110,7 @@ impl NamedFields {
         self.values.contains_key(name)
     }
 
+    /// Consume a required descriptor field or report its missing name.
     ///
     /// # Parameters
     /// - `name` (`&str`): Stable name used to register or locate this definition.
@@ -124,6 +126,7 @@ impl NamedFields {
         })
     }
 
+    /// Consume exactly one of two alternative descriptor fields, rejecting both or neither.
     ///
     /// # Parameters
     /// - `first` (`&str`): First value or branch in the ordered composition.
@@ -145,6 +148,7 @@ impl NamedFields {
         }
     }
 
+    /// Reject any descriptor field left unrecognized after expansion.
     ///
     /// # Returns
     /// Type: `syn::Result<()>`.
@@ -159,6 +163,7 @@ impl NamedFields {
         }
     }
 
+    /// Consume an optional descriptor expression without requiring its presence.
     ///
     /// # Parameters
     /// - `name` (`&str`): Stable name used to register or locate this definition.
@@ -173,7 +178,7 @@ impl NamedFields {
 
 /// Lower retained inline callback syntax into a fresh Effect per invocation, or pass a reusable typed function/expression.
 /// Owned request captures use the one-shot path; provider selection remains in R.
-pub(crate) fn effect_evaluator(
+pub fn effect_evaluator(
     expression: Expr,
     parameters: usize,
     path: &TokenStream,
@@ -194,7 +199,7 @@ pub(crate) fn effect_evaluator(
     let body = *closure.body;
     if let Expr::Block(block) = body {
         let (prefix, statements) = crate::context_expand::split_prefix(block.block.stmts);
-        let body = crate::expand::expand_once(statements)?;
+        let body = crate::expand::expand_once(&statements)?;
         let adapter = Ident::new(
             &format!("defer_callback{parameters}"),
             proc_macro2::Span::mixed_site(),
@@ -215,16 +220,23 @@ pub(crate) fn effect_evaluator(
     Ok(quote!(move |#inputs| #body))
 }
 
+/// Construct an atom reference with its registry, identity, initial value and explicit capacity policy.
 /// # Parameters
 /// - `fields` (`NamedFields`): Typed fields composing this record or schema.
 ///
 /// # Returns
 /// Type: `syn::Result<TokenStream>`.
-pub(crate) fn reactive_source(mut fields: NamedFields) -> syn::Result<TokenStream> {
+pub fn reactive_source(mut fields: NamedFields) -> syn::Result<TokenStream> {
     let path = crate::expand::effect_crate_path()?;
     let registry = fields.take("registry")?;
     let id = fields.take("id")?;
     let initial = fields.take("initial")?;
+    if let Some(memory) = fields.optional("memory") {
+        fields.finish()?;
+        return Ok(quote!(#path::reactivity::AtomRef::new_with_memory(
+            #registry, #id, #initial, #memory,
+        )));
+    }
     let capacity = fields.take("capacity")?;
     let overflow = fields.take("overflow")?;
     fields.finish()?;
@@ -234,32 +246,35 @@ pub(crate) fn reactive_source(mut fields: NamedFields) -> syn::Result<TokenStrea
 }
 
 /// Delegate tracked-program/evaluator construction through ordered fields, requiring exactly one evaluator authority.
-pub(crate) fn reactive_derived(fields: NamedFields) -> syn::Result<TokenStream> {
+pub fn reactive_derived(fields: NamedFields) -> syn::Result<TokenStream> {
     crate::domain_expand::reactive_derived(fields.into_ordered()?)
 }
 
+/// Construct a reactive query with explicitly selected dependencies and evaluator.
 /// # Parameters
 /// - `fields` (`NamedFields`): Typed fields composing this record or schema.
 ///
 /// # Returns
 /// Type: `syn::Result<TokenStream>`.
-pub(crate) fn reactive_query(mut fields: NamedFields) -> syn::Result<TokenStream> {
+pub fn reactive_query(mut fields: NamedFields) -> syn::Result<TokenStream> {
     let path = crate::expand::effect_crate_path()?;
     let registry = fields.take("registry")?;
     let dependencies = fields.take("dependencies")?;
     let evaluate = effect_evaluator(fields.take("evaluate")?, 0, &path)?;
+    let memory = fields.take("memory")?;
     fields.finish()?;
     Ok(quote!(#path::reactivity::ReactiveQuery::new(
-        #registry, #dependencies, #evaluate,
+        #registry, #dependencies, #evaluate, #memory,
     )))
 }
 
+/// Construct a stream source from its read evaluator and change stream.
 /// # Parameters
 /// - `fields` (`NamedFields`): Typed fields composing this record or schema.
 ///
 /// # Returns
 /// Type: `syn::Result<TokenStream>`.
-pub(crate) fn reactive_bridge(mut fields: NamedFields) -> syn::Result<TokenStream> {
+pub fn reactive_bridge(mut fields: NamedFields) -> syn::Result<TokenStream> {
     let path = crate::expand::effect_crate_path()?;
     let read = effect_evaluator(fields.take("read")?, 0, &path)?;
     let changes = fields.take("changes")?;
@@ -270,61 +285,62 @@ pub(crate) fn reactive_bridge(mut fields: NamedFields) -> syn::Result<TokenStrea
 }
 
 /// Retain descriptor-only declarations and add typed inline/reusable unary handlers while preserving runtime expression order.
-pub(crate) fn rpc_operation(fields: NamedFields) -> syn::Result<TokenStream> {
+pub fn rpc_operation(fields: NamedFields) -> syn::Result<TokenStream> {
     crate::domain_expand::rpc_operation(fields.into_ordered()?)
 }
 
 /// Keep chunk/terminal typing and optionally attach a request/context handler through ordered construction.
-pub(crate) fn rpc_stream_operation(fields: NamedFields) -> syn::Result<TokenStream> {
+pub fn rpc_stream_operation(fields: NamedFields) -> syn::Result<TokenStream> {
     crate::domain_expand::rpc_stream_operation(fields.into_ordered()?)
 }
 
 /// Construct checked unary registrations or explicit unary/streaming grouping without erasing serving generics.
-pub(crate) fn rpc_protocol(fields: NamedFields) -> syn::Result<TokenStream> {
+pub fn rpc_protocol(fields: NamedFields) -> syn::Result<TokenStream> {
     crate::domain_expand::rpc_protocol(fields.into_ordered()?)
 }
 
 /// Preserve the checked streaming registry and evaluate descriptor inputs once in their written order.
-pub(crate) fn rpc_stream_protocol(fields: NamedFields) -> syn::Result<TokenStream> {
+pub fn rpc_stream_protocol(fields: NamedFields) -> syn::Result<TokenStream> {
     crate::domain_expand::rpc_stream_protocol(fields.into_ordered()?)
 }
 
 /// Distinguish callback wrappers from actual scoped service acquisition; the latter retains resources through typed application.
-pub(crate) fn rpc_middleware(fields: NamedFields) -> syn::Result<TokenStream> {
+pub fn rpc_middleware(fields: NamedFields) -> syn::Result<TokenStream> {
     crate::domain_expand::rpc_middleware(fields.into_ordered()?)
 }
 
 /// Lower requested streaming callbacks without changing chunk acknowledgement or terminal transformation ordering.
-pub(crate) fn rpc_stream_middleware(fields: NamedFields) -> syn::Result<TokenStream> {
+pub fn rpc_stream_middleware(fields: NamedFields) -> syn::Result<TokenStream> {
     crate::domain_expand::rpc_stream_middleware(fields.into_ordered()?)
 }
 
 /// Retain single registrations and add inert resource-aware definitions with typed live-state handlers.
-pub(crate) fn entity(fields: NamedFields) -> syn::Result<TokenStream> {
+pub fn entity(fields: NamedFields) -> syn::Result<TokenStream> {
     crate::domain_expand::entity(fields.into_ordered()?)
 }
 
 /// Retain codecs/binary identities and optionally bind the single typed aggregate-selector authority.
-pub(crate) fn event(fields: NamedFields) -> syn::Result<TokenStream> {
+pub fn event(fields: NamedFields) -> syn::Result<TokenStream> {
     crate::domain_expand::event(fields.into_ordered()?)
 }
 
 /// Group typed definition views without erasing the original handled definitions or their behavior.
-pub(crate) fn event_group(fields: NamedFields) -> syn::Result<TokenStream> {
+pub fn event_group(fields: NamedFields) -> syn::Result<TokenStream> {
     crate::domain_expand::event_group(fields.into_ordered()?)
 }
 
 /// Retain raw folds or build typed definition/case dispatch with one acceptance and decoding authority.
-pub(crate) fn projection(fields: NamedFields) -> syn::Result<TokenStream> {
+pub fn projection(fields: NamedFields) -> syn::Result<TokenStream> {
     crate::domain_expand::projection(fields.into_ordered()?)
 }
 
+/// Construct workflow metadata from explicit identity, version, codecs, compatibility and limits.
 /// # Parameters
 /// - `fields` (`NamedFields`): Typed fields composing this record or schema.
 ///
 /// # Returns
 /// Type: `syn::Result<TokenStream>`.
-pub(crate) fn workflow_definition(mut fields: NamedFields) -> syn::Result<TokenStream> {
+pub fn workflow_definition(mut fields: NamedFields) -> syn::Result<TokenStream> {
     let path = crate::expand::effect_crate_path()?;
     let id = fields.take("id")?;
     let version = fields.take("version")?;
@@ -340,12 +356,13 @@ pub(crate) fn workflow_definition(mut fields: NamedFields) -> syn::Result<TokenS
     }))
 }
 
+/// Construct a workflow registration with its explicitly selected handler body.
 /// # Parameters
 /// - `fields` (`NamedFields`): Typed fields composing this record or schema.
 ///
 /// # Returns
 /// Type: `syn::Result<TokenStream>`.
-pub(crate) fn workflow(mut fields: NamedFields) -> syn::Result<TokenStream> {
+pub fn workflow(mut fields: NamedFields) -> syn::Result<TokenStream> {
     let path = crate::expand::effect_crate_path()?;
     let id = fields.take_one_of("id", "name")?;
     let version = fields.take("version")?;
@@ -354,7 +371,9 @@ pub(crate) fn workflow(mut fields: NamedFields) -> syn::Result<TokenStream> {
     let error = fields.take("error")?;
     let compatibility = fields.take("compatibility")?;
     let limits = fields.take("limits")?;
-    let run = durable_evaluator(fields.take("run")?)?;
+    let storage = fields.optional("storage");
+    let scopes = fields.optional("scopes");
+    let run = durable_evaluator(fields.take("run")?, storage.as_ref(), scopes.as_ref())?;
     fields.finish()?;
     Ok(quote!(#path::workflow::TypedWorkflowDefinition::new(
         #path::workflow::WorkflowDefinition {
@@ -366,7 +385,11 @@ pub(crate) fn workflow(mut fields: NamedFields) -> syn::Result<TokenStream> {
 }
 
 /// Lower a workflow callback at the restricted durable boundary, preserving owned per-evaluation input and reusable helper expressions.
-fn durable_evaluator(expression: Expr) -> syn::Result<TokenStream> {
+fn durable_evaluator(
+    expression: Expr,
+    storage: Option<&Expr>,
+    scopes: Option<&Expr>,
+) -> syn::Result<TokenStream> {
     let Expr::Closure(closure) = expression else {
         return Ok(quote!(#expression));
     };
@@ -381,9 +404,24 @@ fn durable_evaluator(expression: Expr) -> syn::Result<TokenStream> {
     }
     let inputs = closure.inputs;
     let expression = *closure.body;
+    let storage_local =
+        proc_macro2::Ident::new("__workflow_construction", proc_macro2::Span::mixed_site());
+    let scopes_local =
+        proc_macro2::Ident::new("__workflow_scopes", proc_macro2::Span::mixed_site());
+    let mut authority = None;
+    let mut lower = |statements| {
+        let (Some(storage), Some(scopes)) = (storage, scopes) else {
+            return Err(syn::Error::new(
+                proc_macro2::Span::call_site(),
+                "inline workflow run requires owned storage and scopes",
+            ));
+        };
+        authority = Some(quote!(let #storage_local = #storage; let #scopes_local = #scopes;));
+        crate::durable_expand::expand_once_in(statements, &storage_local, &scopes_local)
+    };
     let body = if let Expr::Block(block) = expression {
         let (prefix, statements) = crate::context_expand::split_prefix(block.block.stmts);
-        let body = crate::durable_expand::expand_once(statements)?;
+        let body = lower(statements)?;
         quote!({#(#prefix)* #body})
     } else if let Expr::Macro(ref invocation) = expression
         && invocation
@@ -396,20 +434,21 @@ fn durable_evaluator(expression: Expr) -> syn::Result<TokenStream> {
         let statements =
             syn::parse::Parser::parse2(syn::Block::parse_within, invocation.mac.tokens.clone())?;
         let (prefix, statements) = crate::context_expand::split_prefix(statements);
-        let body = crate::durable_expand::expand_once(statements)?;
+        let body = lower(statements)?;
         quote!({#(#prefix)* #body})
     } else {
         quote!(#expression)
     };
-    Ok(quote!(move |#inputs| #body))
+    Ok(quote!({ #authority move |#inputs| #body }))
 }
 
+/// Construct activity metadata from its identity, outcome codecs and execution limits.
 /// # Parameters
 /// - `fields` (`NamedFields`): Typed fields composing this record or schema.
 ///
 /// # Returns
 /// Type: `syn::Result<TokenStream>`.
-pub(crate) fn activity_definition(mut fields: NamedFields) -> syn::Result<TokenStream> {
+pub fn activity_definition(mut fields: NamedFields) -> syn::Result<TokenStream> {
     let path = crate::expand::effect_crate_path()?;
     let id = fields.take("id")?;
     let success = fields.take("success")?;
@@ -421,12 +460,13 @@ pub(crate) fn activity_definition(mut fields: NamedFields) -> syn::Result<TokenS
     }))
 }
 
+/// Construct an activity registration with its selected evaluator callback.
 /// # Parameters
 /// - `fields` (`NamedFields`): Typed fields composing this record or schema.
 ///
 /// # Returns
 /// Type: `syn::Result<TokenStream>`.
-pub(crate) fn activity(mut fields: NamedFields) -> syn::Result<TokenStream> {
+pub fn activity(mut fields: NamedFields) -> syn::Result<TokenStream> {
     let path = crate::expand::effect_crate_path()?;
     if let Some(description) = fields.optional("description") {
         let run = fields.take("run")?;

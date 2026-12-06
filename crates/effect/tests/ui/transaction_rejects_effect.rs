@@ -1,5 +1,5 @@
-use mandrill_effect::transactional::Transaction;
-use mandrill_effect::{Effect, transaction};
+use effect::transactional::Transaction;
+use effect::{Effect, transaction};
 
 fn main() {
     let _: Transaction<usize, ()> = transaction! {

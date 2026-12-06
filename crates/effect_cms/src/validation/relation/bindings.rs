@@ -17,7 +17,7 @@ use std::sync::Arc;
 use effect::Effect;
 
 use super::rows::{
-    RelationRowsDraft, RelationRowIssue, RelationRowsValue, RelationValidationCause,
+    RelationRowIssue, RelationRowsDraft, RelationRowsValue, RelationValidationCause,
     RelationValidationContractError,
 };
 use crate::definitions::{Registry, ResourceKind};
@@ -31,9 +31,7 @@ pub struct RelationRowsObservation<E> {
 pub(super) enum RelationRowsObservationValue<E> {
     /// The bound adapter prepared the rows; membership and final bounds remain its
     /// own responsibility.
-    Prepared {
-        draft: Arc<RelationRowsValue>,
-    },
+    Prepared { draft: Arc<RelationRowsValue> },
     /// The bound adapter rejected the rows with ordered issues and an optional
     /// cause.
     Rejected {
@@ -78,15 +76,13 @@ impl<E> RelationRowsObservation<E> {
 pub fn observe_relation_rows_validated<E>(
     draft: RelationRowsDraft,
 ) -> Result<RelationRowsObservation<E>, RelationValidationContractError> {
-    let Some(value) = draft.value() else {
+    let Some(value) = draft.into_value() else {
         return Err(RelationValidationContractError::new(
             "relation validation observation: invalid draft",
         ));
     };
     Ok(RelationRowsObservation {
-        value: Some(RelationRowsObservationValue::Prepared {
-            draft: Arc::clone(value),
-        }),
+        value: Some(RelationRowsObservationValue::Prepared { draft: value }),
     })
 }
 
@@ -100,7 +96,7 @@ pub fn observe_relation_rows_rejected<E>(
     issues: Vec<RelationRowIssue>,
     cause: Option<E>,
 ) -> RelationRowsObservation<E> {
-    let Some(value) = draft.value() else {
+    let Some(value) = draft.into_value() else {
         return RelationRowsObservation::default();
     };
     let cause = match cause {
@@ -112,7 +108,7 @@ pub fn observe_relation_rows_rejected<E>(
     };
     RelationRowsObservation {
         value: Some(RelationRowsObservationValue::Rejected {
-            draft: Arc::clone(value),
+            draft: value,
             issues,
             cause,
         }),
@@ -121,10 +117,7 @@ pub fn observe_relation_rows_rejected<E>(
 
 /// The consumer's scoped preparation observation callback.
 pub type RelationRowsCheckFunc<E, R> = Arc<
-    dyn Fn(RelationRowsDraft) -> Effect<RelationRowsObservation<E>, E, R>
-        + Send
-        + Sync
-        + 'static,
+    dyn Fn(RelationRowsDraft) -> Effect<RelationRowsObservation<E>, E, R> + Send + Sync + 'static,
 >;
 
 /// The result returned by one application validator.
@@ -164,10 +157,7 @@ where
     R: Send + Sync + 'static,
 {
     /// Validate one prepared draft.
-    fn validate(
-        &self,
-        draft: RelationRowsDraft,
-    ) -> Effect<RelationRowsApplicationResult<E>, E, R>;
+    fn validate(&self, draft: RelationRowsDraft) -> Effect<RelationRowsApplicationResult<E>, E, R>;
 }
 
 impl<E, R, F> RelationRowsApplicationValidator<E, R> for F
@@ -179,10 +169,7 @@ where
         + Sync
         + 'static,
 {
-    fn validate(
-        &self,
-        draft: RelationRowsDraft,
-    ) -> Effect<RelationRowsApplicationResult<E>, E, R> {
+    fn validate(&self, draft: RelationRowsDraft) -> Effect<RelationRowsApplicationResult<E>, E, R> {
         self(draft)
     }
 }
@@ -204,17 +191,13 @@ pub(super) struct RelationValidationBindingValue<E: Send + 'static, R: Send + Sy
     application: RelationRowsApplicationValidateFunc<E, R>,
 }
 
-impl<E: Send + 'static, R: Send + Sync + 'static> Default
-    for RelationValidationBinding<E, R>
-{
+impl<E: Send + 'static, R: Send + Sync + 'static> Default for RelationValidationBinding<E, R> {
     fn default() -> Self {
         Self { value: None }
     }
 }
 
-impl<E: Send + 'static, R: Send + Sync + 'static> Clone
-    for RelationValidationBinding<E, R>
-{
+impl<E: Send + 'static, R: Send + Sync + 'static> Clone for RelationValidationBinding<E, R> {
     fn clone(&self) -> Self {
         Self {
             value: self.value.clone(),
@@ -253,21 +236,21 @@ pub fn new_relation_validation_binding<E: Send + 'static, R: Send + Sync + 'stat
 impl<E: Send + 'static, R: Send + Sync + 'static> RelationValidationBinding<E, R> {
     /// Whether this binding was admitted by its constructor.
     #[must_use]
-    pub fn is_valid(&self) -> bool {
+    pub const fn is_valid(&self) -> bool {
         self.value.is_some()
     }
 
-    pub(super) fn value(&self) -> Option<&Arc<RelationValidationBindingValue<E, R>>> {
+    pub(super) const fn value(&self) -> Option<&Arc<RelationValidationBindingValue<E, R>>> {
         self.value.as_ref()
     }
 }
 
 impl<E: Send + 'static, R: Send + Sync + 'static> RelationValidationBindingValue<E, R> {
-    pub(super) fn source(&self) -> &ResourceKind {
+    pub(super) const fn source(&self) -> &ResourceKind {
         &self.source
     }
 
-    pub(super) fn relation(&self) -> &str {
+    pub(super) const fn relation(&self) -> &str {
         self.relation.as_str()
     }
 
@@ -290,9 +273,7 @@ pub struct RelationValidationService<E: Send + 'static, R: Send + Sync + 'static
     binding: Option<RelationValidationBinding<E, R>>,
 }
 
-impl<E: Send + 'static, R: Send + Sync + 'static> Default
-    for RelationValidationService<E, R>
-{
+impl<E: Send + 'static, R: Send + Sync + 'static> Default for RelationValidationService<E, R> {
     fn default() -> Self {
         Self {
             resources: None,
@@ -326,9 +307,7 @@ impl<E: Send + 'static, R: Send + Sync + 'static> RelationValidationService<E, R
         self.resources.as_ref()
     }
 
-    pub(super) fn binding_value(
-        &self,
-    ) -> Option<&Arc<RelationValidationBindingValue<E, R>>> {
+    pub(super) fn binding_value(&self) -> Option<&Arc<RelationValidationBindingValue<E, R>>> {
         self.binding.as_ref().and_then(|binding| binding.value())
     }
 }

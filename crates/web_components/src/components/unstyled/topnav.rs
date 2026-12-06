@@ -1,9 +1,12 @@
+//! Topnav markup, configuration, and rendering helpers.
+
 #![allow(non_snake_case)]
 
 use crate::components::{ComponentInfo, shared};
 use maud::{Markup, html};
 use std::collections::BTreeMap;
 
+/// Registry entries identifying the renderers exported by this module.
 pub const COMPONENTS: &[ComponentInfo] = &[
     ComponentInfo {
         family: "unstyled",
@@ -28,53 +31,67 @@ pub const COMPONENTS: &[ComponentInfo] = &[
 ];
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
+/// Configuration for rendering top nav link markup.
 pub struct TopNavLinkProps {
+    /// Navigation destination emitted on the rendered link.
     pub href: String,
+    /// Visible label displayed alongside the component's value or control.
     pub label: String,
+    /// Whether this item is active.
     pub is_active: bool,
+    /// Whether this item is external.
     pub is_external: bool,
+    /// Additional CSS classes merged into the rendered element's class list.
     pub class: String,
+    /// Additional named HTML attributes available to the renderer.
     pub attributes: BTreeMap<String, String>,
 }
 
 impl TopNavLinkProps {
     #[must_use]
+    /// Sets `href` and returns the updated properties. Navigation destination emitted on the rendered link.
     pub fn with_href(mut self, value: impl Into<String>) -> Self {
         self.href = value.into();
         self
     }
 
     #[must_use]
+    /// Sets `label` and returns the updated properties. Visible label displayed alongside the component's value or control.
     pub fn with_label(mut self, value: impl Into<String>) -> Self {
         self.label = value.into();
         self
     }
 
     #[must_use]
+    /// Sets `is_active` and returns the updated properties.
     pub const fn with_active(mut self, value: bool) -> Self {
         self.is_active = value;
         self
     }
 
     #[must_use]
+    /// Sets `is_external` and returns the updated properties.
     pub const fn with_external(mut self, value: bool) -> Self {
         self.is_external = value;
         self
     }
 
     #[must_use]
+    /// Sets `class` and returns the updated properties. Additional CSS classes merged into the rendered element's class list.
     pub fn with_class(mut self, value: impl Into<String>) -> Self {
         self.class = value.into();
         self
     }
 
     #[must_use]
+    /// Adds or replaces one named attribute and returns the updated properties.
     pub fn with_attribute(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
         self.attributes.insert(name.into(), value.into());
         self
     }
 
     #[must_use]
+    /// Computes classes from `is_active`, `class`.
     pub fn build_classes(&self) -> String {
         shared::build_classes(&[
             "inline-flex items-center gap-1 px-3 py-2 text-sm font-medium transition-colors duration-150 rounded-md",
@@ -88,6 +105,7 @@ impl TopNavLinkProps {
     }
 
     #[must_use]
+    /// Builds attributes from component configuration and supplied attribute values.
     pub fn build_attributes(&self) -> BTreeMap<String, String> {
         let mut attrs = self.attributes.clone();
         if self.is_external {
@@ -99,17 +117,26 @@ impl TopNavLinkProps {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
+/// Configuration for rendering top nav markup.
 pub struct TopNavProps {
+    /// Ordered links rendered by this component.
     pub links: Vec<TopNavLinkProps>,
+    /// Navigation destination for the logo link.
     pub logo_href: String,
+    /// Displayed logo text.
     pub logo_text: String,
+    /// Source URL used to load the logo.
     pub logo_src: String,
+    /// Whether to display search.
     pub show_search: bool,
+    /// Additional CSS classes merged into the rendered element's class list.
     pub class: String,
+    /// Additional named HTML attributes available to the renderer.
     pub attributes: BTreeMap<String, String>,
 }
 
 impl Default for TopNavProps {
+    /// Creates the initial property values with `show_search = false`.
     fn default() -> Self {
         Self {
             links: Vec::new(),
@@ -125,12 +152,14 @@ impl Default for TopNavProps {
 
 impl TopNavProps {
     #[must_use]
+    /// Sets `links` and returns the updated properties.
     pub fn with_links(mut self, value: Vec<TopNavLinkProps>) -> Self {
         self.links = value;
         self
     }
 
     #[must_use]
+    /// Sets `logo_href`, `logo_text`, `logo_src` and returns the updated properties.
     pub fn with_logo(
         mut self,
         href: impl Into<String>,
@@ -144,24 +173,28 @@ impl TopNavProps {
     }
 
     #[must_use]
+    /// Sets `show_search` and returns the updated properties.
     pub const fn with_search(mut self, value: bool) -> Self {
         self.show_search = value;
         self
     }
 
     #[must_use]
+    /// Sets `class` and returns the updated properties. Additional CSS classes merged into the rendered element's class list.
     pub fn with_class(mut self, value: impl Into<String>) -> Self {
         self.class = value.into();
         self
     }
 
     #[must_use]
+    /// Adds or replaces one named attribute and returns the updated properties.
     pub fn with_attribute(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
         self.attributes.insert(name.into(), value.into());
         self
     }
 
     #[must_use]
+    /// Computes classes from `class`.
     pub fn build_classes(&self) -> String {
         shared::build_classes(&[
             "sticky top-0 z-40 w-full border-b border-border bg-background/95 backdrop-blur supports-[backdrop-filter]:bg-background/60",
@@ -170,11 +203,13 @@ impl TopNavProps {
     }
 
     #[must_use]
+    /// Builds attributes from component configuration and supplied attribute values.
     pub fn build_attributes(&self) -> BTreeMap<String, String> {
         self.attributes.clone()
     }
 }
 
+/// Computes external icon for the component's markup or client-side bindings.
 fn external_icon() -> Markup {
     html! {
         svg xmlns="http://www.w3.org/2000/svg" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="opacity-50" {
@@ -185,6 +220,7 @@ fn external_icon() -> Markup {
     }
 }
 
+/// Computes search button for the component's markup or client-side bindings.
 fn search_button() -> Markup {
     html! {
         div class="w-full flex-1 md:w-auto md:flex-none" {
@@ -201,7 +237,9 @@ fn search_button() -> Markup {
 }
 
 #[must_use]
-pub fn TopNavLink(props: &TopNavLinkProps, children: Markup) -> Markup {
+/// Renders top nav link markup.
+pub fn TopNavLink(props: &TopNavLinkProps, children: impl std::borrow::Borrow<Markup>) -> Markup {
+    let children: &Markup = children.borrow();
     let attrs = props.build_attributes();
     html! {
         a
@@ -226,7 +264,9 @@ pub fn TopNavLink(props: &TopNavLinkProps, children: Markup) -> Markup {
 }
 
 #[must_use]
-pub fn TopNav(props: &TopNavProps, children: Markup) -> Markup {
+/// Renders top nav markup.
+pub fn TopNav(props: &TopNavProps, children: impl std::borrow::Borrow<Markup>) -> Markup {
+    let children: &Markup = children.borrow();
     let attrs = props.build_attributes();
     html! {
         header
@@ -262,6 +302,7 @@ pub fn TopNav(props: &TopNavProps, children: Markup) -> Markup {
 }
 
 #[must_use]
+/// Renders simple top nav markup.
 pub fn SimpleTopNav(logo_text: &str, links: Vec<TopNavLinkProps>, class: &str) -> Markup {
     TopNav(
         &TopNavProps::default()
@@ -273,6 +314,7 @@ pub fn SimpleTopNav(logo_text: &str, links: Vec<TopNavLinkProps>, class: &str) -
 }
 
 #[must_use]
+/// Renders simple top nav link markup.
 pub fn SimpleTopNavLink(label: &str, href: &str, is_active: bool) -> Markup {
     TopNavLink(
         &TopNavLinkProps::default()
@@ -284,10 +326,12 @@ pub fn SimpleTopNavLink(label: &str, href: &str, is_active: bool) -> Markup {
 }
 
 #[cfg(test)]
+/// Rendering and property contract checks for this module.
 mod tests {
     use super::*;
 
     #[test]
+    /// Verifies helpers cover link nav classes external attrs and defaults.
     fn helpers_cover_link_nav_classes_external_attrs_and_defaults() {
         assert_eq!(
             TopNavLinkProps::default().build_classes(),
@@ -318,6 +362,7 @@ mod tests {
     }
 
     #[test]
+    /// Verifies top nav link renders label child external icon and escaping.
     fn top_nav_link_renders_label_child_external_icon_and_escaping() {
         let external = TopNavLink(
             &TopNavLinkProps::default()
@@ -349,6 +394,7 @@ mod tests {
     }
 
     #[test]
+    /// Verifies top nav renders logo links search children and attrs.
     fn top_nav_renders_logo_links_search_children_and_attrs() {
         let links = vec![
             TopNavLinkProps::default()
@@ -380,6 +426,7 @@ mod tests {
     }
 
     #[test]
+    /// Verifies simple top nav variants render expected html.
     fn simple_top_nav_variants_render_expected_html() {
         let simple = SimpleTopNav(
             "Brand",

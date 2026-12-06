@@ -19,6 +19,7 @@ pub type ResolveManyEffect<A, E, R> =
     Effect<Vec<Exit<SharedValue<A>, RequestResolverError<E>>>, RequestResolverError<E>, R>;
 
 mod batch_input {
+    /// Prevent downstream implementations from bypassing the resolver request contract.
     pub trait Sealed {}
     impl<T> Sealed for Vec<T> {}
     impl<T, const N: usize> Sealed for [T; N] {}
@@ -124,8 +125,12 @@ impl<E: Send + 'static> Clone for RequestResolverError<E> {
     /// Type: `Self`.
     fn clone(&self) -> Self {
         match self {
-            Self::RequestFailed(error) => Self::RequestFailed(error.clone()),
-            Self::BatchFailed(error) => Self::BatchFailed(error.clone()),
+            Self::RequestFailed(error) => error
+                .try_clone()
+                .map_or_else(Self::Memory, Self::RequestFailed),
+            Self::BatchFailed(error) => error
+                .try_clone()
+                .map_or_else(Self::Memory, Self::BatchFailed),
             Self::ConflictingGroup(key) => Self::ConflictingGroup(key.clone()),
             Self::CardinalityMismatch { expected, actual } => Self::CardinalityMismatch {
                 expected: *expected,
@@ -222,13 +227,15 @@ impl<Q: Send + 'static, A: Send + 'static, E: Send + 'static, R: Send + Sync + '
 impl<Q: Send + 'static, A: Send + 'static, E: Send + 'static, R: Send + Sync + 'static>
     ResolverRunner<Q, A, E, R>
 {
-    fn is_prepared(&self) -> bool {
+    const fn is_prepared(&self) -> bool {
         matches!(self, Self::Prepared(_))
     }
 }
 
 /// A live resolver is bound to the request scope token and Scope that
-/// constructed it. Distinct R values may share that token when they represent
+/// constructed it.
+///
+/// Distinct R values may share that token when they represent
 /// the same application environment; a different token cannot reuse loads.
 /// A batch is explicit: no implicit tick, debounce, worker count or executor
 /// chooses when requests leave the pending registry. Identical pending keys
@@ -344,8 +351,30 @@ impl<
         run: ResolverRunner<Q, A, E, R>,
     ) -> Effect<Self, RequestResolverError<E>, R> {
         Effect::new(move |env: Arc<R>, context, finish| {
+            let protected = match context.try_protected_context() {
+                Ok(context) => context,
+                Err(error) => {
+                    let error = prepared
+                        .as_ref()
+                        .map_or(RequestResolverError::Memory(error), |config| {
+                            (config.1)(error)
+                        });
+                    return runtime::finish(finish, Exit::Fail(error));
+                }
+            };
+            let retained_scope = match scope.try_clone() {
+                Ok(scope) => scope,
+                Err(error) => {
+                    let error = prepared
+                        .as_ref()
+                        .map_or(RequestResolverError::Memory(error), |config| {
+                            (config.1)(error)
+                        });
+                    return runtime::finish(finish, Exit::Fail(error));
+                }
+            };
             let state = match ResolverState::new(
-                scope.clone(),
+                retained_scope,
                 env.request_scope().clone(),
                 run.clone(),
                 prepared.clone(),
@@ -374,7 +403,6 @@ impl<
                 },
             };
             Step::suspended(Box::pin(async move {
-                let protected = context.protected();
                 let registered = runtime::evaluate_context(register, env, &protected).await;
                 runtime::finish(
                     finish,

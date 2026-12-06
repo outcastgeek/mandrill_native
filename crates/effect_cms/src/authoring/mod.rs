@@ -55,28 +55,35 @@ use std::time::Duration;
 use effect::Effect;
 use effect_server::Request;
 
+/// The authoring owner's translation contracts.
 mod contracts;
+/// The Gemini authoring translator.
 mod gemini;
+/// Authoring signal patches and their Datastar SSE framing.
 mod patch;
+/// Byte-preserving authoring form admission using the canonical cached input owner.
 mod request;
+/// The authoring managed route.
 mod route;
+/// The authoring translation handler and the localized authoring service.
 mod runtime;
+/// The authoring translation workflow.
 mod translation;
 
 pub use self::contracts::{
-    AuthoringAccessCheck, AuthoringHandlerError, AuthoringStatusTextFunc,
-    AuthoringLanguageNormalizer, AuthoringLanguageNormalizerRef,
-    AuthoringTranslationError, AuthoringTranslationField, AuthoringTranslationInput,
-    AuthoringTranslationPatchOptions, AuthoringTranslationRequest, AuthoringTranslationResult,
-    AuthoringTranslationSignals, AuthoringTranslator, FieldFormatSignalNameFunc,
-    FieldSignalNameFunc, HasContentSignalNameFunc,
+    AuthoringAccessCheck, AuthoringHandlerError, AuthoringLanguageNormalizer,
+    AuthoringLanguageNormalizerRef, AuthoringStatusTextFunc, AuthoringTranslationError,
+    AuthoringTranslationField, AuthoringTranslationInput, AuthoringTranslationPatchOptions,
+    AuthoringTranslationRequest, AuthoringTranslationResult, AuthoringTranslationSignals,
+    AuthoringTranslator, FieldFormatSignalNameFunc, FieldSignalNameFunc, HasContentSignalNameFunc,
     LocalizedAuthoringTranslationPatchDefaults, ManagementAccessControl, PatchOptionsFunc,
     SignalsForWidgetFunc,
 };
 pub use self::gemini::{
-    DEFAULT_GEMINI_AUTHORING_TRANSLATION_MODEL, GEMINI_API_BASE_URL, GeminiProviderError,
-    GeminiTranslator, GeminiTranslatorError, GeminiWorkingLimits, PreparedGeminiWorkspace,
-    new_gemini_translator, new_gemini_translator_with_model,
+    DEFAULT_GEMINI_AUTHORING_TRANSLATION_MODEL, GEMINI_API_BASE_URL, GeminiAdmission,
+    GeminiAuthoringResources, GeminiProviderError, GeminiTranslator, GeminiTranslatorError,
+    GeminiWorkingLimits, PreparedGeminiWorkspace, new_gemini_translator,
+    new_gemini_translator_with_model,
 };
 pub use self::patch::{
     AuthoringTranslationPatch, TranslationSignalValue, authoring_translation_failure_patch,
@@ -89,25 +96,29 @@ pub use self::request::{
     parse_authoring_translation_request_prepared, parse_authoring_translation_request_with_form,
     project_prepared_authoring_request,
 };
-pub use self::route::{AUTHORING_ROUTE_CATEGORY, AuthoringRouteService, AuthoringRouteServiceOptions};
+pub use self::route::{
+    AUTHORING_ROUTE_CATEGORY, AuthoringRouteService, AuthoringRouteServiceOptions,
+};
 pub use self::runtime::{
     AUTHORING_TRANSLATION_DONE_LABEL_KEY, AUTHORING_TRANSLATION_FAILED_LABEL_KEY,
     AUTHORING_TRANSLATION_READY_LABEL_KEY, AUTHORING_TRANSLATION_UNAVAILABLE_LABEL_KEY,
-    AuthoringPatchDelivery, authoring_write_failure_reply, AuthoringService, AuthoringTranslationHandlerOptions, DEFAULT_AUTHORING_TRANSLATION_TIMEOUT,
-    LocalizedAuthoringService, LocalizedAuthoringTranslationHandlerOptions,
+    AuthoringPatchDelivery, AuthoringService, AuthoringTranslationHandlerOptions,
+    DEFAULT_AUTHORING_TRANSLATION_TIMEOUT, LocalizedAuthoringService,
+    LocalizedAuthoringTranslationHandlerOptions, authoring_write_failure_reply,
     localized_authoring_translation_patch_options, new_authoring_translation_handler,
     new_localized_authoring_translation_handler, new_prepared_authoring_translation_handler,
 };
 pub use self::translation::{
-    authoring_field_format_map, build_authoring_translation_patch, normalize_authoring_fields,
-    normalize_authoring_language, normalize_target_languages,
+    AuthoringTranslationScopes, authoring_field_format_map, build_authoring_translation_patch,
+    normalize_authoring_fields, normalize_authoring_language, normalize_target_languages,
     parse_authoring_translation_fields_json, translate_authoring_fields_with_timeout,
 };
 
 pub use crate::forms::{
-    LOCALIZED_TRANSLATION_WIDGET_KEY_FIELD_NAME, LocalizedAuthoringSignals, LocalizedMediaToolsOptions,
-    LocalizedMediaToolsProps, LocalizedTab, LocalizedTabsProps, localized_editor_text_area_class,
-    localized_media_open_url, localized_tabs_has_media_tools, new_localized_media_tools_props,
+    LOCALIZED_TRANSLATION_WIDGET_KEY_FIELD_NAME, LocalizedAuthoringSignals,
+    LocalizedMediaToolsOptions, LocalizedMediaToolsProps, LocalizedTab, LocalizedTabsProps,
+    localized_editor_text_area_class, localized_media_open_url, localized_tabs_has_media_tools,
+    new_localized_media_tools_props,
 };
 
 /// The witness clock/spawner environment; it exists only for the compile-time
@@ -133,6 +144,33 @@ impl effect::TaskSpawner for WitnessSpawner {
     }
 }
 
+/// Signature of the field-translation compile-time witness.
+type AuthoringFieldsTranslationSignature<T, R> =
+    fn(
+        &AuthoringTranslationScopes<T, R>,
+        Request,
+        Option<AuthoringTranslator<T, R>>,
+        Duration,
+        AuthoringTranslationInput,
+    ) -> Effect<Option<AuthoringTranslationResult>, AuthoringTranslationError<T>, R>;
+
+/// Signature of the translation-patch compile-time witness.
+type AuthoringPatchBuilderSignature<T, R> =
+    fn(
+        &AuthoringTranslationScopes<T, R>,
+        Request,
+        Option<AuthoringTranslator<T, R>>,
+        Duration,
+        AuthoringTranslationRequest,
+        AuthoringTranslationPatchOptions,
+    ) -> Effect<AuthoringTranslationPatch, AuthoringTranslationError<T>, R>;
+
+/// Signature of the authoring-handler factory compile-time witness.
+type AuthoringHandlerFactorySignature<A, T, R> =
+    fn(
+        AuthoringTranslationHandlerOptions<A, T, R>,
+    ) -> crate::routing::RouteHandler<AuthoringHandlerError<A, T>, R>;
+
 /// Compile-time witness that the owner's public contracts keep their declared
 /// effect, error and environment shapes.
 const _: fn() = || {
@@ -142,29 +180,16 @@ const _: fn() = || {
         T: std::fmt::Display + Send + 'static,
         R: effect::HasClock + effect::HasLogger + effect::HasTaskSpawner + Send + Sync + 'static,
     {
-        let _: fn(
-            Request,
-            Option<AuthoringTranslator<T, R>>,
-            Duration,
-            AuthoringTranslationInput,
-        ) -> Effect<Option<AuthoringTranslationResult>, AuthoringTranslationError<T>, R> =
-            |request, translator, timeout, input| {
+        let _: AuthoringFieldsTranslationSignature<T, R> =
+            |scopes, request, translator, timeout, input| {
                 translate_authoring_fields_with_timeout(
-                    &request,
-                    translator,
-                    timeout,
-                    input,
+                    scopes, &request, translator, timeout, input,
                 )
             };
-        let _: fn(
-            Request,
-            Option<AuthoringTranslator<T, R>>,
-            Duration,
-            AuthoringTranslationRequest,
-            AuthoringTranslationPatchOptions,
-        ) -> Effect<AuthoringTranslationPatch, AuthoringTranslationError<T>, R> =
-            |request, translator, timeout, translation_request, options| {
+        let _: AuthoringPatchBuilderSignature<T, R> =
+            |scopes, request, translator, timeout, translation_request, options| {
                 build_authoring_translation_patch(
+                    scopes,
                     &request,
                     translator,
                     timeout,
@@ -172,9 +197,7 @@ const _: fn() = || {
                     options,
                 )
             };
-        let _: fn(
-            AuthoringTranslationHandlerOptions<A, T, R>,
-        ) -> crate::routing::RouteHandler<AuthoringHandlerError<A, T>, R> =
+        let _: AuthoringHandlerFactorySignature<A, T, R> =
             new_authoring_translation_handler::<A, T, R>;
     }
     witness::<std::fmt::Error, std::fmt::Error, WitnessRuntime>();

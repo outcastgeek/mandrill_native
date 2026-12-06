@@ -5,24 +5,30 @@ use effect::memory::{
     RegionId, SlotLease, SlotPool,
 };
 
-pub(crate) struct ObserverBatchPool<E: Send + 'static, R: Send + Sync + 'static> {
+/// Startup-prepared fixed observer lists with an optional per-batch slot quota.
+pub struct ObserverBatchPool<E: Send + 'static, R: Send + Sync + 'static> {
     slots: SlotPool<'static, FixedVector<'static, Effect<(), E, R>>>,
     admission: Option<Admission<'static, 1>>,
 }
-pub(crate) struct ObserverBatch<E: Send + 'static, R: Send + Sync + 'static> {
+/// One exclusive observer list and its admission quota.
+/// Dropping the batch clears remaining Effects before returning its slot.
+pub struct ObserverBatch<E: Send + 'static, R: Send + Sync + 'static> {
     slot: SlotLease<'static, FixedVector<'static, Effect<(), E, R>>>,
     _quota: Option<AdmissionBundle<'static, 1>>,
 }
 impl<E: Send + 'static, R: Send + Sync + 'static> ObserverBatchPool<E, R> {
-    pub(crate) fn arc_payload_layout() -> std::alloc::Layout {
+    /// Return the concrete pool layout used to account for its shared owner.
+    pub(crate) const fn arc_payload_layout() -> std::alloc::Layout {
         std::alloc::Layout::new::<Self>()
     }
+    /// Compute slot and Effect-element backing, rejecting layout or arithmetic overflow.
     pub(crate) fn storage_bytes(batches: usize, observers: usize) -> Result<Bytes, MemoryError> {
         let values = std::alloc::Layout::array::<Effect<(), E, R>>(observers)
             .map_err(|_| MemoryError::InvalidLayout)?;
         SlotPool::<FixedVector<'static, Effect<(), E, R>>>::storage_bytes(batches)?
             .checked_add(Bytes::new(values.size()).checked_mul(batches)?)
     }
+    /// Allocate fixed lists in the selected region without running observer Effects.
     pub(crate) fn prepare(
         memory: &PreparedMemory<'static>,
         region: RegionId,
@@ -38,6 +44,7 @@ impl<E: Send + 'static, R: Send + Sync + 'static> ObserverBatchPool<E, R> {
             admission: None,
         })
     }
+    /// Install a slot-denominated quota; other capacity units are unsupported.
     pub(crate) fn install_admission(
         &mut self,
         admission: Admission<'static, 1>,
@@ -48,6 +55,8 @@ impl<E: Send + 'static, R: Send + Sync + 'static> ObserverBatchPool<E, R> {
         self.admission = Some(admission);
         Ok(())
     }
+    /// Reserve one list and, when configured, one quota slot.
+    /// Quota refusal drops the checked-out list before returning the memory error.
     pub(crate) fn reserve(&self) -> Result<ObserverBatch<E, R>, MemoryError> {
         let slot = self.slots.try_checkout()?;
         let quota = self
@@ -62,17 +71,21 @@ impl<E: Send + 'static, R: Send + Sync + 'static> ObserverBatchPool<E, R> {
     }
 }
 impl<E: Send + 'static, R: Send + Sync + 'static> ObserverBatch<E, R> {
+    /// Return the maximum number of Effects held by this admitted list.
     pub(crate) fn capacity(&self) -> usize {
         self.slot.capacity()
     }
+    /// Append an owned Effect or return that same Effect when the list is full.
     pub(crate) fn push(&mut self, effect: Effect<(), E, R>) -> Result<(), Effect<(), E, R>> {
         self.slot.push(effect)
     }
+    /// Remove the earliest observer Effect, preserving registration order.
     pub(crate) fn pop_front(&mut self) -> Option<Effect<(), E, R>> {
         self.slot.remove_first()
     }
 }
 impl<E: Send + 'static, R: Send + Sync + 'static> Drop for ObserverBatch<E, R> {
+    /// Destroy unconsumed observer Effects before the list slot becomes reusable.
     fn drop(&mut self) {
         self.slot.clear();
     }

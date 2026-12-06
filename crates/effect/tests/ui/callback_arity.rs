@@ -1,7 +1,6 @@
-use fx::effect_future;
-use mandrill_effect as fx;
+use effect::effect_future;
 fn main() {
-    let _: fx::Effect<usize, ()> = effect_future! {
+    let _: effect::Effect<usize, ()> = effect_future! {
         body |one, two| { async { 1usize } },
     };
 }

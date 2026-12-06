@@ -48,6 +48,8 @@ pub struct PreparedAttachmentRowPool<Row: Send + 'static> {
 }
 impl<Row: Send + 'static> PreparedAttachmentRowPool<Row> {
     /// Checked regional payload bytes for the batch and row storage.
+    /// # Errors
+    /// Returns a memory error if the row layout or combined batch-storage size overflows.
     pub fn storage_bytes(calls: NonZeroUsize, rows: NonZeroUsize) -> Result<Bytes, MemoryError> {
         let layout =
             std::alloc::Layout::array::<Row>(rows.get()).map_err(|_| MemoryError::InvalidLayout)?;
@@ -56,6 +58,8 @@ impl<Row: Send + 'static> PreparedAttachmentRowPool<Row> {
     }
 
     /// Prepare complete replacement batches before work may reach the consumer.
+    /// # Errors
+    /// Returns a memory error if the layout or selected region cannot provide the batch slots and row storage.
     pub fn prepare(
         memory: &PreparedMemory<'static>,
         region: RegionId,
@@ -104,6 +108,7 @@ pub struct PreparedAttachmentReplaceOptions<
 }
 
 /// Admit the input snapshot and complete replacement batch before building rows.
+///
 /// An absent builder or replacer still reads nothing. A successful empty batch
 /// still invokes the replacer once, and loading is subsequent to its success.
 pub fn replace_prepared_media_attachments_from_request<Row, E, R>(
@@ -272,7 +277,7 @@ fn item_metadata(item: &MediaAttachmentFormItem) -> Result<usize, MemoryError> {
         item.edit_url.len(),
     ]
     .into_iter()
-    .try_fold(0usize, |total, bytes| total.checked_add(bytes))
+    .try_fold(0usize, usize::checked_add)
     .ok_or(MemoryError::ArithmeticOverflow)
 }
 
@@ -301,12 +306,17 @@ where
     list_prepared_admitted(options, admit, metadata_bytes, on_memory)
 }
 
-pub(crate) struct PreparedAttachmentListBatch {
+/// Owns the prepared store records and the destination rows retained by an attachment listing.
+pub struct PreparedAttachmentListBatch {
     records: PreparedAttachmentRows<MediaAttachmentStoreRecord>,
     output: PreparedAttachmentRows<MediaAttachmentFormItem>,
 }
 
-pub(crate) fn reserve_attachment_list(
+/// Checks out both row batches before attachment listing begins.
+///
+/// # Errors
+/// Returns the checkout failure from either prepared row pool.
+pub fn reserve_attachment_list(
     records: &PreparedAttachmentRowPool<MediaAttachmentStoreRecord>,
     output: &PreparedAttachmentRowPool<MediaAttachmentFormItem>,
 ) -> Result<PreparedAttachmentListBatch, MemoryError> {
@@ -320,7 +330,8 @@ pub(crate) fn reserve_attachment_list(
     })
 }
 
-pub(crate) fn list_prepared_admitted<Asset, Row, E, R>(
+/// Lists store records and resolves assets using the admitted row batches.
+pub fn list_prepared_admitted<Asset, Row, E, R>(
     options: MediaAttachmentListOptions<Asset, Row, E, R>,
     admit: Effect<PreparedAttachmentListBatch, E, R>,
     metadata_bytes: Bytes,
@@ -371,7 +382,7 @@ where
                                 record.id.len(), record.media_asset_id.len(), record.role.len(),
                                 record.title_override.len(), record.caption.len(), record.alt_override.len(),
                             ];
-                            bytes = lengths.into_iter().try_fold(bytes, |total, field| total.checked_add(field))
+                            bytes = lengths.into_iter().try_fold(bytes, usize::checked_add)
                                 .ok_or(MemoryError::ArithmeticOverflow)?;
                             check_metadata(bytes, metadata_bytes)?;
                             records.rows.push(record).map_err(|_| MemoryError::NoSlot)?;
@@ -411,7 +422,7 @@ where
     }
 }
 
-fn check_metadata(bytes: usize, limit: Bytes) -> Result<(), MemoryError> {
+const fn check_metadata(bytes: usize, limit: Bytes) -> Result<(), MemoryError> {
     if bytes > limit.get() {
         return Err(MemoryError::ValueTooLarge {
             requested: Bytes::new(bytes),

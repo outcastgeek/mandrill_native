@@ -135,7 +135,12 @@ where
     ///
     /// # Returns
     /// Type: `Result<Self, RpcRegistryError>`.
+    ///
+    /// # Errors
+    /// Returns duplicate-operation or operation-kind conflict while registering the stream handler.
     pub fn from_handler<Q, C, T>(
+        storage: &crate::EffectConstruction<R, RpcStreamServerError<E, Backend>>,
+        execution: &crate::PreparedScopedExecution<RpcStreamServerError<E, Backend>>,
         policy: RpcEnvelopePolicy,
         handler: RpcStreamHandler<Q, C, T, E, R>,
     ) -> Result<Self, RpcRegistryError>
@@ -149,7 +154,7 @@ where
             registry: RpcRegistry::new(),
             handlers: Arc::new(BTreeMap::new()),
         };
-        protocol.register(handler)?;
+        protocol.register(storage, execution, handler)?;
         Ok(protocol)
     }
 
@@ -169,8 +174,13 @@ where
     ///
     /// # Returns
     /// Type: `Result<(), RpcRegistryError>`.
+    ///
+    /// # Errors
+    /// Returns duplicate-operation or operation-kind conflict for an already registered operation/version.
     pub fn register<Q, C, T>(
         &mut self,
+        storage: &crate::EffectConstruction<R, RpcStreamServerError<E, Backend>>,
+        execution: &crate::PreparedScopedExecution<RpcStreamServerError<E, Backend>>,
         handler: RpcStreamHandler<Q, C, T, E, R>,
     ) -> Result<(), RpcRegistryError>
     where
@@ -181,11 +191,21 @@ where
         let spec = handler.operation().spec().clone();
         self.registry.register(&spec)?;
         let server = RpcStreamServer::new(handler, self.policy);
+        let retained = crate::scope::child::Authority::retain(storage, execution);
+        let construction = crate::effect_try_sync! {storage:storage,body:move||retained.as_ref().map_err(|error|*error).and_then(crate::scope::child::Authority::try_clone),on_error:storage.on_capacity,};
         Arc::make_mut(&mut self.handlers).insert(
             (spec.id, spec.version),
             Arc::new(move |session, first| {
+                let input = crate::effect_sync! { once; body: move || (session, first), };
+                let construction = construction.clone();
+                let server = server.clone();
                 effect_map_error! {
-                    program: server.serve_prefetched(session, first),
+                    program: effect! {
+                        let construction = construction.clone(); let server = server.clone(); let input = input.clone();
+                        let authority = construction?;
+                        let (session, first) = input?;
+                        server.serve_prefetched(&authority.storage, &authority.execution, session, first)?
+                    },
                     map: RpcStreamProtocolError::Server,
                 }
             }),
@@ -316,7 +336,7 @@ fn decode_header<E, Backend>(
 /// Type: `Effect<T, RpcStreamProtocolError<E, Backend>, R>`.
 /// Returns a lazy `Effect` with the declared success, error, and environment types.
 fn close_after<T, E, Backend, R, Session>(
-    session: Arc<Session>,
+    session: impl std::borrow::Borrow<Arc<Session>>,
     error: RpcStreamProtocolError<E, Backend>,
 ) -> Effect<T, RpcStreamProtocolError<E, Backend>, R>
 where
@@ -326,6 +346,7 @@ where
     R: Send + Sync + 'static,
     Session: RpcStreamSession<Error = Backend>,
 {
+    let session: &Arc<Session> = std::borrow::Borrow::borrow(&session);
     let error = Arc::new(Mutex::new(Some(error)));
     let on_close = Arc::clone(&error);
     {
@@ -335,15 +356,12 @@ where
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .take();
-            match primary {
-                Some(primary) => RpcStreamProtocolError::CloseAfter {
-                    primary: Box::new(primary),
-                    close,
-                },
-                None => RpcStreamProtocolError::InputConsumed,
-            }
+            primary.map_or_else(|| RpcStreamProtocolError::InputConsumed, |primary| RpcStreamProtocolError::CloseAfter {
+                primary: Box::new(primary),
+                close,
+            })
         }, }, project: |_: &R| (), };
-        effect! { let error = error.clone(); let _ = __dsl_program.clone()?; {
+        effect! { let error = error.clone(); let () = __dsl_program.clone()?; {
             let error = error
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)

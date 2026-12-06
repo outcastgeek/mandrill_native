@@ -23,8 +23,7 @@ impl Fold for Lower {
         } else if let Expr::Return(step) = expr {
             let value = step
                 .expr
-                .map(|value| self.fold_expr(*value))
-                .unwrap_or_else(|| parse_quote!(()));
+                .map_or_else(|| parse_quote!(()), |value| self.fold_expr(*value));
             parse_quote!(return Ok(#value))
         } else if let Expr::While(mut step) = expr {
             step.cond = Box::map(step.cond, |condition| self.fold_expr(condition));
@@ -61,7 +60,7 @@ impl Fold for Lower {
 
 /// Construct an inert transaction whose locals are rebuilt on every journal attempt.
 /// The typed bridge rejects Effects in every position, including terminal branches.
-pub(crate) fn expand(statements: Vec<Stmt>) -> syn::Result<TokenStream> {
+pub fn expand(statements: Vec<Stmt>) -> syn::Result<TokenStream> {
     let path = crate::expand::effect_crate_path()?;
     let context = Ident::new("__transaction_context", Span::mixed_site());
     let mut lower = Lower {

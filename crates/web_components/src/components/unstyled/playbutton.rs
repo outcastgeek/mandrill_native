@@ -1,9 +1,12 @@
+//! Playbutton markup, configuration, and rendering helpers.
+
 #![allow(non_snake_case)]
 
 use crate::components::{ComponentInfo, shared};
 use maud::{Markup, html};
 use std::collections::BTreeMap;
 
+/// Registry entries identifying the renderers exported by this module.
 pub const COMPONENTS: &[ComponentInfo] = &[
     ComponentInfo {
         family: "unstyled",
@@ -18,15 +21,22 @@ pub const COMPONENTS: &[ComponentInfo] = &[
 ];
 
 #[derive(Clone, Debug, Eq, PartialEq)]
+/// Configuration for rendering play button markup.
 pub struct PlayButtonProps {
+    /// Size token used to choose dimensions, spacing, or typography.
     pub size: &'static str,
+    /// Color used when rendering this component.
     pub color: String,
+    /// Additional CSS classes merged into the rendered element's class list.
     pub class: String,
+    /// Client-side expression run by the click handler.
     pub on_click: String,
+    /// Additional named HTML attributes available to the renderer.
     pub attributes: BTreeMap<String, String>,
 }
 
 impl Default for PlayButtonProps {
+    /// Creates the initial property values with `size = shared::SIZE_LG`.
     fn default() -> Self {
         Self {
             size: shared::SIZE_LG,
@@ -40,36 +50,42 @@ impl Default for PlayButtonProps {
 
 impl PlayButtonProps {
     #[must_use]
+    /// Sets `size` and returns the updated properties. Size token used to choose dimensions, spacing, or typography.
     pub const fn with_size(mut self, size: &'static str) -> Self {
         self.size = size;
         self
     }
 
     #[must_use]
+    /// Sets `color` and returns the updated properties.
     pub fn with_color(mut self, color: impl Into<String>) -> Self {
         self.color = color.into();
         self
     }
 
     #[must_use]
+    /// Sets `on_click` and returns the updated properties. Client-side expression run by the click handler.
     pub fn with_on_click(mut self, on_click: impl Into<String>) -> Self {
         self.on_click = on_click.into();
         self
     }
 
     #[must_use]
+    /// Sets `class` and returns the updated properties. Additional CSS classes merged into the rendered element's class list.
     pub fn with_class(mut self, class: impl Into<String>) -> Self {
         self.class = class.into();
         self
     }
 
     #[must_use]
+    /// Adds or replaces one named attribute and returns the updated properties.
     pub fn with_attribute(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
         self.attributes.insert(name.into(), value.into());
         self
     }
 
     #[must_use]
+    /// Computes button classes from `size`, `class`.
     pub fn build_button_classes(&self) -> String {
         let size_class = match self.size {
             shared::SIZE_SM => "w-12 h-12",
@@ -86,6 +102,7 @@ impl PlayButtonProps {
     }
 
     #[must_use]
+    /// Computes icon classes from `size`, `color`.
     pub fn build_icon_classes(&self) -> String {
         let size_class = match self.size {
             shared::SIZE_SM => "w-6 h-6",
@@ -98,6 +115,7 @@ impl PlayButtonProps {
     }
 
     #[must_use]
+    /// Builds attributes from component configuration and supplied attribute values.
     pub fn build_attributes(&self) -> BTreeMap<String, String> {
         let mut attrs = self.attributes.clone();
         if !self.on_click.is_empty() {
@@ -108,6 +126,7 @@ impl PlayButtonProps {
 }
 
 #[must_use]
+/// Renders play button markup. Emits client-side event bindings for its controls.
 pub fn PlayButton(props: &PlayButtonProps) -> Markup {
     let attrs = props.build_attributes();
     html! {
@@ -128,15 +147,18 @@ pub fn PlayButton(props: &PlayButtonProps) -> Markup {
 }
 
 #[must_use]
+/// Renders simple play button markup.
 pub fn SimplePlayButton(on_click: impl Into<String>) -> Markup {
     PlayButton(&PlayButtonProps::default().with_on_click(on_click))
 }
 
 #[cfg(test)]
+/// Rendering and property contract checks for this module.
 mod tests {
     use super::*;
 
     #[test]
+    /// Verifies default props match go defaults.
     fn default_props_match_go_defaults() {
         let props = PlayButtonProps::default();
         assert_eq!(props.size, shared::SIZE_LG);
@@ -144,6 +166,7 @@ mod tests {
     }
 
     #[test]
+    /// Verifies helper methods cover sizes icon color attrs and datastar click.
     fn helper_methods_cover_sizes_icon_color_attrs_and_datastar_click() {
         for (size, button, icon) in [
             (shared::SIZE_SM, "w-12 h-12", "w-6 h-6"),
@@ -173,6 +196,7 @@ mod tests {
     }
 
     #[test]
+    /// Verifies play button renders accessible button svg and datastar colon attribute.
     fn play_button_renders_accessible_button_svg_and_datastar_colon_attribute() {
         let html = PlayButton(
             &PlayButtonProps::default()

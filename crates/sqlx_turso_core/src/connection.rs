@@ -1,5 +1,9 @@
+//! `SQLx` connection ownership over native Turso handles.
+//!
+//! Transaction depth and pending rollback state remain attached across native
+//! access, pool reuse, and migration operations; deferred rollback settles before reuse.
+
 use std::{
-    collections::VecDeque,
     fmt, future,
     marker::PhantomData,
     ops::{Deref, DerefMut},
@@ -13,7 +17,8 @@ use std::{
 };
 
 use sqlx_core::{
-    common::StatementCache, connection::Connection, error::Error, transaction::Transaction,
+    common::StatementCache, connection::Connection, error::Error, statement::Statement,
+    transaction::Transaction,
 };
 
 use crate::{Turso, TursoStatement, driver::TursoDriverConnection, options::TursoConnectOptions};
@@ -21,21 +26,27 @@ use crate::{Turso, TursoStatement, driver::TursoDriverConnection, options::Turso
 #[cfg(feature = "migrate")]
 use crate::TursoDatabaseTarget;
 
-/// Native SQLx result stream whose caller retains exclusive connection ownership.
+/// Native `SQLx` result stream whose caller retains exclusive connection ownership.
 type OwnedCursorItems = futures_core::stream::BoxStream<
     'static,
     Result<either::Either<crate::TursoQueryResult, crate::TursoRow>, Error>,
 >;
 
-/// SQLx connection handle for Turso databases
+/// `SQLx` connection handle for Turso databases
 pub struct TursoConnection {
+    /// Connection configuration retained for native error redaction and subsequent operations.
     options: TursoConnectOptions,
+    /// Native connection retained under adapter transaction and pool ownership.
     raw: turso::Connection,
     #[cfg(feature = "sync")]
+    /// Optional sync database owner retained for remote synchronization operations.
     sync: Option<turso::sync::Database>,
+    /// Connection-local bounded prepared statement cache.
     statements: StatementCache<TursoStatement>,
+    /// Logical depth and deferred rollback bookkeeping coupled to this native connection.
     transaction_state: TransactionState,
     #[cfg(feature = "migrate")]
+    /// Open lock file retained for the active migration authority.
     migration_lock: Option<fs::File>,
 }
 
@@ -49,30 +60,42 @@ impl fmt::Debug for TursoConnection {
 }
 
 #[derive(Debug, Default)]
+/// `SQLx` depth, native outer-transaction boundary, and deferred rollback/failure tracking.
 struct TransactionState {
+    /// Effective active transaction/savepoint depth including any native outer boundary.
     depth: usize,
+    /// Depth floor owned by a native transaction rather than `SQLx`.
     native_outer_depth: usize,
-    pending_rollback_depths: VecDeque<usize>,
+    // Drops schedule consecutive depths in descending order. Every operation
+    // drains this interval before beginning or explicitly settling a transaction.
+    /// Deepest dropped transaction still requiring native rollback before reuse.
+    pending_rollback_depth: Option<usize>,
+    /// Permanent reuse refusal after failed or inconsistent native settlement.
     rollback_failed: bool,
     #[cfg(feature = "migrate")]
+    /// Whether migration work currently owns the lock across native execution.
     migration_operation_active: bool,
 }
 
 impl TransactionState {
-    fn depth(&self) -> usize {
+    /// Observe effective `SQLx` depth, including a native-owned outer transaction.
+    const fn depth(&self) -> usize {
         self.depth
     }
 
-    fn increment_depth(&mut self) {
+    /// Advance tracking after successful native transaction or savepoint creation.
+    const fn increment_depth(&mut self) {
         self.depth += 1;
     }
 
-    fn decrement_depth(&mut self) {
+    /// Reduce `SQLx`-owned depth without settling a native-owned outer transaction.
+    const fn decrement_depth(&mut self) {
         if self.depth > self.native_outer_depth {
             self.depth -= 1;
         }
     }
 
+    /// Initialize tracking with depth one owned by a live native transaction.
     fn with_native_outer_transaction() -> Self {
         Self {
             depth: 1,
@@ -81,45 +104,56 @@ impl TransactionState {
         }
     }
 
-    fn native_outer_depth(&self) -> usize {
+    /// Return the depth floor retained by the native transaction owner.
+    const fn native_outer_depth(&self) -> usize {
         self.native_outer_depth
     }
 
-    fn adopt_native_outer_transaction(&mut self) {
+    /// Mark a newly transferred native outer transaction as the current depth floor.
+    const fn adopt_native_outer_transaction(&mut self) {
         self.depth = 1;
         self.native_outer_depth = 1;
     }
 
+    /// Remember dropped transaction depth and decrement logical ownership without issuing SQL yet.
     fn mark_rollback_needed(&mut self) {
         if self.depth <= self.native_outer_depth {
             return;
         }
 
-        self.pending_rollback_depths.push_back(self.depth);
+        self.pending_rollback_depth.get_or_insert(self.depth);
         self.decrement_depth();
     }
 
+    /// Take the next deepest deferred rollback while retaining any remaining outer cleanup.
     fn pop_pending_rollback(&mut self) -> Option<usize> {
-        self.pending_rollback_depths.pop_front()
+        let depth = self.pending_rollback_depth?;
+        self.pending_rollback_depth = depth.checked_sub(1).filter(|next| *next > self.depth);
+        Some(depth)
     }
 
-    fn has_failed_rollback(&self) -> bool {
+    /// Report whether prior cleanup made the connection unsafe to reuse.
+    const fn has_failed_rollback(&self) -> bool {
         self.rollback_failed
     }
 
-    fn mark_rollback_failed(&mut self) {
+    /// Permanently mark failed native settlement so later adapter operations refuse reuse.
+    const fn mark_rollback_failed(&mut self) {
         self.rollback_failed = true;
-        self.pending_rollback_depths.clear();
+        self.pending_rollback_depth = None;
     }
 }
 
 impl TursoConnection {
     /// Open an owned native cursor while the caller retains exclusive connection authority.
     ///
-    /// The cursor owns native statement/row state, but does not own this SQLx
+    /// The cursor owns native statement/row state, but does not own this `SQLx`
     /// lease. The caller must keep this connection unavailable to other work
     /// until the cursor is dropped. This is the execution kernel's scoped
     /// streaming boundary; unrestricted native handle clones remain private.
+    ///
+    /// # Errors
+    /// Returns a native preparation, execution, binding, or pending rollback error while opening the cursor.
     pub async fn owned_cursor(
         &mut self,
         sql: sqlx_core::sql_str::SqlStr,
@@ -133,6 +167,9 @@ impl TursoConnection {
     /// consumed; a later error can follow earlier results. The caller retains
     /// exclusive connection ownership until the stream is destroyed. Native
     /// statement, row, value and parser allocations remain separate.
+    ///
+    /// # Errors
+    /// Returns a native preparation, binding, or pending rollback error while opening the cursor. Later execution errors are yielded by the stream.
     pub async fn owned_incremental_cursor(
         &mut self,
         sql: sqlx_core::sql_str::SqlStr,
@@ -142,6 +179,9 @@ impl TursoConnection {
     }
 
     /// Incremental cursor backed by prepared retained rows. Native SDK and VM allocations remain separate.
+    ///
+    /// # Errors
+    /// Returns a native cursor setup or pending rollback error. Prepared row failures are yielded by the stream.
     pub async fn owned_incremental_cursor_prepared(
         &mut self,
         sql: sqlx_core::sql_str::SqlStr,
@@ -162,6 +202,9 @@ impl TursoConnection {
     }
 
     /// Incremental cursor with its first prepared row already reserved.
+    ///
+    /// # Errors
+    /// Returns a native cursor setup or pending rollback error. Prepared row failures are yielded by the stream.
     pub async fn owned_incremental_cursor_reserved(
         &mut self,
         sql: sqlx_core::sql_str::SqlStr,
@@ -183,11 +226,14 @@ impl TursoConnection {
 
     /// Resolve every transaction before disposing an exclusively transferred owner.
     ///
-    /// This drains SQLx's pending rollback first, then awaits native rollback for
+    /// This drains `SQLx`'s pending rollback first, then awaits native rollback for
     /// any remaining transaction, including an adopted native outer transaction.
     /// Only a connection's disposing owner may call this: lifetime-bound borrowed
     /// native transactions retain their caller's outer commit/rollback authority.
     /// A failure means state is unresolved and the owner must not return to a pool.
+    ///
+    /// # Errors
+    /// Returns a native error if pending rollback, autocommit inspection, or rollback fails.
     pub async fn settle_owned(&mut self) -> Result<(), Error> {
         self.clear_pending_rollback().await?;
         if !self
@@ -204,10 +250,12 @@ impl TursoConnection {
         Ok(())
     }
 
+    /// Wrap a newly initialized native connection with empty `SQLx` transaction and cache state.
     pub(crate) fn new(options: TursoConnectOptions, connection: TursoDriverConnection) -> Self {
         Self::new_with_transaction_state(options, connection, TransactionState::default())
     }
 
+    /// Attach supplied transaction tracking and initialize connection-local cache and migration state.
     fn new_with_transaction_state(
         options: TursoConnectOptions,
         connection: TursoDriverConnection,
@@ -225,7 +273,10 @@ impl TursoConnection {
         }
     }
 
-    /// Adopts an existing native Turso connection for SQLx use.
+    /// Adopts an existing native Turso connection for `SQLx` use.
+    ///
+    /// # Errors
+    /// Returns the native error if autocommit state cannot be inspected.
     pub fn from_native_connection(connection: turso::Connection) -> Result<Self, Error> {
         let transaction_state = if connection
             .is_autocommit()
@@ -248,6 +299,9 @@ impl TursoConnection {
 
     /// Adopts an existing native sync connection together with its database owner.
     #[cfg(feature = "sync")]
+    ///
+    /// # Errors
+    /// Returns the native error if autocommit state cannot be inspected.
     pub fn from_native_sync_parts(
         database: turso::sync::Database,
         connection: turso::Connection,
@@ -270,8 +324,8 @@ impl TursoConnection {
         ))
     }
 
-    /// Creates a lifetime-bound SQLx executor for an open native transaction.
-    /// SQLx transactions started through this executor are savepoints; the
+    /// Creates a lifetime-bound `SQLx` executor for an open native transaction.
+    /// `SQLx` transactions started through this executor are savepoints; the
     /// native transaction remains the owner of the outer commit or rollback.
     #[must_use]
     pub fn from_native_transaction<'transaction>(
@@ -280,7 +334,7 @@ impl TursoConnection {
         let connection = Self::new_with_transaction_state(
             TursoConnectOptions::new(),
             TursoDriverConnection {
-                raw: Deref::deref(transaction).clone(),
+                raw: turso::Connection::clone(transaction),
                 #[cfg(feature = "sync")]
                 sync: None,
             },
@@ -294,11 +348,14 @@ impl TursoConnection {
 
     /// Executes one native Turso statement on this checked-out connection.
     ///
-    /// The adapter completes pending SQLx transaction cleanup first and keeps
+    /// The adapter completes pending `SQLx` transaction cleanup first and keeps
     /// the native handle private, so a clone or statement cannot outlive the
-    /// SQLx connection and later race a pool borrower. Use
+    /// `SQLx` connection and later race a pool borrower. Use
     /// [`Self::into_native_connection`] when unrestricted native access is
     /// required.
+    ///
+    /// # Errors
+    /// Returns a native execution, parameter conversion, or pending rollback error.
     pub async fn native_execute(
         &mut self,
         sql: impl AsRef<str>,
@@ -312,6 +369,9 @@ impl TursoConnection {
     }
 
     /// Executes native Turso batch SQL on this checked-out connection.
+    ///
+    /// # Errors
+    /// Returns a native batch execution or pending rollback error.
     pub async fn native_execute_batch(&mut self, sql: impl AsRef<str>) -> Result<(), Error> {
         self.clear_pending_rollback().await?;
         self.raw
@@ -321,6 +381,9 @@ impl TursoConnection {
     }
 
     /// Executes native Turso batch statements on this checked-out connection.
+    ///
+    /// # Errors
+    /// Returns a native batch execution, parameter conversion, or pending rollback error.
     pub async fn native_batch<I>(&mut self, statements: I) -> Result<Vec<turso::BatchResult>, Error>
     where
         I: IntoIterator,
@@ -334,6 +397,9 @@ impl TursoConnection {
     }
 
     /// Executes an atomic native Turso batch on this checked-out connection.
+    ///
+    /// # Errors
+    /// Returns a native transactional batch execution, parameter conversion, or pending rollback error.
     pub async fn native_transactional_batch<I>(
         &mut self,
         statements: I,
@@ -350,8 +416,11 @@ impl TursoConnection {
             .map_err(crate::executor::map_turso_error)
     }
 
-    /// Transfers the native connection out of this SQLx connection after
-    /// completing pending SQLx transaction cleanup.
+    /// Transfers the native connection out of this `SQLx` connection after
+    /// completing pending `SQLx` transaction cleanup.
+    ///
+    /// # Errors
+    /// Returns a pending rollback error before transferring the native connection.
     pub async fn into_native_connection(mut self) -> Result<turso::Connection, Error> {
         self.clear_pending_rollback().await?;
         Ok(self.raw)
@@ -359,6 +428,9 @@ impl TursoConnection {
 
     /// Transfers a sync-backed native connection and its retained database owner together.
     #[cfg(feature = "sync")]
+    ///
+    /// # Errors
+    /// Returns a pending rollback error, or an unsupported-operation error if this connection has no sync database.
     pub async fn into_native_sync_parts(
         mut self,
     ) -> Result<(turso::sync::Database, turso::Connection), Error> {
@@ -369,26 +441,32 @@ impl TursoConnection {
         Ok((database, self.raw))
     }
 
-    pub(crate) fn transaction_depth(&self) -> usize {
+    /// Observe the effective `SQLx` transaction/savepoint depth.
+    pub(crate) const fn transaction_depth(&self) -> usize {
         self.transaction_state.depth()
     }
 
-    pub(crate) fn increment_transaction_depth(&mut self) {
+    /// Record successful native begin or savepoint creation.
+    pub(crate) const fn increment_transaction_depth(&mut self) {
         self.transaction_state.increment_depth();
     }
 
-    pub(crate) fn decrement_transaction_depth(&mut self) {
+    /// Record settlement without crossing a borrowed native outer transaction boundary.
+    pub(crate) const fn decrement_transaction_depth(&mut self) {
         self.transaction_state.decrement_depth();
     }
 
-    pub(crate) fn native_outer_transaction_depth(&self) -> usize {
+    /// Return the outer depth owned by the native transaction rather than `SQLx`.
+    pub(crate) const fn native_outer_transaction_depth(&self) -> usize {
         self.transaction_state.native_outer_depth()
     }
 
+    /// Queue rollback for a dropped `SQLx` transaction while preserving native outer ownership.
     pub(crate) fn mark_rollback_needed(&mut self) {
         self.transaction_state.mark_rollback_needed();
     }
 
+    /// Settle deferred rollback and validate native autocommit state before further adapter operations.
     pub(crate) async fn clear_pending_rollback(&mut self) -> Result<(), Error> {
         if self.transaction_state.has_failed_rollback() {
             return Err(Error::WorkerCrashed);
@@ -429,6 +507,7 @@ impl TursoConnection {
     }
 
     #[cfg(feature = "migrate")]
+    /// Acquire the database's file lock outside a transaction using a blocking worker.
     pub(crate) async fn acquire_migration_lock(&mut self) -> Result<(), Error> {
         self.clear_pending_rollback().await?;
         if self.transaction_state.depth() != 0 {
@@ -455,6 +534,7 @@ impl TursoConnection {
     }
 
     #[cfg(feature = "migrate")]
+    /// Unlock and retire the retained migration lock file, propagating unlock errors.
     pub(crate) fn release_migration_lock(&mut self) -> Result<(), Error> {
         if let Some(file) = self.migration_lock.take() {
             fs::File::unlock(&file).map_err(Error::Io)?;
@@ -463,27 +543,32 @@ impl TursoConnection {
     }
 
     #[cfg(feature = "migrate")]
-    pub(crate) fn begin_migration_operation(&mut self) -> Result<(), Error> {
+    /// Mark a migration operation so deferred rollback does not release its active file lock.
+    pub(crate) const fn begin_migration_operation(&mut self) {
         self.transaction_state.migration_operation_active = self.migration_lock.is_some();
-        Ok(())
     }
 
     #[cfg(feature = "migrate")]
-    pub(crate) fn end_migration_operation(&mut self) {
+    /// End the guarded migration operation while retaining explicit lock ownership.
+    pub(crate) const fn end_migration_operation(&mut self) {
         self.transaction_state.migration_operation_active = false;
     }
 
     /// Returns the options used to create this connection
-    pub fn options(&self) -> &TursoConnectOptions {
+    pub const fn options(&self) -> &TursoConnectOptions {
         &self.options
     }
 
-    pub(crate) fn raw(&self) -> &turso::Connection {
+    /// Borrow the native connection without transferring transaction or pool ownership.
+    pub(crate) const fn raw(&self) -> &turso::Connection {
         &self.raw
     }
 
     /// Pushes local sync changes to the configured remote
     #[cfg(feature = "sync")]
+    ///
+    /// # Errors
+    /// Returns an unsupported-operation error for a local connection, or the native sync push error.
     pub async fn sync_push(&self) -> Result<(), Error> {
         self.sync_database()?
             .push()
@@ -493,6 +578,9 @@ impl TursoConnection {
 
     /// Pulls remote sync changes and applies them locally
     #[cfg(feature = "sync")]
+    ///
+    /// # Errors
+    /// Returns an unsupported-operation error for a local connection, or the native sync pull error.
     pub async fn sync_pull(&self) -> Result<bool, Error> {
         self.sync_database()?
             .pull()
@@ -502,6 +590,9 @@ impl TursoConnection {
 
     /// Checkpoints the synced database WAL
     #[cfg(feature = "sync")]
+    ///
+    /// # Errors
+    /// Returns an unsupported-operation error for a local connection, or the native checkpoint error.
     pub async fn sync_checkpoint(&self) -> Result<(), Error> {
         self.sync_database()?
             .checkpoint()
@@ -511,6 +602,9 @@ impl TursoConnection {
 
     /// Returns synced database statistics
     #[cfg(feature = "sync")]
+    ///
+    /// # Errors
+    /// Returns an unsupported-operation error for a local connection, or the native statistics error.
     pub async fn sync_stats(&self) -> Result<turso::sync::DatabaseSyncStats, Error> {
         self.sync_database()?
             .stats()
@@ -519,6 +613,7 @@ impl TursoConnection {
     }
 
     #[cfg(feature = "sync")]
+    /// Borrow retained native sync ownership or report that this connection is local-only.
     fn sync_database(&self) -> Result<&turso::sync::Database, Error> {
         self.sync
             .as_ref()
@@ -527,22 +622,26 @@ impl TursoConnection {
 
     /// Returns the native synced database owner used by this connection.
     #[cfg(feature = "sync")]
-    pub fn native_sync_database(&self) -> Option<&turso::sync::Database> {
+    pub const fn native_sync_database(&self) -> Option<&turso::sync::Database> {
         self.sync.as_ref()
     }
 
+    /// Retrieve a reusable native prepared statement from the connection-local cache.
     pub(crate) fn cached_statement(&mut self, sql: &str) -> Option<TursoStatement> {
         self.statements.get_mut(sql).cloned()
     }
 
-    pub(crate) fn cache_statement(&mut self, sql: &str, statement: TursoStatement) {
+    /// Retain statement metadata and its native handle within the configured cache bound.
+    pub(crate) fn cache_statement(&mut self, statement: &TursoStatement) {
         if self.statements.is_enabled() {
-            self.statements.insert(sql, statement);
+            self.statements
+                .insert(statement.sql().as_str(), statement.clone());
         }
     }
 }
 
 #[cfg(feature = "migrate")]
+/// Derive the file-backed migration lock path and reject targets without a stable file location.
 fn migration_lock_path(options: &TursoConnectOptions) -> Result<PathBuf, Error> {
     match options.target() {
         TursoDatabaseTarget::File(path) => {
@@ -562,9 +661,11 @@ fn migration_lock_path(options: &TursoConnectOptions) -> Result<PathBuf, Error> 
     }
 }
 
-/// SQLx executor tied to the lifetime of an open native Turso transaction.
+/// `SQLx` executor tied to the lifetime of an open native Turso transaction.
 pub struct TursoNativeTransaction<'transaction> {
+    /// Adapter connection borrowing the live native transaction.
     connection: TursoConnection,
+    /// Native transaction owner whose lifetime bounds the adapter view.
     native_transaction: PhantomData<&'transaction ()>,
 }
 
@@ -582,6 +683,7 @@ impl DerefMut for TursoNativeTransaction<'_> {
     }
 }
 
+/// Recognize native errors indicating an already inactive outer transaction during deferred cleanup.
 fn rollback_error_is_inactive_transaction(error: &turso::Error) -> bool {
     error
         .to_string()
@@ -592,12 +694,18 @@ impl Connection for TursoConnection {
     type Database = Turso;
     type Options = TursoConnectOptions;
 
-    async fn close(self) -> Result<(), Error> {
-        Ok(())
+    fn close(self) -> impl std::future::Future<Output = Result<(), Error>> + Send {
+        futures_util::FutureExt::map(std::future::ready(self), |connection| {
+            drop(connection);
+            Ok(())
+        })
     }
 
-    async fn close_hard(self) -> Result<(), Error> {
-        Ok(())
+    fn close_hard(self) -> impl std::future::Future<Output = Result<(), Error>> + Send {
+        futures_util::FutureExt::map(std::future::ready(self), |connection| {
+            drop(connection);
+            Ok(())
+        })
     }
 
     async fn ping(&mut self) -> Result<(), Error> {

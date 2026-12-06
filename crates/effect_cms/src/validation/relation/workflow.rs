@@ -34,7 +34,6 @@ where
     /// The returned effect is lazy: decoding, the bound preparation observation and
     /// the application validator all run when the description runs. An unconstructed
     /// zero service publishes the zero outcome and runs no callback.
-    #[must_use]
     pub fn validate(
         &self,
         input: RelationValidationInput,
@@ -45,10 +44,13 @@ where
         let service = self.clone();
         effect! {
             let service = service.clone();
-            let input = input.clone();
+            let input = match input.try_clone() { Ok(input) => input, Err(error) => effect::effect_die! { defect: effect::Defect::from(error), }? };
             let decoded = decode_relation_rows(&service, input);
             match decoded {
-                Ok(decoded) => Some(validate_relation_rows(service, decoded)?),
+                Ok(decoded) => {
+                    let outcome = validate_relation_rows(service, decoded)?;
+                    Some(outcome)
+                },
                 Err(rejected) => Some(RelationValidationOutcome::Rejected(rejected)),
             }
         }
@@ -61,11 +63,7 @@ fn reject<E>(
     issues: Vec<super::rows::RelationRowIssue>,
     cause: Option<RelationValidationCause<E>>,
 ) -> RelationValidationOutcome<E> {
-    RelationValidationOutcome::Rejected(RelationRowsRejected::new(
-        draft.rows(),
-        issues,
-        cause,
-    ))
+    RelationValidationOutcome::Rejected(RelationRowsRejected::new(draft.rows(), issues, cause))
 }
 
 /// Whether the draft's request cancellation is requested.
@@ -110,7 +108,14 @@ where
             },
         };
     };
-    let Some(request) = draft.request().cloned() else {
+    let Some(request) = (match draft
+        .request()
+        .map(effect_server::Request::try_clone)
+        .transpose()
+    {
+        Ok(request) => request,
+        Err(error) => return effect::effect_die! { defect: effect::Defect::from(error), },
+    }) else {
         return effect_sync! {
             once;
             body: move || {
@@ -128,7 +133,9 @@ where
     let check = Arc::clone(binding.check());
     effect! {
         let draft = draft.clone();
-        let request = request.clone();
+        let check = Arc::clone(&check);
+        let captured_request = request.try_clone();
+        let request = match captured_request { Ok(request) => request, Err(error) => effect::effect_die! { defect: effect::Defect::from(error), }? };
         let attempted = effect! { either; program: check(draft.clone()), }?;
         match attempted {
             Ok(observation) => {
@@ -187,7 +194,14 @@ where
             },
         };
     };
-    let Some(request) = draft.request().cloned() else {
+    let Some(request) = (match draft
+        .request()
+        .map(effect_server::Request::try_clone)
+        .transpose()
+    {
+        Ok(request) => request,
+        Err(error) => return effect::effect_die! { defect: effect::Defect::from(error), },
+    }) else {
         return effect_sync! {
             once;
             body: move || {
@@ -204,8 +218,10 @@ where
     };
     let application = Arc::clone(binding.application());
     effect! {
+        let application = Arc::clone(&application);
         let draft = draft.clone();
-        let request = request.clone();
+        let captured_request = request.try_clone();
+        let request = match captured_request { Ok(request) => request, Err(error) => effect::effect_die! { defect: effect::Defect::from(error), }? };
         let attempted = effect! { either; program: application.validate(draft.clone()), }?;
         match attempted {
             Ok(result) => {
@@ -279,11 +295,8 @@ where
                                     result.cause.map(RelationValidationCause::Consumer),
                                 )
                             } else {
-                                match draft.value().cloned() {
-                                    Some(value) => RelationValidationOutcome::Accepted(
-                                        ValidatedRelationRows::accept(value),
-                                    ),
-                                    None => RelationValidationOutcome::Rejected(
+                                draft.value().cloned().map_or_else(
+                                    || RelationValidationOutcome::Rejected(
                                         RelationRowsRejected::new(
                                             draft.rows(),
                                             Vec::new(),
@@ -293,7 +306,8 @@ where
                                             )),
                                         ),
                                     ),
-                                }
+                                    |value| RelationValidationOutcome::Accepted(ValidatedRelationRows::accept(value)),
+                                )
                             }
                         }
                     }

@@ -1,4 +1,4 @@
-//! Typed EventLog execution with preadmitted event and outcome backing.
+//! Typed `EventLog` execution with preadmitted event and outcome backing.
 
 use super::event_log::recorded_outcome_error;
 use super::{
@@ -19,15 +19,22 @@ pub struct PreparedEventWriter<'a>(&'a mut Buffer<'static>);
 
 impl PreparedEventWriter<'_> {
     #[must_use]
+    /// Read the physical byte quota of the reserved journal writer.
     pub fn capacity(&self) -> Bytes {
         self.0.capacity()
     }
 
+    ///
+    /// # Errors
+    /// Returns actual byte-capacity or arithmetic refusal before appending the input.
     pub fn append(&mut self, bytes: &[u8]) -> Result<(), MemoryError> {
         self.0.extend_from_slice(bytes)
     }
 
     /// Use the existing prepared schema-binary codec with the admitted bytes.
+    ///
+    /// # Errors
+    /// Returns the selected binary encoder's codec error.
     pub fn write_binary<A: Send + 'static>(
         &mut self,
         binary: &SchemaBinary,
@@ -45,20 +52,32 @@ impl PreparedEventWriter<'_> {
 /// The typed codec roles of a prepared event. Application codec scratch is
 /// independently supplied by the selected codec implementation.
 pub trait PreparedEventCodec: Send + Sync {
+    /// Domain input encoded into the event payload record.
     type Payload: Send + Sync + 'static;
+    /// Success value encoded into or decoded from a recorded outcome.
     type Success: Send + 'static;
+    /// Domain failure encoded into or decoded from a recorded outcome.
     type DomainError: Send + 'static;
 
+    ///
+    /// # Errors
+    /// Returns payload encoding or output-buffer refusal from the selected codec.
     fn write_payload(
         &self,
         value: &Self::Payload,
         output: &mut PreparedEventWriter<'_>,
     ) -> Result<(), EventCodecError>;
+    ///
+    /// # Errors
+    /// Returns outcome encoding or output-buffer refusal from the selected codec.
     fn write_outcome(
         &self,
         value: &Result<Self::Success, Self::DomainError>,
         output: &mut PreparedEventWriter<'_>,
     ) -> Result<(), EventCodecError>;
+    ///
+    /// # Errors
+    /// Returns the selected success/domain-error outcome decoder's codec error.
     fn read_outcome(
         &self,
         kind: EventOutcomeKind,
@@ -66,14 +85,19 @@ pub trait PreparedEventCodec: Send + Sync {
     ) -> Result<Result<Self::Success, Self::DomainError>, EventCodecError>;
 }
 
+/// Typed event execution and duplicate replay using prepared journal payload storage.
 pub struct PreparedEventLog<C> {
+    /// Stable event group, tag, and version recorded with each invocation.
     shape: EventShape,
+    /// Policy selecting which handler outcomes are committed to the journal.
     commit: EventCommitPolicy,
+    /// Selected event payload and outcome codec.
     codec: C,
 }
 
 impl<C: PreparedEventCodec> PreparedEventLog<C> {
     #[must_use]
+    /// Select the event shape, outcome commit policy, and prepared codec.
     pub const fn new(shape: EventShape, commit: EventCommitPolicy, codec: C) -> Self {
         Self {
             shape,
@@ -84,6 +108,9 @@ impl<C: PreparedEventCodec> PreparedEventLog<C> {
 
     /// Inspect duplicates before running the handler and hold both payload
     /// buffers through append. Append remains the authoritative decision.
+    ///
+    /// # Errors
+    /// Returns journal admission/lookup/append failure, envelope codec failure, or the handler's original error.
     pub async fn execute<H: Send, F>(
         &self,
         journal: &PreparedMemoryEventJournal,

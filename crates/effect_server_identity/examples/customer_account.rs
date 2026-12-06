@@ -7,7 +7,12 @@
 //! store holds accounts and the private versioned preference. Each run creates a
 //! fresh alias; no HTTP listener, cookie keys, passkeys or external provider is needed.
 
+#[path = "../../effect/examples/support/program_memory.rs"]
+/// Shared startup memory and prepared execution support for the runnable example.
+mod program_memory;
+
 #[cfg(feature = "sqlx-turso")]
+/// Feature-enabled customer account demonstration using explicitly selected Identity services.
 mod account {
     use effect::{Effect, Exit, effect, effect_die, effect_fail, effect_from_option};
     use effect_server_identity::{
@@ -209,11 +214,17 @@ mod account {
 
 /// The caller owns Tokio; SQL/native cleanup completes before returning.
 #[cfg(feature = "sqlx-turso")]
-#[tokio::main]
-async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    account::register_and_save().await
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let _backing = program_memory::initialize(64 * 1024 * 1024)?;
+    tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?
+        .block_on(account::register_and_save())
 }
 
 /// An unavailable optional SQL backend leaves the example inert.
 #[cfg(not(feature = "sqlx-turso"))]
-fn main() {}
+fn main() -> Result<(), effect::memory::ProgramAllocatorError> {
+    let _backing = program_memory::initialize(64 * 1024 * 1024)?;
+    Ok(())
+}

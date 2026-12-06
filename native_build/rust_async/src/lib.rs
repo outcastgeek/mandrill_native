@@ -2,6 +2,7 @@
 //! No payload schema, database policy, global runtime or callback thread is imposed.
 
 use tokio::pin;
+/// One-shot native completion callbacks and their payload ownership contract.
 pub mod foreign;
 
 use futures_util::FutureExt;
@@ -12,7 +13,9 @@ use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
 use tokio::runtime::{Builder, Handle, Runtime};
 use tokio::sync::Notify;
 
+/// Cancellation request bit; retained even after terminal arbitration.
 const CANCELLED: u8 = 1;
+/// Completion arbitration bit preventing subsequent cancellation acceptance.
 const TERMINAL: u8 = 2;
 
 /// One workflow's persistent cancellation request. Ordinary Rust consumers may
@@ -25,12 +28,15 @@ const TERMINAL: u8 = 2;
 /// ```
 #[derive(Default)]
 pub struct Cancellation {
+    /// Atomic cancellation/terminal arbitration bits observed with acquire/release ordering.
     state: AtomicU8,
+    /// Wake cancellation waiters after an accepted request.
     changed: Notify,
 }
 
 impl Cancellation {
     #[must_use]
+    /// Allocate a shared cancellation token with neither request nor terminal bit set.
     pub fn new() -> Arc<Self> {
         Arc::new(Self::default())
     }
@@ -58,6 +64,7 @@ impl Cancellation {
     }
 
     #[must_use]
+    /// Observe whether cancellation was requested before terminal completion.
     pub fn is_cancelled(&self) -> bool {
         self.state.load(Ordering::Acquire) & CANCELLED != 0
     }
@@ -83,27 +90,46 @@ impl Cancellation {
     }
 }
 
+/// Immediate refusal to reserve an operation; no work has been submitted.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AdmissionError {
+    /// The service or its parent has no free operation permit.
     Saturated,
+    /// The service or its parent has closed admission for shutdown.
     Stopping,
 }
 
+/// Terminal result delivered after polling accepted work under a panic guard.
 #[derive(Debug)]
 pub enum Completion<T, E> {
-    Success(T),
-    Failure(E),
+    /// The future returned its success payload.
+    Success(
+        /// Value produced by the future.
+        T,
+    ),
+    /// The future returned its domain error.
+    Failure(
+        /// Expected error produced by the future.
+        E,
+    ),
+    /// Polling the future unwound; no payload is exposed to the callback.
     Panicked,
 }
 
+/// Shared operation count and shutdown bit, held through completion callback return.
 struct Admission {
     // High bit stops admission; lower bits count accepted work through callback return.
+    /// Accepted operation count in the low bits and permanent stopping flag in the high bit.
     state: AtomicUsize,
+    /// Maximum accepted operations, excluding the reserved stopping bit.
     limit: usize,
+    /// Notify observers when the last accepted operation retires.
     drained: Notify,
 }
+/// Reserved high bit distinguishing closed admission from the active count.
 const STOPPING: usize = 1 << (usize::BITS - 1);
 
+/// Affine operation count ownership; drop releases capacity and wakes drain observers.
 struct Permit(Arc<Admission>);
 impl Permit {
     /// Atomically reserve one operation below the configured limit unless stopping has begun; the returned permit owns release and drain notification.
@@ -140,18 +166,23 @@ impl Drop for Permit {
 /// Create at native initialization and retain across requests. Drop only from
 /// the owner's shutdown context after `stop().wait()`; not a Tokio callback.
 pub struct RuntimeOwner {
+    /// Owned Tokio runtime kept alive until accepted work and callbacks are drained.
     runtime: Runtime,
+    /// Root admission and shutdown authority for this runtime owner.
     controller: RuntimeController,
 }
 
 /// Admission/shutdown authority, retained by the runtime's controller rather
 /// than distributed to task submitters. This type is deliberately not Clone.
 pub struct RuntimeController {
+    /// Submission authority retained for admission control or drain observation.
     handle: RuntimeHandle,
 }
 
-/// Cloneable submission authority for one designated owner. Clones share both
-/// Tokio scheduling and admission accounting; dropping one never shuts it down.
+/// Cloneable submission authority for one designated owner.
+///
+/// Clones share both Tokio scheduling and admission accounting; dropping one
+/// never shuts it down.
 /// A submitter cannot stop other consumers or invoke synchronous waiting:
 /// ```compile_fail
 /// use native_async_runtime::RuntimeHandle;
@@ -163,8 +194,11 @@ pub struct RuntimeController {
 /// ```
 #[derive(Clone)]
 pub struct RuntimeHandle {
+    /// Tokio scheduling handle; does not itself own runtime shutdown.
     runtime: Handle,
+    /// Service-local admission count shared across submission handles.
     admission: Arc<Admission>,
+    /// Optional parent admission charged for every accepted child operation.
     parent: Option<Arc<Admission>>,
 }
 
@@ -172,10 +206,17 @@ pub struct RuntimeHandle {
 /// for quiescence; a running handle cannot accidentally await an open producer.
 #[must_use = "await wait() or arrange notify() before destroying the owner"]
 pub struct Draining {
+    /// Submission authority retained for admission control or drain observation.
     handle: RuntimeHandle,
 }
 
 impl RuntimeOwner {
+    /// Construct a runtime with explicit worker and operation capacities.
+    ///
+    /// # Errors
+    /// Returns an invalid-input error for zero worker threads, zero operation
+    /// capacity, or capacity reaching the reserved shutdown bit. Also returns
+    /// any error from building the Tokio runtime.
     pub fn new(worker_threads: usize, max_operations: usize) -> std::io::Result<Self> {
         if worker_threads == 0 || max_operations == 0 || max_operations >= STOPPING {
             return Err(std::io::Error::new(
@@ -197,6 +238,10 @@ impl RuntimeOwner {
     /// Independent service admission/drain on this same runtime. Parent
     /// accounting includes every child operation; stopping one service does not
     /// stop others, while stopping the owner rejects new child operations too.
+    ///
+    /// # Errors
+    /// Returns an invalid-input error if operation capacity is zero or reaches
+    /// the reserved shutdown bit.
     pub fn controller(&self, max_operations: usize) -> std::io::Result<RuntimeController> {
         let mut controller =
             RuntimeController::attach(self.runtime.handle().clone(), max_operations)?;
@@ -205,16 +250,19 @@ impl RuntimeOwner {
     }
 
     #[must_use]
+    /// Clone submission authority while retaining shutdown authority in this owner.
     pub fn handle(&self) -> RuntimeHandle {
         self.controller.handle()
     }
 
     #[must_use = "await the drain before destroying the runtime owner"]
+    /// Close admission and return the sole observation state needed to await quiescence.
     pub fn stop(&self) -> Draining {
         self.controller.stop()
     }
 
     #[must_use]
+    /// Count accepted operations whose work or completion callbacks have not yet retired.
     pub fn active(&self) -> usize {
         self.controller.handle.active()
     }
@@ -230,6 +278,10 @@ impl RuntimeController {
     /// Attach once to a consumer-owned Tokio runtime. Distribute `handle()`
     /// clones to submitters and retain this controller for shutdown. The external
     /// owner must keep its runtime alive through stop/wait and resource cleanup.
+    ///
+    /// # Errors
+    /// Returns an invalid-input error if operation capacity is zero or reaches
+    /// the reserved shutdown bit.
     pub fn attach(runtime: Handle, max_operations: usize) -> std::io::Result<Self> {
         if max_operations == 0 || max_operations >= STOPPING {
             return Err(std::io::Error::new(
@@ -251,11 +303,13 @@ impl RuntimeController {
     }
 
     #[must_use]
+    /// Clone submission authority while retaining shutdown authority in this owner.
     pub fn handle(&self) -> RuntimeHandle {
         self.handle.clone()
     }
 
     #[must_use = "observe quiescence through the returned drain state"]
+    /// Close admission and return the sole observation state needed to await quiescence.
     pub fn stop(&self) -> Draining {
         self.handle
             .admission
@@ -269,15 +323,19 @@ impl RuntimeController {
 
 /// Worker-local runtime context. This guard is never sent across threads.
 pub struct PreparedRuntimeGuard<'a> {
+    /// Worker-local Tokio context restored when this guard is dropped.
     _guard: tokio::runtime::EnterGuard<'a>,
 }
 
-/// Count/drain ownership for a physically prepared compatible backend. This
-/// lease alone is NOT a physical task reservation and cannot submit to Tokio.
+/// Count/drain ownership for a physically prepared compatible backend.
+///
+/// This lease alone is NOT a physical task reservation and cannot submit to Tokio.
 /// The adapter must acquire its queue/capture/completion storage first and keep
 /// this lease until future/capture destruction and completion notification end.
 pub struct PreparedOperation {
+    /// Service admission held until the compatible backend retires the operation.
     _permit: Permit,
+    /// Parent admission held alongside the service permit when the runtime has a parent owner.
     _parent: Option<Permit>,
 }
 
@@ -294,9 +352,12 @@ impl RuntimeHandle {
     /// Couple existing native parent/service drain to a compatible backend's
     /// actual physical reservation. This does not allocate a cancellation token
     /// or create/spawn a Tokio task. Drop rolls back rejected preparation.
+    ///
+    /// # Errors
+    /// Returns [`AdmissionError::Stopping`] if service or parent admission has
+    /// closed, or [`AdmissionError::Saturated`] if either capacity is exhausted.
     pub fn reserve_prepared(&self) -> Result<PreparedOperation, AdmissionError> {
-        let parent = self.parent.as_ref().map(Permit::acquire).transpose()?;
-        let permit = Permit::acquire(&self.admission)?;
+        let (permit, parent) = self.reserve_admission()?;
         Ok(PreparedOperation {
             _permit: permit,
             _parent: parent,
@@ -304,6 +365,7 @@ impl RuntimeHandle {
     }
 
     #[must_use]
+    /// Return the Tokio runtime's configured worker count for compatible backend preparation.
     pub fn worker_count(&self) -> usize {
         self.runtime.metrics().num_workers()
     }
@@ -313,6 +375,11 @@ impl RuntimeHandle {
     /// publish/enqueue bounded work and return without blocking the Tokio worker.
     /// Cancellation cleanup belongs in the consumer future: this method never
     /// drops a database future behind the consumer's back.
+    ///
+    /// # Errors
+    /// Returns [`AdmissionError::Stopping`] if service or parent admission has
+    /// closed, or [`AdmissionError::Saturated`] if either capacity is exhausted.
+    /// Refusal invokes neither the factory nor the completion callback.
     ///
     /// Non-Send payloads cannot cross executor threads:
     /// ```compile_fail
@@ -336,6 +403,9 @@ impl RuntimeHandle {
     ///     }, |_| {}).unwrap();
     /// }
     /// ```
+    ///
+    /// # Parameters
+    /// - `cancel`: Cancellation observation transferred to the accepted operation's future factory.
     pub fn submit<Create, F, T, E, Done>(
         &self,
         cancel: Arc<Cancellation>,
@@ -353,11 +423,33 @@ impl RuntimeHandle {
         Ok(())
     }
 
+    /// Submit work that owns its cancellation. The future is polled on a Tokio
+    /// worker only after admission, and its completion runs before drain.
+    ///
+    /// # Errors
+    /// Returns [`AdmissionError::Stopping`] if service or parent admission has
+    /// closed, or [`AdmissionError::Saturated`] if either capacity is exhausted.
+    /// Refused work is dropped without polling or invoking its completion callback.
+    pub fn submit_future<F, T, E, Done>(&self, work: F, done: Done) -> Result<(), AdmissionError>
+    where
+        F: Future<Output = Result<T, E>> + Send + 'static,
+        T: Send + 'static,
+        E: Send + 'static,
+        Done: FnOnce(Completion<T, E>) + Send + 'static,
+    {
+        let (permit, parent) = self.reserve_admission()?;
+        spawn_accepted(&self.runtime, permit, parent, work, done);
+        Ok(())
+    }
+
     /// Reserve before native preparation; consuming submit needs no second
     /// admission. Dropping unused preparation releases its capacity and drain.
+    ///
+    /// # Errors
+    /// Returns [`AdmissionError::Stopping`] if service or parent admission has
+    /// closed, or [`AdmissionError::Saturated`] if either capacity is exhausted.
     pub fn reserve(&self, cancel: Arc<Cancellation>) -> Result<ReservedOperation, AdmissionError> {
-        let parent = self.parent.as_ref().map(Permit::acquire).transpose()?;
-        let permit = Permit::acquire(&self.admission)?;
+        let (permit, parent) = self.reserve_admission()?;
         Ok(ReservedOperation {
             runtime: self.runtime.clone(),
             permit,
@@ -366,7 +458,15 @@ impl RuntimeHandle {
         })
     }
 
+    /// Acquire parent before service capacity; failure drops any already acquired parent permit.
+    fn reserve_admission(&self) -> Result<(Permit, Option<Permit>), AdmissionError> {
+        let parent = self.parent.as_ref().map(Permit::acquire).transpose()?;
+        let permit = Permit::acquire(&self.admission)?;
+        Ok((permit, parent))
+    }
+
     #[must_use]
+    /// Count accepted operations whose work or completion callbacks have not yet retired.
     pub fn active(&self) -> usize {
         self.admission.state.load(Ordering::Acquire) & !STOPPING
     }
@@ -383,13 +483,19 @@ impl RuntimeHandle {
 /// ```
 #[must_use = "submit the accepted operation or drop it to release admission"]
 pub struct ReservedOperation {
+    /// Tokio scheduling handle; does not itself own runtime shutdown.
     runtime: Handle,
+    /// Accepted service capacity retained through preparation and eventual callback return.
     permit: Permit,
+    /// Accepted parent capacity released together with the service operation.
     parent: Option<Permit>,
+    /// Cancellation observation transferred to the accepted operation's future factory.
     cancel: Arc<Cancellation>,
 }
 
 impl ReservedOperation {
+    /// Consume accepted capacity and schedule the factory without checking admission again.
+    /// The permits survive until both future and completion callback have returned.
     pub fn submit<Create, F, T, E, Done>(self, create: Create, done: Done)
     where
         Create: FnOnce(Arc<Cancellation>) -> F + Send + 'static,
@@ -404,20 +510,44 @@ impl ReservedOperation {
             parent,
             cancel,
         } = self;
-        drop(runtime.spawn(async move {
-            let result = AssertUnwindSafe(async move { create(cancel).await })
-                .catch_unwind()
-                .await;
-            let outcome = match result {
-                Ok(Ok(value)) => Completion::Success(value),
-                Ok(Err(error)) => Completion::Failure(error),
-                Err(_) => Completion::Panicked,
-            };
-            done(outcome);
-            drop(permit);
-            drop(parent);
-        }));
+        spawn_accepted(
+            &runtime,
+            permit,
+            parent,
+            async move { create(cancel).await },
+            done,
+        );
     }
+}
+
+/// Schedule already admitted work, converting polling panics into callback outcomes.
+/// Both permit levels remain captured until callback return, including unwinding.
+///
+/// # Parameters
+/// - `permit`: Accepted service capacity retained through preparation and eventual callback return.
+/// - `parent`: Accepted parent capacity released together with the service operation.
+fn spawn_accepted<F, T, E, Done>(
+    runtime: &Handle,
+    permit: Permit,
+    parent: Option<Permit>,
+    work: F,
+    done: Done,
+) where
+    F: Future<Output = Result<T, E>> + Send + 'static,
+    T: Send + 'static,
+    E: Send + 'static,
+    Done: FnOnce(Completion<T, E>) + Send + 'static,
+{
+    drop(runtime.spawn(async move {
+        let outcome = match AssertUnwindSafe(work).catch_unwind().await {
+            Ok(Ok(value)) => Completion::Success(value),
+            Ok(Err(error)) => Completion::Failure(error),
+            Err(_) => Completion::Panicked,
+        };
+        done(outcome);
+        drop(permit);
+        drop(parent);
+    }));
 }
 
 impl Draining {
@@ -468,6 +598,7 @@ impl Draining {
 // reference for their entire call; concurrent release of that same reference is
 // forbidden. Each foreign holder retains its own reference before publication.
 #[unsafe(no_mangle)]
+/// Allocate one owned native cancellation reference; release it with `native_cancel_release`.
 pub extern "C" fn native_cancel_create() -> *const Cancellation {
     Arc::into_raw(Cancellation::new())
 }
@@ -522,12 +653,59 @@ pub unsafe fn retain_cancel(handle: *const Cancellation) -> Option<Arc<Cancellat
 }
 
 #[cfg(test)]
+/// Runtime admission, cancellation, callback, and shutdown ownership contracts.
 mod tests {
     use super::*;
     use std::sync::mpsc;
     use std::time::Duration;
 
     #[test]
+    /// Check supplied futures consume both child and parent capacity until their callbacks retire.
+    fn caller_owned_future_respects_parent_admission_and_drain()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let owner = RuntimeOwner::new(2, 1)?;
+        let controller = owner.controller(2)?;
+        let handle = controller.handle();
+        let (release, wait) = tokio::sync::oneshot::channel();
+        let (tx, rx) = mpsc::channel();
+        assert_eq!(
+            handle.submit_future(wait, move |result| {
+                assert!(tx.send(result).is_ok());
+            }),
+            Ok(())
+        );
+        assert_eq!(owner.active(), 1);
+        assert_eq!(handle.active(), 1);
+
+        let (refused, unexpected) = mpsc::channel();
+        let unexpected_poll = refused.clone();
+        assert_eq!(
+            handle.submit_future(
+                async move {
+                    assert!(unexpected_poll.send(()).is_ok());
+                    Ok::<_, ()>(())
+                },
+                move |_| assert!(refused.send(()).is_ok()),
+            ),
+            Err(AdmissionError::Saturated)
+        );
+        assert_eq!(unexpected.try_recv(), Err(mpsc::TryRecvError::Disconnected));
+
+        let drain = owner.stop();
+        assert_eq!(
+            handle.submit_future(async { Ok::<_, ()>(()) }, |_| {}),
+            Err(AdmissionError::Stopping)
+        );
+        assert!(release.send(42).is_ok());
+        owner.block_on_sync(drain.wait());
+        assert!(matches!(rx.try_recv()?, Completion::Success(42)));
+        assert_eq!(owner.active(), 0);
+        assert_eq!(handle.active(), 0);
+        Ok(())
+    }
+
+    #[test]
+    /// Check rejection, cancellation observation, and shutdown retain one operation owner.
     fn admission_cancel_and_drain_keep_one_owner() -> Result<(), Box<dyn std::error::Error>> {
         let owner = RuntimeOwner::new(2, 1)?;
         let cancel = Cancellation::new();
@@ -570,6 +748,7 @@ mod tests {
     }
 
     #[test]
+    /// Check pre-requested cancellation reaches work that owns multiple payload structures.
     fn pre_cancelled_and_many_owned_structures() -> Result<(), Box<dyn std::error::Error>> {
         let owner = RuntimeOwner::new(2, 64)?;
         let (tx, rx) = mpsc::channel();
@@ -606,6 +785,7 @@ mod tests {
         Ok(())
     }
     #[test]
+    /// Check attached external runtimes and cloned submission handles share a single capacity limit.
     fn external_owner_and_cloned_handles_share_admission() -> Result<(), Box<dyn std::error::Error>>
     {
         let external = Builder::new_multi_thread()
@@ -657,6 +837,7 @@ mod tests {
         Ok(())
     }
     #[test]
+    /// Check drain notification occurs only after asynchronous work and completion cleanup finish.
     fn shutdown_notification_waits_for_async_cleanup() -> Result<(), Box<dyn std::error::Error>> {
         let owner = RuntimeOwner::new(2, 2)?;
         let handle = owner.handle();
@@ -703,6 +884,7 @@ mod tests {
         Ok(())
     }
     #[test]
+    /// Check stopping one child service leaves peers usable while the parent accounts for all children.
     fn service_drain_is_local_and_owner_accounts_for_children()
     -> Result<(), Box<dyn std::error::Error>> {
         let owner = RuntimeOwner::new(2, 2)?;
@@ -749,6 +931,7 @@ mod tests {
         Ok(())
     }
     #[test]
+    /// Check an accepted reservation survives admission shutdown and remains submit-once authority.
     fn reservation_spans_preparation_and_submits_after_stop()
     -> Result<(), Box<dyn std::error::Error>> {
         let owner = RuntimeOwner::new(2, 1)?;

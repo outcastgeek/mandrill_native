@@ -11,8 +11,11 @@ use std::num::NonZeroUsize;
 /// Retained item payloads, simultaneous queue versions, and the FIFO limit.
 #[derive(Clone, Copy, Debug)]
 pub struct PreparedTxQueueCapacity {
+    /// Maximum queued items retained in the selected transactional value storage.
     pub items: NonZeroUsize,
+    /// Maximum independently retained queue snapshots.
     pub snapshots: NonZeroUsize,
+    /// Maximum queue items retained by one snapshot.
     pub items_per_snapshot: NonZeroUsize,
 }
 
@@ -31,6 +34,11 @@ pub struct PreparedTxQueueStorage<T: TxValue> {
 }
 
 impl<T: TxValue> PreparedTxQueueStorage<T> {
+    ///
+    /// # Errors
+    ///
+    /// Returns arithmetic overflow or invalid layout when the selected item or
+    /// snapshot capacities cannot be represented.
     pub fn storage_bytes(capacity: PreparedTxQueueCapacity) -> Result<Bytes, MemoryError> {
         PreparedTxValuePool::<T>::storage_bytes(capacity.items)?
             .checked_add(PreparedTxValuePool::<Snapshot<T>>::storage_bytes(
@@ -42,6 +50,10 @@ impl<T: TxValue> PreparedTxQueueStorage<T> {
             )?)
     }
 
+    ///
+    /// # Errors
+    ///
+    /// Propagates selected-region allocation, layout and pool-construction failures.
     pub fn prepare(
         memory: &PreparedMemory<'static>,
         region: RegionId,
@@ -70,6 +82,11 @@ pub struct PreparedTxQueue<T: TxValue> {
 }
 
 impl<T: TxValue> PreparedTxQueue<T> {
+    ///
+    /// # Errors
+    ///
+    /// Returns a domain capacity or identity error, or a memory refusal if the
+    /// initial snapshot, payload or reference cannot be admitted.
     pub fn new(
         domain: &TransactionDomain,
         storage: PreparedTxQueueStorage<T>,
@@ -86,12 +103,23 @@ impl<T: TxValue> PreparedTxQueue<T> {
     }
 
     /// Initialize one actual item slot. Refusal returns the untouched item.
+    ///
+    /// # Errors
+    ///
+    /// Returns the memory refusal together with the untouched input item if
+    /// item storage cannot be reserved.
     pub fn prepare_item(&self, item: T) -> Result<PreparedTxValue<T>, (MemoryError, T)> {
         self.items.try_store(item)
     }
 
     /// Describe an append of the admitted value. Old and new versions share
     /// item owners without copying T or allocating a new item backing.
+    ///
+    /// # Errors
+    ///
+    /// Returns `UnsupportedRunContract` for an item from another pool, or a
+    /// memory refusal if construction cannot retain the selected storage.
+    /// Evaluation-time queue or snapshot refusal remains a transaction outcome.
     pub fn offer<E: Send + 'static>(
         &self,
         item: PreparedTxValue<T>,
@@ -114,6 +142,11 @@ impl<T: TxValue> PreparedTxQueue<T> {
 
     /// Describe dequeue. An empty queue observes its version and retries
     /// without reserving a replacement. A returned item retains its own slot.
+    ///
+    /// # Errors
+    ///
+    /// Returns a memory refusal if construction cannot retain the selected
+    /// snapshot storage. An empty queue retries during evaluation.
     pub fn take<E: Send + 'static>(
         &self,
     ) -> Result<Transaction<PreparedTxValue<T>, E>, MemoryError> {
@@ -140,6 +173,7 @@ impl<T: TxValue> PreparedTxQueue<T> {
     }
 
     #[must_use]
+    /// Describe reading the queue length within the active transaction.
     pub fn len<E: Send + 'static>(&self) -> Transaction<usize, E> {
         let read = self.cell.read();
         transaction! {

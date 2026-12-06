@@ -28,6 +28,9 @@ pub struct PreparedClockCapacity {
 impl PreparedClockCapacity {
     /// Layout demand for timer and advance slots and their fixed indexes.
     /// Allocator headers and alignment padding belong to the enclosing plan.
+    ///
+    /// # Errors
+    /// Returns a memory error if a timer/advance layout or combined regional storage demand overflows.
     pub fn storage_bytes(self) -> Result<Bytes, MemoryError> {
         let timers = Layout::array::<Scheduled>(self.timers.get())
             .map_err(|_| MemoryError::InvalidLayout)?;
@@ -61,35 +64,50 @@ impl From<ClockError> for PreparedClockError {
     }
 }
 
+/// Shared ownership of a timer slot retained by its waiter and deadline queue.
 type TimerRef = SharedSlot<'static, Timer>;
+/// Shared ownership of an advancement retained until all issued ticks settle.
 type AdvanceRef = SharedSlot<'static, Advance>;
 
+/// Deadline index entry retaining the timer until it fires or is unlinked.
 struct Scheduled {
+    /// Virtual instant at which this registration becomes due.
     deadline: Duration,
+    /// Timer slot shared with the future consuming its tick.
     timer: TimerRef,
 }
 
+/// One-shot registration lifecycle protected by the timer mutex.
 enum TimerPhase {
+    /// The deadline has not yet published a tick.
     Waiting,
+    /// A fired tick awaiting consumption by the waiter.
     Elapsed(PreparedClockTick),
+    /// The registration has been consumed or retired.
     Closed,
 }
 
+/// Published timer phase and the latest waiter notification target.
 struct TimerState {
+    /// Current one-shot registration state.
     phase: TimerPhase,
+    /// Latest task to notify when this record makes progress.
     wake: Option<Waker>,
 }
 
+/// Mutex-protected timer record reused by the prepared slot pool.
 struct Timer(Mutex<TimerState>);
 
 impl Timer {
-    fn new() -> Self {
+    /// Create an unpolled registration waiting for its deadline.
+    const fn new() -> Self {
         Self(Mutex::new(TimerState {
             phase: TimerPhase::Waiting,
             wake: None,
         }))
     }
 
+    /// Consume a published tick or replace the pending waiter's waker.
     fn poll_tick(
         &self,
         wake: &mut Option<Waker>,
@@ -114,6 +132,7 @@ impl Timer {
         }
     }
 
+    /// Publish a tick once, returning any unconsumed tick and retired waker.
     fn fire(&self, tick: PreparedClockTick) -> (Option<Waker>, Option<PreparedClockTick>) {
         let mut state = self.0.lock().unwrap_or_else(PoisonError::into_inner);
         if matches!(state.phase, TimerPhase::Waiting) {
@@ -124,6 +143,7 @@ impl Timer {
         }
     }
 
+    /// Retire the registration and return its phase and waker for release.
     fn close(&self) -> (TimerPhase, Option<Waker>) {
         let mut state = self.0.lock().unwrap_or_else(PoisonError::into_inner);
         (
@@ -133,16 +153,21 @@ impl Timer {
     }
 }
 
+/// Continuation acknowledgement and notification for one advancement.
 #[derive(Default)]
 struct AdvanceState {
+    /// Whether the latest issued tick has acknowledged its continuation.
     settled: bool,
+    /// Latest task to notify when this record makes progress.
     wake: Option<Waker>,
 }
 
+/// Pooled advancement record synchronized with tick acknowledgements.
 #[derive(Default)]
 struct Advance(Mutex<AdvanceState>);
 
 impl Advance {
+    /// Replace the advancement waker and report whether its tick has settled.
     fn register(&self, cx: &Context<'_>) -> bool {
         let replacement = cx.waker().clone();
         let (settled, retired) = {
@@ -153,6 +178,7 @@ impl Advance {
         settled
     }
 
+    /// Require a fresh acknowledgement before issuing another tick.
     fn arm(&self) {
         self.0
             .lock()
@@ -160,6 +186,7 @@ impl Advance {
             .settled = false;
     }
 
+    /// Remove the stored task notification without changing settlement.
     fn take_wake(&self) -> Option<Waker> {
         self.0
             .lock()
@@ -168,6 +195,7 @@ impl Advance {
             .take()
     }
 
+    /// Mark the issued tick settled and return the advancement's waker.
     fn acknowledge(&self) -> Option<Waker> {
         let mut state = self.0.lock().unwrap_or_else(PoisonError::into_inner);
         state.settled = true;
@@ -175,6 +203,7 @@ impl Advance {
     }
 }
 
+/// Invoke a retired waker outside storage locks and convert panics to defects.
 fn invoke_wake(wake: Option<Waker>) -> Result<(), ClockError> {
     if let Some(wake) = wake {
         catch_unwind(AssertUnwindSafe(|| wake.wake()))
@@ -183,15 +212,23 @@ fn invoke_wake(wake: Option<Waker>) -> Result<(), ClockError> {
     Ok(())
 }
 
+/// Clock time and bounded registration indexes behind the clock gate.
 struct State {
+    /// Current virtual time published by the active advancement.
     now: Duration,
+    /// Pending timers ordered by deadline and registration order.
     timers: FixedVector<'static, Scheduled>,
+    /// Advancements in the order they were admitted.
     advances: FixedVector<'static, AdvanceRef>,
 }
 
+/// Shared clock gate and prepared pools backing all registrations.
 struct Core {
+    /// Serializes virtual time changes and queue updates.
     state: Mutex<State>,
+    /// Reusable storage for outstanding timer ownership.
     timers: SlotPool<'static, Timer>,
+    /// Reusable storage for outstanding advancement ownership.
     advances: SlotPool<'static, Advance>,
 }
 
@@ -201,6 +238,9 @@ pub struct PreparedTestClock(Arc<Core>);
 
 impl PreparedTestClock {
     /// Provision indexes and timer/advance records before sealing the region.
+    ///
+    /// # Errors
+    /// Returns a memory error if the layout or selected region cannot provide timer/advance indexes, state slots or retained allocator owners.
     pub fn prepare(
         memory: &PreparedMemory<'static>,
         region: RegionId,
@@ -242,6 +282,9 @@ impl PreparedTestClock {
 
     /// Register a native timer immediately. Dropping its future unlinks it.
     /// Equal deadlines settle in registration order.
+    ///
+    /// # Errors
+    /// Returns a clock overflow error if the deadline cannot be represented, or a memory error if timer ownership or queue capacity cannot be admitted.
     pub fn sleep(&self, duration: Duration) -> Result<PreparedClockWait, PreparedClockError> {
         if duration.is_zero() {
             return Ok(PreparedClockWait {
@@ -274,6 +317,7 @@ impl PreparedTestClock {
             .split_at_mut(index)
             .1
             .rotate_right(1);
+        drop(state);
         Ok(PreparedClockWait {
             state: Some(Wait::Timed {
                 clock: self.clone(),
@@ -284,6 +328,9 @@ impl PreparedTestClock {
 
     /// Queue a finite clock advancement. Its cutoff is relative to the time
     /// when it becomes active and is first polled.
+    ///
+    /// # Errors
+    /// Returns a memory error if the advance state, retained queue owner or queue capacity cannot be admitted.
     pub fn advance(&self, duration: Duration) -> Result<PreparedClockAdvance, PreparedClockError> {
         let mut entry = self.0.advances.try_checkout()?;
         *entry = Advance::default();
@@ -294,6 +341,7 @@ impl PreparedTestClock {
             .advances
             .push(queue)
             .map_err(|_| MemoryError::NoSlot)?;
+        drop(state);
         Ok(PreparedClockAdvance {
             clock: self.clone(),
             entry: Some(entry),
@@ -303,6 +351,7 @@ impl PreparedTestClock {
         })
     }
 
+    /// Remove a dropped wait's deadline entry and release it outside the gate.
     fn unlink(&self, id: SlotId) {
         let removed = {
             let mut state = self.0.state.lock().unwrap_or_else(PoisonError::into_inner);
@@ -316,6 +365,7 @@ impl PreparedTestClock {
         drop(removed);
     }
 
+    /// Remove an advancement and return the next queued task's notification.
     fn remove_advance(&self, id: SlotId) -> Option<Waker> {
         let (removed, wake) = {
             let mut state = self.0.state.lock().unwrap_or_else(PoisonError::into_inner);
@@ -340,6 +390,7 @@ impl PreparedTestClock {
         wake
     }
 
+    /// Advance to the next due deadline or cutoff when this entry owns the queue.
     fn select_due(
         &self,
         active: &AdvanceRef,
@@ -355,16 +406,15 @@ impl PreparedTestClock {
         {
             return Ok(Selection::Queued);
         }
-        let cutoff = match *target {
-            Some(target) => target,
-            None => {
-                let cutoff = state
-                    .now
-                    .checked_add(duration)
-                    .ok_or(ClockError::Overflow)?;
-                *target = Some(cutoff);
-                cutoff
-            }
+        let cutoff = if let Some(target) = *target {
+            target
+        } else {
+            let cutoff = state
+                .now
+                .checked_add(duration)
+                .ok_or(ClockError::Overflow)?;
+            *target = Some(cutoff);
+            cutoff
         };
         if state
             .timers
@@ -383,19 +433,27 @@ impl PreparedTestClock {
             // Waiters observe the published phase under this same clock gate.
             // Retire our timed-record alias before they can consume the tick.
             drop(scheduled);
+            drop(state);
             Ok(Selection::Due { wake, abandoned })
         } else {
             state.now = cutoff;
+            drop(state);
             Ok(Selection::Complete)
         }
     }
 }
 
+/// Progress selected for the advancement currently being polled.
 enum Selection {
+    /// An earlier advancement still owns virtual time progression.
     Queued,
+    /// The requested cutoff was reached without another due timer.
     Complete,
+    /// A due timer received a tick that must settle before further progress.
     Due {
+        /// Task waiting for the newly published timer tick.
         wake: Option<Waker>,
+        /// Tick rejected by an already retired timer, released by the caller.
         abandoned: Option<PreparedClockTick>,
     },
 }
@@ -415,10 +473,15 @@ impl Drop for PreparedClockTick {
     }
 }
 
+/// Immediate completion or ownership of a registered timed wait.
 enum Wait {
+    /// Zero-duration waits require no timer slot or advancement.
     Immediate,
+    /// A timer registration linked into the retained clock.
     Timed {
+        /// Clock responsible for removing the registration when dropped.
         clock: PreparedTestClock,
+        /// Timer slot shared with the deadline queue.
         timer: TimerRef,
     },
 }
@@ -426,11 +489,15 @@ enum Wait {
 /// A native wait with one actual timed registration until it settles or drops.
 #[must_use = "drive or retire the prepared timer registration"]
 pub struct PreparedClockWait {
+    /// Registration ownership, cleared after a terminal poll.
     state: Option<Wait>,
 }
 
 impl PreparedClockWait {
     /// Use the enclosing prepared graph's already-reserved cancellation listener.
+    ///
+    /// # Errors
+    /// Returns the timer's error, or `Interrupted` if the enclosing execution requests cancellation before or during the wait.
     pub async fn with_context<E: Send + 'static>(
         self,
         context: &mut FutureContext<E>,
@@ -459,6 +526,9 @@ impl PreparedClockWait {
     }
 
     /// Use the supplied cancellation token, admitting its listener before polling.
+    ///
+    /// # Errors
+    /// Returns a cancellation-listener admission error, the timer's error, or `Interrupted` if the supplied token requests cancellation.
     pub async fn with_cancellation(
         self,
         cancellation: Cancellation,
@@ -523,14 +593,20 @@ impl Drop for PreparedClockWait {
 /// A queued native advancement which waits for each elapsed continuation.
 #[must_use = "poll the prepared advancement to move virtual time"]
 pub struct PreparedClockAdvance {
+    /// Clock whose advancement queue owns this operation.
     clock: PreparedTestClock,
+    /// Admitted advancement slot, cleared when finished or retired.
     entry: Option<AdvanceRef>,
+    /// Requested distance from the time this advancement becomes active.
     duration: Duration,
+    /// Cutoff fixed on the first poll that owns clock progression.
     target: Option<Duration>,
+    /// Whether a previously issued tick must acknowledge its continuation.
     awaiting: bool,
 }
 
 impl PreparedClockAdvance {
+    /// Retire the queue entry and notify the next admitted advancement.
     fn finish(&mut self) {
         if let Some(entry) = self.entry.take() {
             let next = self.clock.remove_advance(entry.id());

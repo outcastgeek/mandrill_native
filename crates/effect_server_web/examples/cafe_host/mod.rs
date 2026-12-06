@@ -4,7 +4,7 @@
 //! CAFE_ORIGIN, CAFE_COOKIE, CAFE_COOKIE_SECURE, CAFE_CULTURE, CAFE_CATALOG,
 //! CAFE_WORKERS, CAFE_CAPACITY, CAFE_BYTES, CAFE_DEPTH, CAFE_HASH_ITERATIONS,
 //! CAFE_WINDOW_SECONDS, CAFE_SESSION_SECONDS, CAFE_RECENT_SECONDS and CAFE_RETRY_SECONDS.
-//! CAFE_MEMORY_BYTES optionally fixes the shared Effectful arena total.
+//! CAFE_MEMORY_BYTES optionally fixes the shared program memory total.
 //! CAFE_QUEUE_CAPACITY optionally enables a bounded queue for parsed request heads.
 //! CAPACITY bounds this small example's counts, including active spans, metric
 //! descriptors and series per descriptor in both telemetry setups. BYTES bounds each finite resource,
@@ -111,13 +111,24 @@ fn key_ring(maximum: NonZeroUsize) -> Result<DataProtectionKeyRing, Box<dyn std:
     Ok(DataProtectionKeyRing::parse_xml(&text)?)
 }
 struct CafeStartup {
+    /// Prepared startup memory retained until all café host resources retire.
     memory: PreparedMemory<'static>,
+    /// Prepared menu, availability, output-cache and catalog owners.
     prepared: CafeMemory,
+    /// Prepared native SQL session lanes.
     sessions: Arc<PreparedSqlSessionPool>,
+    /// Prepared SQL row projection backing.
     row_lanes: Arc<PreparedSqlRowLanes>,
+    /// Prepared customer Identity workflow admission.
     identity: Arc<PreparedProviderAdmission>,
+    /// Prepared private native Identity diagnostic carriers.
     identity_invocations: Arc<PreparedIdentityInvocations>,
+    /// Prepared telemetry provider admission shared by café request work.
     telemetry: Arc<PreparedProviderAdmission>,
+    /// Finite construction frames for SQL recipes.
+    sql_recipes: FramePool<'static>,
+    /// Prepared run and result frames for café SQL execution.
+    sql_run_frames: effect::memory::RunFrames,
 }
 
 fn prepared_work_error(error: PreparedAdmissionError) -> CafeError {
@@ -130,6 +141,7 @@ fn prepared_work_error(error: PreparedAdmissionError) -> CafeError {
 }
 
 fn prepare_cafe_startup(
+    backing: &'static effect::memory::RegionAllocator<'static>,
     capacity: NonZeroUsize,
     bytes: NonZeroUsize,
     retain: Retain,
@@ -217,6 +229,8 @@ fn prepare_cafe_startup(
         rows: capacity.get(),
         max_columns: 32,
         bytes_per_row: bytes.get(),
+        column_name_bytes: bytes.get(),
+        column_type_bytes: bytes.get(),
     };
     let retained_errors = 2;
     let cleanup_slots = capacity
@@ -224,6 +238,8 @@ fn prepare_cafe_startup(
         .checked_mul(3)
         .ok_or(MemoryError::ArithmeticOverflow)?;
     let cleanup_layout = PreparedCleanupPool::<SqlError>::frame_layout();
+    // SQL recipe/work cells use the existing caller-selected byte envelope.
+    let sql_operation_layout = std::alloc::Layout::from_size_align(bytes.get(), 64)?;
     // The locked driver prepares value, descriptor and byte vectors for each retained row.
     let row_overhead = Bytes::new(3 * 64)
         .checked_mul(row_capacity.rows)?
@@ -237,6 +253,9 @@ fn prepare_cafe_startup(
             retained_errors,
         )?)?
         .checked_add(FramePool::storage_bytes(cleanup_slots, cleanup_layout)?)?
+        .checked_add(
+            FramePool::storage_bytes(cleanup_slots, sql_operation_layout)?.checked_mul(3)?,
+        )?
         .checked_add(row_overhead)?
         .checked_add(overhead)?;
     let required = menu_bytes
@@ -250,13 +269,8 @@ fn prepare_cafe_startup(
         .checked_add(identity_bytes)?
         .checked_add(telemetry_bytes)?
         .checked_add(sql_bytes)?;
-    let total = match std::env::var("CAFE_MEMORY_BYTES") {
-        Ok(value) => Bytes::new(value.parse()?),
-        Err(std::env::VarError::NotPresent) => required,
-        Err(error) => return Err(error.into()),
-    };
     let memory = memory! {
-        total: total, mode: prepared, metadata: metadata, alignment: 64,
+        total: required, mode: prepared, metadata: metadata, alignment: 64,
         partition metadata: metadata,
         partition menu: menu_bytes,
         partition seasonal: seasonal_bytes,
@@ -269,7 +283,7 @@ fn prepare_cafe_startup(
         partition telemetry: telemetry_bytes,
         partition sql: sql_bytes,
     }?
-    .prepare()?;
+    .prepare_in(backing)?;
     let menu_region = RegionId::named("menu");
     let busy = SharedValue::prepare_region(
         &memory,
@@ -329,6 +343,12 @@ fn prepare_cafe_startup(
         PreparedCleanupPool::prepare(&memory, sql_region, cleanup_slots, retained_errors)?,
         memory.frames(sql_region, cleanup_slots, cleanup_layout)?,
     );
+    let sql_recipes = memory.frames(sql_region, cleanup_slots, sql_operation_layout)?;
+    let sql_run_frames = effect::memory::RunFrames::new(
+        memory.frames(sql_region, cleanup_slots, sql_operation_layout)?,
+        memory.frames(sql_region, cleanup_slots, sql_operation_layout)?,
+    )?
+    .with_cancellation(&memory, sql_region, 8, 16)?;
     let sessions = Arc::new(
         effect_sql::sql! {
             prepared_session_pool;
@@ -366,12 +386,16 @@ fn prepare_cafe_startup(
         identity,
         identity_invocations,
         telemetry,
+        sql_recipes,
+        sql_run_frames,
     })
 }
 
 /// Run one configured SQLx-backed native Identity host and join its scoped providers.
 /// Ctrl-C requests selected cancellation; request cleanup precedes provider drain.
-pub fn run() -> Result<(), Box<dyn std::error::Error>> {
+pub fn run(
+    backing: &'static effect::memory::RegionAllocator<'static>,
+) -> Result<(), Box<dyn std::error::Error>> {
     let address: SocketAddr = configured("CAFE_LISTEN")?;
     let capacity: NonZeroUsize = configured("CAFE_CAPACITY")?;
     let bytes: NonZeroUsize = configured("CAFE_BYTES")?;
@@ -417,7 +441,12 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
         vary_query: false,
     };
     let host_storage = HostStorage::new(
-        capacity, bytes, output.entries, output.maximum_active, queued, window,
+        capacity,
+        bytes,
+        output.entries,
+        output.maximum_active,
+        queued,
+        window,
     )?;
     let CafeStartup {
         memory,
@@ -427,7 +456,10 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
         identity,
         identity_invocations,
         telemetry,
+        sql_recipes,
+        sql_run_frames,
     } = prepare_cafe_startup(
+        backing,
         capacity,
         bytes,
         retain,
@@ -447,8 +479,9 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
         .create_if_missing(true)
         .pragma("foreign_keys", Some("ON".into()));
     let pool = runtime.block_on(sqlx::TursoPool::connect_with(options))?;
+    let propagation_frames = sql_recipes.try_clone()?;
     let sql = effect_sql::sql! {
-        client; pool: pool.clone(), row_lanes: row_lanes, session_pool: sessions,
+        client; pool: pool.clone(), recipes:sql_recipes, row_lanes: row_lanes, session_pool: sessions,
     }?;
     let customers = runtime.block_on(customer_identity::configure(
         sql.clone(),
@@ -465,7 +498,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
         },
         (identity, identity_invocations),
     ))?;
-    match runtime.block_on(effect! { run; program: &customers.fixture, environment: Arc::new(()), }) {
+    match runtime.block_on(effect! { run_with_frames; program: &customers.fixture, environment: Arc::new(()), frames:sql_run_frames, }) {
         effect::Exit::Success(()) => (),
         other @ (effect::Exit::Fail(_)
         | effect::Exit::Die(_)
@@ -478,10 +511,32 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     let traces = opentelemetry_sdk::trace::SdkTracerProvider::builder().build();
     let metrics = opentelemetry_sdk::metrics::SdkMeterProvider::builder().build();
     let logs = opentelemetry_sdk::logs::SdkLoggerProvider::builder().build();
+    let telemetry_region = RegionId::named("cafe-native-telemetry");
+    let telemetry_capacity_bytes = Bytes::new(8 * 1024 * 1024);
+    let telemetry_memory = Arc::new(
+        effect::memory::MemoryPlan::new(
+            telemetry_capacity_bytes,
+            &[effect::memory::Partition {
+                id: telemetry_region,
+                capacity: telemetry_capacity_bytes,
+            }],
+        )?
+        .metadata(telemetry_region)?
+        .alignment(64)?
+        .prepare_in(backing)?,
+    );
+    let telemetry_controls = Arc::new(telemetry_memory.frames(
+        telemetry_region,
+        128,
+        std::alloc::Layout::from_size_align(8192, 64)?,
+    )?);
     let base = Arc::new(cafe_telemetry::Environment::new(
         runtime.clone(),
         BorrowedProviders::new(&traces, &metrics, &logs),
         telemetry_capacity,
+        &telemetry_memory,
+        telemetry_region,
+        &telemetry_controls,
     )?);
     let root_request = Request::from_native(
         http::Request::new(axum::body::Body::empty()),
@@ -498,18 +553,24 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
         BodyOutcome::Completed,
         BodyOutcome::Disconnected,
         BodyOutcome::Failed,
-    ].map(|body| {
+    ]
+    .map(|body| {
         [false, true].map(|cleanup_failed| {
-            Arc::<str>::from(format!("café response {body:?}; cleanup_failed={cleanup_failed}"))
+            Arc::<str>::from(format!(
+                "café response {body:?}; cleanup_failed={cleanup_failed}"
+            ))
         })
     });
+    let propagation_construction: effect::EffectConstruction<Environment, CafeError> = effect::effect! {construction;pool:&propagation_frames,on_capacity:|error| cafe_error(CafeProblem::Web(WebError::Memory(error))),}?;
     let observation = Observability::new(
-        Propagation::new(opentelemetry::propagation::TextMapCompositePropagator::new(
-            vec![
+        &propagation_construction,
+        Propagation::new(
+            &propagation_frames,
+            opentelemetry::propagation::TextMapCompositePropagator::new(vec![
                 Box::new(opentelemetry_sdk::propagation::TraceContextPropagator::new()),
                 Box::new(opentelemetry_sdk::propagation::BaggagePropagator::new()),
-            ],
-        )),
+            ]),
+        )?,
         move |_| effect_otel::server::RequestSpan {
             name: span_name.clone(),
             attributes: Vec::new(),
@@ -522,11 +583,15 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                 BodyOutcome::Disconnected => disconnected,
                 BodyOutcome::Failed => failed,
             };
-            let message = if summary.cleanup_failed { cleanup_failed } else { settled };
+            let message = if summary.cleanup_failed {
+                cleanup_failed
+            } else {
+                settled
+            };
             effect_otel::otel! { log; level: effect::LogLevel::Info, message: message.clone(), }
         },
         |error| cafe_error(CafeProblem::Otel(error)),
-    )
+    )?
     .with_prepared_admission(telemetry, prepared_work_error);
     let policy = CafePolicy {
         server: effect_server::server! {
@@ -581,6 +646,64 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     };
     let menu_partition = MenuPartition::new(menu_key.clone());
     let host = prepare_cafe_host(memory, host_storage)?;
+    let control = Arc::new(program_memory::scoped(
+        backing,
+        "cafe-host-execution",
+        |error| cafe_error(CafeProblem::Web(WebError::Memory(error))),
+    )?);
+    use effect_server_web::availability::{AvailabilityScopes, CollectionFailure, ProbeFailure};
+    let collection = program_memory::scoped(
+        backing,
+        "availability-collection",
+        CollectionFailure::Memory,
+    )?;
+    let probe = program_memory::scoped(backing, "availability-probe", ProbeFailure::Memory)?;
+    let availability_scopes = AvailabilityScopes {
+        collection_storage: collection.storage,
+        collection_execution: collection.execution,
+        probe_storage: probe.storage,
+        probe_execution: probe.execution,
+    };
+    let localization = program_memory::scoped::<Environment, _>(
+        backing,
+        "cafe-localization-execution",
+        effect_server_web::localization::LocalizationError::Memory,
+    )?;
+    let localization_region = RegionId::named("cafe-localization-state");
+    let localization_bytes = Bytes::new(1024 * 1024);
+    let localization_arena = effect::memory::MemoryPlan::new(
+        localization_bytes,
+        &[effect::memory::Partition {
+            id: localization_region,
+            capacity: localization_bytes,
+        }],
+    )?
+    .metadata(localization_region)?
+    .alignment(64)?
+    .prepare_in(backing)?;
+    let localization_recipes = localization_arena.frames(
+        localization_region,
+        32,
+        std::alloc::Layout::from_size_align(16384, 64)?,
+    )?;
+    let gates = effect::SemaphoreMemory::prepare(
+        &localization_arena,
+        localization_region,
+        NonZeroUsize::MIN,
+        4,
+        1,
+        &localization_recipes,
+    )?;
+    let localization_memory = effect_server_web::localization::LocalizationRuntimeMemory::prepare(
+        &localization_arena,
+        localization_region,
+        1,
+        4,
+        &gates,
+        &localization_recipes,
+        &localization.execution,
+    )?;
+    let _localization_arena = localization_arena.seal();
     let app = cafe_application(
         (
             policy,
@@ -598,6 +721,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
         (vec![resource], cultures, selection),
         (menu_key, menu_partition),
         (prepared, host),
+        (availability_scopes, localization_memory, control.clone()),
     )?;
     let factories = ProviderFactories::new(
         |builder| Ok(builder.build()),
@@ -607,13 +731,23 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     let shutdown = ShutdownPolicy::new(window, true)?;
     let provider_runtime = runtime.clone();
     let root_for_run = root.clone();
+    let body_control = control.clone();
     let program = effect_scope! {
+        storage: &control.storage, execution: &control.execution,
         body: move |scope| {
+        let body_control = body_control.clone();
+        let telemetry_memory = telemetry_memory.clone();
+        let telemetry_controls = telemetry_controls.clone();
         let app = app.clone();
         let root = root_for_run.clone();
         let provider_runtime = provider_runtime.clone();
         let factories = factories.clone();
+        let run_control = body_control.clone();
         effect! {
+            storage: &body_control.storage;
+            let body_control = run_control.clone();
+            let telemetry_memory = telemetry_memory.clone();
+            let telemetry_controls = telemetry_controls.clone();
             let scope = scope.clone(); let app = app.clone(); let root = root.clone();
             let provider_runtime = provider_runtime.clone(); let factories = factories.clone();
             let providers = effect_otel::otel! {
@@ -624,7 +758,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                 on_error: |error| cafe_error(CafeProblem::Lifecycle(error)),
             }?;
             let native = effect_try_sync! { body { providers.with(|owner| owner.borrowed()) }, on_error |error| { cafe_error(CafeProblem::Otel(effect_otel::NativeError::Native(error))) }, }?;
-            let mut base = effect_try_sync! { once; body { cafe_telemetry::Environment::new(provider_runtime, native, telemetry_capacity) }, on_error |error| { cafe_error(CafeProblem::Otel(effect_otel::NativeError::Native(effect::Defect::new(error)))) }, }?;
+            let mut base = effect_try_sync! { once; body { cafe_telemetry::Environment::new(provider_runtime, native, telemetry_capacity, &telemetry_memory, telemetry_region, &telemetry_controls) }, on_error |error| { cafe_error(CafeProblem::Otel(effect_otel::NativeError::Native(effect::Defect::new(error)))) }, }?;
             // The signal backend changes; the inert constructor's unused providers
             // are replaced before work starts, preserving the original service owners.
             base.tasks = root.base.tasks.clone(); base.blocking = root.base.blocking.clone();
@@ -651,7 +785,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                     on_error |error| { cafe_error(CafeProblem::Http(ServerError::Io(error))) },
                 },
             }?;
-            run_cafe_application(app, environment)?
+            run_cafe_application(app, environment, &body_control)?
         }
         },
     };
@@ -660,9 +794,10 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
         std::io::stdout().lock(),
         "Café pickup demo: open http://{address}/ to sign in and collect your order. Ctrl-C drains requests and native providers."
     )?;
-    let outcome = runtime.block_on(effect! { run; program: &program, environment: root.clone(), });
-    runtime.block_on(root.base.tasks.stop().wait());
-    runtime.block_on(root.base.blocking.stop().wait());
+    let outcome =
+        runtime.block_on(program.run_with_frames(root.clone(), control.frames.try_clone()?));
+    runtime.block_on(root.base.tasks.stop().wait())?;
+    runtime.block_on(root.base.blocking.stop().wait())?;
     logs.shutdown()?;
     traces.shutdown()?;
     metrics.shutdown()?;
@@ -707,7 +842,10 @@ fn finish_cafe<A>(outcome: &effect::Exit<A, CafeError>) -> Result<(), Box<dyn st
                 effect::CleanupFailure::ReleaseDefect(defect) => defect.message().to_owned(),
                 effect::CleanupFailure::ReleaseInterrupted => "release interrupted".into(),
             };
-            Err(format!("café host cleanup failed. First release cause: {first}. {failure:?}").into())
+            Err(
+                format!("café host cleanup failed. First release cause: {first}. {failure:?}")
+                    .into(),
+            )
         }
     }
 }

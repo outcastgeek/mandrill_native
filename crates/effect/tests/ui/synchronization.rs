@@ -1,4 +1,4 @@
-use mandrill_effect::{AtomicRef, Deferred, Effect, Exit, Latch};
+use effect::{AtomicRef, Deferred, Effect, Exit, Latch};
 use std::cell::Cell;
 
 struct Data(Cell<usize>); // No Clone or Sync implementation.
@@ -14,7 +14,7 @@ fn main() {
     let deferred: Deferred<Data, Data> = Deferred::new();
     let _: Effect<bool, Data> = deferred.complete(Exit::Fail(Data(Cell::new(3))));
     let _: Effect<Data, Data> = deferred.await_value();
-    let _: Effect<mandrill_effect::SharedExit<Data, Data>, Data> = deferred.await_shared();
+    let _: Effect<effect::SharedExit<Data, Data>, Data> = deferred.await_shared();
     let latch = Latch::new();
     let _: Effect<bool, Data> = latch.open();
     let _: Effect<(), Data> = latch.await_open();

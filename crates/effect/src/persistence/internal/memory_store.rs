@@ -16,7 +16,9 @@ struct State {
     capacity: StoreCapacity,
 }
 
-/// Executor-independent in-memory encoded store. All per-key conditional
+/// Executor-independent in-memory encoded store.
+///
+/// All per-key conditional
 /// operations linearize under one short gate; callbacks never run under it.
 /// State does not survive process loss or construction of a new handle.
 pub struct MemoryKeyValueStore {
@@ -77,15 +79,10 @@ impl MemoryKeyValueStore {
     /// Type: `Vec<StoreEntry>`.
     /// Returns `Vec<StoreEntry>`.
     fn remove_expired(state: &mut State, now: UtcMillis) -> Vec<StoreEntry> {
-        let expired: Vec<_> = state
+        state
             .entries
-            .iter()
-            .filter(|(_, entry)| Self::expired(entry, now))
-            .map(|(key, _)| Arc::clone(key))
-            .collect();
-        expired
-            .into_iter()
-            .filter_map(|key| state.entries.remove(&key))
+            .extract_if(.., |_, entry| Self::expired(entry, now))
+            .map(|(_, entry)| entry)
             .collect()
     }
 
@@ -196,7 +193,7 @@ impl KeyValueStore for MemoryKeyValueStore {
     fn put(&self, key: Arc<[u8]>, value: StoredValue) -> Effect<StoreRevision, Self::Error> {
         let store = self.clone();
         let value = Mutex::new(Some(value));
-        Effect::ready(move |_, _| {
+        Effect::ready(move |(), _| {
             let value = value
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -210,9 +207,7 @@ impl KeyValueStore for MemoryKeyValueStore {
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
                 let mut removed = Vec::new();
-                let result = if !Self::fits(&state, &key) {
-                    Exit::Fail(MemoryStoreError::CapacityExceeded)
-                } else {
+                let result = if Self::fits(&state, &key) {
                     match Self::next_revision(&mut state) {
                         Ok(revision) => {
                             if let Some(previous) = state
@@ -225,7 +220,10 @@ impl KeyValueStore for MemoryKeyValueStore {
                         }
                         Err(error) => Exit::Fail(error),
                     }
+                } else {
+                    Exit::Fail(MemoryStoreError::CapacityExceeded)
                 };
+                drop(state);
                 (result, removed)
             };
             drop(removed);
@@ -294,7 +292,7 @@ impl ConditionalKeyValueStore for MemoryKeyValueStore {
     ) -> Effect<CompareExchange, Self::Error> {
         let store = self.clone();
         let replacement = Mutex::new(Some(replacement));
-        Effect::ready(move |_, _| {
+        Effect::ready(move |(), _| {
             let replacement = replacement
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -328,6 +326,7 @@ impl ConditionalKeyValueStore for MemoryKeyValueStore {
                         }
                     }
                 };
+                drop(state);
                 (result, removed)
             };
             drop(removed);

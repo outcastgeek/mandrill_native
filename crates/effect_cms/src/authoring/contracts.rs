@@ -12,20 +12,21 @@
 //! because its response is returned unchanged by that handler.
 
 use std::fmt;
-use std::time::Duration;
 use std::sync::Arc;
+use std::time::Duration;
 
 use effect::Effect;
 use effect_server::{Reply, Request};
 use serde::{Deserialize, Serialize};
 
-use crate::forms::LocalizedAuthoringSignals;
-use crate::definitions::{SharedList,SharedMap};
-use crate::localization::TranslateKeyFunc;
 use crate::commands::InputBytes;
+use crate::definitions::{SharedList, SharedMap};
+use crate::forms::LocalizedAuthoringSignals;
+use crate::localization::TranslateKeyFunc;
 
 /// Byte-preserving authoring language policy.
-pub type AuthoringLanguageNormalizer = Arc<dyn Fn(&InputBytes) -> InputBytes + Send + Sync + 'static>;
+pub type AuthoringLanguageNormalizer =
+    Arc<dyn Fn(&InputBytes) -> InputBytes + Send + Sync + 'static>;
 /// Borrowed authoring language policy.
 pub type AuthoringLanguageNormalizerRef<'a> = &'a (dyn Fn(&InputBytes) -> InputBytes + Send + Sync);
 use crate::routing::AccessControl;
@@ -114,13 +115,16 @@ pub type PatchOptionsFunc = Arc<
 pub type AuthoringStatusTextFunc = Arc<dyn Fn(&Request) -> String + Send + Sync + 'static>;
 
 /// Resolves one field-value signal name.
-pub type FieldSignalNameFunc = Arc<dyn Fn(&InputBytes, &InputBytes) -> String + Send + Sync + 'static>;
+pub type FieldSignalNameFunc =
+    Arc<dyn Fn(&InputBytes, &InputBytes) -> String + Send + Sync + 'static>;
 
 /// Resolves one field-format signal name.
-pub type FieldFormatSignalNameFunc = Arc<dyn Fn(&InputBytes, &InputBytes) -> String + Send + Sync + 'static>;
+pub type FieldFormatSignalNameFunc =
+    Arc<dyn Fn(&InputBytes, &InputBytes) -> String + Send + Sync + 'static>;
 
 /// Resolves one has-content signal name.
-pub type HasContentSignalNameFunc = Arc<dyn Fn(&InputBytes, &InputBytes) -> String + Send + Sync + 'static>;
+pub type HasContentSignalNameFunc =
+    Arc<dyn Fn(&InputBytes, &InputBytes) -> String + Send + Sync + 'static>;
 
 /// Configures the translation signal patch.
 #[derive(Clone, Default)]
@@ -184,7 +188,11 @@ impl fmt::Debug for LocalizedAuthoringTranslationPatchDefaults {
 /// The request is the caller's request-scoped context; the callback returns its
 /// own error family and runs only when the returned Effect runs.
 pub type AuthoringTranslator<T, R> = Arc<
-    dyn Fn(&Request, Duration, AuthoringTranslationInput) -> Effect<AuthoringTranslationResult, T, R>
+    dyn Fn(
+            &Request,
+            Duration,
+            AuthoringTranslationInput,
+        ) -> Effect<AuthoringTranslationResult, T, R>
         + Send
         + Sync
         + 'static,
@@ -197,7 +205,10 @@ pub type AuthoringTranslator<T, R> = Arc<
 /// stops the handler. The callback's error family is the handler's complete error
 /// type because a failed decision is returned from the same handler.
 pub type AuthoringAccessCheck<A, T, R> = Arc<
-    dyn Fn(&Request) -> Effect<Option<Reply<AuthoringHandlerError<A, T>, R>>, AuthoringHandlerError<A, T>, R>
+    dyn Fn(
+            &Request,
+        )
+            -> Effect<Option<Reply<AuthoringHandlerError<A, T>, R>>, AuthoringHandlerError<A, T>, R>
         + Send
         + Sync
         + 'static,
@@ -210,9 +221,17 @@ pub type AuthoringAccessCheck<A, T, R> = Arc<
 #[derive(Debug)]
 pub enum AuthoringTranslationError<T> {
     /// The consumer's translator failed.
-    Translator(T),
+    Translator(
+        /// Typed failure supplied by the translator.
+        T,
+    ),
     /// The per-target deadline elapsed and its work was cancelled.
     Timeout,
+    /// Translation scope or interpreter storage refused admission.
+    Memory(
+        /// Memory admission error from the translation runtime.
+        effect::memory::MemoryError,
+    ),
 }
 
 impl<T: fmt::Display> fmt::Display for AuthoringTranslationError<T> {
@@ -220,6 +239,7 @@ impl<T: fmt::Display> fmt::Display for AuthoringTranslationError<T> {
         match self {
             Self::Translator(error) => fmt::Display::fmt(error, formatter),
             Self::Timeout => formatter.write_str("context deadline exceeded"),
+            Self::Memory(error) => fmt::Display::fmt(error, formatter),
         }
     }
 }
@@ -231,6 +251,7 @@ impl<T: fmt::Debug + fmt::Display + std::error::Error + 'static> std::error::Err
         match self {
             Self::Translator(error) => Some(error),
             Self::Timeout => None,
+            Self::Memory(error) => Some(error),
         }
     }
 }
@@ -243,11 +264,20 @@ impl<T: fmt::Debug + fmt::Display + std::error::Error + 'static> std::error::Err
 #[derive(Debug)]
 pub enum AuthoringHandlerError<A, T> {
     /// The consumer's access decision failed.
-    Access(A),
+    Access(
+        /// Typed failure supplied by the access callback.
+        A,
+    ),
     /// Native response-write adapter failure retained by cleanup exits.
-    Delivery(effect_server::ServerError),
+    Delivery(
+        /// Transport error raised while writing the reply.
+        effect_server::ServerError,
+    ),
     /// Translation cleanup retained an expected translation failure.
-    Translation(AuthoringTranslationError<T>),
+    Translation(
+        /// Original translation failure retained during cleanup.
+        AuthoringTranslationError<T>,
+    ),
 }
 
 impl<A: fmt::Display, T: fmt::Display> fmt::Display for AuthoringHandlerError<A, T> {
@@ -261,9 +291,9 @@ impl<A: fmt::Display, T: fmt::Display> fmt::Display for AuthoringHandlerError<A,
 }
 
 impl<
-        A: fmt::Debug + fmt::Display + std::error::Error + 'static,
-        T: fmt::Debug + fmt::Display + std::error::Error + 'static,
-    > std::error::Error for AuthoringHandlerError<A, T>
+    A: fmt::Debug + fmt::Display + std::error::Error + 'static,
+    T: fmt::Debug + fmt::Display + std::error::Error + 'static,
+> std::error::Error for AuthoringHandlerError<A, T>
 {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
@@ -274,7 +304,19 @@ impl<
     }
 }
 
-impl PartialEq for AuthoringTranslationInput{fn eq(&self,other:&Self)->bool{self.scope==other.scope&&self.source_language==other.source_language&&self.target_language==other.target_language&&self.fields.to_vec()==other.fields.to_vec()}}
-impl Eq for AuthoringTranslationInput{}
-impl PartialEq for AuthoringTranslationResult{fn eq(&self,other:&Self)->bool{self.target_language==other.target_language&&self.fields.with(Clone::clone)==other.fields.with(Clone::clone)}}
-impl Eq for AuthoringTranslationResult{}
+impl PartialEq for AuthoringTranslationInput {
+    fn eq(&self, other: &Self) -> bool {
+        self.scope == other.scope
+            && self.source_language == other.source_language
+            && self.target_language == other.target_language
+            && self.fields.to_vec() == other.fields.to_vec()
+    }
+}
+impl Eq for AuthoringTranslationInput {}
+impl PartialEq for AuthoringTranslationResult {
+    fn eq(&self, other: &Self) -> bool {
+        self.target_language == other.target_language
+            && self.fields.with(Clone::clone) == other.fields.with(Clone::clone)
+    }
+}
+impl Eq for AuthoringTranslationResult {}

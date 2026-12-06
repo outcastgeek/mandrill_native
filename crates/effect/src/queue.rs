@@ -177,6 +177,7 @@ struct State<A> {
 }
 
 /// Executor-independent FIFO queue with movable, Send-but-not-Sync payloads.
+///
 /// Operations commit under one admission gate. Waiting nodes have targeted
 /// completion events; cancellation/abandonment removes only uncommitted nodes.
 /// Transfers already committed to a buffer/taker are never rolled back.
@@ -425,8 +426,10 @@ impl<A: Send + 'static, K: Registration<A>> Drop for Registered<A, K> {
         // If a taker was abandoned after commit, it owns the transferred value;
         // discard it outside all gates, without undoing that transfer. Drop has
         // no caller to receive an awaited/fallible cleanup result.
-        if let Some(outcome) = self.registration.waiter().take() {
-            let _ = catch_unwind(AssertUnwindSafe(|| drop(outcome)));
+        if let Some(outcome) = self.registration.waiter().take()
+            && let Err(payload) = catch_unwind(AssertUnwindSafe(|| drop(outcome)))
+        {
+            crate::defect::retire_panic_payload(payload);
         }
     }
 }
@@ -472,7 +475,7 @@ impl<A: Send + 'static> AsyncQueue<A> {
     }
 
     /// Move one owned candidate on the first started execution. Reuse reports
-    /// QueueOfferConsumed; `offer_with` produces fresh candidates without Clone.
+    /// `QueueOfferConsumed`; `offer_with` produces fresh candidates without Clone.
     /// A pre-cancelled execution leaves this candidate available.
     ///
     /// # Type parameters
@@ -665,7 +668,7 @@ impl<A: Send + 'static> AsyncQueue<A> {
                 match mode {
                     QueueShutdown::Drain => {}
                     QueueShutdown::Discard => {
-                        changes.discard.extend(std::mem::take(&mut state.buffer))
+                        changes.discard.extend(std::mem::take(&mut state.buffer));
                     }
                 }
                 while let Some(offer) = state.offers.pop_front() {
@@ -741,16 +744,24 @@ impl<A: Send + 'static> AsyncQueue<A> {
                     Admission::Ready(Exit::Success(()))
                 }
                 None => {
+                    let retained = match cancellation.try_clone() {
+                        Ok(cancellation) => cancellation,
+                        Err(error) => {
+                            changes.discard.push(value);
+                            return (Admission::Ready(Exit::Die(error.into())), changes);
+                        }
+                    };
                     let waiter = Waiter::new();
                     let position = state.offers.push_back(Offer {
                         value,
                         waiter: Arc::clone(&waiter),
-                        cancellation: cancellation.clone(),
+                        cancellation: retained,
                     });
                     Admission::Pending(position, waiter)
                 }
             }
         };
+        drop(state);
         (admission, changes)
     }
 
@@ -781,23 +792,25 @@ impl<A: Send + 'static> AsyncQueue<A> {
             }
             Admission::Ready(Exit::Success(value))
         } else if !state.closed {
-            match live_offer(&mut state.offers, &mut changes) {
-                Some(offer) => {
-                    changes.offered(offer.waiter, Exit::Success(()));
-                    Admission::Ready(Exit::Success(offer.value))
-                }
-                None => {
-                    let waiter = Waiter::new();
-                    let position = state.takers.push_back(Taker {
-                        waiter: Arc::clone(&waiter),
-                        cancellation: cancellation.clone(),
-                    });
-                    Admission::Pending(position, waiter)
-                }
+            if let Some(offer) = live_offer(&mut state.offers, &mut changes) {
+                changes.offered(offer.waiter, Exit::Success(()));
+                Admission::Ready(Exit::Success(offer.value))
+            } else {
+                let retained = match cancellation.try_clone() {
+                    Ok(cancellation) => cancellation,
+                    Err(error) => return (Admission::Ready(Exit::Die(error.into())), changes),
+                };
+                let waiter = Waiter::new();
+                let position = state.takers.push_back(Taker {
+                    waiter: Arc::clone(&waiter),
+                    cancellation: retained,
+                });
+                Admission::Pending(position, waiter)
             }
         } else {
             Admission::Ready(Exit::Fail(QueueError::Shutdown))
         };
+        drop(state);
         (admission, changes)
     }
 
@@ -825,6 +838,7 @@ impl<A: Send + 'static> AsyncQueue<A> {
             changes.offered(offer.waiter, Exit::Interrupted);
             changes.discard.push(offer.value);
         }
+        drop(state);
         changes
     }
 
@@ -851,6 +865,7 @@ impl<A: Send + 'static> AsyncQueue<A> {
         {
             changes.taken(taker.waiter, Exit::Interrupted);
         }
+        drop(state);
         changes
     }
 }
@@ -897,11 +912,11 @@ impl<A: Send + 'static, K: Registration<A>> Registered<A, K> {
                 return outcome;
             }
             if cancellation.is_requested() {
-                let changes = self.registration.withdraw(&self.queue);
+                let withdrawal = self.registration.withdraw(&self.queue);
                 // Committed outcomes have priority; cancellation only removes
                 // this actual pending node, never a later reused slot.
                 if let Some(outcome) = waiter.take() {
-                    return changes.finish(outcome);
+                    return withdrawal.finish(outcome);
                 }
             }
             let changed = pin!(changed);

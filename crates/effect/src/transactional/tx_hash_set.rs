@@ -36,6 +36,8 @@ impl<T: TxValue + Eq + Hash> TxHashSet<T> {
     ///
     /// # Returns
     /// Type: `Result<Self, TransactionDomainError>`.
+    /// # Errors
+    /// Returns the selected transaction domain's cell capacity, identity or memory admission refusal.
     pub fn new(domain: &TransactionDomain) -> Result<Self, TransactionDomainError> {
         domain.reference(HashSet::new()).map(|cell| Self { cell })
     }

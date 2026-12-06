@@ -1,3 +1,5 @@
+//! Neomorphic button markup built on the unstyled component contracts.
+
 #![allow(non_snake_case)]
 
 use crate::components::unstyled::button as base;
@@ -6,6 +8,7 @@ use maud::Markup;
 
 pub use base::ButtonProps;
 
+/// Registry entries identifying the renderers exported by this module.
 pub const COMPONENTS: &[ComponentInfo] = &[
     ComponentInfo {
         family: "neomorphism",
@@ -80,6 +83,7 @@ pub const COMPONENTS: &[ComponentInfo] = &[
 ];
 
 #[must_use]
+/// Computes neomorph class for variant for the component's markup or client-side bindings.
 fn neomorph_class_for_variant(variant: &str) -> &'static str {
     match variant {
         shared::VARIANT_PRIMARY => "neomorph-button neomorph-hover-lift neomorph-active-press",
@@ -92,6 +96,7 @@ fn neomorph_class_for_variant(variant: &str) -> &'static str {
 }
 
 #[must_use]
+/// Clones the base properties and merges component classes with the caller's classes.
 fn addNeomorphClasses(props: &ButtonProps) -> ButtonProps {
     let mut props = props.clone();
     props.class = shared::build_classes(&[
@@ -102,21 +107,25 @@ fn addNeomorphClasses(props: &ButtonProps) -> ButtonProps {
 }
 
 #[must_use]
+/// Renders `Button` using the base markup with this family's styling applied.
 pub fn Button(props: &ButtonProps, children: Markup) -> Markup {
     base::Button(&addNeomorphClasses(props), children)
 }
 
 #[must_use]
+/// Renders `ButtonWithIcon` using the base markup with this family's styling applied.
 pub fn ButtonWithIcon(props: &ButtonProps, icon_position: &str, children: Markup) -> Markup {
     base::ButtonWithIcon(&addNeomorphClasses(props), icon_position, children)
 }
 
 #[must_use]
+/// Renders `IconButton` using the base markup with this family's styling applied.
 pub fn IconButton(props: &ButtonProps, children: Markup) -> Markup {
     base::IconButton(&addNeomorphClasses(props), children)
 }
 
 #[must_use]
+/// Renders primary button markup. Selects the `VARIANT_PRIMARY` visual variant. Uses native `type="button"` behavior. Passes the supplied disabled state to the control.
 pub fn PrimaryButton(
     size: &'static str,
     disabled: bool,
@@ -135,6 +144,7 @@ pub fn PrimaryButton(
 }
 
 #[must_use]
+/// Renders secondary button markup. Selects the `VARIANT_SECONDARY` visual variant. Uses native `type="button"` behavior. Passes the supplied disabled state to the control.
 pub fn SecondaryButton(
     size: &'static str,
     disabled: bool,
@@ -153,6 +163,7 @@ pub fn SecondaryButton(
 }
 
 #[must_use]
+/// Renders destructive button markup. Selects the `VARIANT_DESTRUCTIVE` visual variant. Uses native `type="button"` behavior. Passes the supplied disabled state to the control.
 pub fn DestructiveButton(
     size: &'static str,
     disabled: bool,
@@ -171,6 +182,7 @@ pub fn DestructiveButton(
 }
 
 #[must_use]
+/// Renders ghost button markup. Selects the `VARIANT_GHOST` visual variant. Uses native `type="button"` behavior. Passes the supplied disabled state to the control.
 pub fn GhostButton(
     size: &'static str,
     disabled: bool,
@@ -189,6 +201,7 @@ pub fn GhostButton(
 }
 
 #[must_use]
+/// Renders outline button markup. Selects the `VARIANT_OUTLINE` visual variant. Uses native `type="button"` behavior. Passes the supplied disabled state to the control.
 pub fn OutlineButton(
     size: &'static str,
     disabled: bool,
@@ -207,6 +220,7 @@ pub fn OutlineButton(
 }
 
 #[must_use]
+/// Renders link button markup. Selects the `VARIANT_LINK` visual variant. Uses native `type="button"` behavior. Passes the supplied disabled state to the control.
 pub fn LinkButton(
     size: &'static str,
     disabled: bool,
@@ -225,6 +239,7 @@ pub fn LinkButton(
 }
 
 #[must_use]
+/// Renders anchor button markup. Selects the `variant` visual variant.
 pub fn AnchorButton(
     href: impl Into<String>,
     variant: &'static str,
@@ -244,6 +259,7 @@ pub fn AnchorButton(
 }
 
 #[must_use]
+/// Renders primary anchor button markup.
 pub fn PrimaryAnchorButton(
     href: impl Into<String>,
     size: &'static str,
@@ -254,6 +270,7 @@ pub fn PrimaryAnchorButton(
 }
 
 #[must_use]
+/// Renders secondary anchor button markup.
 pub fn SecondaryAnchorButton(
     href: impl Into<String>,
     size: &'static str,
@@ -264,6 +281,7 @@ pub fn SecondaryAnchorButton(
 }
 
 #[must_use]
+/// Renders submit button markup. Selects the `VARIANT_PRIMARY` visual variant. Uses native `type="submit"` behavior. Passes the supplied disabled state to the control.
 pub fn SubmitButton(
     size: &'static str,
     disabled: bool,
@@ -282,6 +300,7 @@ pub fn SubmitButton(
 }
 
 #[must_use]
+/// Renders loading button markup. Selects the `VARIANT_PRIMARY` visual variant.
 pub fn LoadingButton(
     size: &'static str,
     is_loading: bool,
@@ -299,10 +318,12 @@ pub fn LoadingButton(
 }
 
 #[cfg(test)]
+/// Rendering and property contract checks for this module.
 mod tests {
     use super::*;
     use maud::html;
 
+    /// Asserts button html in rendered HTML, reporting the output on failure.
     fn assert_button_html(html: &str, label: &str) {
         assert!(html.contains("<button"), "expected button element: {html}");
         assert!(html.contains(label), "missing label {label}: {html}");
@@ -313,6 +334,7 @@ mod tests {
     }
 
     #[test]
+    /// Verifies add neomorph classes matches variants and preserves user class.
     fn add_neomorph_classes_matches_variants_and_preserves_user_class() {
         let cases = [
             (
@@ -344,6 +366,7 @@ mod tests {
     }
 
     #[test]
+    /// Verifies button variations render real unstyled button html.
     fn button_variations_render_real_unstyled_button_html() {
         let html = Button(
             &ButtonProps::default()
@@ -377,6 +400,7 @@ mod tests {
     }
 
     #[test]
+    /// Verifies convenience buttons cover variants sizes disabled submit anchor and loading.
     fn convenience_buttons_cover_variants_sizes_disabled_submit_anchor_and_loading() {
         let primary =
             PrimaryButton(shared::SIZE_SM, true, "extra", html! { "Primary" }).into_string();

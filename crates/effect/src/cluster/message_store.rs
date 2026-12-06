@@ -152,18 +152,6 @@ pub struct ClaimToken {
     pub lease_until: UtcMillis,
 }
 
-/// An accepted message leased to one owner under a fenced claim token.
-pub struct MessageClaim {
-    /// Fencing token used to reject stale owners or claims. Type: `ClaimToken`.
-    pub token: ClaimToken,
-    /// The payload carried by this request or record. Type: `Arc<[u8]>`.
-    pub payload: Arc<[u8]>,
-    /// The time at which the accepted occurred. Type: `UtcMillis`.
-    pub accepted_at: UtcMillis,
-    /// Ordered chunks retained for this reply. Type: `Vec<SavedChunk>`.
-    pub chunks: Vec<SavedChunk>,
-}
-
 #[derive(Clone, Debug, PartialEq, Eq)]
 /// One ordered piece of a reply retained for later observation.
 pub struct SavedChunk {
@@ -312,7 +300,7 @@ pub enum MessageStoreCapacity {
 }
 
 /// The application or provider implements this stronger contract directly.
-/// Ordinary KeyValueStore or PersistedQueue cannot synthesize its atomic
+/// Ordinary `KeyValueStore` or `PersistedQueue` cannot synthesize its atomic
 /// acceptance, ownership fencing and saved streaming replies.
 pub trait ClusterMessageStore: Send + Sync + 'static {
     /// Provider-specific failure type returned by this capability.
@@ -330,9 +318,9 @@ pub trait ClusterMessageStore: Send + Sync + 'static {
     /// - `options` (`ClaimOptions`): Caller-selected bounds and behavior for this operation.
     ///
     /// # Returns
-    /// Type: `Effect<Vec<MessageClaim>, Self::Error>`.
+    /// Type: `Effect<super::PreparedClusterClaims, Self::Error>`.
     /// Returns a lazy `Effect` with the declared success, error, and environment types.
-    fn claim(&self, options: ClaimOptions) -> Effect<Vec<MessageClaim>, Self::Error>;
+    fn claim(&self, options: ClaimOptions) -> Effect<super::PreparedClusterClaims, Self::Error>;
 
     /// # Parameters
     /// - `token` (`ClaimToken`): Fencing token that identifies the current claim or owner.

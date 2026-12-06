@@ -124,11 +124,17 @@ impl<K: Send + Sync + 'static, A: Send + 'static, E: Send + 'static>
     /// diagnostics, and maintenance outcomes use the lookup count. Each outcome
     /// allows `diagnostics` secondary entries and reserves errors for those
     /// entries plus the primary and first failure.
+    ///
+    /// # Errors
+    /// Returns a memory error if the derived cache capacities, association layouts or combined storage demand cannot be represented.
     pub fn storage_bytes(capacity: PreparedWeakCacheCapacity) -> Result<Bytes, MemoryError> {
         Self::storage_bytes_with_cache(capacity.associations, capacity.cache()?)
     }
 
     /// Region demand with independently selected payload and cleanup counts.
+    ///
+    /// # Errors
+    /// Returns `UnsupportedRunContract` if the cache retains values strongly, or a memory error if a layout or combined storage demand overflows.
     pub fn storage_bytes_with_cache(
         association_count: usize,
         cache: PreparedCacheCapacity,
@@ -148,6 +154,9 @@ impl<K: Send + Sync + 'static, A: Send + 'static, E: Send + 'static>
     }
 
     /// Provision the selected region using the defaults documented by `storage_bytes`.
+    ///
+    /// # Errors
+    /// Returns a memory error if deriving the cache capacities or provisioning the selected regional cache and association storage fails.
     pub fn prepare(
         memory: &PreparedMemory<'static>,
         region: RegionId,
@@ -158,6 +167,9 @@ impl<K: Send + Sync + 'static, A: Send + 'static, E: Send + 'static>
 
     /// Prepare actual backing with explicit cache and association limits.
     /// The underlying cache must use no retention for weak ownership.
+    ///
+    /// # Errors
+    /// Returns a memory error if the cache contract is unsupported or the selected region cannot provide the cache, association and retirement tables.
     pub fn prepare_with_cache(
         memory: &PreparedMemory<'static>,
         region: RegionId,
@@ -222,6 +234,17 @@ impl<K: Send + Sync + 'static, A: Send + 'static, E: Send + 'static> Default
         Self::Ordinary(Vec::new())
     }
 }
+type AssociationPublication<K, A, E> = (
+    bool,
+    Option<StrongEntry<K, A, E>>,
+    Option<WeakEntry<K, A, E>>,
+);
+
+type AssociationDecision<K, A, E> = std::ops::ControlFlow<
+    Exit<WeakCacheValue<K, A, E>, SharedValue<E>>,
+    AssociationSelection<K, A, E>,
+>;
+
 enum AssociationSelection<K: Send + Sync + 'static, A: Send + 'static, E: Send + 'static> {
     Existing(StrongEntry<K, A, E>),
     New(Option<u128>),
@@ -392,7 +415,9 @@ impl<K: Send + Sync + 'static, A: Send + 'static, E: Send + 'static> Clone for W
         }
     }
 }
-/// Consumer ownership keeps a settled weak-cache association alive. The cache
+/// Consumer ownership keeps a settled weak-cache association alive.
+///
+/// The cache
 /// itself has weak key AND weak entry references. This is deliberately weaker
 /// retention than a tracing-GC ephemeron: dropping the last consumer handle may
 /// cause a miss even while the key lives. A value-to-key reference cannot make
@@ -406,20 +431,18 @@ pub struct WeakCacheValue<K: Send + Sync + 'static, A: Send + 'static, E: Send +
     entry: StrongEntry<K, A, E>,
     value: SharedValue<A>,
 }
-impl<K: Send + Sync + 'static, A: Send + 'static, E: Send + 'static> Clone
-    for WeakCacheValue<K, A, E>
-{
-    ///
-    /// # Returns
-    /// Type: `Self`.
-    fn clone(&self) -> Self {
-        Self {
-            entry: self.entry.clone(),
-            value: self.value.clone(),
-        }
-    }
-}
 impl<K: Send + Sync + 'static, A: Send + 'static, E: Send + 'static> WeakCacheValue<K, A, E> {
+    /// Retain both the association owner and its value before exposing an alias.
+    ///
+    /// # Errors
+    /// Returns a memory error if retaining the association owner or shared value fails.
+    pub fn try_clone(&self) -> Result<Self, MemoryError> {
+        Ok(Self {
+            entry: self.entry.try_clone()?,
+            value: self.value.try_clone()?,
+        })
+    }
+
     /// Borrow the contained value only for the duration of the supplied callback.
     ///
     /// # Type parameters
@@ -433,6 +456,9 @@ impl<K: Send + Sync + 'static, A: Send + 'static, E: Send + 'static> WeakCacheVa
     ///
     /// # Returns
     /// Type: `Result<B, Defect>`.
+    ///
+    /// # Errors
+    /// Returns any inspection defect reported by the retained shared value.
     pub fn with<B>(&self, inspect: impl FnOnce(&A) -> B) -> Result<B, Defect> {
         self.value.with(inspect)
     }
@@ -483,88 +509,74 @@ impl<K: Send + Sync + 'static, A: Send + 'static, E: Send + 'static> WeakCache<K
         scope: Scope<SharedValue<E>>,
         prepared: Option<WeakCachePreparation<K, A, E>>,
     ) -> Effect<Self, SharedValue<E>, R> {
-        let config = CacheConfig {
-            equal: Arc::new(|left: &Key<K, A, E>, right: &Key<K, A, E>| {
-                left.identity.ptr_eq(&right.identity) && left.partition == right.partition
-            }),
-            ttl: None,
-            capacity: CacheCapacity::NoRetention,
-            cache_failure: Arc::new(|_| false),
+        let cache_scope = match scope.try_clone() {
+            Ok(scope) => scope,
+            Err(error) => return Self::preparation_failure(prepared.as_ref(), error),
         };
-        let load = |key: &Key<K, A, E>| {
-            let program = key
-                .load
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .take();
-            match program {
-                Some(program) => effect_provide_some! { program: program, project: |_: &R| (), },
-                None => effect_die! { defect: Defect::from(LibraryDefect::WeakCacheLoadConsumed), },
-            }
-        };
-        let (build, associations, retirement, prepared_error) = match prepared {
-            Some((storage, refusals)) => {
-                let prepared_load = move |key: CacheKey<Key<K, A, E>>| load(&key);
-                let (build, errors): (_, WeakMemoryError<E>) = match refusals {
-                    WeakRefusals::Mapper(on_error) => {
-                        let memory_error = on_error.clone();
-                        let active_error = on_error.clone();
-                        let options = CacheOptions {
-                            ttl: CacheTtl::Fixed(None),
-                            admission: CacheAdmission::Bounded {
-                                maximum: storage.active,
-                                capacity_error: Arc::new(move || active_error(MemoryError::NoSlot)),
-                            },
-                        };
-                        let build = cache! {
-                            scope: scope.clone(), config: config, options: options,
-                            memory: storage.cache, on_capacity: move |error| memory_error(error),
-                            load_shared: prepared_load,
-                        };
-                        (
-                            build,
-                            Arc::new(move |error| SharedValue::new(on_error(error))),
-                        )
-                    }
-                    WeakRefusals::Shared(refusals) => {
-                        let memory = refusals.clone();
-                        let build = Cache::make_prepared_with_active_refusals(
-                            scope.clone(),
-                            config,
-                            CacheTtl::Fixed(None),
-                            storage.active,
-                            storage.cache,
-                            refusals,
-                            prepared_load,
-                        );
-                        (build, Arc::new(move |error| memory.memory(error)))
-                    }
-                };
-                (
-                    build,
-                    Some(Arc::new(storage.associations)),
-                    Some(Arc::new(storage.retirement)),
-                    Some(errors),
-                )
-            }
-            None => {
-                let options = CacheOptions {
-                    ttl: CacheTtl::Fixed(None),
-                    admission: CacheAdmission::Unbounded,
-                };
-                let ordinary_load = move |key: Arc<Key<K, A, E>>| load(&key);
-                let build = cache! {
-                    scope: scope.clone(), config: config, options: options, load_shared: ordinary_load,
-                };
-                (build, None, None, None)
-            }
+        let config = Self::weak_cache_config();
+        let (build, associations, retirement, prepared_error) = if let Some((storage, refusals)) =
+            prepared
+        {
+            let prepared_load = move |key: CacheKey<Key<K, A, E>>| Self::load_weak_key::<R>(&key);
+            let (build, errors): (_, WeakMemoryError<E>) = match refusals {
+                WeakRefusals::Mapper(on_error) => {
+                    let memory_error = on_error.clone();
+                    let active_error = on_error.clone();
+                    let options = CacheOptions {
+                        ttl: CacheTtl::Fixed(None),
+                        admission: CacheAdmission::Bounded {
+                            maximum: storage.active,
+                            capacity_error: Arc::new(move || active_error(MemoryError::NoSlot)),
+                        },
+                    };
+                    let build = cache! {
+                        scope: cache_scope, config: config, options: options,
+                        memory: storage.cache, on_capacity: move |error| memory_error(error),
+                        load_shared: prepared_load,
+                    };
+                    (
+                        build,
+                        Arc::new(move |error| SharedValue::new(on_error(error))),
+                    )
+                }
+                WeakRefusals::Shared(refusals) => {
+                    let memory = refusals.clone();
+                    let build = Cache::make_prepared_with_active_refusals(
+                        cache_scope,
+                        config,
+                        CacheTtl::Fixed(None),
+                        storage.active,
+                        storage.cache,
+                        refusals,
+                        prepared_load,
+                    );
+                    (build, Arc::new(move |error| memory.memory(error)))
+                }
+            };
+            (
+                build,
+                Some(Arc::new(storage.associations)),
+                Some(Arc::new(storage.retirement)),
+                Some(errors),
+            )
+        } else {
+            let options = CacheOptions {
+                ttl: CacheTtl::Fixed(None),
+                admission: CacheAdmission::Unbounded,
+            };
+            let ordinary_load = move |key: Arc<Key<K, A, E>>| Self::load_weak_key::<R>(&key);
+            let build = cache! {
+                scope: cache_scope, config: config, options: options, load_shared: ordinary_load,
+            };
+            (build, None, None, None)
         };
         effect! {
-            let scope = scope.clone();
             let build = build.clone();
             let associations = associations.clone();
             let prepared_error = prepared_error.clone();
             let retirement = retirement.clone();
+            let checked_scope = retain_weak_scope(&scope, prepared_error.as_ref());
+            let scope = crate::effect! { from_exit_once; exit: checked_scope, }?;
             let entries = match associations.zip(prepared_error.clone()) {
                 Some((pool, errors)) => effect_try_sync! {
                     body: move || pool.try_checkout().map(|rows| {
@@ -596,6 +608,58 @@ impl<K: Send + Sync + 'static, A: Send + 'static, E: Send + 'static> WeakCache<K
             effect_map! { program: registered, map: move |()| cache.clone(), }?
         }
     }
+    fn preparation_failure<B: Send + 'static, R: Send + Sync + 'static>(
+        prepared: Option<&WeakCachePreparation<K, A, E>>,
+        error: MemoryError,
+    ) -> Effect<B, SharedValue<E>, R> {
+        match prepared {
+            Some((_, WeakRefusals::Mapper(mapper))) => {
+                let mapper = mapper.clone();
+                effect_try_sync! {
+                    body: move || Err::<B, _>(error),
+                    on_error: move |error| SharedValue::new(mapper(error)),
+                }
+            }
+            Some((_, WeakRefusals::Shared(refusals))) => {
+                let refusals = refusals.clone();
+                effect_try_sync! {
+                    body: move || Err::<B, _>(error),
+                    on_error: move |error| refusals.memory(error),
+                }
+            }
+            None => {
+                effect_die! { defect: Defect::from(LibraryDefect::RuntimeStorageRefused), }
+            }
+        }
+    }
+
+    fn weak_cache_config() -> CacheConfig<Key<K, A, E>, E> {
+        CacheConfig {
+            equal: Arc::new(|left: &Key<K, A, E>, right: &Key<K, A, E>| {
+                left.identity.ptr_eq(&right.identity) && left.partition == right.partition
+            }),
+            ttl: None,
+            capacity: CacheCapacity::NoRetention,
+            cache_failure: Arc::new(|_| false),
+        }
+    }
+
+    fn load_weak_key<R: Send + Sync + 'static>(key: &Key<K, A, E>) -> Effect<A, E, R> {
+        let program = key
+            .load
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        program.map_or_else(
+            || {
+                effect_die! { defect: Defect::from(LibraryDefect::WeakCacheLoadConsumed), }
+            },
+            |program| {
+                effect_provide_some! { program: program, project: |_: &R| (), }
+            },
+        )
+    }
+
     ///
     /// # Returns
     /// Type: `()`.
@@ -627,10 +691,10 @@ impl<K: Send + Sync + 'static, A: Send + 'static, E: Send + 'static> WeakCache<K
         }
     }
     fn memory_error<T>(&self, error: MemoryError) -> Exit<T, SharedValue<E>> {
-        match &self.inner.prepared_error {
-            Some(map) => Exit::Fail(map(error)),
-            None => Exit::Die(Defect::from(LibraryDefect::PreparedConstructionUnbound)),
-        }
+        self.inner.prepared_error.as_ref().map_or_else(
+            || Exit::Die(Defect::from(LibraryDefect::PreparedConstructionUnbound)),
+            |map| Exit::Fail(map(error)),
+        )
     }
 
     fn invalidate_snapshot(&self, identity: &Weak<K>, selected: &[StrongEntry<K, A, E>]) {
@@ -700,39 +764,19 @@ impl<K: Send + Sync + 'static, A: Send + 'static, E: Send + 'static> WeakCache<K
             let load = Arc::clone(&load);
             Step::suspended(Box::pin(async move {
                 let work = async {
-                    if cache.inner.closed.load(Ordering::Acquire) || cache.inner.cache.is_closed() {
-                        return Exit::Die(Defect::from(LibraryDefect::CacheClosed));
-                    }
-                    if identity.upgrade().is_none() {
-                        return Exit::Die(Defect::from(LibraryDefect::WeakCacheKeyDropped));
-                    }
                     let mut stale = None;
-                    let selection = loop {
-                        let selected = {
-                            let mut entries = cache
-                                .inner
-                                .entries
-                                .lock()
-                                .unwrap_or_else(std::sync::PoisonError::into_inner);
-                            if cache.inner.closed.load(Ordering::Acquire) {
-                                return Exit::Die(Defect::from(LibraryDefect::CacheClosed));
-                            }
-                            entries.select(&identity, &partition, stale.as_ref())
+                    let selection =
+                        match cache.select_association(&identity, &partition, &mut stale) {
+                            std::ops::ControlFlow::Continue(selection) => selection,
+                            std::ops::ControlFlow::Break(failure) => return failure,
                         };
-                        match selected {
-                            Ok(AssociationSelection::Existing(entry)) if entry.is_invalidated() => {
-                                match entry.downgrade() {
-                                    Ok(entry) => stale = Some(entry),
-                                    Err(error) => return cache.memory_error(error),
-                                }
-                            }
-                            Ok(selected) => break selected,
-                            Err(error) => return cache.memory_error(error),
-                        }
-                    };
                     let selected = match selection {
                         AssociationSelection::Existing(entry) => {
-                            match cache.inner.cache.select_existing(entry, &context.cancellation) {
+                            match cache
+                                .inner
+                                .cache
+                                .select_existing(entry, &context.cancellation)
+                            {
                                 Ok(selected) => selected,
                                 Err(error) => return error.exit(),
                             }
@@ -773,18 +817,8 @@ impl<K: Send + Sync + 'static, A: Send + 'static, E: Send + 'static> WeakCache<K
                                             return cache.memory_error(error);
                                         }
                                     };
-                                    let (published, previous) = {
-                                        let mut entries = cache
-                                            .inner
-                                            .entries
-                                            .lock()
-                                            .unwrap_or_else(std::sync::PoisonError::into_inner);
-                                        if cache.inner.closed.load(Ordering::Acquire) {
-                                            (false, None)
-                                        } else {
-                                            entries.publish(generation, entry, weak)
-                                        }
-                                    };
+                                    let (published, previous, _unpublished_weak) =
+                                        cache.publish_association(generation, entry, weak);
                                     drop(previous);
                                     drop(claim);
                                     if !published {
@@ -799,19 +833,18 @@ impl<K: Send + Sync + 'static, A: Send + 'static, E: Send + 'static> WeakCache<K
                         }
                     };
 
-                    let entry = selected.entry.clone();
-                    match cache
-                        .inner
-                        .cache
-                        .observe_selected(selected, context.cancellation)
-                        .await
-                    {
-                        Exit::Success(value) => Exit::Success(WeakCacheValue { entry, value }),
-                        Exit::Fail(error) => Exit::Fail(error),
-                        Exit::Die(defect) => Exit::Die(defect),
-                        Exit::Interrupted => Exit::Interrupted,
-                        Exit::FinalizationFailed(details) => Exit::FinalizationFailed(details),
-                    }
+                    let entry = match selected.entry.try_clone() {
+                        Ok(entry) => entry,
+                        Err(error) => return cache.memory_error(error),
+                    };
+                    Self::complete_observation(
+                        entry,
+                        cache
+                            .inner
+                            .cache
+                            .observe_selected(selected, context.cancellation)
+                            .await,
+                    )
                 };
                 let outcome =
                     futures_util::FutureExt::catch_unwind(std::panic::AssertUnwindSafe(work))
@@ -821,6 +854,86 @@ impl<K: Send + Sync + 'static, A: Send + 'static, E: Send + 'static> WeakCache<K
             }))
         })
     }
+    fn publish_association(
+        &self,
+        generation: Option<u128>,
+        entry: &StrongEntry<K, A, E>,
+        weak: WeakEntry<K, A, E>,
+    ) -> AssociationPublication<K, A, E> {
+        let mut entries = self
+            .inner
+            .entries
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let publication = if self.inner.closed.load(Ordering::Acquire) {
+            // The caller retains an unconsumed owner through claim retirement.
+            (false, None, Some(weak))
+        } else {
+            let (published, previous) = entries.publish(generation, entry, weak);
+            (published, previous, None)
+        };
+        drop(entries);
+        publication
+    }
+
+    fn select_association(
+        &self,
+        identity: &Weak<K>,
+        partition: &CachePartition,
+        stale: &mut Option<WeakEntry<K, A, E>>,
+    ) -> AssociationDecision<K, A, E> {
+        if self.inner.closed.load(Ordering::Acquire) || self.inner.cache.is_closed() {
+            return std::ops::ControlFlow::Break(Exit::Die(Defect::from(
+                LibraryDefect::CacheClosed,
+            )));
+        }
+        if identity.upgrade().is_none() {
+            return std::ops::ControlFlow::Break(Exit::Die(Defect::from(
+                LibraryDefect::WeakCacheKeyDropped,
+            )));
+        }
+        loop {
+            let selected = {
+                let mut entries = self
+                    .inner
+                    .entries
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if self.inner.closed.load(Ordering::Acquire) {
+                    return std::ops::ControlFlow::Break(Exit::Die(Defect::from(
+                        LibraryDefect::CacheClosed,
+                    )));
+                }
+                entries.select(identity, partition, stale.as_ref())
+            };
+            match selected {
+                Ok(AssociationSelection::Existing(entry)) if entry.is_invalidated() => {
+                    match entry.downgrade() {
+                        Ok(entry) => *stale = Some(entry),
+                        Err(error) => {
+                            return std::ops::ControlFlow::Break(self.memory_error(error));
+                        }
+                    }
+                }
+                Ok(selected) => return std::ops::ControlFlow::Continue(selected),
+                Err(error) => return std::ops::ControlFlow::Break(self.memory_error(error)),
+            }
+        }
+    }
+
+    fn complete_observation(
+        entry: IndexEntry<Key<K, A, E>, A, E>,
+        outcome: Exit<SharedValue<A>, SharedValue<E>>,
+    ) -> Exit<WeakCacheValue<K, A, E>, SharedValue<E>> {
+        match outcome {
+            Exit::Success(value) => Exit::Success(WeakCacheValue { entry, value }),
+            Exit::Fail(error) => Exit::Fail(error),
+            Exit::Die(defect) => Exit::Die(defect),
+            Exit::Interrupted => Exit::Interrupted,
+            Exit::FinalizationFailed(details) => Exit::FinalizationFailed(details),
+        }
+    }
+
     /// Mark the selected cached or reactive state stale for its consumers.
     ///
     /// # Type parameters
@@ -874,12 +987,12 @@ impl<K: Send + Sync + 'static, A: Send + 'static, E: Send + 'static> WeakCache<K
                 );
             }
             let selected = {
-                let mut entries = cache
+                let mut entries_guard = cache
                     .inner
                     .entries
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
-                let Associations::Ordinary(entries) = &mut *entries else { return effect_die! {
+                let Associations::Ordinary(entries) = &mut *entries_guard else { return effect_die! {
                     defect: Defect::from(LibraryDefect::PreparedConstructionUnbound),
                 }; };
                 let selected = entries
@@ -888,6 +1001,7 @@ impl<K: Send + Sync + 'static, A: Send + 'static, E: Send + 'static> WeakCache<K
                     .filter_map(|row| row.upgrade(None))
                     .collect::<Vec<_>>();
                 entries.retain(|row| !row.identity.ptr_eq(&identity) && row.is_live());
+                drop(entries_guard);
                 selected
             };
             let mut retire = Vec::new();
@@ -921,5 +1035,18 @@ impl<K: Send + Sync + 'static, A: Send + 'static, E: Send + 'static> WeakCache<K
             cache.close_index();
             cache.inner.cache.shutdown()
         }; effect! { __dsl_factory()? } }, }
+    }
+}
+
+fn retain_weak_scope<E: Send + 'static>(
+    scope: &Scope<SharedValue<E>>,
+    mapper: Option<&WeakMemoryError<E>>,
+) -> Exit<Scope<SharedValue<E>>, SharedValue<E>> {
+    match scope.try_clone() {
+        Ok(scope) => Exit::Success(scope),
+        Err(error) => mapper.map_or_else(
+            || Exit::Die(Defect::from(LibraryDefect::RuntimeStorageRefused)),
+            |mapper| Exit::Fail(mapper(error)),
+        ),
     }
 }

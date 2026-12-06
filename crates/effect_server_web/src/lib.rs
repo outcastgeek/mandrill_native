@@ -4,43 +4,70 @@
 //! hosting requires the Server Tokio adapter while other Effect providers remain
 //! usable in the same environment. Cache values and request bodies retain their
 //! original owners instead of gaining blanket `Clone` bounds.
+//!
+//! Build the application's route collection with Server endpoints. Use [`web!`]
+//! to supply the host policy, scoped startup, and request environment factory
+//! with those routes. Startup acquires the selected services, which the
+//! environment factory can expose to each request. Add policies such as
+//! [`mod@security`] and [`mod@localization`] where the application needs them.
+//! See the `cafe_application` example with `identity,otel,sqlx-turso` enabled for
+//! a prepared host with request policies and an availability endpoint.
 
 extern crate self as effect_server_web;
 
+// Intentional feature bridge: tower-http's compression-codecs uses this pinned
+// zstd instance. Its customMem callback routes native context/dictionary storage
+// through the final binary's Rust allocator instead of C malloc/free.
+use zstd as _;
+
 /// Typed callback blocks using this facade's existing Effect dependency.
 pub use effect::{
-    EffectEnvironment, EffectErrorLabel,
-    codec, effect_all, effect_all_concurrent, effect_blocking, effect_cpu, effect_die, effect_fail,
-    effect_finalizer, effect_for_each, effect_for_each_concurrent, effect_from_option, effect_from_result,
-    effect_future, effect_map, effect_map_error, effect_on_interrupt, effect_permit,
-    effect_provide_some, effect_provided, effect_race, effect_recover, effect_ref, effect_repeat,
-    effect_resource, effect_retry, effect_sandbox, effect_schema_parse, effect_scope,
-    effect_scope_acquire, effect_socket, effect_stream_for_each, effect_sync, effect_timeout,
-    effect_try_blocking, effect_try_cpu, effect_try_future, effect_try_sync,
-    effect_uninterruptible, effect_using, effect_with_layer, layer, pool, request_resolver,
-    schedule, sink, weak_cache,
+    EffectEnvironment, EffectErrorLabel, codec, effect_all, effect_all_concurrent, effect_blocking,
+    effect_cpu, effect_die, effect_fail, effect_finalizer, effect_for_each,
+    effect_for_each_concurrent, effect_from_option, effect_from_result, effect_future, effect_map,
+    effect_map_error, effect_on_interrupt, effect_permit, effect_provide_some, effect_provided,
+    effect_race, effect_recover, effect_ref, effect_repeat, effect_resource, effect_retry,
+    effect_sandbox, effect_schema_parse, effect_scope, effect_scope_acquire, effect_socket,
+    effect_stream_for_each, effect_sync, effect_timeout, effect_try_blocking, effect_try_cpu,
+    effect_try_future, effect_try_sync, effect_uninterruptible, effect_using, effect_with_layer,
+    layer, pool, request_resolver, schedule, sink, weak_cache,
 };
 
 #[cfg(test)]
 mod contract_tests;
 
+/// Bounded host and request admission policies and their checked capacities.
 pub mod admission;
+/// Application descriptions composing startup, request environments and native hosting.
 pub mod application;
+/// Bounded operational probes and finite availability report rendering.
 pub mod availability;
+/// Scoped read-through caches with explicit admission, retention and dependency identity.
 pub mod cache;
+/// Validated Content Security Policy directives and nonce-backed header construction.
 pub mod csp;
+/// Operator-authorized diagnostic dashboards with prepared output ownership.
 pub mod dashboard;
 #[cfg(feature = "sqlx-turso")]
+/// Safe projections and readiness probes over an existing SQL client.
 pub mod database;
+/// Finite runtime status snapshots and scoped publication of diagnostic observations.
 pub mod diagnostics;
 #[cfg(feature = "identity")]
+/// Explicit integration with selected Identity authentication and authorization services.
 pub mod identity;
+/// Typed message contracts, culture selection and immutable catalog generations.
 pub mod localization;
+/// Authorized operational endpoints and bounded metric output preparation.
 pub mod management;
 #[cfg(feature = "otel")]
+/// Scoped request observation through the selected telemetry capability.
 pub mod observability;
+/// Finite response caching with explicit authorization, partition and Vary dimensions.
 pub mod output_cache;
+/// Escaped HTML rendering into explicitly bounded prepared output buffers.
 pub mod rendering;
+/// Checked native request and response policies, including forwarding and browser defenses.
 pub mod security;
 
 /// D25 checked service/error/deadline/parallelism policy with repeated `readiness`,
@@ -59,14 +86,14 @@ pub use effect_macros::csp;
 /// with optional inline/extracted `select_dependencies`, it returns the original
 /// value and the pure selector borrows key/value to choose membership identities;
 /// include empty collection membership dependencies. Active invalidation delegates
-/// fencing/cancellation/joining to the same existing core DependencyCache owner.
+/// fencing/cancellation/joining to the same existing core `DependencyCache` owner.
 pub use effect_macros::dependent_read_through;
 /// D27 checked `catalogue`, `cultures`, inline/extracted `select_by`, and `missing`
 /// fields with optional positive `reload` duration. Host scope owns acquisition/
 /// reload, and native selection pins one immutable generation before resolving R.
 pub use effect_macros::localization;
 /// D26 `message: Message<M>` and repeated literal `field(name, typed_value);`.
-/// NamedArgument's typed ownership chain must equal M::Arguments; Message::bind
+/// `NamedArgument`'s typed ownership chain must equal `M::Arguments`; `Message::bind`
 /// checks the contract's names/order. Raw unvalidated interpolation is unavailable.
 pub use effect_macros::message_arguments;
 /// D23 existing core scoped-cache acquisition. Required fields: `scope`, `retain`
@@ -91,8 +118,8 @@ pub use effect_macros::security;
 /// Each inline invocation returns a one-shot Effect that moves owned values without
 /// Clone bounds; the enclosing callback remains reusable with fresh invocation inputs.
 /// `memory` selects a startup factory from the fully configured Server to a
-/// PreparedServer with a selected request storage pool. This form returns a
-/// PreparedWeb whose host retains its guarded
+/// `PreparedServer` with a selected request storage pool. This form returns a
+/// `PreparedWeb` whose host retains its guarded
 /// outcome. Optional `admission` and `overload` select a request-control quota and
 /// a static response for immediate capacity refusal. `byte_pools` selects the
 /// shared request byte backing admitted before routing and middleware work.
@@ -113,17 +140,35 @@ pub mod __private {
 #[must_use]
 pub enum WebError {
     /// A named policy has inconsistent or malformed inputs.
-    Configuration(String),
+    Configuration(
+        /// Diagnostic describing the configuration conflict.
+        String,
+    ),
     /// Selected prepared storage rejected a startup or admission operation.
-    Memory(effect::memory::MemoryError),
+    Memory(
+        /// Prepared memory or ownership failure.
+        effect::memory::MemoryError,
+    ),
     /// Native metadata could not be parsed safely under the selected policy.
-    Metadata(String),
+    Metadata(
+        /// Diagnostic describing invalid metadata.
+        String,
+    ),
     /// Selected localization acquisition/selection failed before response commitment.
-    Localization(localization::LocalizationError),
+    Localization(
+        /// Underlying localization error.
+        localization::LocalizationError,
+    ),
     /// Selected authentication/authorization/CSRF stage rejected this request.
-    Rejected(&'static str),
+    Rejected(
+        /// Static reason a policy rejected the operation.
+        &'static str,
+    ),
     /// Selected availability configuration failed before accepting traffic.
-    Availability(availability::AvailabilityError),
+    Availability(
+        /// Underlying error from an availability probe.
+        availability::AvailabilityError,
+    ),
     /// A finite response exceeded its caller-selected encoded byte bound.
     ResponseLimit {
         /// Maximum encoded bytes supplied by the caller.
@@ -164,12 +209,9 @@ pub(crate) fn restore_exit<A: Send + 'static, E: Send + 'static, R: Send + Sync 
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .take();
         async move {
-            match exit {
-                Some(exit) => exit,
-                None => effect::Exit::Die(effect::Defect::new(
-                    "materialized web outcome already consumed",
-                )),
-            }
+            exit.unwrap_or_else(|| effect::Exit::Die(effect::Defect::new(
+                "materialized web outcome already consumed",
+            )))
         }
     }, }
 }

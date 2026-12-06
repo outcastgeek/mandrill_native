@@ -1,9 +1,12 @@
+//! Checkmarkitem markup, configuration, and rendering helpers.
+
 #![allow(non_snake_case)]
 
 use crate::components::{ComponentInfo, shared};
 use maud::{Markup, html};
 use std::collections::BTreeMap;
 
+/// Registry entries identifying the renderers exported by this module.
 pub const COMPONENTS: &[ComponentInfo] = &[
     ComponentInfo {
         family: "unstyled",
@@ -18,18 +21,28 @@ pub const COMPONENTS: &[ComponentInfo] = &[
 ];
 
 #[derive(Clone, Debug, Eq, PartialEq)]
+/// Configuration for rendering checkmark item markup.
 pub struct CheckmarkItemProps {
+    /// Text used when rendering this component.
     pub text: String,
+    /// Description used when rendering this component.
     pub description: String,
+    /// Icon color used when rendering this component.
     pub icon_color: String,
+    /// Icon size used when rendering this component.
     pub icon_size: &'static str,
+    /// Icon style used when rendering this component.
     pub icon_style: &'static str,
+    /// Whether to enable bold label for this component.
     pub bold_label: bool,
+    /// Additional CSS classes merged into the rendered element's class list.
     pub class: String,
+    /// Additional named HTML attributes available to the renderer.
     pub attributes: BTreeMap<String, String>,
 }
 
 impl Default for CheckmarkItemProps {
+    /// Creates the initial property values with `icon_size = shared::SIZE_SM`, `bold_label = false`.
     fn default() -> Self {
         Self {
             text: String::new(),
@@ -46,54 +59,63 @@ impl Default for CheckmarkItemProps {
 
 impl CheckmarkItemProps {
     #[must_use]
+    /// Sets `text` and returns the updated properties.
     pub fn with_text(mut self, text: impl Into<String>) -> Self {
         self.text = text.into();
         self
     }
 
     #[must_use]
+    /// Sets `description` and returns the updated properties.
     pub fn with_description(mut self, description: impl Into<String>) -> Self {
         self.description = description.into();
         self
     }
 
     #[must_use]
+    /// Sets `icon_color` and returns the updated properties.
     pub fn with_icon_color(mut self, color: impl Into<String>) -> Self {
         self.icon_color = color.into();
         self
     }
 
     #[must_use]
+    /// Sets `icon_style` and returns the updated properties.
     pub const fn with_icon_style(mut self, style: &'static str) -> Self {
         self.icon_style = style;
         self
     }
 
     #[must_use]
+    /// Sets `icon_size` and returns the updated properties.
     pub const fn with_icon_size(mut self, size: &'static str) -> Self {
         self.icon_size = size;
         self
     }
 
     #[must_use]
+    /// Sets `bold_label` and returns the updated properties.
     pub const fn with_bold_label(mut self, bold: bool) -> Self {
         self.bold_label = bold;
         self
     }
 
     #[must_use]
+    /// Sets `class` and returns the updated properties. Additional CSS classes merged into the rendered element's class list.
     pub fn with_class(mut self, class: impl Into<String>) -> Self {
         self.class = class.into();
         self
     }
 
     #[must_use]
+    /// Adds or replaces one named attribute and returns the updated properties.
     pub fn with_attribute(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
         self.attributes.insert(name.into(), value.into());
         self
     }
 
     #[must_use]
+    /// Computes icon classes from `icon_style`, `icon_color`.
     pub fn build_icon_classes(&self) -> String {
         let shape_class = match self.icon_style {
             "circle" => "rounded-full",
@@ -110,12 +132,14 @@ impl CheckmarkItemProps {
     }
 
     #[must_use]
+    /// Builds attributes from component configuration and supplied attribute values.
     pub fn build_attributes(&self) -> BTreeMap<String, String> {
         self.attributes.clone()
     }
 }
 
 #[must_use]
+/// Renders checkmark item markup.
 pub fn CheckmarkItem(props: &CheckmarkItemProps) -> Markup {
     let attrs = props.build_attributes();
     html! {
@@ -152,15 +176,18 @@ pub fn CheckmarkItem(props: &CheckmarkItemProps) -> Markup {
 }
 
 #[must_use]
+/// Renders simple checkmark item markup.
 pub fn SimpleCheckmarkItem(text: impl Into<String>) -> Markup {
     CheckmarkItem(&CheckmarkItemProps::default().with_text(text))
 }
 
 #[cfg(test)]
+/// Rendering and property contract checks for this module.
 mod tests {
     use super::*;
 
     #[test]
+    /// Verifies defaults match go defaults.
     fn defaults_match_go_defaults() {
         let props = CheckmarkItemProps::default();
         assert_eq!(props.icon_color, "green-600");
@@ -170,6 +197,7 @@ mod tests {
     }
 
     #[test]
+    /// Verifies helpers cover icon styles colors attrs and builders.
     fn helpers_cover_icon_styles_colors_attrs_and_builders() {
         assert!(
             CheckmarkItemProps::default()
@@ -214,6 +242,7 @@ mod tests {
     }
 
     #[test]
+    /// Verifies checkmark item renders regular bold no icon and escaping variations.
     fn checkmark_item_renders_regular_bold_no_icon_and_escaping_variations() {
         let html = CheckmarkItem(
             &CheckmarkItemProps::default()

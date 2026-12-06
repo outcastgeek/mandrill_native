@@ -16,17 +16,22 @@ use effect::{
 use std::sync::{Arc, Mutex, MutexGuard};
 
 #[derive(Default)]
+/// Body signal and count of live aliases sharing its lifetime.
 struct SignalState {
+    /// Count of state handles retaining the signal.
     handles: usize,
+    /// Current completion signal; the final handle removes it.
     signal: Option<BodySignal>,
 }
 impl SignalState {
-    fn acquire(&mut self) {
+    /// Count a new handle after it retains the request control.
+    const fn acquire(&mut self) {
         // Every handle already retained its own control Arc; its checked
         // reference-count limit is reached before this private count can wrap.
         self.handles += 1;
     }
-    fn release(&mut self) -> Option<BodySignal> {
+    /// Release a handle and transfer the signal out on the final release.
+    const fn release(&mut self) -> Option<BodySignal> {
         self.handles -= 1;
         if self.handles == 0 {
             self.signal.take()
@@ -37,15 +42,20 @@ impl SignalState {
 }
 
 #[derive(Default)]
+/// Request copy and alias count kept inside the outer control slot.
 struct RequestShadowState {
+    /// Number of handles entitled to inspect or replace the request.
     handles: usize,
+    /// Request copy shared by the live shadow handles.
     request: Option<Request>,
 }
 /// A shadow Request and every clone retain the actual outer control record.
-pub(crate) struct RequestShadow<E: Send + 'static, R: Send + Sync + 'static>(
+pub struct RequestShadow<E: Send + 'static, R: Send + Sync + 'static>(
+    /// Outer request-control owner retaining the shadow allocation.
     RequestControlRef<E, R>,
 );
 impl<E: Send + 'static, R: Send + Sync + 'static> Clone for RequestShadow<E, R> {
+    /// Retain the control and count another alias in the same shadow state.
     fn clone(&self) -> Self {
         let owner = self.0.clone();
         // Each handle already owns an Arc-backed control loan, whose limit is
@@ -61,6 +71,7 @@ impl<E: Send + 'static, R: Send + Sync + 'static> Clone for RequestShadow<E, R> 
     }
 }
 impl<E: Send + 'static, R: Send + Sync + 'static> Drop for RequestShadow<E, R> {
+    /// Remove the request when the last alias leaves and drop it outside the lock.
     fn drop(&mut self) {
         let request = {
             let mut state = self
@@ -81,6 +92,7 @@ impl<E: Send + 'static, R: Send + Sync + 'static> Drop for RequestShadow<E, R> {
     }
 }
 impl<E: Send + 'static, R: Send + Sync + 'static> RequestShadow<E, R> {
+    /// Borrow the current request for the duration of the callback under the shadow lock.
     pub(crate) fn with<T>(&self, access: impl FnOnce(&Request) -> T) -> Option<T> {
         let state = self
             .0
@@ -92,6 +104,7 @@ impl<E: Send + 'static, R: Send + Sync + 'static> RequestShadow<E, R> {
         state.request.as_ref().map(access)
     }
     #[allow(clippy::result_large_err)] // Preserve the actual request on invariant failure.
+    /// Replace the current request, dropping its predecessor outside the lock.
     pub(crate) fn replace(&self, request: Request) -> Result<(), Request> {
         let previous = {
             let mut state = self
@@ -110,171 +123,311 @@ impl<E: Send + 'static, R: Send + Sync + 'static> RequestShadow<E, R> {
         Ok(())
     }
 }
-pub(crate) struct GateSenders {
+/// One-shot context publishers for route execution and selected-environment execution.
+pub struct GateSenders {
+    /// Publish the context that releases the routed request program.
     pub start: PreparedSender<NativeContext>,
+    /// Publish the context that releases selected-environment work.
     pub selection: PreparedSender<NativeContext>,
 }
+/// Reusable outer request record containing routing, response, and observation state.
 struct Record<E: Send + 'static, R: Send + Sync + 'static> {
+    /// Whether prepared request control was configured at startup.
     configured: bool,
+    /// Request admission quota held until the request resources retire.
     quota: Mutex<Option<AdmissionBundle<'static, 1>>>,
+    /// Active queue claim held until the last response producer retires.
     queue_permit: Mutex<Option<effect::PreparedSemaphorePermit>>,
+    /// Independent loan gate retained through final control retirement.
     loans: Arc<Mutex<usize>>,
+    /// Number of live output producers, separate from diagnostic control aliases.
     producers: Mutex<usize>,
+    /// Native response handoff state protected independently of routing.
     output: Mutex<NativeOutputState<E, R>>,
     // A Fiber is an outcome/cancellation handle; the running task remains in
     // the existing scope. The slot never stores a RequestControlRef itself.
+    /// Outcome and cancellation handle for the scoped inner driver.
     inner_driver: Mutex<Option<effect::Fiber<(), E>>>,
+    /// One-shot routing request awaiting handoff to the dispatcher.
     routing: Mutex<Option<RoutingRequest>>,
+    /// Outer response-body completion state.
     body_signal: Mutex<SignalState>,
+    /// Shared request copy and its live shadow aliases.
     request_shadow: Mutex<RequestShadowState>,
+    /// Admitted start and environment-selection publication handles.
     gates: Mutex<Option<GateSenders>>,
+    /// One-shot receiver for the routed program's start context.
     start: Mutex<Option<PreparedReceiver<NativeContext>>>,
+    /// One-shot receiver for the selected-environment context.
     selection: Mutex<Option<PreparedReceiver<NativeContext>>>,
+    /// Pool backing the native response handoff channel.
     responses: PreparedOneshotPool<NativeResponse<E, R>>,
+    /// Pool backing the request execution context channels.
     contexts: PreparedOneshotPool<NativeContext>,
+    /// Startup pool for inner runs, when configured.
     inner: Option<InnerPool<E, R>>,
+    /// Preadmitted reservation available for the first inner run.
     first_inner: Mutex<Option<InnerReservation<E, R>>>,
+    /// Pool for request-classification publications, when configured.
     pub(crate) classification: Option<PreparedWatchPool<Option<Request>>>,
+    /// Pool for selected request and environment publications.
     pub(crate) selection_watch: Option<PreparedWatchPool<Option<NativeSelection<R>>>>,
+    /// Classification and selection receivers awaiting transfer to observers.
     watches: Mutex<Option<WatchPairs<R>>>,
+    /// Publisher for the admitted classification watch.
     classification_sender: Mutex<Option<PreparedWatchSender<Option<Request>>>>,
+    /// Publisher for the admitted selected-environment watch.
     selection_sender: Mutex<Option<PreparedWatchSender<Option<NativeSelection<R>>>>>,
+    /// Initial classification publication reserved before producers are started.
     classification_first: Mutex<Option<PreparedWatchPublication<Option<Request>>>>,
+    /// Initial selection publication reserved before producers are started.
     selection_first: Mutex<Option<PreparedWatchPublication<Option<NativeSelection<R>>>>>,
+    /// Number of live producers entitled to reserve classification publications.
     classification_producers: Mutex<usize>,
+    /// Number of live producers entitled to reserve selection publications.
     selection_producers: Mutex<usize>,
 }
-pub(crate) struct WatchPairs<R: Send + Sync + 'static> {
+/// Request classification and environment-selection observers owned by one request control.
+pub struct WatchPairs<R: Send + Sync + 'static> {
+    /// Receive the matched request snapshot after native route classification.
     pub classification: PreparedWatchReceiver<Option<Request>>,
+    /// Receive the selected request and environment once selection is published.
     pub selection: PreparedWatchReceiver<Option<NativeSelection<R>>>,
 }
-pub(crate) struct ClassificationProducer<E: Send + 'static, R: Send + Sync + 'static>(
+/// Retained request-control authority to reserve classification publications.
+pub struct ClassificationProducer<E: Send + 'static, R: Send + Sync + 'static>(
+    /// Request control retaining the classification watch and its first publication.
     RequestControlRef<E, R>,
 );
-pub(crate) struct SelectionProducer<E: Send + 'static, R: Send + Sync + 'static>(
+/// Retained request-control authority to reserve environment-selection publications.
+pub struct SelectionProducer<E: Send + 'static, R: Send + Sync + 'static>(
+    /// Request control retaining the selection watch and its first publication.
     RequestControlRef<E, R>,
 );
-pub(crate) struct ClassificationPublication<E: Send + 'static, R: Send + Sync + 'static>(
+/// One preadmitted classification publication retaining its request control.
+pub struct ClassificationPublication<E: Send + 'static, R: Send + Sync + 'static>(
+    /// Reserved write into the classification watch.
     PreparedWatchPublication<Option<Request>>,
+    /// Root owner held through classification publication.
     RequestControlRef<E, R>,
 );
-pub(crate) struct SelectionPublication<E: Send + 'static, R: Send + Sync + 'static>(
+/// One preadmitted selected-environment publication retaining its request control.
+pub struct SelectionPublication<E: Send + 'static, R: Send + Sync + 'static>(
+    /// Reserved write into the selection watch.
     PreparedWatchPublication<Option<NativeSelection<R>>>,
+    /// Root owner held through environment-selection publication.
     RequestControlRef<E, R>,
 );
+/// Reusable slot backing the response channel and continuations of an inner run.
 struct InnerRecord<E: Send + 'static, R: Send + Sync + 'static> {
+    /// Independently guarded continuation cells for nested reply handoffs.
     continuations: [Mutex<ContinuationCell<E, R>>; 2],
+    /// Number of live producers for the inner response channel.
     producers: Mutex<usize>,
+    /// One-shot native response sender awaiting transfer.
     sender: Mutex<Option<PreparedSender<http::Response<Body>>>>,
+    /// Prepared channel pool for the inner response.
     channel: PreparedOneshotPool<http::Response<Body>>,
+    /// Preadmitted observation of outer body completion.
     outer_wait: Mutex<Option<crate::body::BodySignalWait>>,
+    /// Prepared reply-body slots available to this inner run.
     body_vacancies: Mutex<[Option<crate::prepared_body_completion::ReplyBodyVacancy<E>>; 2]>,
+    /// Inner response-body completion state.
     body_signal: Mutex<SignalState>,
+    /// Vacant prepared pipeline storage reserved before execution.
     pipeline: Mutex<Option<Vacancy<PipelineRun<E, R>>>>,
 }
+/// One prepared reply continuation and the owners keeping it live.
 struct ContinuationCell<E: Send + 'static, R: Send + Sync + 'static> {
+    /// Number of strong continuation handles for this generation.
     owners: usize,
+    /// Reuse counter checked by weak handles before they can acquire ownership.
     generation: usize,
+    /// Reply delivery state held while strong handles remain.
     delivery: Option<crate::host::ReplyDelivery<E, R>>,
+    /// Root request-control loan held while strong handles remain.
     root: Option<RequestControlRef<E, R>>,
 }
+/// Counted owner of a prepared inner request record.
 struct InnerControl<E: Send + 'static, R: Send + Sync + 'static> {
+    /// Shared prepared slot containing the inner record.
     record: SharedSlot<'static, InnerRecord<E, R>>,
 }
 #[derive(Clone, Copy)]
-enum ContinuationIndex { First, Second }
+/// Selects one of the two continuation cells on an inner control.
+enum ContinuationIndex {
+    /// First continuation cell in the control record.
+    First,
+    /// Second continuation cell in the control record.
+    Second,
+}
 impl<E: Send + 'static, R: Send + Sync + 'static> InnerControl<E, R> {
+    /// Find the lock for the selected continuation cell.
     fn continuation(&self, index: ContinuationIndex) -> &Mutex<ContinuationCell<E, R>> {
         let [first, second] = &self.record.continuations;
-        match index { ContinuationIndex::First => first, ContinuationIndex::Second => second }
+        match index {
+            ContinuationIndex::First => first,
+            ContinuationIndex::Second => second,
+        }
     }
 }
-pub(crate) struct PreparedReplyContinuation<E: Send + 'static, R: Send + Sync + 'static> {
+/// Strong prepared continuation retaining its inner run and request-control owners.
+pub struct PreparedReplyContinuation<E: Send + 'static, R: Send + Sync + 'static> {
+    /// Strong inner control owner retaining the continuation cell's backing storage.
     inner: Arc<InnerControl<E, R>>,
+    /// Cell containing this retained delivery.
     index: ContinuationIndex,
+    /// Generation identifying the retained delivery within its cell.
     generation: usize,
 }
-pub(crate) struct WeakPreparedReplyContinuation<E: Send + 'static, R: Send + Sync + 'static> {
+/// Weak continuation reference that avoids a cycle through request-owned callbacks.
+pub struct WeakPreparedReplyContinuation<E: Send + 'static, R: Send + Sync + 'static> {
+    /// Weak inner control owner that does not retain the backing slot.
     inner: std::sync::Weak<InnerControl<E, R>>,
+    /// Cell to inspect if the inner owner is still live.
     index: ContinuationIndex,
+    /// Generation required to match before borrowing the delivery.
     generation: usize,
 }
 impl<E: Send + 'static, R: Send + Sync + 'static> Clone for WeakPreparedReplyContinuation<E, R> {
-    fn clone(&self) -> Self { Self { inner: self.inner.clone(), index: self.index, generation: self.generation } }
+    /// Clone the weak inner owner and retain the same generation check.
+    fn clone(&self) -> Self {
+        Self {
+            inner: self.inner.clone(),
+            index: self.index,
+            generation: self.generation,
+        }
+    }
 }
 impl<E: Send + 'static, R: Send + Sync + 'static> Clone for PreparedReplyContinuation<E, R> {
+    /// Retain the inner owner and increment the strong count under the cell lock.
     fn clone(&self) -> Self {
         let inner = self.inner.clone();
         {
-            let mut cell = inner.continuation(self.index).lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut cell = inner
+                .continuation(self.index)
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             // Each strong continuation retains an inner Arc, whose own count
             // limit is reached before this count could overflow.
             cell.owners += 1;
         }
-        Self { inner, index: self.index, generation: self.generation }
+        Self {
+            inner,
+            index: self.index,
+            generation: self.generation,
+        }
     }
 }
 impl<E: Send + 'static, R: Send + Sync + 'static> Drop for PreparedReplyContinuation<E, R> {
+    /// Retire delivery and root ownership on final release, outside the cell lock.
     fn drop(&mut self) {
         let retired = {
-            let mut cell = self.inner.continuation(self.index).lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut cell = self
+                .inner
+                .continuation(self.index)
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             cell.owners -= 1;
-            if cell.owners == 0 { Some((cell.delivery.take(), cell.root.take())) } else { None }
+            if cell.owners == 0 {
+                Some((cell.delivery.take(), cell.root.take()))
+            } else {
+                None
+            }
         };
         drop(retired);
     }
 }
 impl<E: Send + 'static, R: Send + Sync + 'static> PreparedReplyContinuation<E, R> {
+    /// Make a weak reference that preserves the cell identity and generation.
     pub(crate) fn downgrade(&self) -> WeakPreparedReplyContinuation<E, R> {
-        WeakPreparedReplyContinuation { inner: Arc::downgrade(&self.inner), index: self.index, generation: self.generation }
+        WeakPreparedReplyContinuation {
+            inner: Arc::downgrade(&self.inner),
+            index: self.index,
+            generation: self.generation,
+        }
     }
-    pub(crate) fn delivery(&self) -> Option<crate::host::ReplyDelivery<E, R>> {
-        self.inner.continuation(self.index).lock().unwrap_or_else(std::sync::PoisonError::into_inner).delivery.clone()
+    /// Retain the current delivery if it is present, propagating owner-admission failure.
+    pub(crate) fn delivery(
+        &self,
+    ) -> Result<Option<crate::host::ReplyDelivery<E, R>>, effect::memory::MemoryError> {
+        self.inner
+            .continuation(self.index)
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .delivery
+            .as_ref()
+            .map(crate::host::ReplyDelivery::try_clone)
+            .transpose()
     }
 }
 impl<E: Send + 'static, R: Send + Sync + 'static> WeakPreparedReplyContinuation<E, R> {
+    /// Acquire a strong handle only while this specific generation has a live owner.
     pub(crate) fn upgrade(&self) -> Option<PreparedReplyContinuation<E, R>> {
         let inner = self.inner.upgrade()?;
         {
-            let mut cell = inner.continuation(self.index).lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-            if cell.owners == 0 || cell.generation != self.generation { return None; }
+            let mut cell = inner
+                .continuation(self.index)
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if cell.owners == 0 || cell.generation != self.generation {
+                return None;
+            }
             cell.owners += 1;
         }
-        Some(PreparedReplyContinuation { inner, index: self.index, generation: self.generation })
+        Some(PreparedReplyContinuation {
+            inner,
+            index: self.index,
+            generation: self.generation,
+        })
     }
 }
+/// Startup inner-control slots and separately reserved pipeline storage.
 struct InnerPool<E: Send + 'static, R: Send + Sync + 'static> {
+    /// Registry of counted slots, each reusable only without outside owners.
     controls: Mutex<FixedVector<'static, Arc<InnerControl<E, R>>>>,
+    /// Pool that admits storage for the inner pipeline run.
     pipelines: Pool<PipelineRun<E, R>>,
 }
-pub(crate) struct InnerProducer<E: Send + 'static, R: Send + Sync + 'static> {
+/// Shared publisher for one inner response, tied to its request-control lifetime.
+pub struct InnerProducer<E: Send + 'static, R: Send + Sync + 'static> {
+    /// Shared inner control containing the response sender and producer count.
     inner: Arc<InnerControl<E, R>>,
-    _root: RequestControlRef<E, R>,
+    /// Outer request loan held by this response producer.
+    root: RequestControlRef<E, R>,
 }
-pub(crate) struct InnerReceiver<E: Send + 'static, R: Send + Sync + 'static> {
+/// Receiver for an inner native response retaining the corresponding prepared request control.
+pub struct InnerReceiver<E: Send + 'static, R: Send + Sync + 'static> {
+    /// One-shot observer of the inner response.
     receiver: PreparedReceiver<http::Response<Body>>,
+    /// Inner control retained until observation completes or is abandoned.
     _inner: Arc<InnerControl<E, R>>,
+    /// Outer request loan retained by the receiver.
     _root: RequestControlRef<E, R>,
 }
 /// Holds the inner physical record independently of producer authority.
-pub(crate) struct InnerBodyState<E: Send + 'static, R: Send + Sync + 'static> {
+pub struct InnerBodyState<E: Send + 'static, R: Send + Sync + 'static> {
+    /// Inner control containing the observed body outcome.
     inner: Arc<InnerControl<E, R>>,
-    _root: RequestControlRef<E, R>,
+    /// Outer request loan held independently of producer authority.
+    root: RequestControlRef<E, R>,
 }
 impl<E: Send + 'static, R: Send + Sync + 'static> Clone for InnerBodyState<E, R> {
+    /// Retain both controls and count another inner body-state observer.
     fn clone(&self) -> Self {
         let inner = Arc::clone(&self.inner);
-        let root = self._root.clone();
+        let root = self.root.clone();
         inner
             .record
             .body_signal
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .acquire();
-        Self { inner, _root: root }
+        Self { inner, root }
     }
 }
 impl<E: Send + 'static, R: Send + Sync + 'static> Drop for InnerBodyState<E, R> {
+    /// Release the signal outside the lock when the last inner observer retires.
     fn drop(&mut self) {
         let signal = self
             .inner
@@ -287,9 +440,11 @@ impl<E: Send + 'static, R: Send + Sync + 'static> Drop for InnerBodyState<E, R> 
     }
 }
 impl<E: Send + 'static, R: Send + Sync + 'static> InnerBodyState<E, R> {
+    /// Access the lock guarding inner body completion and observer count.
     fn state(&self) -> &Mutex<SignalState> {
         &self.inner.record.body_signal
     }
+    /// Test whether the inner body signal has been installed.
     pub(crate) fn is_none(&self) -> bool {
         self.state()
             .lock()
@@ -297,15 +452,16 @@ impl<E: Send + 'static, R: Send + Sync + 'static> InnerBodyState<E, R> {
             .signal
             .is_none()
     }
+    /// Read the published inner body outcome, treating absent state as open.
     pub(crate) fn outcome(&self) -> crate::BodyOutcome {
         self.state()
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .signal
             .as_ref()
-            .map(BodySignal::outcome)
-            .unwrap_or(crate::BodyOutcome::Open)
+            .map_or(crate::BodyOutcome::Open, BodySignal::outcome)
     }
+    /// Install an inner body signal and release any predecessor outside the lock.
     pub(crate) fn replace(&self, value: BodySignal) {
         let old = self
             .state()
@@ -317,10 +473,12 @@ impl<E: Send + 'static, R: Send + Sync + 'static> InnerBodyState<E, R> {
     }
 }
 /// Holds the outer request control independently of response-producer authority.
-pub(crate) struct OuterBodyState<E: Send + 'static, R: Send + Sync + 'static>(
+pub struct OuterBodyState<E: Send + 'static, R: Send + Sync + 'static>(
+    /// Outer request control containing this handle's body completion state.
     RequestControlRef<E, R>,
 );
 impl<E: Send + 'static, R: Send + Sync + 'static> Clone for OuterBodyState<E, R> {
+    /// Count another outer body observer while retaining its control.
     fn clone(&self) -> Self {
         let owner = self.0.clone();
         owner
@@ -334,6 +492,7 @@ impl<E: Send + 'static, R: Send + Sync + 'static> Clone for OuterBodyState<E, R>
     }
 }
 impl<E: Send + 'static, R: Send + Sync + 'static> Drop for OuterBodyState<E, R> {
+    /// Release the signal outside the lock when the last outer observer retires.
     fn drop(&mut self) {
         let signal = self
             .0
@@ -347,9 +506,11 @@ impl<E: Send + 'static, R: Send + Sync + 'static> Drop for OuterBodyState<E, R> 
     }
 }
 impl<E: Send + 'static, R: Send + Sync + 'static> OuterBodyState<E, R> {
+    /// Access the lock guarding outer body completion and observer count.
     fn state(&self) -> &Mutex<SignalState> {
         &self.0.control.record.body_signal
     }
+    /// Test whether the outer body signal has been installed.
     pub(crate) fn is_none(&self) -> bool {
         self.state()
             .lock()
@@ -357,15 +518,16 @@ impl<E: Send + 'static, R: Send + Sync + 'static> OuterBodyState<E, R> {
             .signal
             .is_none()
     }
+    /// Read the published outer body outcome, treating absent state as open.
     pub(crate) fn outcome(&self) -> crate::BodyOutcome {
         self.state()
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .signal
             .as_ref()
-            .map(BodySignal::outcome)
-            .unwrap_or(crate::BodyOutcome::Open)
+            .map_or(crate::BodyOutcome::Open, BodySignal::outcome)
     }
+    /// Install an outer body signal and release any predecessor outside the lock.
     pub(crate) fn replace(&self, value: BodySignal) {
         let old = self
             .state()
@@ -376,36 +538,85 @@ impl<E: Send + 'static, R: Send + Sync + 'static> OuterBodyState<E, R> {
         drop(old);
     }
 }
+/// Inner response halves and whether first-run body resources were prepared.
 type InnerPair<E, R> = (InnerProducer<E, R>, InnerReceiver<E, R>, bool);
+/// Body observation and completion capacity reserved for the first inner run.
 struct FirstInnerResources<E: Send + 'static> {
+    /// Preadmitted listener for the outer response body.
     outer_wait: crate::body::BodySignalWait,
+    /// Optional completion slots reserved for replies emitted by the first run.
     vacancies: [Option<crate::prepared_body_completion::ReplyBodyVacancy<E>>; 2],
 }
 // This pre-admitted owner deliberately contains no RequestControlRef: it may
 // be stored in the root record without making that record own itself.
+/// Unpublished reservations for one inner control and pipeline run.
 struct InnerReservation<E: Send + 'static, R: Send + Sync + 'static> {
+    /// Reserved pipeline backing awaiting transfer to the published control.
     pipeline: Vacancy<PipelineRun<E, R>>,
+    /// Selected inner slot retained while admission remains unpublished.
     inner: Arc<InnerControl<E, R>>,
+    /// Sender reserved for the inner response channel.
     sender: PreparedSender<http::Response<Body>>,
+    /// Receiver reserved for the inner response channel.
     receiver: PreparedReceiver<http::Response<Body>>,
+    /// Additional body resources supplied only for the first prepared inner run.
     resources: Option<FirstInnerResources<E>>,
 }
 impl<E: Send + 'static, R: Send + Sync + 'static> InnerReservation<E, R> {
+    /// Transfer the reservation into its control and publish the response halves.
     fn publish(self, root: &RequestControlRef<E, R>) -> InnerPair<E, R> {
-        let Self { pipeline, inner, sender, receiver, resources } = self;
+        let Self {
+            pipeline,
+            inner,
+            sender,
+            receiver,
+            resources,
+        } = self;
         let prepared = resources.is_some();
         if let Some(resources) = resources {
-            *inner.record.outer_wait.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(resources.outer_wait);
-            *inner.record.body_vacancies.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = resources.vacancies;
+            *inner
+                .record
+                .outer_wait
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(resources.outer_wait);
+            *inner
+                .record
+                .body_vacancies
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = resources.vacancies;
         }
-        *inner.record.sender.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(sender);
-        *inner.record.pipeline.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(pipeline);
-        *inner.record.producers.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = 1;
-        let producer = InnerProducer { inner: inner.clone(), _root: root.clone() };
-        (producer, InnerReceiver { receiver, _inner: inner, _root: root.clone() }, prepared)
+        *inner
+            .record
+            .sender
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(sender);
+        *inner
+            .record
+            .pipeline
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(pipeline);
+        *inner
+            .record
+            .producers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = 1;
+        let producer = InnerProducer {
+            inner: inner.clone(),
+            root: root.clone(),
+        };
+        (
+            producer,
+            InnerReceiver {
+                receiver,
+                _inner: inner,
+                _root: root.clone(),
+            },
+            prepared,
+        )
     }
 }
 impl<E: Send + 'static, R: Send + Sync + 'static> InnerPool<E, R> {
+    /// Calculate the startup memory needed for the inner control registry and slots.
     fn storage_bytes(count: usize) -> Result<Bytes, MemoryError> {
         let vector = std::alloc::Layout::array::<Arc<InnerControl<E, R>>>(count)
             .map_err(|_| MemoryError::InvalidLayout)?;
@@ -417,6 +628,7 @@ impl<E: Send + 'static, R: Send + Sync + 'static> InnerPool<E, R> {
             )?
             .checked_add(Pool::<PipelineRun<E, R>>::storage_bytes(count)?)
     }
+    /// Prepare the fixed registry and pipeline storage in the selected region.
     fn prepare(
         memory: &PreparedMemory<'static>,
         region: RegionId,
@@ -424,9 +636,14 @@ impl<E: Send + 'static, R: Send + Sync + 'static> InnerPool<E, R> {
     ) -> Result<Self, MemoryError> {
         let records = memory.slots(region, count, |_| {
             Ok(InnerRecord {
-                continuations: std::array::from_fn(|_| Mutex::new(ContinuationCell {
-                    owners: 0, generation: 0, delivery: None, root: None,
-                })),
+                continuations: std::array::from_fn(|_| {
+                    Mutex::new(ContinuationCell {
+                        owners: 0,
+                        generation: 0,
+                        delivery: None,
+                        root: None,
+                    })
+                }),
                 producers: Mutex::new(0),
                 sender: Mutex::new(None),
                 channel: PreparedOneshotPool::prepare(memory, region, 1)?,
@@ -451,12 +668,11 @@ impl<E: Send + 'static, R: Send + Sync + 'static> InnerPool<E, R> {
             pipelines: Pool::prepare(memory, region, count)?,
         })
     }
-    fn reserve(
-        &self,
-        root: &RequestControlRef<E, R>,
-    ) -> Result<InnerPair<E, R>, MemoryError> {
+    /// Reserve an inner slot and return its published response halves.
+    fn reserve(&self, root: &RequestControlRef<E, R>) -> Result<InnerPair<E, R>, MemoryError> {
         Ok(self.reserve_vacancy()?.publish(root))
     }
+    /// Reserve a free control, response channel, and pipeline vacancy before publication.
     fn reserve_vacancy(&self) -> Result<InnerReservation<E, R>, MemoryError> {
         let inner = {
             let mut controls = crate::try_admission_lock(&self.controls)?;
@@ -467,17 +683,26 @@ impl<E: Send + 'static, R: Send + Sync + 'static> InnerPool<E, R> {
                     break;
                 }
             }
-            selected.ok_or(MemoryError::NoSlot)?
-        };
+            drop(controls);
+            selected
+        }
+        .ok_or(MemoryError::NoSlot)?;
         let (sender, receiver) = inner.record.channel.try_channel()?;
         let pipeline = self.pipelines.reserve(None)?;
-        Ok(InnerReservation { pipeline, inner, sender, receiver, resources: None })
+        Ok(InnerReservation {
+            pipeline,
+            inner,
+            sender,
+            receiver,
+            resources: None,
+        })
     }
 }
 impl<E: Send + 'static, R: Send + Sync + 'static> Clone for InnerProducer<E, R> {
+    /// Count another inner producer while retaining both request controls.
     fn clone(&self) -> Self {
         let inner = Arc::clone(&self.inner);
-        let root = self._root.clone();
+        let root = self.root.clone();
         {
             let mut producers = inner
                 .record
@@ -487,50 +712,73 @@ impl<E: Send + 'static, R: Send + Sync + 'static> Clone for InnerProducer<E, R> 
             // Every producer already owns an inner Arc; Arc's limit is reached first.
             *producers += 1;
         }
-        Self { inner, _root: root }
+        Self { inner, root }
     }
 }
 impl<E: Send + 'static, R: Send + Sync + 'static> InnerProducer<E, R> {
+    /// Transfer the reserved pipeline vacancy out of the inner control.
     pub(crate) fn take_pipeline(&self) -> Option<Vacancy<PipelineRun<E, R>>> {
-        self.inner.record.pipeline
+        self.inner
+            .record
+            .pipeline
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .take()
     }
 
+    /// Install delivery in a free continuation cell using its next generation.
     pub(crate) fn try_continuation(
-        &self, delivery: crate::host::ReplyDelivery<E, R>,
+        &self,
+        delivery: crate::host::ReplyDelivery<E, R>,
     ) -> Result<PreparedReplyContinuation<E, R>, MemoryError> {
         let inner = self.inner.clone();
-        let root = self._root.clone();
+        let root = self.root.clone();
         let mut exhausted = false;
         for index in [ContinuationIndex::First, ContinuationIndex::Second] {
             let generation = {
-                let mut cell = inner.continuation(index).lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-                if cell.owners != 0 { continue; }
-                let Some(generation) = cell.generation.checked_add(1) else { exhausted = true; continue; };
+                let mut cell = inner
+                    .continuation(index)
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if cell.owners != 0 {
+                    continue;
+                }
+                let Some(generation) = cell.generation.checked_add(1) else {
+                    exhausted = true;
+                    continue;
+                };
                 cell.generation = generation;
                 cell.delivery = Some(delivery);
                 cell.root = Some(root);
                 cell.owners = 1;
                 generation
             };
-            return Ok(PreparedReplyContinuation { inner, index, generation });
+            return Ok(PreparedReplyContinuation {
+                inner,
+                index,
+                generation,
+            });
         }
         drop(delivery);
-        Err(if exhausted { MemoryError::OwnerLimit } else { MemoryError::NoSlot })
+        Err(if exhausted {
+            MemoryError::OwnerLimit
+        } else {
+            MemoryError::NoSlot
+        })
     }
+    /// Retain body observation without granting an extra response-producer claim.
     pub(crate) fn body_state(&self) -> InnerBodyState<E, R> {
         let inner = Arc::clone(&self.inner);
-        let root = self._root.clone();
+        let root = self.root.clone();
         inner
             .record
             .body_signal
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .acquire();
-        InnerBodyState { inner, _root: root }
+        InnerBodyState { inner, root }
     }
+    /// Install the preadmitted completion vacancies for later reply bodies.
     pub(crate) fn install_body_vacancies(
         &self,
         vacancies: [Option<crate::prepared_body_completion::ReplyBodyVacancy<E>>; 2],
@@ -542,6 +790,7 @@ impl<E: Send + 'static, R: Send + Sync + 'static> InnerProducer<E, R> {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = vacancies;
     }
+    /// Take the next available body completion vacancy.
     pub(crate) fn take_body_vacancy(
         &self,
     ) -> Option<crate::prepared_body_completion::ReplyBodyVacancy<E>> {
@@ -553,6 +802,7 @@ impl<E: Send + 'static, R: Send + Sync + 'static> InnerProducer<E, R> {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         vacancies.iter_mut().find_map(Option::take)
     }
+    /// Install the retained listener for outer response-body completion.
     pub(crate) fn install_outer_wait(&self, wait: crate::body::BodySignalWait) {
         *self
             .inner
@@ -561,6 +811,7 @@ impl<E: Send + 'static, R: Send + Sync + 'static> InnerProducer<E, R> {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(wait);
     }
+    /// Transfer the listener for outer body completion to its waiting task.
     pub(crate) fn take_outer_wait(&self) -> Option<crate::body::BodySignalWait> {
         self.inner
             .record
@@ -569,6 +820,7 @@ impl<E: Send + 'static, R: Send + Sync + 'static> InnerProducer<E, R> {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .take()
     }
+    /// Take the response sender once and release any unused body vacancies.
     pub(crate) fn take(&self) -> Option<(PreparedSender<http::Response<Body>>, Self)> {
         let sender = self
             .inner
@@ -591,6 +843,7 @@ impl<E: Send + 'static, R: Send + Sync + 'static> InnerProducer<E, R> {
         }
         sender.map(|sender| (sender, self.clone()))
     }
+    /// Test whether the one-shot sender has already been taken.
     pub(crate) fn is_none(&self) -> bool {
         self.inner
             .record
@@ -601,6 +854,7 @@ impl<E: Send + 'static, R: Send + Sync + 'static> InnerProducer<E, R> {
     }
 }
 impl<E: Send + 'static, R: Send + Sync + 'static> Drop for InnerProducer<E, R> {
+    /// Retire the sender and remaining inner reservations when the final producer leaves.
     fn drop(&mut self) {
         let last = {
             let mut producers = self
@@ -637,15 +891,21 @@ impl<E: Send + 'static, R: Send + Sync + 'static> Drop for InnerProducer<E, R> {
                 std::mem::take(&mut *vacancies)
             };
             let pipeline = self.take_pipeline();
-            drop(sender);
-            drop(wait);
-            drop(vacancies);
-            drop(pipeline);
+            let mut failures = effect::__private::CleanupUnwinds::new();
+            failures.capture(|| drop(sender));
+            failures.capture(|| drop(wait));
+            for vacancy in vacancies {
+                failures.capture(|| drop(vacancy));
+            }
+            failures.capture(|| drop(pipeline));
+            failures.finish();
         }
     }
 }
 impl<E: Send + 'static, R: Send + Sync + 'static> std::future::Future for InnerReceiver<E, R> {
+    /// Native response or channel closure before publication.
     type Output = Result<http::Response<Body>, effect::PreparedOneshotClosed>;
+    /// Poll the prepared response receiver while both controls stay retained.
     fn poll(
         self: std::pin::Pin<&mut Self>,
         cx: &mut std::task::Context<'_>,
@@ -653,35 +913,210 @@ impl<E: Send + 'static, R: Send + Sync + 'static> std::future::Future for InnerR
         std::pin::Pin::new(&mut self.get_mut().receiver).poll(cx)
     }
 }
+/// Counted outer request-control slot shared by request loans.
 struct Control<E: Send + 'static, R: Send + Sync + 'static> {
+    /// Shared slot containing the reusable outer request record.
     record: SharedSlot<'static, Record<E, R>>,
 }
+/// Startup registry of outer control owners, protected during checkout.
 type Controls<E, R> = Mutex<FixedVector<'static, Arc<Control<E, R>>>>;
-pub(crate) struct RequestControlPool<E: Send + 'static, R: Send + Sync + 'static> {
+/// Fixed startup registry of reusable request channels, watches and inner-run resources.
+pub struct RequestControlPool<E: Send + 'static, R: Send + Sync + 'static> {
+    /// Registry whose entries are reused only after all external loans retire.
     controls: SharedSlot<'static, Controls<E, R>>,
+    /// Optional slot quota layered over the fixed backing registry.
     admission: Option<Admission<'static, 1>>,
 }
-pub(crate) struct RequestControlRef<E: Send + 'static, R: Send + Sync + 'static> {
+/// Counted live request-control owner excluding registry reuse until retirement.
+pub struct RequestControlRef<E: Send + 'static, R: Send + Sync + 'static> {
+    /// Owned loan that retires the request slot on final release.
     control: ControlOwner<E, R>,
 }
-struct ControlOwner<E: Send + 'static, R: Send + Sync + 'static>(Option<Arc<Control<E, R>>>);
-impl<E: Send + 'static, R: Send + Sync + 'static> std::ops::Deref for ControlOwner<E, R> {
-    type Target = Arc<Control<E, R>>;
-    #[expect(clippy::unreachable, reason = "a live request reference retains its control until Drop")]
-    fn deref(&self) -> &Self::Target {
-        let Some(control) = &self.0 else { unreachable!("live request control"); };
-        control
+/// Retained control whose drop callback releases the loan and final resources.
+type RetiringControl<E, R> = std::mem::DropGuard<Arc<Control<E, R>>, fn(Arc<Control<E, R>>)>;
+/// Retires the request control when its counted loan is released.
+struct ControlOwner<E: Send + 'static, R: Send + Sync + 'static>(
+    /// Wraps one outer request loan with its retirement callback.
+    RetiringControl<E, R>,
+);
+impl<E: Send + 'static, R: Send + Sync + 'static> ControlOwner<E, R> {
+    /// Arm request-control retirement for the newly retained loan.
+    fn new(control: Arc<Control<E, R>>) -> Self {
+        Self(std::mem::DropGuard::new(
+            control,
+            retire_request_control::<E, R>,
+        ))
     }
 }
-pub(crate) struct RequestChannels<E: Send + 'static, R: Send + Sync + 'static> {
+impl<E: Send + 'static, R: Send + Sync + 'static> std::ops::Deref for ControlOwner<E, R> {
+    /// Counted control backing the request loan.
+    type Target = Arc<Control<E, R>>;
+    /// Borrow the retained control while its retirement guard remains armed.
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+/// Take queue and quota claims so final retirement can release them last.
+fn take_request_admission<E: Send + 'static, R: Send + Sync + 'static>(
+    record: &Record<E, R>,
+) -> (
+    Option<effect::PreparedSemaphorePermit>,
+    Option<AdmissionBundle<'static, 1>>,
+) {
+    let queue_permit = record
+        .queue_permit
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .take();
+    let quota = record
+        .quota
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .take();
+    (queue_permit, quota)
+}
+/// Reserve the first inner vacancy if the prepared inner pool is configured.
+fn reserve_first_inner<E: Send + 'static, R: Send + Sync + 'static>(
+    record: &Record<E, R>,
+) -> Result<Option<InnerReservation<E, R>>, MemoryError> {
+    record
+        .inner
+        .as_ref()
+        .map(InnerPool::reserve_vacancy)
+        .transpose()
+}
+
+/// Replace the output state with a vacant value, returning the prior owners.
+fn take_request_output<E: Send + 'static, R: Send + Sync + 'static>(
+    record: &Record<E, R>,
+) -> NativeOutputState<E, R> {
+    let mut output = record
+        .output
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    std::mem::replace(&mut *output, NativeOutputState::empty())
+}
+
+/// Release the loan and retire request resources before returning admission claims.
+fn retire_request_control<E: Send + 'static, R: Send + Sync + 'static>(owned: Arc<Control<E, R>>) {
+    // The independent gate survives control retirement. Both admission
+    // claims release after the request's resources, including on unwind.
+    let queue_permit;
+    let quota;
+    let control = owned;
+    let gate = Arc::clone(&control.record.loans);
+    {
+        let mut loans = gate
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if *loans != 1 {
+            drop(control);
+            *loans -= 1;
+            return;
+        }
+        *loans = 0;
+    }
+    (queue_permit, quota) = take_request_admission(&control.record);
+    let first_inner = control
+        .record
+        .first_inner
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .take();
+    let inner_driver = control
+        .record
+        .inner_driver
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .take();
+    let output = take_request_output(&control.record);
+    let routing = control
+        .record
+        .routing
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .take();
+    let gates = control
+        .record
+        .gates
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .take();
+    let start = control
+        .record
+        .start
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .take();
+    let selection = control
+        .record
+        .selection
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .take();
+    let watches = control
+        .record
+        .watches
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .take();
+    let classification_first = control
+        .record
+        .classification_first
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .take();
+    let selection_first = control
+        .record
+        .selection_first
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .take();
+    let classification_sender = control
+        .record
+        .classification_sender
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .take();
+    let selection_sender = control
+        .record
+        .selection_sender
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .take();
+    let mut failures = effect::__private::CleanupUnwinds::new();
+    failures.capture(|| drop(first_inner));
+    failures.capture(|| drop(inner_driver));
+    failures.capture(|| drop(output));
+    failures.capture(|| drop(routing));
+    failures.capture(|| drop(gates));
+    failures.capture(|| drop(start));
+    failures.capture(|| drop(selection));
+    failures.capture(|| drop(watches));
+    failures.capture(|| drop(classification_first));
+    failures.capture(|| drop(selection_first));
+    failures.capture(|| drop(classification_sender));
+    failures.capture(|| drop(selection_sender));
+    failures.capture(|| drop(control));
+    failures.capture(|| drop(quota));
+    failures.capture(|| drop(queue_permit));
+    failures.finish();
+}
+/// Newly admitted response channel paired with its live request-control owner.
+pub struct RequestChannels<E: Send + 'static, R: Send + Sync + 'static> {
+    /// One-shot publisher transferring response and optional prepared transport origin.
     pub response_sender: PreparedSender<NativeResponse<E, R>>,
+    /// Receiver awaiting the one published native response.
     pub response_receiver: PreparedReceiver<NativeResponse<E, R>>,
+    /// Control retained while this request's prepared resources are live.
     pub control: RequestControlRef<E, R>,
 }
 impl<E: Send + 'static, R: Send + Sync + 'static> RequestControlPool<E, R> {
+    /// Calculate startup storage for the default request-control configuration.
     pub(crate) fn storage_bytes(count: usize) -> Result<Bytes, MemoryError> {
         Self::storage_bytes_with(count, None)
     }
+    /// Calculate startup storage for the selected request and inner-control capacities.
     pub(crate) fn storage_bytes_with(
         count: usize,
         config: Option<PreparedRequestControlCapacity>,
@@ -716,6 +1151,7 @@ impl<E: Send + 'static, R: Send + Sync + 'static> RequestControlPool<E, R> {
         }
         Ok(bytes)
     }
+    /// Create request-control slots and their channel backing in the selected region.
     pub(crate) fn prepare(
         memory: &PreparedMemory<'static>,
         region: RegionId,
@@ -741,7 +1177,9 @@ impl<E: Send + 'static, R: Send + Sync + 'static> RequestControlPool<E, R> {
                 responses: PreparedOneshotPool::prepare(memory, region, 1)?,
                 contexts: PreparedOneshotPool::prepare(memory, region, 2)?,
                 inner: config
-                    .map(|config| InnerPool::<E, R>::prepare(memory, region, config.inner_responses))
+                    .map(|config| {
+                        InnerPool::<E, R>::prepare(memory, region, config.inner_responses)
+                    })
                     .transpose()?,
                 first_inner: Mutex::new(None),
                 classification: config
@@ -794,18 +1232,19 @@ impl<E: Send + 'static, R: Send + Sync + 'static> RequestControlPool<E, R> {
             admission: None,
         })
     }
+    /// Install an optional admission quota expressed in slots.
     pub(crate) fn install_admission(
         &mut self,
         admission: Admission<'static, 1>,
     ) -> Result<(), MemoryError> {
-        if admission.capacities().first().map(|capacity| capacity.unit)
-            != Some(CapacityUnit::Slots)
+        if admission.capacities().first().map(|capacity| capacity.unit) != Some(CapacityUnit::Slots)
         {
             return Err(MemoryError::UnsupportedRunContract);
         }
         self.admission = Some(admission);
         Ok(())
     }
+    /// Reserve one quota slot and retain it in this request control.
     pub(crate) fn admit_quota(&self, control: &RequestControlRef<E, R>) -> Result<(), MemoryError> {
         let Some(admission) = &self.admission else {
             return Ok(());
@@ -823,10 +1262,12 @@ impl<E: Send + 'static, R: Send + Sync + 'static> RequestControlPool<E, R> {
             return Err(MemoryError::Busy);
         }
         *slot = Some(quota);
+        drop(slot);
         Ok(())
     }
-    pub(crate) fn reserve(&self) -> Result<RequestChannels<E, R>, MemoryError> {
-        let control = {
+    /// Loan a free outer control without reusing a slot held by a live alias.
+    fn reserve_control(&self) -> Result<RequestControlRef<E, R>, MemoryError> {
+        {
             let mut controls = crate::try_admission_lock(&self.controls)?;
             let mut selected = None;
             for control in controls.as_mut_slice() {
@@ -839,15 +1280,20 @@ impl<E: Send + 'static, R: Send + Sync + 'static> RequestControlPool<E, R> {
                     *loans = 1;
                     drop(loans);
                     selected = Some(RequestControlRef {
-                        control: ControlOwner(Some(Arc::clone(control))),
+                        control: ControlOwner::new(Arc::clone(control)),
                     });
                     break;
                 }
             }
-            selected.ok_or(MemoryError::NoSlot)?
-        };
-        let first_inner = control.control.record.inner.as_ref()
-            .map(InnerPool::reserve_vacancy).transpose()?;
+            drop(controls);
+            selected
+        }
+        .ok_or(MemoryError::NoSlot)
+    }
+    /// Admit the outer control and its initial response and observation resources.
+    pub(crate) fn reserve(&self) -> Result<RequestChannels<E, R>, MemoryError> {
+        let control = self.reserve_control()?;
+        let first_inner = reserve_first_inner(&control.control.record)?;
         let (response_sender, response_receiver) =
             control.control.record.responses.try_channel()?;
         let (start, start_receiver) = control.control.record.contexts.try_channel()?;
@@ -890,6 +1336,7 @@ impl<E: Send + 'static, R: Send + Sync + 'static> RequestControlPool<E, R> {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) =
             Some(GateSenders { start, selection });
+
         if let Some((
             (classification_sender, classification),
             (selection_sender, selection),
@@ -931,29 +1378,46 @@ impl<E: Send + 'static, R: Send + Sync + 'static> RequestControlPool<E, R> {
                 selection,
             });
         }
-        *control.control.record.first_inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = first_inner;
+        *control
+            .control
+            .record
+            .first_inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = first_inner;
         Ok(RequestChannels {
-            control,
             response_sender,
             response_receiver,
+            control,
         })
     }
 }
 impl<E: Send + 'static, R: Send + Sync + 'static> RequestControlRef<E, R> {
     /// The front bundle has not yet published its actual first inner owner.
     pub(crate) fn has_first_inner_reservation(&self) -> bool {
-        self.control.record.first_inner.lock()
+        self.control
+            .record
+            .first_inner
+            .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .is_some()
     }
+    /// Store the prepared outer listener and completion slots in the first inner reservation.
     pub(crate) fn install_first_inner_resources(
         &self,
         outer_wait: crate::body::BodySignalWait,
         vacancies: [Option<crate::prepared_body_completion::ReplyBodyVacancy<E>>; 2],
     ) -> Result<(), MemoryError> {
-        let mut resources = Some(FirstInnerResources { outer_wait, vacancies });
+        let mut resources = Some(FirstInnerResources {
+            outer_wait,
+            vacancies,
+        });
         let installed = {
-            let mut first = self.control.record.first_inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut first = self
+                .control
+                .record
+                .first_inner
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             match first.as_mut() {
                 Some(first) if first.resources.is_none() => {
                     first.resources = resources.take();
@@ -963,9 +1427,14 @@ impl<E: Send + 'static, R: Send + Sync + 'static> RequestControlRef<E, R> {
             }
         };
         drop(resources);
-        if installed { Ok(()) } else { Err(MemoryError::UnsupportedRunContract) }
+        if installed {
+            Ok(())
+        } else {
+            Err(MemoryError::UnsupportedRunContract)
+        }
     }
     #[allow(clippy::result_large_err)] // Preserve the actual request on invariant failure.
+    /// Install the request copy and return its first owning shadow handle.
     pub(crate) fn request_shadow(&self, request: Request) -> Result<RequestShadow<E, R>, Request> {
         let owner = self.clone();
         {
@@ -983,6 +1452,7 @@ impl<E: Send + 'static, R: Send + Sync + 'static> RequestControlRef<E, R> {
         }
         Ok(RequestShadow(owner))
     }
+    /// Retain outer body observation independently of response production.
     pub(crate) fn body_state(&self) -> OuterBodyState<E, R> {
         let owner = self.clone();
         owner
@@ -1008,8 +1478,10 @@ impl<E: Send + 'static, R: Send + Sync + 'static> RequestControlRef<E, R> {
             return Err(routing);
         }
         *slot = Some(routing);
+        drop(slot);
         Ok(())
     }
+    /// Transfer the routing request from its one-shot slot.
     pub(crate) fn take_routing(&self) -> Option<RoutingRequest> {
         self.control
             .record
@@ -1018,24 +1490,47 @@ impl<E: Send + 'static, R: Send + Sync + 'static> RequestControlRef<E, R> {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .take()
     }
-    pub(crate) fn replace_inner_driver(&self, fiber: effect::Fiber<(), E>) -> Option<effect::Fiber<(), E>> {
-        self.control.record.inner_driver.lock().unwrap_or_else(std::sync::PoisonError::into_inner).replace(fiber)
+    /// Install the new driver handle and return any prior handle to the caller.
+    pub(crate) fn replace_inner_driver(
+        &self,
+        fiber: effect::Fiber<(), E>,
+    ) -> Option<effect::Fiber<(), E>> {
+        self.control
+            .record
+            .inner_driver
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .replace(fiber)
     }
+    /// Take the retained inner driver for joining or retirement.
     pub(crate) fn take_inner_driver(&self) -> Option<effect::Fiber<(), E>> {
-        self.control.record.inner_driver.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take()
+        self.control
+            .record
+            .inner_driver
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
     }
+    /// Publish the first reservation or admit another run when an inner pool exists.
     pub(crate) fn reserve_inner(&self) -> Option<Result<InnerPair<E, R>, MemoryError>> {
         match &self.control.record.inner {
             Some(pool) => {
-                let first = self.control.record.first_inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
-                Some(match first { Some(first) => Ok(first.publish(self)), None => pool.reserve(self) })
-            },
+                let first = self
+                    .control
+                    .record
+                    .first_inner
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .take();
+                Some(first.map_or_else(|| pool.reserve(self), |first| Ok(first.publish(self))))
+            }
             None if self.control.record.configured => {
                 Some(Err(MemoryError::UnsupportedRunContract))
             }
             None => None,
         }
     }
+    /// Transfer classification and environment-selection receivers to the observer.
     pub(crate) fn take_watches(&self) -> Option<WatchPairs<R>> {
         self.control
             .record
@@ -1044,9 +1539,11 @@ impl<E: Send + 'static, R: Send + Sync + 'static> RequestControlRef<E, R> {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .take()
     }
+    /// Report whether prepared classification and selection watches were configured.
     pub(crate) fn watches_configured(&self) -> bool {
         self.control.record.configured
     }
+    /// Retain the control and count one producer for each admitted watch.
     pub(crate) fn watch_producers(
         &self,
     ) -> (ClassificationProducer<E, R>, SelectionProducer<E, R>) {
@@ -1069,17 +1566,29 @@ impl<E: Send + 'static, R: Send + Sync + 'static> RequestControlRef<E, R> {
             SelectionProducer(selection),
         )
     }
+    /// Keep the active queue permit alive in this request control.
     pub(crate) fn install_queue_permit(&self, permit: effect::PreparedSemaphorePermit) {
-        *self.control.record.queue_permit.lock()
+        *self
+            .control
+            .record
+            .queue_permit
+            .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(permit);
     }
+    /// Test whether the request still holds an active queue permit.
     pub(crate) fn retains_queue_permit(&self) -> bool {
-        self.control.record.queue_permit.lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner).is_some()
+        self.control
+            .record
+            .queue_permit
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_some()
     }
+    /// Acquire the guard for the native response handoff state.
     pub(crate) fn lock(&self) -> std::sync::LockResult<MutexGuard<'_, NativeOutputState<E, R>>> {
         self.control.record.output.lock()
     }
+    /// Take both one-shot execution context publishers.
     pub(crate) fn take_gates(&self) -> Option<GateSenders> {
         self.control
             .record
@@ -1088,6 +1597,7 @@ impl<E: Send + 'static, R: Send + Sync + 'static> RequestControlRef<E, R> {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .take()
     }
+    /// Take either the start or selected-environment context receiver.
     pub(crate) fn take_gate(&self, selection: bool) -> Option<PreparedReceiver<NativeContext>> {
         let gate = if selection {
             &self.control.record.selection
@@ -1098,6 +1608,7 @@ impl<E: Send + 'static, R: Send + Sync + 'static> RequestControlRef<E, R> {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .take()
     }
+    /// Count a new response producer after it has retained the request control.
     pub(crate) fn add_producer(&self) {
         let mut count = self
             .control
@@ -1109,6 +1620,7 @@ impl<E: Send + 'static, R: Send + Sync + 'static> RequestControlRef<E, R> {
         // own limit before this strictly smaller producer count can overflow.
         *count += 1;
     }
+    /// Retire response ownership and release the queue claim on the last producer.
     pub(crate) fn retire_producer(&self) {
         let last = {
             let mut count = self
@@ -1123,12 +1635,25 @@ impl<E: Send + 'static, R: Send + Sync + 'static> RequestControlRef<E, R> {
         if last {
             // Release the active queue claim after the actual transport and
             // task producers, independently of retained diagnostic aliases.
-            let queue_permit = self.control.record.queue_permit.lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner).take();
+            let queue_permit = self
+                .control
+                .record
+                .queue_permit
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .take();
             let (sender, retention, terminal) = {
-                let mut output = self.control.record.output.lock()
+                let mut output = self
+                    .control
+                    .record
+                    .output
+                    .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
-                (output.sender.take(), output.retention.take(), output.terminal.take())
+                (
+                    output.sender.take(),
+                    output.retention.take(),
+                    output.terminal.take(),
+                )
             };
             drop(sender);
             // The native task, response body and emitted data buffers have all
@@ -1140,6 +1665,7 @@ impl<E: Send + 'static, R: Send + Sync + 'static> RequestControlRef<E, R> {
     }
 }
 impl<E: Send + 'static, R: Send + Sync + 'static> ClassificationProducer<E, R> {
+    /// Reserve a classification update, consuming its prepared first publication when available.
     pub(crate) fn reserve(&self) -> Result<ClassificationPublication<E, R>, MemoryError> {
         let record = &self.0.control.record;
         let first = record
@@ -1161,6 +1687,7 @@ impl<E: Send + 'static, R: Send + Sync + 'static> ClassificationProducer<E, R> {
     }
 }
 impl<E: Send + 'static, R: Send + Sync + 'static> SelectionProducer<E, R> {
+    /// Reserve a selection update, consuming its prepared first publication when available.
     pub(crate) fn reserve(&self) -> Result<SelectionPublication<E, R>, MemoryError> {
         let record = &self.0.control.record;
         let first = record
@@ -1182,6 +1709,7 @@ impl<E: Send + 'static, R: Send + Sync + 'static> SelectionProducer<E, R> {
     }
 }
 impl<E: Send + 'static, R: Send + Sync + 'static> ClassificationPublication<E, R> {
+    /// Publish the classified request while the root control remains retained.
     pub(crate) fn publish(self, request: Request) {
         let Self(publication, root) = self;
         publication.publish(Some(request));
@@ -1189,6 +1717,7 @@ impl<E: Send + 'static, R: Send + Sync + 'static> ClassificationPublication<E, R
     }
 }
 impl<E: Send + 'static, R: Send + Sync + 'static> SelectionPublication<E, R> {
+    /// Publish the selected request and environment while retaining the root control.
     pub(crate) fn publish(self, selection: NativeSelection<R>) {
         let Self(publication, root) = self;
         publication.publish(Some(selection));
@@ -1196,6 +1725,7 @@ impl<E: Send + 'static, R: Send + Sync + 'static> SelectionPublication<E, R> {
     }
 }
 impl<E: Send + 'static, R: Send + Sync + 'static> Clone for ClassificationProducer<E, R> {
+    /// Retain the root loan and increment the classification producer count.
     fn clone(&self) -> Self {
         let root = self.0.clone();
         *root
@@ -1208,6 +1738,7 @@ impl<E: Send + 'static, R: Send + Sync + 'static> Clone for ClassificationProduc
     }
 }
 impl<E: Send + 'static, R: Send + Sync + 'static> Clone for SelectionProducer<E, R> {
+    /// Retain the root loan and increment the selected-environment producer count.
     fn clone(&self) -> Self {
         let root = self.0.clone();
         *root
@@ -1220,6 +1751,7 @@ impl<E: Send + 'static, R: Send + Sync + 'static> Clone for SelectionProducer<E,
     }
 }
 impl<E: Send + 'static, R: Send + Sync + 'static> Drop for ClassificationProducer<E, R> {
+    /// Retire the unused first publication and sender when the last classification producer leaves.
     fn drop(&mut self) {
         let record = &self.0.control.record;
         let last = {
@@ -1241,12 +1773,15 @@ impl<E: Send + 'static, R: Send + Sync + 'static> Drop for ClassificationProduce
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .take();
-            drop(first);
-            drop(sender);
+            let mut failures = effect::__private::CleanupUnwinds::new();
+            failures.capture(|| drop(first));
+            failures.capture(|| drop(sender));
+            failures.finish();
         }
     }
 }
 impl<E: Send + 'static, R: Send + Sync + 'static> Drop for SelectionProducer<E, R> {
+    /// Retire the unused first publication and sender when the last selection producer leaves.
     fn drop(&mut self) {
         let record = &self.0.control.record;
         let last = {
@@ -1268,12 +1803,15 @@ impl<E: Send + 'static, R: Send + Sync + 'static> Drop for SelectionProducer<E, 
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .take();
-            drop(first);
-            drop(sender);
+            let mut failures = effect::__private::CleanupUnwinds::new();
+            failures.capture(|| drop(first));
+            failures.capture(|| drop(sender));
+            failures.finish();
         }
     }
 }
 impl<E: Send + 'static, R: Send + Sync + 'static> Clone for RequestControlRef<E, R> {
+    /// Clone the counted backing and record another loan before returning the handle.
     fn clone(&self) -> Self {
         let control = Arc::clone(&self.control);
         {
@@ -1286,118 +1824,7 @@ impl<E: Send + 'static, R: Send + Sync + 'static> Clone for RequestControlRef<E,
             *loans += 1;
         }
         Self {
-            control: ControlOwner(Some(control)),
+            control: ControlOwner::new(control),
         }
-    }
-}
-impl<E: Send + 'static, R: Send + Sync + 'static> Drop for RequestControlRef<E, R> {
-    fn drop(&mut self) {
-        // The independent gate survives control retirement. Both admission
-        // claims release after the request's resources, including on unwind.
-        let queue_permit;
-        let quota;
-        let Some(control) = self.control.0.take() else { return; };
-        let gate = Arc::clone(&control.record.loans);
-        {
-            let mut loans = gate.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-            if *loans != 1 {
-                drop(control);
-                *loans -= 1;
-                return;
-            }
-            *loans = 0;
-        }
-        queue_permit = control.record.queue_permit.lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner).take();
-        quota = control
-            .record
-            .quota
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .take();
-        let first_inner = control.record.first_inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
-        let inner_driver = control
-            .record
-            .inner_driver
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .take();
-        let output = {
-            let mut output = control
-                .record
-                .output
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            std::mem::replace(&mut *output, NativeOutputState::empty())
-        };
-        let routing = control
-            .record
-            .routing
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .take();
-        let gates = control
-            .record
-            .gates
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .take();
-        let start = control
-            .record
-            .start
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .take();
-        let selection = control
-            .record
-            .selection
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .take();
-        let watches = control
-            .record
-            .watches
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .take();
-        let classification_first = control
-            .record
-            .classification_first
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .take();
-        let selection_first = control
-            .record
-            .selection_first
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .take();
-        let classification_sender = control
-            .record
-            .classification_sender
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .take();
-        let selection_sender = control
-            .record
-            .selection_sender
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .take();
-        drop(first_inner);
-        drop(inner_driver);
-        drop(output);
-        drop(routing);
-        drop(gates);
-        drop(start);
-        drop(selection);
-        drop(watches);
-        drop(classification_first);
-        drop(selection_first);
-        drop(classification_sender);
-        drop(selection_sender);
-        drop(control);
-        drop(quota);
-        drop(queue_permit);
     }
 }

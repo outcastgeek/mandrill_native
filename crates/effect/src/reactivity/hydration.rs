@@ -14,6 +14,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::num::{NonZeroU64, NonZeroUsize};
 use std::sync::{Arc, Mutex};
 
+/// Bounded wire and snapshot ownership for the existing hydration protocol.
 mod prepared;
 pub use prepared::{
     PreparedHydrationBytes, PreparedHydrationCodec, PreparedHydrationError,
@@ -38,10 +39,15 @@ type HydrationImport<R> = dyn Fn(Arc<[u8]>, HydrationConflictPolicy) -> Effect<H
 // These names form the versioned export format. No runtime object, callback,
 // subscription, task or service can appear in a serialized record.
 mod wire {
+    /// Hydration property carrying the stable atom identity.
     pub const ATOM: &str = "atom";
+    /// Hydration property carrying the hydration format version.
     pub const VERSION: &str = "version";
+    /// Hydration property carrying the atom revision.
     pub const REVISION: &str = "revision";
+    /// Hydration property carrying the encoded atom value.
     pub const VALUE: &str = "value";
+    /// Complete property set of the atom hydration wire record.
     pub const FIELDS: &[&str] = &[ATOM, VERSION, REVISION, VALUE];
 }
 
@@ -142,7 +148,7 @@ impl<A: Send + 'static> HydrationSchema<A> {
     ///
     /// # Returns
     /// Type: `Self`.
-    pub fn new(
+    pub const fn new(
         atom: AtomId,
         version: RecordVersion,
         codec: PureCodec<A, JsonValue>,
@@ -164,7 +170,7 @@ impl<A: Send + 'static> HydrationSchema<A> {
     ///
     /// # Returns
     /// Type: `&AtomId`.
-    pub fn atom(&self) -> &AtomId {
+    pub const fn atom(&self) -> &AtomId {
         &self.atom
     }
 
@@ -179,6 +185,11 @@ impl<A: Send + 'static> HydrationSchema<A> {
     ///
     /// # Returns
     /// Type: `Result<Arc<[u8]>, HydrationError>`.
+    ///
+    /// # Errors
+    ///
+    /// Returns codec encoding, wire serialization or selected schema/size-limit
+    /// errors. No hydration record is returned on failure.
     pub fn encode(&self, value: &A, revision: NonZeroU64) -> Result<Arc<[u8]>, HydrationError> {
         let encoded = self
             .codec
@@ -219,6 +230,11 @@ impl<A: Send + 'static> HydrationSchema<A> {
     ///
     /// # Returns
     /// Type: `Result<(A, NonZeroU64), HydrationError>`.
+    ///
+    /// # Errors
+    ///
+    /// Returns malformed/oversized wire data, wrong atom/version/revision or
+    /// the codec's schema decoding error.
     pub fn decode(&self, bytes: &[u8]) -> Result<(A, NonZeroU64), HydrationError> {
         if bytes.len() > self.limits.bytes.get() {
             return Err(HydrationError::Schema(SchemaIssue::new(
@@ -334,7 +350,7 @@ impl<R: Send + Sync + 'static> HydrationSet<R> {
     ///
     /// # Returns
     /// Type: `Self`.
-    pub fn new(registry: AtomRegistry, routing_limits: ParseLimits) -> Self {
+    pub const fn new(registry: AtomRegistry, routing_limits: ParseLimits) -> Self {
         Self {
             registry,
             routing_limits,
@@ -354,6 +370,11 @@ impl<R: Send + Sync + 'static> HydrationSet<R> {
     ///
     /// # Returns
     /// Type: `Result<(), HydrationError>`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a foreign-registry, wrong-atom or duplicate binding error before
+    /// registering the source.
     pub fn register<A: Send + Sync + 'static>(
         &mut self,
         source: AtomRef<A>,
@@ -369,7 +390,9 @@ impl<R: Send + Sync + 'static> HydrationSet<R> {
         if self.bindings.contains_key(&key) {
             return Err(HydrationError::DuplicateAtom);
         }
-        let export_source = source.clone();
+        let export_source = source.try_clone().map_err(|error| {
+            HydrationError::Source(AtomRefError::Publication(PubSubError::Memory(error)))
+        })?;
         let import_source = source;
         let export_schema = schema.clone();
         let import_schema = schema;
@@ -527,24 +550,36 @@ impl<A: Send + Sync + 'static> AtomRef<A> {
         if schema.atom != self.id {
             return crate::effect_from_result! { once; result: Err(HydrationError::WrongAtom), };
         }
-        let source = self.clone();
+        let source = match (self).try_clone() {
+            Ok(owner) => owner,
+            Err(error) => {
+                return crate::effect_fail! { error: HydrationError::Source(
+                    AtomRefError::Publication(PubSubError::Memory(error))
+                ), };
+            }
+        };
         {
             let __dsl_program = effect_map_error! {
             program: self.hydrate_permit(), map: |error| HydrationError::Source(AtomRefError::Admission(error)), };
             effect! {
-                let __dsl_program = __dsl_program.clone(); let schema = schema.clone(); let source = source.clone(); let permit = __dsl_program?; {
-                let source = source.clone();
+                let __dsl_program = __dsl_program.clone();
                 let schema = schema.clone();
+                let source = source.try_clone().map_err(|error| HydrationError::Source(AtomRefError::Publication(PubSubError::Memory(error))));
+                let source = crate::effect_from_result! { once; result: source, }?;
+                let permit = __dsl_program?; {
                 let snapshot = {
                     let __dsl_program = effect_map_error! {
                     program: source
                     .value
                     .read(), map: |error| HydrationError::Source(AtomRefError::Publication(error)), }; effect! {
-                        let __dsl_program = __dsl_program.clone(); let schema = schema.clone(); let source = source.clone(); let value = __dsl_program?; {
+                        let __dsl_program = __dsl_program.clone();
+                        let schema = schema.clone();
+                        let source = source.try_clone().map_err(|error| HydrationError::Source(AtomRefError::Publication(PubSubError::Memory(error))));
+                        let source = crate::effect_from_result! { once; result: source, }?;
+                        let value = __dsl_program?; {
                         let revision = *source
                             .revision
-                            .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                            .lock();
                         crate::effect_from_result! { once; result: schema.encode(&value, revision), }
                     }? } };
                 { let __dsl_cleanup = effect_sync! { once; body: move || drop(permit), }; effect_resource! { acquire: effect_sync! { body: || (), }, release: move |(), _| __dsl_cleanup.clone(), body: move |_| snapshot.clone(), } }
@@ -597,11 +632,20 @@ impl<A: Send + Sync + 'static> AtomRef<A> {
         E: From<HydrationError> + Send + 'static,
         R: Send + Sync + 'static,
     {
-        let source = self.clone();
+        let source = match (self).try_clone() {
+            Ok(owner) => owner,
+            Err(error) => {
+                return crate::effect_fail! { error: E::from(HydrationError::Source(
+                    AtomRefError::Publication(PubSubError::Memory(error))
+                )), };
+            }
+        };
         {
             effect! {
-                           let __dsl_program = __dsl_program.clone(); let source = source.clone(); let (value , incoming) = __dsl_program.clone()?; {
-                       let source = source.clone();
+                           let __dsl_program = __dsl_program.clone();
+                           let source = source.try_clone().map_err(|error| E::from(HydrationError::Source(AtomRefError::Publication(PubSubError::Memory(error)))));
+                           let source = crate::effect_from_result! { once; result: source, }?;
+                           let (value, incoming) = __dsl_program?; {
                        let value = Mutex::new(Some(value));
                        effect! {
             bind;
@@ -617,8 +661,7 @@ impl<A: Send + Sync + 'static> AtomRef<A> {
                                };
                                let current = *source
                                    .revision
-                                   .lock()
-                                   .unwrap_or_else(std::sync::PoisonError::into_inner);
+                                   .lock();
                                let (revision, forced) = match policy {
                                    HydrationConflictPolicy::OnlyIfNewer if incoming <= current => {
                                        return crate::effect_from_result! { once; result: Err(E::from(HydrationError::Stale {
@@ -641,8 +684,11 @@ impl<A: Send + Sync + 'static> AtomRef<A> {
                                        (revision, true)
                                    }
                                };
-                               let revision_state = Arc::clone(&source.revision);
-                               let registry = source.registry.clone();
+                               let revision_state = match source.revision.try_clone() {
+                                   Ok(revision) => revision,
+                                   Err(error) => return crate::effect_fail! { error: E::from(HydrationError::Source(AtomRefError::Publication(PubSubError::Memory(error)))), },
+                               };
+                               let registry = match (source.registry).try_clone() { Ok(owner) => owner, Err(error) => return crate::effect_fail! { error: E::from(HydrationError::Source(AtomRefError::Publication(PubSubError::Memory(error)))), }, };
                                let id = source.id.clone();
                                let imported = {
                                    let __dsl_program = effect_map_error! {
@@ -650,12 +696,15 @@ impl<A: Send + Sync + 'static> AtomRef<A> {
                                    .value
                                    .set_with_commit(value, move |_| {
                                        *revision_state
-                                           .lock()
-                                           .unwrap_or_else(std::sync::PoisonError::into_inner) = revision;
+                                           .lock() = revision;
                                    }), map: |error: PubSubError| {
                                        E::from(HydrationError::Source(AtomRefError::Publication(error)))
                                    }, }; effect! {
-                                       let __dsl_program = __dsl_program.clone(); let id = id.clone(); let registry = registry.clone(); let publication = __dsl_program?; {
+                                       let __dsl_program = __dsl_program.clone();
+                                       let id = id.clone();
+                                       let registry = registry.try_clone().map_err(|error| E::from(HydrationError::Source(AtomRefError::Publication(PubSubError::Memory(error)))));
+                                       let registry = crate::effect_from_result! { once; result: registry, }?;
+                                       let publication = __dsl_program?; {
                                        effect_map! {
                                            program: effect_map_error! {
                                            program: registry
@@ -663,7 +712,7 @@ impl<A: Send + Sync + 'static> AtomRef<A> {
                                                E::from(HydrationError::Source(
                                                    AtomRefError::CommittedWithoutInvalidation(error),
                                                ))
-                                           }, }, map: move |_| HydrationImportOutcome {
+                                           }, }, map: move |()| HydrationImportOutcome {
                                                revision,
                                                forced,
                                                publication,

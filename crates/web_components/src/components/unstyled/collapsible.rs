@@ -1,9 +1,12 @@
+//! Collapsible markup, configuration, and rendering helpers.
+
 #![allow(non_snake_case)]
 
 use crate::components::{ComponentInfo, shared};
 use maud::{Markup, html};
 use std::collections::BTreeMap;
 
+/// Registry entries identifying the renderers exported by this module.
 pub const COMPONENTS: &[ComponentInfo] = &[
     ComponentInfo {
         family: "unstyled",
@@ -23,61 +26,76 @@ pub const COMPONENTS: &[ComponentInfo] = &[
 ];
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
+/// Configuration for rendering collapsible markup.
 pub struct CollapsibleProps {
+    /// Whether the disclosure or overlay starts open.
     pub open: bool,
+    /// Initial open state used when initializing component state.
     pub default_open: bool,
+    /// Whether the control is rendered in its disabled state.
     pub disabled: bool,
+    /// Additional CSS classes merged into the rendered element's class list.
     pub class: String,
+    /// Additional named HTML attributes available to the renderer.
     pub attributes: BTreeMap<String, String>,
 }
 
 impl CollapsibleProps {
     #[must_use]
+    /// Sets `open` and returns the updated properties. Whether the disclosure or overlay starts open.
     pub const fn with_open(mut self, value: bool) -> Self {
         self.open = value;
         self
     }
 
     #[must_use]
+    /// Sets `default_open` and returns the updated properties. Initial open state used when initializing component state.
     pub const fn with_default_open(mut self, value: bool) -> Self {
         self.default_open = value;
         self
     }
 
     #[must_use]
+    /// Sets `disabled` and returns the updated properties. Whether the control is rendered in its disabled state.
     pub const fn with_disabled(mut self, value: bool) -> Self {
         self.disabled = value;
         self
     }
 
     #[must_use]
+    /// Sets `class` and returns the updated properties. Additional CSS classes merged into the rendered element's class list.
     pub fn with_class(mut self, value: impl Into<String>) -> Self {
         self.class = value.into();
         self
     }
 
     #[must_use]
+    /// Adds or replaces one named attribute and returns the updated properties.
     pub fn with_attribute(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
         self.attributes.insert(name.into(), value.into());
         self
     }
 
     #[must_use]
+    /// Computes classes from `class`.
     pub fn build_classes(&self) -> String {
         shared::build_classes(&["w-full", self.class.as_str()])
     }
 
     #[must_use]
+    /// Reports whether open for the current configuration.
     pub const fn is_open(&self) -> bool {
         self.open || self.default_open
     }
 
     #[must_use]
+    /// Returns state for the current component configuration.
     pub const fn get_state(&self) -> &'static str {
         if self.is_open() { "open" } else { "closed" }
     }
 
     #[must_use]
+    /// Builds attributes from component configuration and supplied attribute values.
     pub fn build_attributes(&self) -> BTreeMap<String, String> {
         let mut attrs = self.attributes.clone();
         attrs
@@ -91,39 +109,49 @@ impl CollapsibleProps {
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
+/// Configuration for rendering collapsible trigger markup.
 pub struct CollapsibleTriggerProps {
+    /// Whether the supplied child markup serves as the trigger content.
     pub as_child: bool,
+    /// Additional CSS classes merged into the rendered element's class list.
     pub class: String,
+    /// Accessible name supplied to assistive technology.
     pub aria_label: String,
+    /// Additional named HTML attributes available to the renderer.
     pub attributes: BTreeMap<String, String>,
 }
 
 impl CollapsibleTriggerProps {
     #[must_use]
+    /// Sets `as_child` and returns the updated properties. Whether the supplied child markup serves as the trigger content.
     pub const fn with_as_child(mut self, value: bool) -> Self {
         self.as_child = value;
         self
     }
 
     #[must_use]
+    /// Sets `class` and returns the updated properties. Additional CSS classes merged into the rendered element's class list.
     pub fn with_class(mut self, value: impl Into<String>) -> Self {
         self.class = value.into();
         self
     }
 
     #[must_use]
+    /// Sets `aria_label` and returns the updated properties. Accessible name supplied to assistive technology.
     pub fn with_aria_label(mut self, value: impl Into<String>) -> Self {
         self.aria_label = value.into();
         self
     }
 
     #[must_use]
+    /// Adds or replaces one named attribute and returns the updated properties.
     pub fn with_attribute(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
         self.attributes.insert(name.into(), value.into());
         self
     }
 
     #[must_use]
+    /// Computes classes from `as_child`, `class`.
     pub fn build_classes(&self) -> String {
         if self.as_child {
             shared::build_classes(&[self.class.as_str()])
@@ -136,6 +164,7 @@ impl CollapsibleTriggerProps {
     }
 
     #[must_use]
+    /// Builds attributes from component configuration and supplied attribute values.
     pub fn build_attributes(&self) -> BTreeMap<String, String> {
         let mut attrs = self.attributes.clone();
         attrs
@@ -149,25 +178,31 @@ impl CollapsibleTriggerProps {
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
+/// Configuration for rendering collapsible content markup.
 pub struct CollapsibleContentProps {
+    /// Additional CSS classes merged into the rendered element's class list.
     pub class: String,
+    /// Additional named HTML attributes available to the renderer.
     pub attributes: BTreeMap<String, String>,
 }
 
 impl CollapsibleContentProps {
     #[must_use]
+    /// Sets `class` and returns the updated properties. Additional CSS classes merged into the rendered element's class list.
     pub fn with_class(mut self, value: impl Into<String>) -> Self {
         self.class = value.into();
         self
     }
 
     #[must_use]
+    /// Adds or replaces one named attribute and returns the updated properties.
     pub fn with_attribute(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
         self.attributes.insert(name.into(), value.into());
         self
     }
 
     #[must_use]
+    /// Computes classes from `class`.
     pub fn build_classes(&self) -> String {
         shared::build_classes(&[
             "overflow-hidden transition-all data-[state=closed]:animate-collapsible-up data-[state=open]:animate-collapsible-down",
@@ -176,6 +211,7 @@ impl CollapsibleContentProps {
     }
 
     #[must_use]
+    /// Builds attributes from component configuration and supplied attribute values.
     pub fn build_attributes(&self) -> BTreeMap<String, String> {
         let mut attrs = self.attributes.clone();
         attrs
@@ -186,7 +222,9 @@ impl CollapsibleContentProps {
 }
 
 #[must_use]
-pub fn Collapsible(props: &CollapsibleProps, children: Markup) -> Markup {
+/// Renders collapsible markup.
+pub fn Collapsible(props: &CollapsibleProps, children: impl std::borrow::Borrow<Markup>) -> Markup {
+    let children = children.borrow();
     let attrs = props.build_attributes();
     html! {
         div
@@ -202,7 +240,12 @@ pub fn Collapsible(props: &CollapsibleProps, children: Markup) -> Markup {
 }
 
 #[must_use]
-pub fn CollapsibleTrigger(props: &CollapsibleTriggerProps, children: Markup) -> Markup {
+/// Renders collapsible trigger markup. Emits client-side event bindings for its controls.
+pub fn CollapsibleTrigger(
+    props: &CollapsibleTriggerProps,
+    children: impl std::borrow::Borrow<Markup>,
+) -> Markup {
+    let children = children.borrow();
     let attrs = props.build_attributes();
     html! {
         button
@@ -224,7 +267,12 @@ pub fn CollapsibleTrigger(props: &CollapsibleTriggerProps, children: Markup) -> 
 }
 
 #[must_use]
-pub fn CollapsibleContent(props: &CollapsibleContentProps, children: Markup) -> Markup {
+/// Renders collapsible content markup.
+pub fn CollapsibleContent(
+    props: &CollapsibleContentProps,
+    children: impl std::borrow::Borrow<Markup>,
+) -> Markup {
+    let children = children.borrow();
     let attrs = props.build_attributes();
     html! {
         div
@@ -242,10 +290,12 @@ pub fn CollapsibleContent(props: &CollapsibleContentProps, children: Markup) -> 
 }
 
 #[cfg(test)]
+/// Rendering and property contract checks for this module.
 mod tests {
     use super::*;
 
     #[test]
+    /// Verifies collapsible helpers cover state classes and attributes.
     fn collapsible_helpers_cover_state_classes_and_attributes() {
         let props = CollapsibleProps::default();
         assert!(!props.is_open());
@@ -274,6 +324,7 @@ mod tests {
     }
 
     #[test]
+    /// Verifies trigger and content helpers cover as child defaults and overrides.
     fn trigger_and_content_helpers_cover_as_child_defaults_and_overrides() {
         assert_eq!(
             CollapsibleTriggerProps::default().build_classes(),
@@ -314,6 +365,7 @@ mod tests {
     }
 
     #[test]
+    /// Verifies collapsible parts render actual html and escape children.
     fn collapsible_parts_render_actual_html_and_escape_children() {
         let trigger = CollapsibleTrigger(
             &CollapsibleTriggerProps::default()

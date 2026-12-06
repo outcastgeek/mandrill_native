@@ -14,11 +14,14 @@ use tokio::sync::Mutex;
 
 /// Private connection-operation diagnostic owner, independent of environment state.
 #[derive(Clone, Default)]
-pub(crate) struct OperationDiagnostics(Arc<DiagnosticMutex<Failures>>);
+pub(crate) struct OperationDiagnostics(#[doc = "Operation-private first-failure cells shared across native helpers."] Arc<DiagnosticMutex<Failures>>);
 
 #[derive(Default)]
+/// First retained provider and prepared-memory failures for one connection operation.
 struct Failures {
+    /// First original native provider failure retained for outer error restoration.
     provider: Option<ProviderFailure>,
+    /// First prepared-memory failure retained before native error narrowing.
     memory: Option<MemoryError>,
 }
 
@@ -51,6 +54,8 @@ impl OperationDiagnostics {
         effect_sql::SqlError::Binding(Box::new(NativeCommandFailure { category, provider }))
     }
 
+    /// Project security codec failures into the native store contract while retaining
+    /// the first complete memory refusal for the outer SQL error channel.
     fn security_error(&self, error: SecurityFailure) -> StoreError {
         match error {
             SecurityFailure::Native(error) => error,
@@ -72,6 +77,7 @@ pub(crate) struct StoreConnection<'a> {
     connection: Mutex<&'a mut TursoConnection>,
     /// Private per-operation failure retention; never shared by unrelated calls.
     diagnostics: OperationDiagnostics,
+    /// Selected security-record lane retained across native encoding or decoding.
     security: SecurityScope,
 }
 impl<'a> StoreConnection<'a> {
@@ -88,6 +94,7 @@ impl<'a> StoreConnection<'a> {
         self.diagnostics.clone()
     }
 
+    /// Encode through this operation's selected security lane and retain narrow-error context.
     pub(super) fn encode_security<T: serde::Serialize + ?Sized>(
         &self,
         value: &T,
@@ -139,10 +146,13 @@ impl<'a> StoreConnection<'a> {
 pub(crate) struct StoreRows {
     /// SQLx has already settled statement execution before releasing its borrow.
     rows: std::vec::IntoIter<TursoRow>,
+    /// Selected security-record lane retained across native encoding or decoding.
     security: SecurityScope,
+    /// Operation-private diagnostic carrier shared with the connection owner.
     diagnostics: OperationDiagnostics,
 }
 impl StoreRows {
+    /// Return the number of native rows not yet moved from this finite result owner.
     pub(super) fn remaining(&self) -> usize {
         self.rows.len()
     }
@@ -153,6 +163,8 @@ impl StoreRows {
         Ok(self.rows.next())
     }
 
+    /// Borrow one text column and decode its versioned security envelope.
+    /// Invalid native columns become corruption; prepared failures retain diagnostics.
     pub(super) fn decode_security<T: serde::de::DeserializeOwned>(
         &self,
         row: &TursoRow,
@@ -207,6 +219,7 @@ store_value!(
 );
 
 impl StoreValue for SecurityText {
+    /// Move or borrow encoded security text into the native SQL argument representation.
     fn append(self, arguments: &mut TursoArguments) -> Result<(), sqlx::Error> {
         match self {
             Self::Ordinary(text) => text.append(arguments),

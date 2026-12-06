@@ -25,7 +25,7 @@ Rust APIs and deliberate adaptations of the source contracts.
 | Interpreter.fs protected execution and Bracket.fs finalization | `uninterruptible`, `on_interrupt`, `ensuring`, `ensuring_with`, ordered cleanup accumulation |
 | Resource.fs / Bracket.fs acquisition ownership | `ResourceBinding`, invalidatable `ResourceValue`, single-use `Release`, borrowed `PrimaryOutcomeRef` |
 | EffectBuilder.fs resource-aware Bind | safe sealed macro dispatch for Effect/ResourceBinding |
-| Rust observer/driver ownership | `owned_run` / `owned_run_cancellable`, `RunDriver` / `RunObserver` |
+| Rust observer/driver ownership | `try_owned_run_with_frames` / `try_owned_run_cancellable_with_frames`, `RunDriver` / `RunObserver` |
 | Scope.fs dynamic registration / concurrent close | `Scope::scoped`, `acquire`, `add_finalizer`, `add_release`, `close`, `closed`; the owner retains canonical E while closers share status |
 | Fiber.fs scoped children / repeat observation | Scope::fork, Fiber owned join/await_exit/interrupt, shared await_exit_shared/interrupt_shared, status-only settled, SharedExit borrowed inspection |
 | Linked child cancellation | Cancellation::child, iterative descendant request and ancestor destruction; child token comes from active interpreter context |

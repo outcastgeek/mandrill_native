@@ -54,6 +54,8 @@ impl WorkflowDefinitionId {
     ///
     /// # Returns
     /// Type: `Result<Self, WorkflowIdentityError>`.
+    /// # Errors
+    /// Returns `WorkflowIdentityError::Empty` if the identity is empty or contains only whitespace.
     pub fn new(value: impl Into<Arc<str>>) -> Result<Self, WorkflowIdentityError> {
         let value = value.into();
         if value.trim().is_empty() {
@@ -571,6 +573,8 @@ impl<I: Send + 'static, A: Send + 'static, E: Send + 'static> WorkflowDefinition
     ///
     /// # Returns
     /// Type: `Result<JsonValue, SchemaIssue>`.
+    /// # Errors
+    /// Returns the registered schema codec error if the supplied value fails validation.
     pub fn encode_input(&self, input: &I) -> Result<JsonValue, SchemaIssue> {
         self.input.encode_ref(input)
     }
@@ -586,6 +590,8 @@ impl<I: Send + 'static, A: Send + 'static, E: Send + 'static> WorkflowDefinition
     ///
     /// # Returns
     /// Type: `Result<A, SchemaIssue>`.
+    /// # Errors
+    /// Returns the registered schema codec error if the supplied value fails validation.
     pub fn decode_success(&self, value: &JsonValue) -> Result<A, SchemaIssue> {
         self.success.decode_ref(value)
     }
@@ -601,6 +607,8 @@ impl<I: Send + 'static, A: Send + 'static, E: Send + 'static> WorkflowDefinition
     ///
     /// # Returns
     /// Type: `Result<E, SchemaIssue>`.
+    /// # Errors
+    /// Returns the registered schema codec error if the supplied value fails validation.
     pub fn decode_error(&self, value: &JsonValue) -> Result<E, SchemaIssue> {
         self.error.decode_ref(value)
     }
@@ -635,6 +643,8 @@ impl<I: Send + 'static, A: Send + 'static, E: Send + 'static> WorkflowDefinition
     ///
     /// # Returns
     /// Type: `Result<Arc<[u8]>, WorkflowCodecError>`.
+    /// # Errors
+    /// Returns schema encoding or JSON serialization/limit errors before producing input bytes.
     pub fn encode_input_bytes(&self, input: &I) -> Result<Arc<[u8]>, WorkflowCodecError> {
         let value = self
             .input
@@ -655,6 +665,8 @@ impl<I: Send + 'static, A: Send + 'static, E: Send + 'static> WorkflowDefinition
     ///
     /// # Returns
     /// Type: `Result<I, WorkflowCodecError>`.
+    /// # Errors
+    /// Returns JSON decoding/limit or schema validation errors for the stored input.
     pub fn decode_input_bytes(&self, bytes: &[u8]) -> Result<I, WorkflowCodecError> {
         let value = decode_json(bytes, self.limits)?;
         self.input
@@ -674,6 +686,8 @@ impl<I: Send + 'static, A: Send + 'static, E: Send + 'static> WorkflowDefinition
     ///
     /// # Returns
     /// Type: `Result<EncodedWorkflowOutcome, WorkflowCodecError>`.
+    /// # Errors
+    /// Returns schema encoding or JSON serialization/limit errors before producing a recorded outcome.
     pub fn encode_outcome(
         &self,
         outcome: &Result<A, E>,
@@ -710,6 +724,8 @@ impl<I: Send + 'static, A: Send + 'static, E: Send + 'static> WorkflowDefinition
     ///
     /// # Returns
     /// Type: `Result<Result<A, E>, WorkflowCodecError>`.
+    /// # Errors
+    /// Returns JSON decoding/limit or schema validation errors when reconstructing the recorded outcome.
     pub fn decode_outcome(
         &self,
         outcome: &EncodedWorkflowOutcome,

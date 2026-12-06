@@ -6,14 +6,20 @@ pub use prepared::{PreparedSchedule, PreparedScheduleAttempt, PreparedScheduleTr
 use crate::internal::destruction::FlatDrop;
 use crate::internal::outcome;
 use crate::internal::runtime::{self, Context, Finish, Step};
-use crate::schedule;
-use crate::{
-    Clock, Defect, Effect, Exit, HasClock, HasRandom, LibraryDefect, Random, UnitInterval,
+use crate::internal::runtime_storage::Once;
+use crate::memory::{
+    ErasedSharedFrame, FramePool, FrameReservation, MemoryError, SharedFrameValue,
 };
-use std::num::{NonZeroU8, NonZeroUsize};
+use crate::{
+    Clock, Defect, Effect, EffectConstruction, Exit, HasClock, HasRandom, LibraryDefect, Random,
+    UnitInterval,
+};
+use std::num::NonZeroU8;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
 use std::time::Duration;
+
+type IntersectionAdmission<I, O, P, S> = Result<Schedule<I, (O, P), S>, MemoryError>;
 
 #[derive(Clone, Copy, Debug)]
 /// Schedule sampling that adds no random jitter.
@@ -31,6 +37,9 @@ pub trait ScheduleSampling<R>: Send + Sync + 'static {
     ///
     /// # Returns
     /// Type: `Result<Option<UnitInterval>, Defect>`.
+    ///
+    /// # Errors
+    /// Returns the selected sampling implementation's defect if obtaining its random sample fails.
     fn sample(env: &R) -> Result<Option<UnitInterval>, Defect>;
 }
 impl<R> ScheduleSampling<R> for Deterministic {
@@ -63,9 +72,9 @@ pub trait CombineSampling<S> {
     /// Combined sampling capability produced by this composition.
     type Combined: Send + Sync + 'static;
 }
-impl CombineSampling<Deterministic> for Deterministic {
+impl CombineSampling<Self> for Deterministic {
     /// Type alias for combined in schedule.
-    type Combined = Deterministic;
+    type Combined = Self;
 }
 impl CombineSampling<Randomized> for Deterministic {
     /// Type alias for combined in schedule.
@@ -73,11 +82,11 @@ impl CombineSampling<Randomized> for Deterministic {
 }
 impl CombineSampling<Deterministic> for Randomized {
     /// Type alias for combined in schedule.
-    type Combined = Randomized;
+    type Combined = Self;
 }
-impl CombineSampling<Randomized> for Randomized {
+impl CombineSampling<Self> for Randomized {
     /// Type alias for combined in schedule.
-    type Combined = Randomized;
+    type Combined = Self;
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -89,6 +98,9 @@ impl GrowthFactor {
     ///
     /// # Returns
     /// Type: `Result<Self, LibraryDefect>`.
+    ///
+    /// # Errors
+    /// Returns `InvalidSchedulePolicy` if the value is non-finite or less than one.
     pub const fn new(value: f64) -> Result<Self, LibraryDefect> {
         if value.is_finite() && value >= NonZeroU8::MIN.get() as f64 {
             Ok(Self(value))
@@ -112,6 +124,9 @@ impl NonnegativeFactor {
     ///
     /// # Returns
     /// Type: `Result<Self, LibraryDefect>`.
+    ///
+    /// # Errors
+    /// Returns `InvalidSchedulePolicy` if the value is non-finite or negative.
     pub const fn new(value: f64) -> Result<Self, LibraryDefect> {
         if value.is_finite() && value >= u8::MIN as f64 {
             Ok(Self(value))
@@ -156,6 +171,48 @@ pub enum ScheduleDecision<I: 'static, O: 'static, S: 'static = Deterministic> {
 /// - `S`: Service or storage type.
 type Policy<I, O, S> =
     Arc<dyn Fn(&I, Duration, Option<UnitInterval>) -> ScheduleDecision<I, O, S> + Send + Sync>;
+type StoredStep<I, O, S> = fn(
+    &ErasedSharedFrame,
+    &FramePool<'static>,
+    &I,
+    Duration,
+    Option<UnitInterval>,
+) -> Result<ScheduleDecision<I, O, S>, MemoryError>;
+
+enum PolicyOwner<I: 'static, O: 'static, S: 'static> {
+    Ordinary(FlatDrop<Policy<I, O, S>>),
+    Counter {
+        state: CounterPolicy,
+        step: fn(CounterPolicy) -> ScheduleDecision<I, O, S>,
+    },
+    Stored {
+        owner: ErasedSharedFrame,
+        frames: FramePool<'static>,
+        step: StoredStep<I, O, S>,
+    },
+    Refused(MemoryError),
+}
+
+#[derive(Clone, Copy)]
+struct CounterPolicy {
+    index: usize,
+    timing: CounterTiming,
+}
+
+#[derive(Clone, Copy)]
+enum CounterTiming {
+    Limit(usize),
+    Spaced(Duration),
+    Exponential {
+        delay: Duration,
+        factor: GrowthFactor,
+    },
+}
+
+struct StoredUnfold<State, F: Send + Sync + 'static> {
+    state: State,
+    transition: SharedFrameValue<F>,
+}
 /// Type alias for transition in schedule.
 ///
 /// # Type parameters
@@ -179,16 +236,37 @@ type Transition<State, I, O> = Arc<
 /// - `O`: Output type. Bound or type: `'static`.
 /// - `S`: Service or storage type. Bound or type: `'static = Deterministic`.
 pub struct Schedule<I: 'static, O: 'static, S: 'static = Deterministic> {
-    policy: FlatDrop<Policy<I, O, S>>,
+    policy: PolicyOwner<I, O, S>,
 }
 impl<I: 'static, O: 'static, S: 'static> Clone for Schedule<I, O, S> {
     ///
     /// # Returns
     /// Type: `Self`.
     fn clone(&self) -> Self {
-        Self {
-            policy: self.policy.clone(),
-        }
+        let policy = match &self.policy {
+            PolicyOwner::Ordinary(policy) => PolicyOwner::Ordinary(policy.clone()),
+            PolicyOwner::Counter { state, step } => PolicyOwner::Counter {
+                state: *state,
+                step: *step,
+            },
+            PolicyOwner::Stored {
+                owner,
+                frames,
+                step,
+            } => match owner
+                .try_clone()
+                .and_then(|owner| Ok((owner, frames.try_clone()?)))
+            {
+                Ok((owner, frames)) => PolicyOwner::Stored {
+                    owner,
+                    frames,
+                    step: *step,
+                },
+                Err(error) => PolicyOwner::Refused(error),
+            },
+            PolicyOwner::Refused(error) => PolicyOwner::Refused(*error),
+        };
+        Self { policy }
     }
 }
 impl<I: 'static, O: 'static, S: Send + Sync + 'static> Schedule<I, O, S> {
@@ -212,7 +290,69 @@ impl<I: 'static, O: 'static, S: Send + Sync + 'static> Schedule<I, O, S> {
         + 'static,
     ) -> Self {
         Self {
-            policy: FlatDrop::new(Arc::new(policy)),
+            policy: PolicyOwner::Ordinary(FlatDrop::new(Arc::new(policy))),
+        }
+    }
+
+    /// Retain a policy callback in the supplied construction bank.
+    pub fn new_with_storage<R, E>(
+        storage: &EffectConstruction<R, E>,
+        policy: impl Fn(&I, Duration, Option<UnitInterval>) -> ScheduleDecision<I, O, S>
+        + Send
+        + Sync
+        + 'static,
+    ) -> Self {
+        Self::policy_in(Some(&storage.recipes), move |_, input, elapsed, sample| {
+            Ok(policy(input, elapsed, sample))
+        })
+        .unwrap_or_else(Self::refused)
+    }
+
+    const fn refused(error: MemoryError) -> Self {
+        Self {
+            policy: PolicyOwner::Refused(error),
+        }
+    }
+
+    fn policy_in<F>(frames: Option<&FramePool<'static>>, policy: F) -> Result<Self, MemoryError>
+    where
+        F: Fn(
+                Option<&FramePool<'static>>,
+                &I,
+                Duration,
+                Option<UnitInterval>,
+            ) -> Result<ScheduleDecision<I, O, S>, MemoryError>
+            + Send
+            + Sync
+            + 'static,
+    {
+        let Some(frames) = frames else {
+            return Ok(Self::new(move |input, elapsed, sample| {
+                policy(None, input, elapsed, sample).unwrap_or_else(|_| {
+                    ScheduleDecision::Invalid(LibraryDefect::ProviderCapacityFull.into())
+                })
+            }));
+        };
+        let owner = frames.reserve()?.initialize_shared(policy).into_erased();
+        Ok(Self {
+            policy: PolicyOwner::Stored {
+                owner,
+                frames: frames.try_clone()?,
+                step: |owner, frames, input, elapsed, sample| {
+                    let policy = owner
+                        .downcast_ref::<F>()
+                        .ok_or(MemoryError::UnsupportedRunContract)?;
+                    policy(Some(frames), input, elapsed, sample)
+                },
+            },
+        })
+    }
+
+    const fn policy_frames(&self) -> Result<Option<&FramePool<'static>>, MemoryError> {
+        match &self.policy {
+            PolicyOwner::Stored { frames, .. } => Ok(Some(frames)),
+            PolicyOwner::Ordinary(_) | PolicyOwner::Counter { .. } => Ok(None),
+            PolicyOwner::Refused(error) => Err(*error),
         }
     }
     /// Evaluate one scheduling decision from the current state and input.
@@ -235,10 +375,95 @@ impl<I: 'static, O: 'static, S: Send + Sync + 'static> Schedule<I, O, S> {
         elapsed: Duration,
         sample: Option<UnitInterval>,
     ) -> ScheduleDecision<I, O, S> {
-        match self.policy.as_ref() {
-            Some(policy) => policy(input, elapsed, sample),
-            None => ScheduleDecision::Invalid(Defect::from(LibraryDefect::MissingScheduleRecipe)),
+        self.step_checked(input, elapsed, sample)
+            .unwrap_or_else(|_| {
+                ScheduleDecision::Invalid(LibraryDefect::ProviderCapacityFull.into())
+            })
+    }
+
+    fn step_checked(
+        &self,
+        input: &I,
+        elapsed: Duration,
+        sample: Option<UnitInterval>,
+    ) -> Result<ScheduleDecision<I, O, S>, MemoryError> {
+        match &self.policy {
+            PolicyOwner::Ordinary(policy) => Ok(policy.as_ref().map_or_else(
+                || ScheduleDecision::Invalid(LibraryDefect::MissingScheduleRecipe.into()),
+                |policy| policy(input, elapsed, sample),
+            )),
+            PolicyOwner::Counter { state, step } => Ok(step(*state)),
+            PolicyOwner::Stored {
+                owner,
+                frames,
+                step,
+            } => step(owner, frames, input, elapsed, sample),
+            PolicyOwner::Refused(error) => Err(*error),
         }
+    }
+
+    /// Store the transition once and admit each next state from the same recipe bank.
+    /// A stored retry or repeat reports exhaustion through its typed capacity policy.
+    pub fn unfold_with_storage<R, E, State, F>(
+        storage: &EffectConstruction<R, E>,
+        state: State,
+        transition: F,
+    ) -> Self
+    where
+        State: Send + Sync + 'static,
+        F: Fn(&State, &I, Duration, Option<UnitInterval>) -> PreparedScheduleTransition<State, O>
+            + Send
+            + Sync
+            + 'static,
+    {
+        let schedule = storage
+            .capture(transition)
+            .and_then(|transition| Self::stored_unfold(&storage.recipes, state, transition));
+        schedule.unwrap_or_else(Self::refused)
+    }
+
+    fn stored_unfold<State, F>(
+        frames: &FramePool<'static>,
+        state: State,
+        transition: SharedFrameValue<F>,
+    ) -> Result<Self, MemoryError>
+    where
+        State: Send + Sync + 'static,
+        F: Fn(&State, &I, Duration, Option<UnitInterval>) -> PreparedScheduleTransition<State, O>
+            + Send
+            + Sync
+            + 'static,
+    {
+        let owner = frames
+            .reserve()?
+            .initialize_shared(StoredUnfold { state, transition })
+            .into_erased();
+        Ok(Self {
+            policy: PolicyOwner::Stored {
+                owner,
+                frames: frames.try_clone()?,
+                step: |owner, frames, input, elapsed, sample| {
+                    let current = owner
+                        .downcast_ref::<StoredUnfold<State, F>>()
+                        .ok_or(MemoryError::UnsupportedRunContract)?;
+                    let decision =
+                        (current.transition.value())(&current.state, input, elapsed, sample);
+                    Ok(match decision {
+                        Ok((output, None)) => ScheduleDecision::Stop(output),
+                        Ok((output, Some((delay, state)))) => ScheduleDecision::Continue {
+                            output,
+                            delay,
+                            next: Self::stored_unfold(
+                                frames,
+                                state,
+                                current.transition.try_clone()?,
+                            )?,
+                        },
+                        Err(defect) => ScheduleDecision::Invalid(defect),
+                    })
+                },
+            },
+        })
     }
     #[must_use]
     /// Build a schedule by repeatedly applying the supplied state transition.
@@ -311,8 +536,21 @@ impl<I: 'static, O: 'static, S: Send + Sync + 'static> Schedule<I, O, S> {
     /// # Returns
     /// Type: `Self`.
     pub fn up_to(self, limit: Duration) -> Self {
-        Self::new(
-            move |input, elapsed, sample| match self.step(input, elapsed, sample) {
+        let frames = self
+            .policy_frames()
+            .and_then(|frames| frames.map(FramePool::try_clone).transpose());
+        frames
+            .and_then(|frames| self.up_to_in(limit, frames.as_ref()))
+            .unwrap_or_else(Self::refused)
+    }
+
+    fn up_to_in(
+        self,
+        limit: Duration,
+        frames: Option<&FramePool<'static>>,
+    ) -> Result<Self, MemoryError> {
+        Self::policy_in(frames, move |frames, input, elapsed, sample| {
+            Ok(match self.step_checked(input, elapsed, sample)? {
                 ScheduleDecision::Continue {
                     output,
                     delay,
@@ -321,7 +559,10 @@ impl<I: 'static, O: 'static, S: Send + Sync + 'static> Schedule<I, O, S> {
                     Some(deadline) if deadline <= limit => ScheduleDecision::Continue {
                         output,
                         delay,
-                        next: next.up_to(limit),
+                        next: match frames {
+                            Some(frames) => next.up_to_in(limit, Some(frames))?,
+                            None => next.up_to(limit),
+                        },
                     },
                     Some(_) => ScheduleDecision::Stop(output),
                     None => ScheduleDecision::Invalid(Defect::from(
@@ -329,8 +570,8 @@ impl<I: 'static, O: 'static, S: Send + Sync + 'static> Schedule<I, O, S> {
                     )),
                 },
                 other @ (ScheduleDecision::Stop(_) | ScheduleDecision::Invalid(_)) => other,
-            },
-        )
+            })
+        })
     }
     /// Add environment-supplied random variation to the schedule delays.
     ///
@@ -345,6 +586,9 @@ impl<I: 'static, O: 'static, S: Send + Sync + 'static> Schedule<I, O, S> {
     ///
     /// # Returns
     /// Type: `Result<Schedule<I, O, Randomized>, LibraryDefect>`.
+    ///
+    /// # Errors
+    /// Returns `InvalidSchedulePolicy` if the minimum jitter factor exceeds the maximum.
     pub fn jitter(
         self,
         minimum: NonnegativeFactor,
@@ -372,24 +616,42 @@ impl<I: 'static, O: 'static, S: Send + Sync + 'static> Schedule<I, O, S> {
         minimum: NonnegativeFactor,
         maximum: NonnegativeFactor,
     ) -> Schedule<I, O, Randomized> {
-        Schedule::new(move |input, elapsed, sample| {
+        let frames = self
+            .policy_frames()
+            .and_then(|frames| frames.map(FramePool::try_clone).transpose());
+        frames
+            .and_then(|frames| self.jitter_in(minimum, maximum, frames.as_ref()))
+            .unwrap_or_else(Schedule::refused)
+    }
+
+    fn jitter_in(
+        self,
+        minimum: NonnegativeFactor,
+        maximum: NonnegativeFactor,
+        frames: Option<&FramePool<'static>>,
+    ) -> Result<Schedule<I, O, Randomized>, MemoryError> {
+        Schedule::policy_in(frames, move |frames, input, elapsed, sample| {
             let Some(sample) = sample else {
-                return ScheduleDecision::Invalid(Defect::from(
+                return Ok(ScheduleDecision::Invalid(Defect::from(
                     LibraryDefect::InvalidSchedulePolicy,
-                ));
+                )));
             };
-            match self.step(input, elapsed, Some(sample)) {
+            Ok(match self.step_checked(input, elapsed, Some(sample))? {
                 ScheduleDecision::Continue {
                     output,
                     delay,
                     next,
                 } => {
-                    let factor = minimum.get() + sample.get() * (maximum.get() - minimum.get());
+                    let factor =
+                        f64::mul_add(sample.get(), maximum.get() - minimum.get(), minimum.get());
                     match Duration::try_from_secs_f64(delay.as_secs_f64() * factor) {
                         Ok(delay) => ScheduleDecision::Continue {
                             output,
                             delay,
-                            next: next.jitter_validated(minimum, maximum),
+                            next: match frames {
+                                Some(frames) => next.jitter_in(minimum, maximum, Some(frames))?,
+                                None => next.jitter_validated(minimum, maximum),
+                            },
                         },
                         Err(_) => ScheduleDecision::Invalid(Defect::from(
                             LibraryDefect::ClockDeadlineOverflow,
@@ -398,7 +660,7 @@ impl<I: 'static, O: 'static, S: Send + Sync + 'static> Schedule<I, O, S> {
                 }
                 ScheduleDecision::Stop(output) => ScheduleDecision::Stop(output),
                 ScheduleDecision::Invalid(defect) => ScheduleDecision::Invalid(defect),
-            }
+            })
         })
     }
     #[must_use]
@@ -423,16 +685,36 @@ impl<I: 'static, O: 'static, S: Send + Sync + 'static> Schedule<I, O, S> {
     where
         S: CombineSampling<T>,
     {
-        Schedule::new(move |input, elapsed, sample| {
-            let left = self.step(input, elapsed, sample);
-            let right = right.step(input, elapsed, sample);
-            match (left, right) {
+        let frames = self.policy_frames().and_then(|left| {
+            left.or(right.policy_frames()?)
+                .map(FramePool::try_clone)
+                .transpose()
+        });
+        frames
+            .and_then(|frames| self.intersect_in(right, frames.as_ref()))
+            .unwrap_or_else(Schedule::refused)
+    }
+
+    fn intersect_in<P: 'static, T: Send + Sync + 'static>(
+        self,
+        right: Schedule<I, P, T>,
+        frames: Option<&FramePool<'static>>,
+    ) -> IntersectionAdmission<I, O, P, S::Combined>
+    where
+        S: CombineSampling<T>,
+    {
+        Schedule::policy_in(frames, move |frames, input, elapsed, sample| {
+            let left = self.step_checked(input, elapsed, sample)?;
+            let right = right.step_checked(input, elapsed, sample)?;
+            Ok(match (left, right) {
                 (ScheduleDecision::Invalid(defect), _) | (_, ScheduleDecision::Invalid(defect)) => {
                     ScheduleDecision::Invalid(defect)
                 }
-                (ScheduleDecision::Stop(a), ScheduleDecision::Stop(b))
-                | (ScheduleDecision::Stop(a), ScheduleDecision::Continue { output: b, .. })
-                | (ScheduleDecision::Continue { output: a, .. }, ScheduleDecision::Stop(b)) => {
+                (
+                    ScheduleDecision::Stop(a) | ScheduleDecision::Continue { output: a, .. },
+                    ScheduleDecision::Stop(b),
+                )
+                | (ScheduleDecision::Stop(a), ScheduleDecision::Continue { output: b, .. }) => {
                     ScheduleDecision::Stop((a, b))
                 }
                 (
@@ -449,9 +731,12 @@ impl<I: 'static, O: 'static, S: Send + Sync + 'static> Schedule<I, O, S> {
                 ) => ScheduleDecision::Continue {
                     output: (a, b),
                     delay: ad.max(bd),
-                    next: an.intersect(bn),
+                    next: match frames {
+                        Some(frames) => an.intersect_in(bn, Some(frames))?,
+                        None => an.intersect(bn),
+                    },
                 },
-            }
+            })
         })
     }
 }
@@ -468,19 +753,10 @@ impl<I: 'static> Schedule<I, usize> {
     /// # Returns
     /// Type: `Self`.
     pub fn recurs(count: usize) -> Self {
-        schedule! {
-        state: usize::default(), step: move |index, _, _, _| {
-                    let next = if *index < count {
-                        let index = index
-                            .checked_add(NonZeroUsize::MIN.get())
-                            .ok_or_else(|| Defect::from(LibraryDefect::ScheduleCountOverflow))?;
-                        Some((Duration::ZERO, index))
-                    } else {
-                        None
-                    };
-                    Ok((*index, next))
-                },
-        }
+        Self::counter(CounterPolicy {
+            index: 0,
+            timing: CounterTiming::Limit(count),
+        })
     }
     #[must_use]
     /// Continue with the caller-specified delay between decisions.
@@ -494,14 +770,10 @@ impl<I: 'static> Schedule<I, usize> {
     /// # Returns
     /// Type: `Self`.
     pub fn spaced(delay: Duration) -> Self {
-        schedule! {
-        state: usize::default(), step: move |index, _, _, _| {
-                    let next = index
-                        .checked_add(NonZeroUsize::MIN.get())
-                        .ok_or_else(|| Defect::from(LibraryDefect::ScheduleCountOverflow))?;
-                    Ok((*index, Some((delay, next))))
-                },
-        }
+        Self::counter(CounterPolicy {
+            index: 0,
+            timing: CounterTiming::Spaced(delay),
+        })
     }
     #[must_use]
     /// Grow each delay by a validated factor until the schedule stops.
@@ -516,15 +788,54 @@ impl<I: 'static> Schedule<I, usize> {
     /// # Returns
     /// Type: `Self`.
     pub fn exponential(initial: Duration, factor: GrowthFactor) -> Self {
-        schedule! {
-        state: (usize::default(), initial), step: move |(index, delay), _, _, _| {
-                        let next_index = index
-                            .checked_add(NonZeroUsize::MIN.get())
-                            .ok_or_else(|| Defect::from(LibraryDefect::ScheduleCountOverflow))?;
-                        let next_delay = Duration::try_from_secs_f64(delay.as_secs_f64() * factor.get())
-                            .map_err(|_| Defect::from(LibraryDefect::ClockDeadlineOverflow))?;
-                        Ok((*index, Some((*delay, (next_index, next_delay)))))
+        Self::counter(CounterPolicy {
+            index: 0,
+            timing: CounterTiming::Exponential {
+                delay: initial,
+                factor,
+            },
+        })
+    }
+
+    fn counter(state: CounterPolicy) -> Self {
+        Self {
+            policy: PolicyOwner::Counter {
+                state,
+                step: Self::counter_step,
+            },
+        }
+    }
+
+    fn counter_step(state: CounterPolicy) -> ScheduleDecision<I, usize> {
+        if let CounterTiming::Limit(limit) = state.timing
+            && state.index >= limit
+        {
+            return ScheduleDecision::Stop(state.index);
+        }
+        let Some(index) = state.index.checked_add(1) else {
+            return ScheduleDecision::Invalid(LibraryDefect::ScheduleCountOverflow.into());
+        };
+        let (delay, timing) = match state.timing {
+            CounterTiming::Limit(_) => (Duration::ZERO, state.timing),
+            CounterTiming::Spaced(delay) => (delay, state.timing),
+            CounterTiming::Exponential { delay, factor } => {
+                let Ok(next) = Duration::try_from_secs_f64(delay.as_secs_f64() * factor.get())
+                else {
+                    return ScheduleDecision::Invalid(LibraryDefect::ClockDeadlineOverflow.into());
+                };
+                (
+                    delay,
+                    CounterTiming::Exponential {
+                        delay: next,
+                        factor,
                     },
+                )
+            }
+        };
+        ScheduleDecision::Continue {
+            output: state.index,
+            delay,
+            next: Self::counter(CounterPolicy { index, timing }),
         }
     }
 }
@@ -594,10 +905,30 @@ impl<A, E> Selection<A, E> for Repeat {
         }
     }
 }
-/// Run one program/schedule step while retaining the previous full outcome; schedule failure is appended without dropping owned primary or cleanup failures.
+struct Series<Schedule, R, E> {
+    schedule: Schedule,
+    storage: Option<EffectConstruction<R, E>>,
+}
+
+fn reserve_continuation<A, E, R, F: Send>(
+    context: &Context,
+    storage: Option<&EffectConstruction<R, E>>,
+) -> Result<Option<FrameReservation<'static, F>>, Exit<A, E>> {
+    storage
+        .map(|storage| {
+            context
+                .frames()
+                .ok_or(MemoryError::MissingRuntimeStorage)
+                .and_then(crate::memory::FramePool::reserve)
+                .map_err(|error| runtime::capacity_failure(storage.on_capacity, error))
+        })
+        .transpose()
+}
+
+/// Run an attempt while retaining its full outcome through the next decision and wait.
 fn attempt<A, E, R, O, S, T>(
     program: Effect<A, E, R>,
-    schedule: Schedule<T::Input, O, S>,
+    series: Series<Schedule<T::Input, O, S>, R, E>,
     started: Duration,
     env: Arc<R>,
     context: Context,
@@ -612,96 +943,210 @@ where
     T: Selection<A, E> + Send + 'static,
     T::Input: 'static,
 {
-    let repeated = program.clone();
-    program.execute(
-        Arc::clone(&env),
-        context.clone(),
-        runtime::continuation(move |raw| {
-            let previous = runtime::publish(raw, &context);
-            let Some(input) = T::selected(&previous) else {
-                return runtime::finish(finish, previous);
-            };
-            let decision = catch_unwind(AssertUnwindSafe(|| {
-                let elapsed = env
-                    .clock()
-                    .now()
-                    .checked_sub(started)
-                    .ok_or_else(|| Defect::from(LibraryDefect::ClockDeadlineOverflow))?;
-                let sample = S::sample(&env)?;
-                Ok::<_, Defect>(schedule.step(input, elapsed, sample))
-            }));
-            let decision = match decision {
-                Ok(Ok(decision)) => decision,
-                Ok(Err(defect)) => {
-                    return runtime::finish(
-                        finish,
-                        outcome::append_cleanup(previous, Exit::Die(defect)),
-                    );
-                }
-                Err(panic) => {
-                    return runtime::finish(
+    let Series { schedule, storage } = series;
+    let stored = storage.is_some();
+    let settle = move |finish: Finish<A, E>, outcome| {
+        if stored {
+            finish.call(outcome).unwrap_or(Step::Done)
+        } else {
+            runtime::finish(finish, outcome)
+        }
+    };
+    let repeated = match retain_repeated_recipe(&program, stored) {
+        Ok(repeated) => repeated,
+        Err(error) => return settle(finish, schedule_capacity_failure(storage.as_ref(), error)),
+    };
+    let frame = match reserve_continuation(&context, storage.as_ref()) {
+        Ok(frame) => frame,
+        Err(failure) => return settle(finish, failure),
+    };
+    let program_env = Arc::clone(&env);
+    let program_context = match context.try_capture() {
+        Ok(context) => context,
+        Err(error) => return settle(finish, schedule_capacity_failure(storage.as_ref(), error)),
+    };
+    let completed = move |raw| {
+        let previous = runtime::publish(raw, &context);
+        let Some(input) = T::selected(&previous) else {
+            return settle(finish, previous);
+        };
+        let decision = match decide_schedule(&schedule, input, env.as_ref(), started, stored) {
+            Ok(decision) => decision,
+            Err(DecisionFailure::Capacity(error)) => {
+                let failure = schedule_capacity_failure(storage.as_ref(), error);
+                return settle(finish, discard_previous_on_failure(previous, failure));
+            }
+            Err(DecisionFailure::Defect(defect)) => {
+                return settle(finish, outcome::append_cleanup(previous, Exit::Die(defect)));
+            }
+        };
+        match decision {
+            ScheduleDecision::Stop(output) => {
+                settle(finish, discard_schedule_output(output, previous))
+            }
+            ScheduleDecision::Invalid(defect) => {
+                settle(finish, outcome::append_cleanup(previous, Exit::Die(defect)))
+            }
+            ScheduleDecision::Continue {
+                output,
+                delay,
+                next,
+            } => {
+                if let Err(panic) = catch_unwind(AssertUnwindSafe(|| drop(output))) {
+                    return settle(
                         finish,
                         outcome::append_cleanup(previous, Exit::Die(Defect::from_panic(panic))),
                     );
                 }
-            };
-            match decision {
-                ScheduleDecision::Stop(output) => {
-                    match catch_unwind(AssertUnwindSafe(|| drop(output))) {
-                        Ok(()) => runtime::finish(finish, previous),
-                        Err(panic) => runtime::finish(
-                            finish,
-                            outcome::append_cleanup(previous, Exit::Die(Defect::from_panic(panic))),
-                        ),
+                let frame = match reserve_continuation(&context, storage.as_ref()) {
+                    Ok(frame) => frame,
+                    Err(failure) => {
+                        return settle(finish, discard_previous_on_failure(previous, failure));
                     }
-                }
-                ScheduleDecision::Invalid(defect) => {
-                    runtime::finish(finish, outcome::append_cleanup(previous, Exit::Die(defect)))
-                }
-                ScheduleDecision::Continue {
-                    output,
-                    delay,
-                    next,
-                } => {
-                    if let Err(panic) = catch_unwind(AssertUnwindSafe(|| drop(output))) {
-                        return runtime::finish(
-                            finish,
-                            outcome::append_cleanup(previous, Exit::Die(Defect::from_panic(panic))),
-                        );
+                };
+                let sleep = storage
+                    .as_ref()
+                    .map(|storage| crate::effect! { sleep; storage: storage, duration: delay, });
+                let sleep_env = Arc::clone(&env);
+                let sleep_context = match context.try_capture() {
+                    Ok(context) => context,
+                    Err(error) => {
+                        let failure = schedule_capacity_failure(storage.as_ref(), error);
+                        return settle(finish, discard_previous_on_failure(previous, failure));
                     }
-                    Effect::<(), E, R>::sleep(delay).execute(
-                        Arc::clone(&env),
-                        context.clone(),
-                        runtime::continuation(move |slept| {
-                            let discarded = catch_unwind(AssertUnwindSafe(|| drop(previous)));
-                            match slept.into_failure() {
-                                Ok(()) => match discarded {
-                                    Ok(()) => attempt::<A, E, R, O, S, T>(
-                                        repeated, next, started, env, context, finish,
-                                    ),
-                                    Err(panic) => runtime::finish(
-                                        finish,
-                                        Exit::Die(Defect::from_panic(panic)),
-                                    ),
-                                },
-                                Err(failure) => runtime::finish(
-                                    finish,
-                                    match discarded {
-                                        Ok(()) => failure,
-                                        Err(panic) => outcome::append_cleanup(
-                                            failure,
-                                            Exit::Die(Defect::from_panic(panic)),
-                                        ),
-                                    },
-                                ),
-                            }
-                        }),
-                    )
-                }
+                };
+                let next = Series {
+                    schedule: next,
+                    storage,
+                };
+                let slept = move |slept: Exit<(), E>| match discard_after_sleep(previous, slept)
+                    .into_failure()
+                {
+                    Ok(()) => {
+                        attempt::<A, E, R, O, S, T>(repeated, next, started, env, context, finish)
+                    }
+                    Err(failure) => settle(finish, failure),
+                };
+                let continuation = match frame {
+                    Some(frame) => Once::prepared(frame, slept),
+                    None => runtime::continuation(slept),
+                };
+                dispatch_schedule_sleep(sleep, sleep_env, sleep_context, continuation, delay)
             }
+        }
+    };
+    let continuation = match frame {
+        Some(frame) => Once::prepared(frame, completed),
+        None => runtime::continuation(completed),
+    };
+    program.execute(program_env, program_context, continuation)
+}
+
+fn retain_repeated_recipe<A, E, R>(
+    program: &Effect<A, E, R>,
+    stored: bool,
+) -> Result<Effect<A, E, R>, MemoryError>
+where
+    A: Send + 'static,
+    E: Send + 'static,
+    R: Send + Sync + 'static,
+{
+    if stored {
+        program.try_clone_recipe()
+    } else {
+        Ok(program.clone())
+    }
+}
+
+fn dispatch_schedule_sleep<E, R>(
+    sleep: Option<Effect<(), E, R>>,
+    env: Arc<R>,
+    context: Context,
+    continuation: Finish<(), E>,
+    delay: Duration,
+) -> Step
+where
+    E: Send + 'static,
+    R: HasClock + Send + Sync + 'static,
+{
+    match sleep {
+        Some(sleep) => sleep.execute(env, context, continuation),
+        None => runtime::operation_entry(context, continuation, move |context, finish| {
+            crate::clock::start_ordinary_sleep(delay, env, context, finish)
         }),
+    }
+}
+
+enum DecisionFailure {
+    Capacity(MemoryError),
+    Defect(Defect),
+}
+
+fn decide_schedule<I: 'static, O: 'static, S: ScheduleSampling<R>, R: HasClock>(
+    schedule: &Schedule<I, O, S>,
+    input: &I,
+    env: &R,
+    started: Duration,
+    stored: bool,
+) -> Result<ScheduleDecision<I, O, S>, DecisionFailure> {
+    match catch_unwind(AssertUnwindSafe(|| {
+        let elapsed = env
+            .clock()
+            .now()
+            .checked_sub(started)
+            .ok_or_else(|| Defect::from(LibraryDefect::ClockDeadlineOverflow))?;
+        let sample = S::sample(env)?;
+        Ok::<_, Defect>(if stored {
+            schedule.step_checked(input, elapsed, sample)
+        } else {
+            Ok(schedule.step(input, elapsed, sample))
+        })
+    })) {
+        Ok(Ok(Ok(decision))) => Ok(decision),
+        Ok(Ok(Err(error))) => Err(DecisionFailure::Capacity(error)),
+        Ok(Err(defect)) => Err(DecisionFailure::Defect(defect)),
+        Err(panic) => Err(DecisionFailure::Defect(Defect::from_panic(panic))),
+    }
+}
+
+fn discard_schedule_output<O, A, E>(output: O, previous: Exit<A, E>) -> Exit<A, E> {
+    match catch_unwind(AssertUnwindSafe(|| drop(output))) {
+        Ok(()) => previous,
+        Err(panic) => outcome::append_cleanup(previous, Exit::Die(Defect::from_panic(panic))),
+    }
+}
+
+fn discard_after_sleep<A, E>(previous: Exit<A, E>, slept: Exit<(), E>) -> Exit<(), E> {
+    let discarded = catch_unwind(AssertUnwindSafe(|| drop(previous)));
+    match slept.into_failure() {
+        Ok(()) => match discarded {
+            Ok(()) => Exit::Success(()),
+            Err(panic) => Exit::Die(Defect::from_panic(panic)),
+        },
+        Err(failure) => match discarded {
+            Ok(()) => failure,
+            Err(panic) => outcome::append_cleanup(failure, Exit::Die(Defect::from_panic(panic))),
+        },
+    }
+}
+
+fn discard_previous_on_failure<A, E>(previous: Exit<A, E>, failure: Exit<A, E>) -> Exit<A, E> {
+    match catch_unwind(AssertUnwindSafe(|| drop(previous))) {
+        Ok(()) => failure,
+        Err(panic) => outcome::append_cleanup(failure, Exit::Die(Defect::from_panic(panic))),
+    }
+}
+
+fn schedule_capacity_failure<A, R, E>(
+    storage: Option<&EffectConstruction<R, E>>,
+    error: MemoryError,
+) -> Exit<A, E> {
+    storage.map_or_else(
+        || Exit::Die(LibraryDefect::ProviderCapacityFull.into()),
+        |storage| runtime::capacity_failure(storage.on_capacity, error),
     )
 }
+
 ///
 /// # Type parameters
 /// - `A`: Successful application-value type. Additional bound: `Send + 'static`.
@@ -721,6 +1166,7 @@ where
 fn iterate<A, E, R, O, S, T>(
     program: Effect<A, E, R>,
     schedule: Schedule<T::Input, O, S>,
+    storage: Option<&EffectConstruction<R, E>>,
 ) -> Effect<A, E, R>
 where
     A: Send + 'static,
@@ -731,20 +1177,53 @@ where
     T: Selection<A, E> + Send + 'static,
     T::Input: 'static,
 {
-    Effect::new(move |env: Arc<R>, context, finish| {
+    let retained = match storage {
+        Some(storage) => match storage.try_clone() {
+            Ok(retained) => Some(retained),
+            Err(error) => return Effect::construction_refused(storage, error),
+        },
+        None => None,
+    };
+    let start = move |env: Arc<R>, context, finish: Finish<A, E>| {
+        let schedule = schedule.clone();
+        if let PolicyOwner::Refused(error) = &schedule.policy {
+            return finish
+                .call(schedule_capacity_failure(retained.as_ref(), *error))
+                .unwrap_or(Step::Done);
+        }
+        let (program, storage) = if let Some(storage) = &retained {
+            match program
+                .try_clone_recipe()
+                .and_then(|program| Ok((program, Some(storage.try_clone()?))))
+            {
+                Ok(admitted) => admitted,
+                Err(error) => {
+                    return runtime::finish(
+                        finish,
+                        runtime::capacity_failure(storage.on_capacity, error),
+                    );
+                }
+            }
+        } else {
+            (program.clone(), None)
+        };
         let started = match catch_unwind(AssertUnwindSafe(|| env.clock().now())) {
             Ok(started) => started,
             Err(panic) => return runtime::finish(finish, Exit::Die(Defect::from_panic(panic))),
         };
         attempt::<A, E, R, O, S, T>(
-            program.clone(),
-            schedule.clone(),
+            program,
+            Series { schedule, storage },
             started,
             env,
             context,
             finish,
         )
-    })
+    };
+    match storage {
+        Some(storage) => Effect::new_in(storage, start),
+        None => Effect::new(start),
+    }
 }
 impl<A: Send + 'static, E: Send + 'static, R: HasClock + Send + Sync + 'static> Effect<A, E, R> {
     /// Re-execute typed failures while the supplied schedule permits, using R's clock.
@@ -757,7 +1236,16 @@ impl<A: Send + 'static, E: Send + 'static, R: HasClock + Send + Sync + 'static> 
         self,
         schedule: Schedule<E, O, S>,
     ) -> Self {
-        iterate::<A, E, R, O, S, Retry>(self, schedule)
+        iterate::<A, E, R, O, S, Retry>(self, schedule, None)
+    }
+
+    /// Retry using caller-selected recipe and continuation storage.
+    pub fn retry_with_storage<O: Send + 'static, S: ScheduleSampling<R>>(
+        self,
+        storage: &EffectConstruction<R, E>,
+        schedule: Schedule<E, O, S>,
+    ) -> Self {
+        iterate::<A, E, R, O, S, Retry>(self, schedule, Some(storage))
     }
     /// Re-execute successful results while the schedule continues, using R's clock.
     ///
@@ -768,6 +1256,15 @@ impl<A: Send + 'static, E: Send + 'static, R: HasClock + Send + Sync + 'static> 
         self,
         schedule: Schedule<A, O, S>,
     ) -> Self {
-        iterate::<A, E, R, O, S, Repeat>(self, schedule)
+        iterate::<A, E, R, O, S, Repeat>(self, schedule, None)
+    }
+
+    /// Repeat using caller-selected recipe and continuation storage.
+    pub fn repeat_with_storage<O: Send + 'static, S: ScheduleSampling<R>>(
+        self,
+        storage: &EffectConstruction<R, E>,
+        schedule: Schedule<A, O, S>,
+    ) -> Self {
+        iterate::<A, E, R, O, S, Repeat>(self, schedule, Some(storage))
     }
 }

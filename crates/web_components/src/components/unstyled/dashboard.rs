@@ -1,11 +1,15 @@
+//! Dashboard markup, configuration, and rendering helpers.
+
 #![allow(non_snake_case)]
 
 use crate::components::{ComponentInfo, shared};
 use maud::{Markup, html};
 use std::collections::BTreeMap;
 
+/// Ordered map of named HTML attributes available to component renderers.
 type Attrs = BTreeMap<String, String>;
 
+/// Registry entries identifying the renderers exported by this module.
 pub const COMPONENTS: &[ComponentInfo] = &[
     ComponentInfo {
         family: "unstyled",
@@ -109,16 +113,19 @@ pub const COMPONENTS: &[ComponentInfo] = &[
     },
 ];
 
+/// Adds class and attribute builders to each supplied property type.
 macro_rules! attrs_impl {
     ($name:ident) => {
         impl $name {
             #[must_use]
+            /// Sets `class` and returns the updated properties. Additional CSS classes merged into the rendered element's class list.
             pub fn with_class(mut self, value: impl Into<String>) -> Self {
                 self.class = value.into();
                 self
             }
 
             #[must_use]
+            /// Adds or replaces one named attribute and returns the updated properties.
             pub fn with_attribute(
                 mut self,
                 name: impl Into<String>,
@@ -129,6 +136,7 @@ macro_rules! attrs_impl {
             }
 
             #[must_use]
+            /// Builds attributes from component configuration and supplied attribute values.
             pub fn build_attributes(&self) -> Attrs {
                 self.attributes.clone()
             }
@@ -136,21 +144,30 @@ macro_rules! attrs_impl {
     };
 }
 
+/// Computes attr for the component's markup or client-side bindings.
 fn attr<'a>(attrs: &'a Attrs, name: &str) -> Option<&'a str> {
     shared::attr_value(attrs, name)
 }
 
-fn optional(value: &str) -> Option<&str> {
+/// Computes optional for the component's markup or client-side bindings.
+const fn optional(value: &str) -> Option<&str> {
     if value.is_empty() { None } else { Some(value) }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Default)]
+/// Configuration for rendering dashboard header markup.
 pub struct DashboardHeaderProps {
+    /// Title used when rendering this component.
     pub title: String,
+    /// Description used when rendering this component.
     pub description: String,
+    /// Whether to display search.
     pub show_search: bool,
+    /// Whether to display actions.
     pub show_actions: bool,
+    /// Additional CSS classes merged into the rendered element's class list.
     pub class: String,
+    /// Additional named HTML attributes available to the renderer.
     pub attributes: Attrs,
 }
 
@@ -158,26 +175,31 @@ attrs_impl!(DashboardHeaderProps);
 
 impl DashboardHeaderProps {
     #[must_use]
+    /// Sets `title` and returns the updated properties.
     pub fn with_title(mut self, value: impl Into<String>) -> Self {
         self.title = value.into();
         self
     }
     #[must_use]
+    /// Sets `description` and returns the updated properties.
     pub fn with_description(mut self, value: impl Into<String>) -> Self {
         self.description = value.into();
         self
     }
     #[must_use]
+    /// Sets `show_search` and returns the updated properties.
     pub const fn with_search(mut self, value: bool) -> Self {
         self.show_search = value;
         self
     }
     #[must_use]
+    /// Sets `show_actions` and returns the updated properties.
     pub const fn with_actions(mut self, value: bool) -> Self {
         self.show_actions = value;
         self
     }
     #[must_use]
+    /// Computes classes from `class`.
     pub fn build_classes(&self) -> String {
         shared::build_classes(&[
             "flex flex-col gap-4 pb-6 border-b border-border md:flex-row md:items-center md:justify-between",
@@ -187,17 +209,26 @@ impl DashboardHeaderProps {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
+/// Configuration for rendering aianalysis panel markup.
 pub struct AIAnalysisPanelProps {
+    /// Title used when rendering this component.
     pub title: String,
+    /// Status used when rendering this component.
     pub status: String,
+    /// Displayed result text.
     pub result_text: String,
+    /// Confidence used when rendering this component.
     pub confidence: i32,
+    /// Whether to display actions.
     pub show_actions: bool,
+    /// Additional CSS classes merged into the rendered element's class list.
     pub class: String,
+    /// Additional named HTML attributes available to the renderer.
     pub attributes: Attrs,
 }
 
 impl Default for AIAnalysisPanelProps {
+    /// Creates the initial property values with `confidence = 0`, `show_actions = false`.
     fn default() -> Self {
         Self {
             title: String::new(),
@@ -215,86 +246,120 @@ attrs_impl!(AIAnalysisPanelProps);
 
 impl AIAnalysisPanelProps {
     #[must_use]
+    /// Sets `title` and returns the updated properties.
     pub fn with_title(mut self, value: impl Into<String>) -> Self {
         self.title = value.into();
         self
     }
     #[must_use]
+    /// Sets `status` and returns the updated properties.
     pub fn with_status(mut self, value: impl Into<String>) -> Self {
         self.status = value.into();
         self
     }
     #[must_use]
+    /// Sets `result_text`, `confidence` and returns the updated properties.
     pub fn with_result(mut self, text: impl Into<String>, confidence: i32) -> Self {
         self.result_text = text.into();
         self.confidence = confidence;
         self
     }
     #[must_use]
+    /// Reports whether analyzing for the current configuration.
     pub const fn is_analyzing(&self) -> bool {
         matches!(self.status.as_bytes(), b"analyzing")
     }
     #[must_use]
+    /// Reports whether complete for the current configuration.
     pub const fn is_complete(&self) -> bool {
         matches!(self.status.as_bytes(), b"complete")
     }
     #[must_use]
+    /// Reports whether error for the current configuration.
     pub const fn is_error(&self) -> bool {
         matches!(self.status.as_bytes(), b"error")
     }
     #[must_use]
+    /// Computes classes from `class`.
     pub fn build_classes(&self) -> String {
         shared::build_classes(&["rounded-xl border border-border p-6", self.class.as_str()])
     }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Default)]
+/// Value describing data table column in component rendering.
 pub struct DataTableColumn {
+    /// Key used when rendering this component.
     pub key: String,
+    /// Visible label displayed alongside the component's value or control.
     pub label: String,
+    /// Whether to enable sortable for this component.
     pub sortable: bool,
+    /// CSS width used to size the rendered element.
     pub width: String,
+    /// Alignment token for content within the available space.
     pub align: String,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct DataTableProps {
-    pub columns: Vec<DataTableColumn>,
-    pub rows: Vec<BTreeMap<String, String>>,
-    pub sortable: bool,
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+/// Value describing data table appearance in component rendering.
+pub struct DataTableAppearance {
+    /// Whether to enable striped for this component.
     pub striped: bool,
+    /// Whether to include the component's border styling.
     pub bordered: bool,
+    /// Whether to include the component's hover styling.
     pub hoverable: bool,
-    pub class: String,
-    pub attributes: Attrs,
 }
 
-impl Default for DataTableProps {
+impl Default for DataTableAppearance {
+    /// Creates the initial property values with `striped = false`, `bordered = false`, `hoverable = true`.
     fn default() -> Self {
         Self {
-            columns: Vec::new(),
-            rows: Vec::new(),
-            sortable: false,
             striped: false,
             bordered: false,
             hoverable: true,
-            class: String::new(),
-            attributes: Attrs::new(),
         }
     }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Default)]
+/// Configuration for rendering data table markup.
+pub struct DataTableProps {
+    /// Ordered columns rendered by this component.
+    pub columns: Vec<DataTableColumn>,
+    /// Ordered rows rendered by this component.
+    pub rows: Vec<BTreeMap<String, String>>,
+    /// Whether to enable sortable for this component.
+    pub sortable: bool,
+    /// Appearance used when rendering this component.
+    pub appearance: DataTableAppearance,
+    /// Additional CSS classes merged into the rendered element's class list.
+    pub class: String,
+    /// Additional named HTML attributes available to the renderer.
+    pub attributes: Attrs,
 }
 
 attrs_impl!(DataTableProps);
 
 #[derive(Clone, Debug, Eq, PartialEq, Default)]
+/// Configuration for rendering history item markup.
 pub struct HistoryItemProps {
+    /// DOM identifier used to associate this element with labels and controls.
     pub id: String,
+    /// Title used when rendering this component.
     pub title: String,
+    /// Timestamp used when rendering this component.
     pub timestamp: String,
+    /// Icon used when rendering this component.
     pub icon: String,
+    /// Navigation destination emitted on the rendered link.
     pub href: String,
+    /// Whether this item is selected.
     pub is_selected: bool,
+    /// Additional CSS classes merged into the rendered element's class list.
     pub class: String,
+    /// Additional named HTML attributes available to the renderer.
     pub attributes: Attrs,
 }
 
@@ -302,6 +367,7 @@ attrs_impl!(HistoryItemProps);
 
 impl HistoryItemProps {
     #[must_use]
+    /// Computes classes from `is_selected`, `class`.
     pub fn build_classes(&self) -> String {
         shared::build_classes(&[
             "flex items-center gap-3 px-4 py-3 text-sm transition-colors duration-150",
@@ -316,12 +382,19 @@ impl HistoryItemProps {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Default)]
+/// Configuration for rendering history panel markup.
 pub struct HistoryPanelProps {
+    /// Title used when rendering this component.
     pub title: String,
+    /// Ordered items rendered by this component.
     pub items: Vec<HistoryItemProps>,
+    /// Whether to display clear.
     pub show_clear: bool,
+    /// Displayed empty text.
     pub empty_text: String,
+    /// Additional CSS classes merged into the rendered element's class list.
     pub class: String,
+    /// Additional named HTML attributes available to the renderer.
     pub attributes: Attrs,
 }
 
@@ -329,6 +402,7 @@ attrs_impl!(HistoryPanelProps);
 
 impl HistoryPanelProps {
     #[must_use]
+    /// Computes classes from `class`.
     pub fn build_classes(&self) -> String {
         shared::build_classes(&[
             "flex flex-col rounded-xl border border-border",
@@ -338,73 +412,100 @@ impl HistoryPanelProps {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Default)]
+/// Value describing quick action item in component rendering.
 pub struct QuickActionItem {
+    /// Title used when rendering this component.
     pub title: String,
+    /// Description used when rendering this component.
     pub description: String,
+    /// Navigation destination emitted on the rendered link.
     pub href: String,
+    /// Icon used when rendering this component.
     pub icon: String,
+    /// Badge used when rendering this component.
     pub badge: String,
+    /// Datastar click used when rendering this component.
     pub datastar_click: String,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Default)]
+/// Configuration for rendering quick actions markup.
 pub struct QuickActionsProps {
+    /// Title used when rendering this component.
     pub title: String,
+    /// Ordered actions rendered by this component.
     pub actions: Vec<QuickActionItem>,
+    /// Additional CSS classes merged into the rendered element's class list.
     pub class: String,
+    /// Additional named HTML attributes available to the renderer.
     pub attributes: Attrs,
 }
 
 attrs_impl!(QuickActionsProps);
 
 #[derive(Clone, Debug, Eq, PartialEq, Default)]
+/// Configuration for rendering plan summary card markup.
 pub struct PlanSummaryCardProps {
+    /// Title used when rendering this component.
     pub title: String,
+    /// Plan name used when rendering this component.
     pub plan_name: String,
+    /// Subtitle used when rendering this component.
     pub subtitle: String,
+    /// Usage hint used when rendering this component.
     pub usage_hint: String,
+    /// Displayed primary label.
     pub primary_label: String,
+    /// Navigation destination for the primary link.
     pub primary_href: String,
+    /// Displayed secondary label.
     pub secondary_label: String,
+    /// Navigation destination for the secondary link.
     pub secondary_href: String,
+    /// Additional CSS classes merged into the rendered element's class list.
     pub class: String,
+    /// Additional named HTML attributes available to the renderer.
     pub attributes: Attrs,
 }
 
 attrs_impl!(PlanSummaryCardProps);
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, Default)]
+/// Value describing dashboard action in component rendering.
 pub struct DashboardAction {
+    /// Visible label displayed alongside the component's value or control.
     pub label: String,
+    /// Navigation destination emitted on the rendered link.
     pub href: String,
+    /// Datastar click used when rendering this component.
     pub datastar_click: String,
+    /// Visual variant token used to choose colors and emphasis.
     pub variant: &'static str,
 }
 
-impl Default for DashboardAction {
-    fn default() -> Self {
-        Self {
-            label: String::new(),
-            href: String::new(),
-            datastar_click: String::new(),
-            variant: "",
-        }
-    }
-}
-
 #[derive(Clone, Debug, Eq, PartialEq)]
+/// Configuration for rendering checklist card markup.
 pub struct ChecklistCardProps {
+    /// Title used when rendering this component.
     pub title: String,
+    /// Description used when rendering this component.
     pub description: String,
+    /// Icon used when rendering this component.
     pub icon: String,
+    /// Ordered steps rendered by this component.
     pub steps: Vec<String>,
+    /// Primary action used when rendering this component.
     pub primary_action: DashboardAction,
+    /// Secondary action used when rendering this component.
     pub secondary_action: DashboardAction,
+    /// Additional CSS classes merged into the rendered element's class list.
     pub class: String,
+    /// Additional named HTML attributes available to the renderer.
     pub attributes: Attrs,
 }
 
 impl Default for ChecklistCardProps {
+    /// Creates the initial property values used by this component.
     fn default() -> Self {
         Self {
             title: String::new(),
@@ -422,31 +523,51 @@ impl Default for ChecklistCardProps {
 attrs_impl!(ChecklistCardProps);
 
 #[derive(Clone, Debug, Eq, PartialEq, Default)]
+/// Value describing preview list item in component rendering.
 pub struct PreviewListItem {
+    /// Title used when rendering this component.
     pub title: String,
+    /// Navigation destination emitted on the rendered link.
     pub href: String,
+    /// Icon used when rendering this component.
     pub icon: String,
+    /// Timestamp used when rendering this component.
     pub timestamp: String,
+    /// Timestamp iso used when rendering this component.
     pub timestamp_iso: String,
+    /// Status used when rendering this component.
     pub status: String,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
+/// Configuration for rendering preview list card markup.
 pub struct PreviewListCardProps {
+    /// Title used when rendering this component.
     pub title: String,
+    /// Icon used when rendering this component.
     pub icon: String,
+    /// Ordered items rendered by this component.
     pub items: Vec<PreviewListItem>,
+    /// Displayed empty title.
     pub empty_title: String,
+    /// Displayed empty description.
     pub empty_description: String,
+    /// Currently selected page number in the pagination controls.
     pub current_page: i32,
+    /// Total pages used when rendering this component.
     pub total_pages: i32,
+    /// Navigation destination for the prev link.
     pub prev_href: String,
+    /// Navigation destination for the next link.
     pub next_href: String,
+    /// Additional CSS classes merged into the rendered element's class list.
     pub class: String,
+    /// Additional named HTML attributes available to the renderer.
     pub attributes: Attrs,
 }
 
 impl Default for PreviewListCardProps {
+    /// Creates the initial property values with `current_page = 1`, `total_pages = 1`.
     fn default() -> Self {
         Self {
             title: String::new(),
@@ -467,6 +588,7 @@ impl Default for PreviewListCardProps {
 attrs_impl!(PreviewListCardProps);
 
 #[must_use]
+/// Computes get status classes for the component's markup or client-side bindings.
 pub fn getStatusClasses(status: &str) -> &'static str {
     match status {
         "analyzing" => "bg-primary/10 text-primary",
@@ -477,7 +599,8 @@ pub fn getStatusClasses(status: &str) -> &'static str {
 }
 
 #[must_use]
-pub fn aiAnalysisTitle(props: &AIAnalysisPanelProps) -> &str {
+/// Computes ai analysis title for the component's markup or client-side bindings.
+pub const fn aiAnalysisTitle(props: &AIAnalysisPanelProps) -> &str {
     if props.title.is_empty() {
         "AI analysis"
     } else {
@@ -486,7 +609,8 @@ pub fn aiAnalysisTitle(props: &AIAnalysisPanelProps) -> &str {
 }
 
 #[must_use]
-pub fn historyPanelTitle(props: &HistoryPanelProps) -> &str {
+/// Computes history panel title for the component's markup or client-side bindings.
+pub const fn historyPanelTitle(props: &HistoryPanelProps) -> &str {
     if props.title.is_empty() {
         "History"
     } else {
@@ -495,7 +619,8 @@ pub fn historyPanelTitle(props: &HistoryPanelProps) -> &str {
 }
 
 #[must_use]
-pub fn historyPanelEmptyText(props: &HistoryPanelProps) -> &str {
+/// Computes history panel empty text for the component's markup or client-side bindings.
+pub const fn historyPanelEmptyText(props: &HistoryPanelProps) -> &str {
     if props.empty_text.is_empty() {
         "No history"
     } else {
@@ -504,6 +629,7 @@ pub fn historyPanelEmptyText(props: &HistoryPanelProps) -> &str {
 }
 
 #[must_use]
+/// Computes get header cell classes for the component's markup or client-side bindings.
 pub fn getHeaderCellClasses(col: &DataTableColumn) -> String {
     let align = match col.align.as_str() {
         "center" => "text-center",
@@ -517,14 +643,15 @@ pub fn getHeaderCellClasses(col: &DataTableColumn) -> String {
 }
 
 #[must_use]
+/// Computes get row classes for the component's markup or client-side bindings.
 pub fn getRowClasses(props: &DataTableProps, index: usize) -> String {
     shared::build_classes(&[
-        if props.striped && index % 2 == 1 {
+        if props.appearance.striped && index % 2 == 1 {
             "bg-muted/30"
         } else {
             ""
         },
-        if props.hoverable {
+        if props.appearance.hoverable {
             "hover:bg-muted/50 transition-colors duration-150"
         } else {
             ""
@@ -533,6 +660,7 @@ pub fn getRowClasses(props: &DataTableProps, index: usize) -> String {
 }
 
 #[must_use]
+/// Computes get cell classes for the component's markup or client-side bindings.
 pub fn getCellClasses(col: &DataTableColumn, bordered: bool) -> String {
     let align = match col.align.as_str() {
         "center" => "text-center",
@@ -551,6 +679,7 @@ pub fn getCellClasses(col: &DataTableColumn, bordered: bool) -> String {
 }
 
 #[must_use]
+/// Computes preview list item classes for the component's markup or client-side bindings.
 pub fn previewListItemClasses(status: &str) -> &'static str {
     if status == "active" {
         "border border-primary/30 bg-card"
@@ -560,7 +689,11 @@ pub fn previewListItemClasses(status: &str) -> &'static str {
 }
 
 #[must_use]
-pub fn dashboardActionVariant(action: &DashboardAction, fallback: &'static str) -> &'static str {
+/// Computes dashboard action variant for the component's markup or client-side bindings.
+pub const fn dashboardActionVariant(
+    action: &DashboardAction,
+    fallback: &'static str,
+) -> &'static str {
     if action.variant.is_empty() {
         fallback
     } else {
@@ -569,6 +702,7 @@ pub fn dashboardActionVariant(action: &DashboardAction, fallback: &'static str) 
 }
 
 #[must_use]
+/// Computes analysis status icon for the component's markup or client-side bindings.
 pub fn analysisStatusIcon(status: &str) -> Markup {
     let (name, glyph, class) = match status {
         "analyzing" => ("refresh", "↻", "animate-spin"),
@@ -580,6 +714,7 @@ pub fn analysisStatusIcon(status: &str) -> Markup {
 }
 
 #[must_use]
+/// Renders dashboard header markup.
 pub fn DashboardHeader(props: &DashboardHeaderProps) -> Markup {
     let attrs = props.build_attributes();
     html! {
@@ -602,6 +737,7 @@ pub fn DashboardHeader(props: &DashboardHeaderProps) -> Markup {
 }
 
 #[must_use]
+/// Renders aianalysis panel markup.
 pub fn AIAnalysisPanel(props: &AIAnalysisPanelProps) -> Markup {
     let attrs = props.build_attributes();
     html! {
@@ -653,11 +789,12 @@ pub fn AIAnalysisPanel(props: &AIAnalysisPanelProps) -> Markup {
 }
 
 #[must_use]
+/// Renders data table markup.
 pub fn DataTable(props: &DataTableProps) -> Markup {
     let attrs = props.build_attributes();
     html! {
         div class="overflow-x-auto" {
-            table class=(shared::build_classes(&["w-full text-sm", if props.bordered { "border border-border rounded-lg overflow-hidden" } else { "" }, props.class.as_str()])) data-testid=[attr(&attrs, "data-testid")] {
+            table class=(shared::build_classes(&["w-full text-sm", if props.appearance.bordered { "border border-border rounded-lg overflow-hidden" } else { "" }, props.class.as_str()])) data-testid=[attr(&attrs, "data-testid")] {
                 thead class="bg-muted/50" {
                     tr {
                         @for col in &props.columns {
@@ -674,7 +811,7 @@ pub fn DataTable(props: &DataTableProps) -> Markup {
                     @for (idx, row) in props.rows.iter().enumerate() {
                         tr class=(getRowClasses(props, idx)) {
                             @for col in &props.columns {
-                                td class=(getCellClasses(col, props.bordered)) { (row.get(&col.key).map_or("", String::as_str)) }
+                                td class=(getCellClasses(col, props.appearance.bordered)) { (row.get(&col.key).map_or("", String::as_str)) }
                             }
                         }
                     }
@@ -685,6 +822,7 @@ pub fn DataTable(props: &DataTableProps) -> Markup {
 }
 
 #[must_use]
+/// Computes history item content for the component's markup or client-side bindings.
 pub fn historyItemContent(props: &HistoryItemProps) -> Markup {
     html! {
         span class="flex-shrink-0 text-muted-foreground" { @if props.icon.is_empty() { "file" } @else { (&props.icon) } }
@@ -696,6 +834,7 @@ pub fn historyItemContent(props: &HistoryItemProps) -> Markup {
 }
 
 #[must_use]
+/// Renders history item markup.
 pub fn HistoryItem(props: &HistoryItemProps) -> Markup {
     let attrs = props.build_attributes();
     html! {
@@ -708,6 +847,7 @@ pub fn HistoryItem(props: &HistoryItemProps) -> Markup {
 }
 
 #[must_use]
+/// Renders history panel markup.
 pub fn HistoryPanel(props: &HistoryPanelProps) -> Markup {
     let attrs = props.build_attributes();
     html! {
@@ -731,6 +871,7 @@ pub fn HistoryPanel(props: &HistoryPanelProps) -> Markup {
 }
 
 #[must_use]
+/// Renders simple dashboard header markup.
 pub fn SimpleDashboardHeader(title: &str, description: &str, class: &str) -> Markup {
     DashboardHeader(
         &DashboardHeaderProps::default()
@@ -741,6 +882,7 @@ pub fn SimpleDashboardHeader(title: &str, description: &str, class: &str) -> Mar
 }
 
 #[must_use]
+/// Renders simple aianalysis panel markup.
 pub fn SimpleAIAnalysisPanel(title: &str, status: &str, class: &str) -> Markup {
     AIAnalysisPanel(
         &AIAnalysisPanelProps::default()
@@ -751,6 +893,7 @@ pub fn SimpleAIAnalysisPanel(title: &str, status: &str, class: &str) -> Markup {
 }
 
 #[must_use]
+/// Renders simple history panel markup.
 pub fn SimpleHistoryPanel(title: &str, items: &[&str], class: &str) -> Markup {
     let items = items
         .iter()
@@ -768,6 +911,7 @@ pub fn SimpleHistoryPanel(title: &str, items: &[&str], class: &str) -> Markup {
 }
 
 #[must_use]
+/// Renders quick actions markup.
 pub fn QuickActions(props: &QuickActionsProps) -> Markup {
     let attrs = props.build_attributes();
     html! {
@@ -781,6 +925,7 @@ pub fn QuickActions(props: &QuickActionsProps) -> Markup {
 }
 
 #[must_use]
+/// Renders quick action card markup. Emits client-side event bindings for its controls.
 pub fn QuickActionCard(action: &QuickActionItem) -> Markup {
     let class = "interactive-card h-auto items-start justify-start rounded-xl border border-border bg-card px-4 py-4 text-left hover:bg-muted/50 hover:border-primary/20";
     html! {
@@ -793,6 +938,7 @@ pub fn QuickActionCard(action: &QuickActionItem) -> Markup {
 }
 
 #[must_use]
+/// Computes quick action inner for the component's markup or client-side bindings.
 pub fn quickActionInner(action: &QuickActionItem) -> Markup {
     html! {
         div class="flex w-full items-start gap-3" {
@@ -809,6 +955,7 @@ pub fn quickActionInner(action: &QuickActionItem) -> Markup {
 }
 
 #[must_use]
+/// Renders plan summary card markup.
 pub fn PlanSummaryCard(props: &PlanSummaryCardProps) -> Markup {
     let attrs = props.build_attributes();
     html! {
@@ -830,6 +977,7 @@ pub fn PlanSummaryCard(props: &PlanSummaryCardProps) -> Markup {
 }
 
 #[must_use]
+/// Renders checklist card markup.
 pub fn ChecklistCard(props: &ChecklistCardProps) -> Markup {
     let attrs = props.build_attributes();
     html! {
@@ -853,6 +1001,7 @@ pub fn ChecklistCard(props: &ChecklistCardProps) -> Markup {
 }
 
 #[must_use]
+/// Computes checklist step for the component's markup or client-side bindings.
 pub fn checklistStep(label: &str) -> Markup {
     html! {
         div class="flex items-start gap-3 rounded-2xl bg-muted p-3" {
@@ -863,6 +1012,7 @@ pub fn checklistStep(label: &str) -> Markup {
 }
 
 #[must_use]
+/// Computes dashboard action button for the component's markup or client-side bindings.
 pub fn dashboardActionButton(action: &DashboardAction, fallback: &'static str) -> Markup {
     if action.label.is_empty() {
         html! {}
@@ -887,6 +1037,7 @@ pub fn dashboardActionButton(action: &DashboardAction, fallback: &'static str) -
 }
 
 #[must_use]
+/// Renders preview list card markup.
 pub fn PreviewListCard(props: &PreviewListCardProps) -> Markup {
     let attrs = props.build_attributes();
     html! {
@@ -914,6 +1065,7 @@ pub fn PreviewListCard(props: &PreviewListCardProps) -> Markup {
 }
 
 #[must_use]
+/// Computes preview list item for the component's markup or client-side bindings.
 pub fn previewListItem(item: &PreviewListItem) -> Markup {
     if item.href.is_empty() {
         previewListItemCard(item)
@@ -923,6 +1075,7 @@ pub fn previewListItem(item: &PreviewListItem) -> Markup {
 }
 
 #[must_use]
+/// Computes preview list item card for the component's markup or client-side bindings.
 pub fn previewListItemCard(item: &PreviewListItem) -> Markup {
     html! {
         div class=(shared::build_classes(&[previewListItemClasses(&item.status), "p-2.5"])) {
@@ -940,14 +1093,17 @@ pub fn previewListItemCard(item: &PreviewListItem) -> Markup {
 }
 
 #[cfg(test)]
+/// Rendering and property contract checks for this module.
 mod tests {
     use super::*;
 
+    /// Asserts contains in rendered HTML, reporting the output on failure.
     fn assert_contains(html: &str, expected: &str) {
         assert!(html.contains(expected), "missing `{expected}` in `{html}`");
     }
 
     #[test]
+    /// Verifies helper functions cover variants.
     fn helper_functions_cover_variants() {
         assert_eq!(getStatusClasses("analyzing"), "bg-primary/10 text-primary");
         assert_eq!(getStatusClasses("complete"), "bg-success/10 text-success");
@@ -1003,7 +1159,11 @@ mod tests {
         assert_contains(
             &getRowClasses(
                 &DataTableProps {
-                    striped: true,
+                    appearance: DataTableAppearance {
+                        striped: true,
+
+                        ..DataTableAppearance::default()
+                    },
                     ..Default::default()
                 },
                 1,
@@ -1013,8 +1173,11 @@ mod tests {
         assert_eq!(
             getRowClasses(
                 &DataTableProps {
-                    hoverable: false,
-                    striped: false,
+                    appearance: DataTableAppearance {
+                        striped: false,
+                        hoverable: false,
+                        ..DataTableAppearance::default()
+                    },
                     ..Default::default()
                 },
                 0,
@@ -1069,6 +1232,7 @@ mod tests {
     }
 
     #[test]
+    /// Verifies header analysis table history render html.
     fn header_analysis_table_history_render_html() {
         let header = DashboardHeader(
             &DashboardHeaderProps::default()
@@ -1113,8 +1277,11 @@ mod tests {
         let table = DataTable(&DataTableProps {
             columns,
             rows: vec![row],
-            bordered: true,
-            striped: true,
+            appearance: DataTableAppearance {
+                striped: true,
+                bordered: true,
+                ..DataTableAppearance::default()
+            },
             ..Default::default()
         })
         .into_string();
@@ -1151,6 +1318,7 @@ mod tests {
     }
 
     #[test]
+    /// Verifies data table global sortable width and unbordered variation render html.
     fn data_table_global_sortable_width_and_unbordered_variation_render_html() {
         let columns = vec![DataTableColumn {
             key: "email".to_string(),
@@ -1165,7 +1333,10 @@ mod tests {
             columns,
             rows: vec![row],
             sortable: true,
-            bordered: false,
+            appearance: DataTableAppearance {
+                bordered: false,
+                ..DataTableAppearance::default()
+            },
             class: "compact".to_string(),
             attributes: BTreeMap::from([("data-testid".to_string(), "users-table".to_string())]),
             ..Default::default()
@@ -1181,6 +1352,7 @@ mod tests {
     }
 
     #[test]
+    /// Verifies simple wrappers quick actions and plan render html.
     fn simple_wrappers_quick_actions_and_plan_render_html() {
         assert_contains(
             &SimpleDashboardHeader("Title", "Desc", "extra").into_string(),
@@ -1243,6 +1415,7 @@ mod tests {
     }
 
     #[test]
+    /// Verifies checklist actions preview and status icons render html.
     fn checklist_actions_preview_and_status_icons_render_html() {
         assert_contains(&checklistStep("Add profile").into_string(), "Add profile");
         let primary = DashboardAction {

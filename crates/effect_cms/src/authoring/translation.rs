@@ -18,6 +18,8 @@
 //! forged or replayed stage cannot be constructed through the public contract.
 
 use std::collections::BTreeMap;
+#[cfg(test)]
+mod parser_tests;
 use std::num::NonZeroUsize;
 use std::time::Duration;
 
@@ -28,6 +30,7 @@ use effect::{
 use effect_server::Request;
 use serde::Deserialize;
 
+use super::contracts::AuthoringLanguageNormalizerRef;
 use super::contracts::{
     AuthoringTranslationError, AuthoringTranslationField, AuthoringTranslationInput,
     AuthoringTranslationPatchOptions, AuthoringTranslationRequest, AuthoringTranslationResult,
@@ -38,7 +41,6 @@ use super::patch::{
 };
 use crate::commands::InputBytes;
 use crate::definitions::SharedList;
-use super::contracts::AuthoringLanguageNormalizerRef;
 
 /// The one normalized translation input.
 struct NormalizedTranslation<T, R>
@@ -59,7 +61,7 @@ pub fn normalize_authoring_language(
     lang: &InputBytes,
     normalize: Option<AuthoringLanguageNormalizerRef<'_>>,
 ) -> InputBytes {
-    normalize.map(|f| f(lang)).unwrap_or_else(|| lang.clone()).trim()
+    normalize.map_or_else(|| lang.clone(), |f| f(lang)).trim()
 }
 
 /// Normalize the target languages.
@@ -74,17 +76,12 @@ pub fn normalize_target_languages(
     normalize: Option<AuthoringLanguageNormalizerRef<'_>>,
 ) -> Vec<InputBytes> {
     let source = normalize_authoring_language(source_language, normalize);
-    let mut seen: Vec<InputBytes> = Vec::with_capacity(candidates.len());
     let mut targets = Vec::with_capacity(candidates.len());
     for candidate in candidates {
         let normalized = normalize_authoring_language(candidate, normalize);
-        if normalized.is_empty() || normalized == source {
+        if normalized.is_empty() || normalized == source || targets.contains(&normalized) {
             continue;
         }
-        if seen.contains(&normalized) {
-            continue;
-        }
-        seen.push(normalized.clone());
         targets.push(normalized);
     }
     targets
@@ -112,13 +109,15 @@ pub(super) fn write_normalized_fields<E>(
 ) -> Result<(), E> {
     for field in fields {
         let name = field.name.trim();
-        if name.is_empty() || field.value.trim().is_empty() {
+        if name.is_empty()
+            || crate::validation::trim_unicode_whitespace(field.value.as_bytes()).is_empty()
+        {
             continue;
         }
         write(AuthoringTranslationField {
-            name: name.to_owned(),
+            name,
             value: field.value.clone(),
-            format: field.format.trim().to_owned(),
+            format: field.format.trim(),
         })?;
     }
     Ok(())
@@ -135,7 +134,7 @@ pub fn authoring_field_format_map(
         if name.is_empty() {
             continue;
         }
-        formats.insert(name.to_owned(), field.format.trim().to_owned());
+        formats.insert(name, field.format.trim());
     }
     formats
 }
@@ -144,7 +143,7 @@ pub fn authoring_field_format_map(
 #[derive(Default, Deserialize)]
 struct AuthoringTranslationFieldsResponse {
     #[serde(default)]
-    fields: Option<BTreeMap<String, String>>,
+    fields: Option<BTreeMap<InputBytes, InputBytes>>,
 }
 
 /// Parse the provider's field JSON after fence trimming and escape repair.
@@ -158,17 +157,16 @@ pub fn parse_authoring_translation_fields_json(
     let trimmed = trim_authoring_json_fence(raw);
     let repaired = fix_invalid_json_escapes(trimmed.as_bytes());
     let response: AuthoringTranslationFieldsResponse = serde_json::from_slice(&repaired)?;
-    Ok(response.fields.unwrap_or_default().into_iter().map(|(k,v)| (k.into(),v.into())).collect())
+    Ok(response.fields.unwrap_or_default())
 }
 
 /// Trim one Markdown JSON fence, matching the source's prefix/suffix order.
-fn trim_authoring_json_fence(raw: &str) -> String {
+fn trim_authoring_json_fence(raw: &str) -> &str {
     raw.trim()
         .trim_prefix("```json")
         .trim_prefix("```")
         .trim_suffix("```")
         .trim()
-        .to_owned()
 }
 
 /// Repair backslash escapes that JSON does not recognize inside strings.
@@ -176,66 +174,160 @@ fn trim_authoring_json_fence(raw: &str) -> String {
 /// Recognized escapes are retained; a backslash followed by any other byte is
 /// doubled so the JSON reader sees a literal backslash followed by that byte. A
 /// trailing backslash is left for the JSON reader to reject.
-fn fix_invalid_json_escapes(data: &[u8]) -> Vec<u8> {
-    if !data.contains(&b'\\') {
-        return data.to_vec();
-    }
-    let mut result = Vec::with_capacity(data.len().saturating_add(64));
+fn invalid_json_escape_positions(data: &[u8]) -> impl Iterator<Item = usize> + '_ {
     let mut in_string = false;
     let mut index = 0_usize;
-    while let Some(byte) = data.get(index) {
-        if !in_string {
-            result.push(*byte);
-            if *byte == b'"' {
-                in_string = true;
-            }
-            index += 1;
-            continue;
-        }
-        if *byte == b'\\' {
-            let Some(next) = data.get(index + 1) else {
-                result.push(*byte);
+    std::iter::from_fn(move || {
+        while let Some(byte) = data.get(index) {
+            if !in_string {
+                if *byte == b'"' {
+                    in_string = true;
+                }
                 index += 1;
                 continue;
-            };
-            match *next {
-                b'"' | b'\\' | b'/' | b'b' | b'f' | b'n' | b'r' | b't' => {
-                    result.push(*byte);
-                    result.push(*next);
-                    index += 2;
-                }
-                b'u' => {
-                    result.push(*byte);
-                    result.push(*next);
-                    index += 2;
-                    for _ in 0..4 {
-                        let Some(digit) = data.get(index) else {
-                            break;
-                        };
-                        result.push(*digit);
-                        index += 1;
+            }
+            if *byte == b'\\' {
+                let Some(next) = data.get(index + 1) else {
+                    index += 1;
+                    continue;
+                };
+                match *next {
+                    b'"' | b'\\' | b'/' | b'b' | b'f' | b'n' | b'r' | b't' => {
+                        index += 2;
+                    }
+                    b'u' => {
+                        index += 2;
+                        for _ in 0..4 {
+                            if data.get(index).is_none() {
+                                break;
+                            }
+                            index += 1;
+                        }
+                    }
+                    _ => {
+                        let invalid = index;
+                        index += 2;
+                        return Some(invalid);
                     }
                 }
-                _ => {
-                    result.push(b'\\');
-                    result.push(b'\\');
-                    result.push(*next);
-                    index += 2;
-                }
+                continue;
             }
-            continue;
+            if *byte == b'"' {
+                in_string = false;
+            }
+            index += 1;
         }
-        if *byte == b'"' {
-            in_string = false;
+        None
+    })
+}
+
+fn fix_invalid_json_escapes(data: &[u8]) -> std::borrow::Cow<'_, [u8]> {
+    let mut positions = invalid_json_escape_positions(data);
+    let Some(first) = positions.next() else {
+        return std::borrow::Cow::Borrowed(data);
+    };
+    let mut result = Vec::with_capacity(data.len().saturating_add(64));
+    let mut positions = std::iter::once(first).chain(positions).peekable();
+    for (index, byte) in data.iter().enumerate() {
+        if positions.peek().is_some_and(|invalid| *invalid == index) {
+            result.push(b'\\');
+            let _ = positions.next();
         }
         result.push(*byte);
-        index += 1;
     }
-    result
+    std::borrow::Cow::Owned(result)
+}
+
+pub(super) enum PreparedFieldParseError {
+    Memory(effect::memory::MemoryError),
+    Json(serde_json::Error),
+}
+
+/// The provider path reserves this repair buffer before its HTTP acquisition.
+/// Each invalid escape adds one byte, so twice the response bound suffices.
+pub(super) fn parse_authoring_translation_fields_prepared(
+    raw: &str,
+    repair: &mut effect::memory::Buffer<'static>,
+) -> Result<BTreeMap<InputBytes, InputBytes>, PreparedFieldParseError> {
+    let data = trim_authoring_json_fence(raw).as_bytes();
+    let mut positions = invalid_json_escape_positions(data);
+    let Some(first) = positions.next() else {
+        let response: AuthoringTranslationFieldsResponse =
+            serde_json::from_slice(data).map_err(PreparedFieldParseError::Json)?;
+        return Ok(response.fields.unwrap_or_default());
+    };
+    repair.clear();
+    let mut copied = 0;
+    for index in std::iter::once(first).chain(positions) {
+        repair
+            .extend_from_slice(
+                data.get(copied..index)
+                    .ok_or(PreparedFieldParseError::Memory(
+                        effect::memory::MemoryError::InvalidRange,
+                    ))?,
+            )
+            .map_err(PreparedFieldParseError::Memory)?;
+        repair
+            .extend_from_slice(b"\\")
+            .map_err(PreparedFieldParseError::Memory)?;
+        copied = index;
+    }
+    repair
+        .extend_from_slice(data.get(copied..).ok_or(PreparedFieldParseError::Memory(
+            effect::memory::MemoryError::InvalidRange,
+        ))?)
+        .map_err(PreparedFieldParseError::Memory)?;
+    let response: AuthoringTranslationFieldsResponse =
+        serde_json::from_slice(repair.as_slice()).map_err(PreparedFieldParseError::Json)?;
+    Ok(response.fields.unwrap_or_default())
+}
+
+struct TranslationScopeAuthority<T: Send + 'static, R: Send + Sync + 'static> {
+    storage: effect::EffectConstruction<R, AuthoringTranslationError<T>>,
+    execution: effect::PreparedScopedExecution<AuthoringTranslationError<T>>,
+}
+
+/// Caller-selected scope rows and construction storage for the collection and target deadlines.
+pub struct AuthoringTranslationScopes<T: Send + 'static, R: Send + Sync + 'static> {
+    authority: Result<
+        effect::memory::SharedFrameValue<TranslationScopeAuthority<T, R>>,
+        effect::memory::MemoryError,
+    >,
+}
+
+impl<T: Send + 'static, R: Send + Sync + 'static> AuthoringTranslationScopes<T, R> {
+    /// Retain existing startup owners in the selected recipe storage.
+    ///
+    /// # Errors
+    /// Returns a memory error if the execution/storage owners cannot be retained or their authority cannot be captured in caller-selected storage.
+    pub fn new(
+        storage: &effect::EffectConstruction<R, AuthoringTranslationError<T>>,
+        execution: &effect::PreparedScopedExecution<AuthoringTranslationError<T>>,
+    ) -> Result<Self, effect::memory::MemoryError> {
+        let authority = storage.capture(TranslationScopeAuthority {
+            storage: storage.try_clone()?,
+            execution: execution.try_clone()?,
+        })?;
+        Ok(Self {
+            authority: Ok(authority),
+        })
+    }
+}
+
+impl<T: Send + 'static, R: Send + Sync + 'static> Clone for AuthoringTranslationScopes<T, R> {
+    fn clone(&self) -> Self {
+        let authority = self
+            .authority
+            .as_ref()
+            .map_err(|error| *error)
+            .and_then(effect::memory::SharedFrameValue::try_clone);
+        Self { authority }
+    }
 }
 
 /// Translate one field set for one target under the supplied deadline.
 fn translate_one<T, R>(
+    scopes: &TranslationScopeAuthority<T, R>,
     translator: Option<AuthoringTranslator<T, R>>,
     request: Request,
     input: AuthoringTranslationInput,
@@ -248,17 +340,22 @@ where
     let Some(translator) = translator else {
         return effect_sync! { once; body: move || None };
     };
-    let program = effect_map_error! {
-        program: effect_map! {
-            program: translator(&request, timeout, input),
-            map: Some,
-        },
-        map: AuthoringTranslationError::<T>::Translator,
+    let program = effect::effect! {
+        storage: &scopes.storage;
+        effect_map_error! {
+            program: effect_map! {
+                program: translator(&request, timeout, input.clone()),
+                map: Some,
+            },
+            map: AuthoringTranslationError::<T>::Translator,
+        }?
     };
     if timeout.is_zero() {
         return program;
     }
     effect_timeout! {
+        storage: &scopes.storage,
+        execution: &scopes.execution,
         program: program,
         duration: timeout,
         on_timeout: || AuthoringTranslationError::<T>::Timeout,
@@ -269,8 +366,8 @@ where
 ///
 /// An absent translator keeps the source's `(nil, nil)` result: the effect succeeds
 /// with no result. A zero duration performs the call without a deadline.
-#[must_use]
 pub fn translate_authoring_fields_with_timeout<T, R>(
+    scopes: &AuthoringTranslationScopes<T, R>,
     request: &Request,
     translator: Option<AuthoringTranslator<T, R>>,
     timeout: Duration,
@@ -280,7 +377,23 @@ where
     T: Send + 'static,
     R: HasClock + HasTaskSpawner + Send + Sync + 'static,
 {
-    translate_one(translator, request.clone(), input, timeout)
+    match &scopes.authority {
+        Ok(authority) => translate_one(
+            authority.value(),
+            translator,
+            match request.try_clone() {
+                Ok(request) => request,
+                Err(error) => {
+                    return effect::effect_from_result! { once; result: Err(AuthoringTranslationError::Memory(error)), };
+                }
+            },
+            input,
+            timeout,
+        ),
+        Err(error) => {
+            effect::effect_from_result! { once; result: Err(AuthoringTranslationError::Memory(*error)), }
+        }
+    }
 }
 
 /// Build one translation signal patch.
@@ -289,20 +402,22 @@ where
 /// no-op status patch. Otherwise each target is translated concurrently; the ready
 /// patch carries the done status, the cleared submit-error signals and every
 /// returned field's value/format/has-content signals.
-#[must_use]
 pub fn build_authoring_translation_patch<T, R>(
+    scopes: &AuthoringTranslationScopes<T, R>,
     request: &Request,
     translator: Option<AuthoringTranslator<T, R>>,
     timeout: Duration,
-    translation_request: AuthoringTranslationRequest,
+    translation_request: impl std::borrow::Borrow<AuthoringTranslationRequest>,
     options: AuthoringTranslationPatchOptions,
 ) -> Effect<AuthoringTranslationPatch, AuthoringTranslationError<T>, R>
 where
     T: Send + 'static,
     R: HasClock + HasTaskSpawner + Send + Sync + 'static,
 {
+    let translation_request: &AuthoringTranslationRequest =
+        std::borrow::Borrow::borrow(&translation_request);
     let input = normalize_translation(
-        &translation_request,
+        translation_request,
         options.normalize_language.as_deref(),
         translator,
     );
@@ -312,16 +427,39 @@ where
         return effect_sync! { once; body: move || patch };
     }
 
-    let ready_options = options.clone();
-    let request = request.clone();
-    let field_formats = authoring_field_format_map(&input.fields.to_vec());
-    let targets = input.targets.clone();
-    let fields = input.fields.clone();
-    let scope = input.scope.clone();
-    let source = input.source.clone();
-    let translator = input.translator.clone();
+    let request = match request.try_clone() {
+        Ok(request) => request,
+        Err(error) => {
+            return effect::effect_from_result! { once; result: Err(AuthoringTranslationError::Memory(error)), };
+        }
+    };
+    let NormalizedTranslation {
+        scope,
+        source,
+        targets,
+        fields,
+        translator,
+    } = input;
+    let field_formats = fields.with(authoring_field_format_map);
     let concurrency = NonZeroUsize::new(targets.len()).unwrap_or(NonZeroUsize::MIN);
+    let scopes = match &scopes.authority {
+        Ok(scopes) => scopes,
+        Err(error) => {
+            return effect::effect_from_result! { once; result: Err(AuthoringTranslationError::Memory(*error)), };
+        }
+    };
+    let targets_scopes = match scopes.try_clone() {
+        Ok(retained) => retained,
+        Err(error) => {
+            return effect::effect_from_result! {
+                once; storage: &scopes.value().storage, result: Err(AuthoringTranslationError::Memory(error)),
+            };
+        }
+    };
+    let scopes = scopes.value();
     let program = effect_for_each_concurrent! {
+        storage: &scopes.storage,
+        execution: &scopes.execution,
         concurrency: concurrency,
         values: targets,
         body: move |target: &InputBytes| {
@@ -331,12 +469,12 @@ where
                 target_language: target.clone(),
                 fields: fields.clone(),
             };
-            translate_one(translator.clone(), request.clone(), input, timeout)
+            translate_one(targets_scopes.value(), translator.clone(), match request.try_clone() { Ok(request) => request, Err(error) => return effect::effect_from_result! { once; result: Err(AuthoringTranslationError::Memory(error)), } }, input, timeout)
         },
     };
     effect_map! {
         program: program,
-        map: move |results| ready_patch(&ready_options, &field_formats, &results),
+        map: move |results| ready_patch(&options, &field_formats, &results),
     }
 }
 
@@ -352,12 +490,8 @@ where
 {
     let source = normalize_authoring_language(&request.source_language, normalize);
     NormalizedTranslation {
-        scope: request.scope.trim().to_owned(),
-        targets: normalize_target_languages(
-            &source,
-            &request.target_languages,
-            normalize,
-        ),
+        scope: request.scope.trim(),
+        targets: normalize_target_languages(&source, &request.target_languages, normalize),
         source,
         fields: SharedList::new(normalize_authoring_fields(&request.fields)),
         translator,
@@ -416,12 +550,13 @@ fn ready_patch(
             if let Some(field_format_signal_name) = options.field_format_signal_name.as_ref() {
                 patch.insert(
                     field_format_signal_name(&target, &normalized_field_name),
-                    TranslationSignalValue::Text(
-                        crate::byte_text::encoding_text(field_formats
+                    TranslationSignalValue::Text(crate::byte_text::encoding_text(
+                        field_formats
                             .get(&normalized_field_name)
                             .cloned()
-                            .unwrap_or_default().as_bytes()),
-                    ),
+                            .unwrap_or_default()
+                            .as_bytes(),
+                    )),
                 );
             }
             if let Some(has_content_signal_name) = options.has_content_signal_name.as_ref() {
@@ -437,4 +572,3 @@ fn ready_patch(
     }
     patch
 }
-

@@ -37,15 +37,13 @@
 //! owners, and no table, schema, migration, query, pool, connection or backend is
 //! declared or opened.
 
+/// The selected attachment replacement working set.
 mod prepared;
+/// Derived mutation media state and the resource replacement entry point.
 mod state;
+/// Preview, listing, current-input selection and owner replacement workflows.
 mod workflow;
 
-pub use self::state::{
-    ContentMediaCollectionMutationState, ContentVideoMutationMediaState,
-    ContentVideoMutationMediaStateOptions, build_content_media_collection_mutation_state,
-    build_content_video_mutation_media_state,
-};
 pub use self::prepared::{
     PreparedAttachmentReplaceOptions, PreparedAttachmentRowBuilder, PreparedAttachmentRowPool,
     PreparedAttachmentRowReplacer, PreparedAttachmentRows,
@@ -54,6 +52,11 @@ pub use self::prepared::{
     replace_prepared_media_attachments_from_request,
 };
 pub(crate) use self::prepared::{list_prepared_admitted, reserve_attachment_list};
+pub use self::state::{
+    ContentMediaCollectionMutationState, ContentVideoMutationMediaState,
+    ContentVideoMutationMediaStateOptions, build_content_media_collection_mutation_state,
+    build_content_video_mutation_media_state,
+};
 pub use self::workflow::{
     AttachmentPreviewer, AttachmentReplacer, CurrentMediaAttachmentInputOptions,
     MediaAttachmentAssetLoader, MediaAttachmentItemBuilder, MediaAttachmentItemLoader,

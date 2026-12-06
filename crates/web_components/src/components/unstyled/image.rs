@@ -1,9 +1,12 @@
+//! Image markup, configuration, and rendering helpers.
+
 #![allow(non_snake_case)]
 
 use crate::components::{ComponentInfo, shared};
 use maud::{Markup, html};
 use std::collections::BTreeMap;
 
+/// Registry entries identifying the renderers exported by this module.
 pub const COMPONENTS: &[ComponentInfo] = &[
     ComponentInfo {
         family: "unstyled",
@@ -17,26 +20,42 @@ pub const COMPONENTS: &[ComponentInfo] = &[
     },
 ];
 
+/// Token selecting object fit cover (`cover`).
 pub const OBJECT_FIT_COVER: &str = "cover";
+/// Token selecting object fit contain (`contain`).
 pub const OBJECT_FIT_CONTAIN: &str = "contain";
+/// Token selecting object fit fill (`fill`).
 pub const OBJECT_FIT_FILL: &str = "fill";
+/// Token selecting object fit none (`none`).
 pub const OBJECT_FIT_NONE: &str = "none";
 
 #[derive(Clone, Debug, Eq, PartialEq)]
+/// Configuration for rendering image markup.
 pub struct ImageProps {
+    /// Source URL for the rendered media element.
     pub src: String,
+    /// Alternative text describing the rendered image.
     pub alt: String,
+    /// CSS width used to size the rendered element.
     pub width: String,
+    /// CSS height used to size the rendered element.
     pub height: String,
+    /// Whether to render the component's loading state.
     pub loading: String,
+    /// Object fit used when rendering this component.
     pub object_fit: &'static str,
+    /// Aspect ratio used when rendering this component.
     pub aspect_ratio: &'static str,
+    /// Fallback used when rendering this component.
     pub fallback: String,
+    /// Additional CSS classes merged into the rendered element's class list.
     pub class: String,
+    /// Additional named HTML attributes available to the renderer.
     pub attributes: BTreeMap<String, String>,
 }
 
 impl Default for ImageProps {
+    /// Creates the initial property values used by this component.
     fn default() -> Self {
         Self {
             src: String::new(),
@@ -55,69 +74,79 @@ impl Default for ImageProps {
 
 impl ImageProps {
     #[must_use]
+    /// Sets `src` and returns the updated properties. Source URL for the rendered media element.
     pub fn with_src(mut self, src: impl Into<String>) -> Self {
         self.src = src.into();
         self
     }
 
     #[must_use]
+    /// Sets `alt` and returns the updated properties. Alternative text describing the rendered image.
     pub fn with_alt(mut self, alt: impl Into<String>) -> Self {
         self.alt = alt.into();
         self
     }
 
     #[must_use]
+    /// Sets `width` and returns the updated properties.
     pub fn with_width(mut self, width: impl Into<String>) -> Self {
         self.width = width.into();
         self
     }
 
     #[must_use]
+    /// Sets `height` and returns the updated properties.
     pub fn with_height(mut self, height: impl Into<String>) -> Self {
         self.height = height.into();
         self
     }
 
     #[must_use]
+    /// Sets `loading` and returns the updated properties. Whether to render the component's loading state.
     pub fn with_loading(mut self, loading: impl Into<String>) -> Self {
         self.loading = loading.into();
         self
     }
 
     #[must_use]
+    /// Sets `object_fit` and returns the updated properties.
     pub const fn with_object_fit(mut self, fit: &'static str) -> Self {
         self.object_fit = fit;
         self
     }
 
     #[must_use]
+    /// Sets `aspect_ratio` and returns the updated properties.
     pub const fn with_aspect_ratio(mut self, ratio: &'static str) -> Self {
         self.aspect_ratio = ratio;
         self
     }
 
     #[must_use]
+    /// Sets `fallback` and returns the updated properties.
     pub fn with_fallback(mut self, fallback: impl Into<String>) -> Self {
         self.fallback = fallback.into();
         self
     }
 
     #[must_use]
+    /// Sets `class` and returns the updated properties. Additional CSS classes merged into the rendered element's class list.
     pub fn with_class(mut self, class: impl Into<String>) -> Self {
         self.class = class.into();
         self
     }
 
     #[must_use]
+    /// Adds or replaces one named attribute and returns the updated properties.
     pub fn with_attribute(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
         self.attributes.insert(name.into(), value.into());
         self
     }
 
     #[must_use]
+    /// Computes object fit class from `object_fit`.
     pub fn object_fit_class(&self) -> &'static str {
         match self.object_fit {
-            OBJECT_FIT_COVER => "object-cover",
             OBJECT_FIT_CONTAIN => "object-contain",
             OBJECT_FIT_FILL => "object-fill",
             OBJECT_FIT_NONE => "object-none",
@@ -126,6 +155,7 @@ impl ImageProps {
     }
 
     #[must_use]
+    /// Computes aspect ratio class from `aspect_ratio`.
     pub fn aspect_ratio_class(&self) -> &'static str {
         match self.aspect_ratio {
             shared::ASPECT_RATIO_16X9 => "aspect-video",
@@ -137,6 +167,7 @@ impl ImageProps {
     }
 
     #[must_use]
+    /// Computes classes from `object_fit_class`, `aspect_ratio_class`, `class`.
     pub fn build_classes(&self) -> String {
         shared::build_classes(&[
             "max-w-full",
@@ -147,6 +178,7 @@ impl ImageProps {
     }
 
     #[must_use]
+    /// Builds attributes from component configuration and supplied attribute values.
     pub fn build_attributes(&self) -> BTreeMap<String, String> {
         let mut attrs = self.attributes.clone();
         attrs.insert("src".to_string(), self.src.clone());
@@ -165,14 +197,19 @@ impl ImageProps {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
+/// Value describing gallery image in component rendering.
 pub struct GalleryImage {
+    /// Source URL for the rendered media element.
     pub src: String,
+    /// Alternative text describing the rendered image.
     pub alt: String,
+    /// Caption used when rendering this component.
     pub caption: String,
 }
 
 impl GalleryImage {
     #[must_use]
+    /// Constructs this value from the supplied configuration.
     pub fn new(src: impl Into<String>, alt: impl Into<String>, caption: impl Into<String>) -> Self {
         Self {
             src: src.into(),
@@ -183,16 +220,24 @@ impl GalleryImage {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
+/// Configuration for rendering image gallery markup.
 pub struct ImageGalleryProps {
+    /// Ordered images rendered by this component.
     pub images: Vec<GalleryImage>,
+    /// Cols used when rendering this component.
     pub cols: i32,
+    /// Spacing token between adjacent children.
     pub gap: i32,
+    /// Whether to enable lightbox for this component.
     pub lightbox: bool,
+    /// Additional CSS classes merged into the rendered element's class list.
     pub class: String,
+    /// Additional named HTML attributes available to the renderer.
     pub attributes: BTreeMap<String, String>,
 }
 
 impl Default for ImageGalleryProps {
+    /// Creates the initial property values with `lightbox = false`.
     fn default() -> Self {
         Self {
             images: Vec::new(),
@@ -207,52 +252,61 @@ impl Default for ImageGalleryProps {
 
 impl ImageGalleryProps {
     #[must_use]
+    /// Sets `images` and returns the updated properties.
     pub fn with_images(mut self, images: Vec<GalleryImage>) -> Self {
         self.images = images;
         self
     }
 
     #[must_use]
+    /// Sets `cols` and returns the updated properties.
     pub const fn with_cols(mut self, cols: i32) -> Self {
         self.cols = cols;
         self
     }
 
     #[must_use]
+    /// Sets `gap` and returns the updated properties. Spacing token between adjacent children.
     pub const fn with_gap(mut self, gap: i32) -> Self {
         self.gap = gap;
         self
     }
 
     #[must_use]
+    /// Sets `lightbox` and returns the updated properties.
     pub const fn with_lightbox(mut self, lightbox: bool) -> Self {
         self.lightbox = lightbox;
         self
     }
 
     #[must_use]
+    /// Sets `class` and returns the updated properties. Additional CSS classes merged into the rendered element's class list.
     pub fn with_class(mut self, class: impl Into<String>) -> Self {
         self.class = class.into();
         self
     }
 
     #[must_use]
+    /// Adds or replaces one named attribute and returns the updated properties.
     pub fn with_attribute(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
         self.attributes.insert(name.into(), value.into());
         self
     }
 
     #[must_use]
+    /// Computes classes from `class`.
     pub fn build_classes(&self) -> String {
         shared::build_classes(&["grid", self.class.as_str()])
     }
 
     #[must_use]
+    /// Builds attributes from component configuration and supplied attribute values.
     pub fn build_attributes(&self) -> BTreeMap<String, String> {
         self.attributes.clone()
     }
 
     #[must_use]
+    /// Computes style for the component's markup or client-side bindings.
     pub fn style(&self) -> String {
         format!(
             "grid-template-columns: repeat({}, minmax(0, 1fr)); gap: {}rem;",
@@ -262,6 +316,7 @@ impl ImageGalleryProps {
 }
 
 #[must_use]
+/// Renders image markup.
 pub fn Image(props: &ImageProps) -> Markup {
     let attrs = props.build_attributes();
     html! {
@@ -280,6 +335,7 @@ pub fn Image(props: &ImageProps) -> Markup {
 }
 
 #[must_use]
+/// Renders image gallery markup.
 pub fn ImageGallery(props: &ImageGalleryProps) -> Markup {
     let attrs = props.build_attributes();
     html! {
@@ -319,10 +375,12 @@ pub fn ImageGallery(props: &ImageGalleryProps) -> Markup {
 }
 
 #[cfg(test)]
+/// Rendering and property contract checks for this module.
 mod tests {
     use super::*;
 
     #[test]
+    /// Verifies image default props match go defaults.
     fn image_default_props_match_go_defaults() {
         let props = ImageProps::default();
         assert_eq!(props.loading, "lazy");
@@ -331,6 +389,7 @@ mod tests {
     }
 
     #[test]
+    /// Verifies image helpers cover fit ratio classes and attributes.
     fn image_helpers_cover_fit_ratio_classes_and_attributes() {
         for (fit, expected) in [
             (OBJECT_FIT_COVER, "object-cover"),
@@ -387,6 +446,7 @@ mod tests {
     }
 
     #[test]
+    /// Verifies image renders html with escaped attributes and optional dimensions.
     fn image_renders_html_with_escaped_attributes_and_optional_dimensions() {
         let html = Image(
             &ImageProps::default()
@@ -408,6 +468,7 @@ mod tests {
     }
 
     #[test]
+    /// Verifies gallery default props and helpers match go defaults.
     fn gallery_default_props_and_helpers_match_go_defaults() {
         let props = ImageGalleryProps::default();
         assert_eq!(props.cols, 3);
@@ -438,6 +499,7 @@ mod tests {
     }
 
     #[test]
+    /// Verifies gallery renders images captions and lightbox variations.
     fn gallery_renders_images_captions_and_lightbox_variations() {
         let images = vec![
             GalleryImage::new("/a.png", "A", "Caption <A>"),

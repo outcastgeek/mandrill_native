@@ -1,11 +1,11 @@
 //! Shared Datastar framing; all element payloads are serialized Maud components.
-use maud::Markup;
-use effect::memory::{Buffer, BufferLease, BufferView, MemoryError, SlotPool};
+use effect::memory::{Buffer, BufferLease, BufferView, MemoryError, MetadataLock, SlotPool};
 use effect::{Effect, Exit, NativeContext};
+use effect_server::{BodyWriter, Reply, reply};
+use http::{HeaderName, HeaderValue, header};
+use maud::Markup;
 use std::num::NonZeroUsize;
 use std::sync::Arc;
-use effect_server::{BodyWriter, Reply, reply};
-use http::{header,HeaderName,HeaderValue};
 fn visit_field<E>(
     name: &str,
     mut remaining: &str,
@@ -34,7 +34,11 @@ fn field(event: &mut String, name: &str, value: &str) {
     });
 }
 
-pub(crate) fn component_patch_lease(
+/// Writes a Datastar element patch into the supplied buffer and publishes its initialized view.
+///
+/// # Errors
+/// Returns a memory error if the event exceeds the lease capacity.
+pub fn component_patch_lease(
     mut output: BufferLease<'static>,
     selector: &str,
     mode: &str,
@@ -44,7 +48,11 @@ pub(crate) fn component_patch_lease(
     output.extend_from_slice(b"event: datastar-patch-elements\n")?;
     {
         let mut append = |value: &str| output.extend_from_slice(value.as_bytes());
-        for (name, value) in [("selector", selector), ("mode", mode), ("elements", markup.0.as_str())] {
+        for (name, value) in [
+            ("selector", selector),
+            ("mode", mode),
+            ("elements", markup.0.as_str()),
+        ] {
             if !value.is_empty() {
                 visit_field(name, value, &mut append)?;
             }
@@ -55,14 +63,20 @@ pub(crate) fn component_patch_lease(
     Ok(BufferView::new(output.share()))
 }
 
-pub(crate) fn signal_patch_lease(
+/// Writes a Datastar signal patch into the supplied buffer and publishes its initialized view.
+///
+/// # Errors
+/// Returns a memory error if the event exceeds the lease capacity.
+pub fn signal_patch_lease(
     mut output: BufferLease<'static>,
     signals: &str,
 ) -> Result<BufferView<'static>, MemoryError> {
     output.clear();
     output.extend_from_slice(b"event: datastar-patch-signals\n")?;
     if !signals.is_empty() {
-        visit_field("signals", signals, |value| output.extend_from_slice(value.as_bytes()))?;
+        visit_field("signals", signals, |value| {
+            output.extend_from_slice(value.as_bytes())
+        })?;
     }
     output.extend_from_slice(b"\n")?;
     Ok(BufferView::new(output.share()))
@@ -90,14 +104,22 @@ async fn send_patch<E: Send + 'static, R: Send + Sync + 'static>(
         context: context,
         program: effect_server::stream! { write_lease; writer: writer, view: frame, },
         environment: environment.clone(),
-    }.await {
-        Exit::Success(()) => effect::effect! {
-            run_in_context;
-            context: context,
-            program: effect_server::stream! { flush; writer: writer, },
-            environment: environment,
-        }.await,
-        failure @ (Exit::Fail(_) | Exit::Die(_) | Exit::Interrupted | Exit::FinalizationFailed(_)) => failure,
+    }
+    .await
+    {
+        Exit::Success(()) => {
+            effect::effect! {
+                run_in_context;
+                context: context,
+                program: effect_server::stream! { flush; writer: writer, },
+                environment: environment,
+            }
+            .await
+        }
+        failure @ (Exit::Fail(_)
+        | Exit::Die(_)
+        | Exit::Interrupted
+        | Exit::FinalizationFailed(_)) => failure,
     }
 }
 
@@ -128,7 +150,7 @@ fn prepared_patch_body<E: Send + 'static, R: Send + Sync + 'static>(
                     Exit::FinalizationFailed(failure) => return Exit::FinalizationFailed(failure),
                 };
                 for component in patches.components.iter() {
-                    if context.cancellation().is_requested() {
+                    if match context.cancellation() { Ok(token) => token.is_requested(), Err(error) => return Exit::Die(effect::Defect::from(error)) } {
                         return Exit::Interrupted;
                     }
                     let frame = initial.take().map_or_else(|| patches.frames.try_checkout(), Ok)
@@ -142,7 +164,7 @@ fn prepared_patch_body<E: Send + 'static, R: Send + Sync + 'static>(
                         failure @ (Exit::Fail(_) | Exit::Die(_) | Exit::Interrupted | Exit::FinalizationFailed(_)) => return failure,
                     }
                 }
-                if context.cancellation().is_requested() {
+                if match context.cancellation() { Ok(token) => token.is_requested(), Err(error) => return Exit::Die(effect::Defect::from(error)) } {
                     return Exit::Interrupted;
                 }
                 match initial.take().map_or_else(|| patches.frames.try_checkout(), Ok)
@@ -157,14 +179,20 @@ fn prepared_patch_body<E: Send + 'static, R: Send + Sync + 'static>(
 }
 
 /// Scope one finite sequence of Maud element patches followed by its signal patch.
-pub(crate) fn prepared_event_stream<E: Send + 'static, R: Send + Sync + 'static>(
+pub fn prepared_event_stream<E: Send + 'static, R: Send + Sync + 'static>(
     (selector, mode, components, signals): (Arc<str>, Arc<str>, Arc<[Markup]>, Arc<str>),
     frames: Arc<SlotPool<'static, Buffer<'static>>>,
     maximum_components: NonZeroUsize,
     on_error: impl Fn(MemoryError) -> E + Send + Sync + 'static,
 ) -> Effect<Reply<E, R>, E, R> {
     let count = components.len();
-    let patches = PreparedPatches { selector, mode, components, signals, frames: frames.clone() };
+    let patches = PreparedPatches {
+        selector,
+        mode,
+        components,
+        signals,
+        frames: frames.clone(),
+    };
     let errors: Arc<MapCapacity<E>> = Arc::new(on_error);
     let refusal = errors.clone();
     let reserve = effect::effect_try_sync! {
@@ -199,31 +227,55 @@ pub(crate) fn prepared_event_stream<E: Send + 'static, R: Send + Sync + 'static>
         },
     }
 }
-pub(crate) fn component_patch_event(selector:&str,mode:&str,component:&Markup)->String{
-    let mut event=String::from("event: datastar-patch-elements\n");
-    if !selector.is_empty(){field(&mut event,"selector",selector);}
-    if !mode.is_empty(){field(&mut event,"mode",mode);}
-    if !component.0.as_str().is_empty(){field(&mut event,"elements",component.0.as_str());}
-    field(&mut event,"ifmissing","ignore");event.push('\n');event
+/// Encodes a Datastar element patch with missing-target handling set to ignore.
+pub fn component_patch_event(selector: &str, mode: &str, component: &Markup) -> String {
+    let mut event = String::from("event: datastar-patch-elements\n");
+    if !selector.is_empty() {
+        field(&mut event, "selector", selector);
+    }
+    if !mode.is_empty() {
+        field(&mut event, "mode", mode);
+    }
+    if !component.0.is_empty() {
+        field(&mut event, "elements", component.0.as_str());
+    }
+    field(&mut event, "ifmissing", "ignore");
+    event.push('\n');
+    event
 }
-pub(crate) fn signal_patch_event(signals:&str)->String{
-    let mut event=String::from("event: datastar-patch-signals\n");
-    if !signals.is_empty(){field(&mut event,"signals",signals);}
-    event.push('\n');event
+/// Encodes a Datastar signal patch event from the supplied signal text.
+pub fn signal_patch_event(signals: &str) -> String {
+    let mut event = String::from("event: datastar-patch-signals\n");
+    if !signals.is_empty() {
+        field(&mut event, "signals", signals);
+    }
+    event.push('\n');
+    event
 }
-pub(crate) fn event_reply<E:Send+'static,R:Send+Sync+'static>(event:String)->Reply<E,R>{
+/// Wraps one encoded event in an SSE reply with caching and proxy buffering disabled.
+pub fn event_reply<E: Send + 'static, R: Send + Sync + 'static>(event: String) -> Reply<E, R> {
     reply! {header(header::CONTENT_TYPE,HeaderValue::from_static("text/event-stream"));
-        header(header::CACHE_CONTROL,HeaderValue::from_static("no-cache"));
-        header(header::CONNECTION,HeaderValue::from_static("keep-alive"));
-        header(HeaderName::from_static("x-accel-buffering"),HeaderValue::from_static("no"));text(event);}
+    header(header::CACHE_CONTROL,HeaderValue::from_static("no-cache"));
+    header(header::CONNECTION,HeaderValue::from_static("keep-alive"));
+    header(HeaderName::from_static("x-accel-buffering"),HeaderValue::from_static("no"));text(event);}
 }
 /// Native body ownership preserves event write/flush ordering and terminal failures.
-pub(crate) fn event_stream_reply<E:Send+'static,R:Send+Sync+'static>(events:Vec<String>)->Reply<E,R>{
-    let body=effect_server::stream! {body |writer| {
-        let events=events.clone();let writer=writer.clone();
-        for event in events {if !event.is_empty(){effect_server::stream! { write; writer: writer, bytes: event.into(), }?;effect_server::stream! { flush; writer: writer, }?;}}
+pub fn event_stream_reply<E: Send + 'static, R: Send + Sync + 'static>(
+    events: Vec<String>,
+) -> Reply<E, R> {
+    // The reply consumes its body once, so the producer can own the original frames.
+    let pending = MetadataLock::new(events);
+    let body = effect_server::stream! { body |writer| {
+        let events = pending.with(std::mem::take);
+        let writer = writer;
+        for event in events {
+            if !event.is_empty() {
+                effect_server::stream! { write; writer: writer, bytes: event.into(), }?;
+                effect_server::stream! { flush; writer: writer, }?;
+            }
+        }
     }};
     reply! {header(header::CACHE_CONTROL,HeaderValue::from_static("no-cache"));
-        header(header::CONNECTION,HeaderValue::from_static("keep-alive"));
-        header(HeaderName::from_static("x-accel-buffering"),HeaderValue::from_static("no"));sse(body);}
+    header(header::CONNECTION,HeaderValue::from_static("keep-alive"));
+    header(HeaderName::from_static("x-accel-buffering"),HeaderValue::from_static("no"));sse(body);}
 }

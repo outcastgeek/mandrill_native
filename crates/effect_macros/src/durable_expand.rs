@@ -27,8 +27,7 @@ impl Fold for Lower {
         } else if let Expr::Return(step) = expr {
             let value = step
                 .expr
-                .map(|value| self.fold_expr(*value))
-                .unwrap_or_else(|| parse_quote!(()));
+                .map_or_else(|| parse_quote!(()), |value| self.fold_expr(*value));
             parse_quote!(return ::core::result::Result::Ok(#value))
         } else if matches!(&expr, Expr::While(_) | Expr::Loop(_)) {
             self.error = Some(syn::Error::new_spanned(
@@ -47,17 +46,35 @@ impl Fold for Lower {
 }
 
 /// Build a reusable, deferred durable body; no pre-bind initializer runs at construction.
-pub(crate) fn expand(statements: Vec<Stmt>) -> syn::Result<TokenStream> {
-    expand_body(statements, quote!(from_body))
+pub fn expand(statements: Vec<Stmt>) -> syn::Result<TokenStream> {
+    expand_body(statements, &quote!(from_body), &TokenStream::new())
 }
 
 /// Lower a workflow callback's owned input without adding a hidden payload clone.
 /// The workflow executor rebuilds this callback for each durable evaluation/replay.
-pub(crate) fn expand_once(statements: Vec<Stmt>) -> syn::Result<TokenStream> {
-    expand_body(statements, quote!(from_body_once))
+pub fn expand_once(statements: Vec<Stmt>) -> syn::Result<TokenStream> {
+    expand_body(statements, &quote!(from_body_once), &TokenStream::new())
 }
 
-fn expand_body(statements: Vec<Stmt>, constructor: TokenStream) -> syn::Result<TokenStream> {
+/// Lower an owned durable callback with explicit construction storage and scope authority.
+pub fn expand_once_in(
+    statements: Vec<Stmt>,
+    storage: &Ident,
+    scopes: &Ident,
+) -> syn::Result<TokenStream> {
+    expand_body(
+        statements,
+        &quote!(from_body_once),
+        &quote!(&#storage, &#scopes,),
+    )
+}
+
+/// Split the native prefix and lower durable statements using the selected body constructor.
+fn expand_body(
+    statements: Vec<Stmt>,
+    constructor: &TokenStream,
+    authority: &TokenStream,
+) -> syn::Result<TokenStream> {
     let path = crate::expand::effect_crate_path()?;
     let context = Ident::new("__durable_context", Span::mixed_site());
     let mut lower = Lower {
@@ -73,7 +90,7 @@ fn expand_body(statements: Vec<Stmt>, constructor: TokenStream) -> syn::Result<T
         return Err(error);
     }
     Ok(
-        quote!(#path::workflow::Durable::#constructor(move |#context| {#(#prefix)* async move {
+        quote!(#path::workflow::Durable::#constructor(#authority move |#context| {#(#prefix)* async move {
             #[allow(unreachable_code)] { Ok({ #(#body)* }) }
         } })),
     )

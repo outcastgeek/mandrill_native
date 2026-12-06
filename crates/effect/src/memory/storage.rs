@@ -8,46 +8,76 @@ use std::mem::{DropGuard, MaybeUninit, align_of, size_of};
 use std::ptr::NonNull;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering, fence};
 
+/// Sentinel marking the end of the free list.
 const NONE: usize = usize::MAX;
+/// Alignment required by free-list nodes stored inside free backing ranges.
 const BLOCK_ALIGN: usize = align_of::<FreeBlock>();
 
 #[derive(Clone, Copy)]
+/// Sorted free-list node stored only in a currently unallocated backing range.
 struct FreeBlock {
+    /// Initialized byte length or full backing charge represented by this record.
     length: usize,
+    /// Next free-list link or close-sweep cursor advanced before destruction.
     next: usize,
 }
 #[derive(Clone, Copy)]
+/// Inaccessible allocation prefix recording the full free-list charge and retained-state accounting.
 struct AllocationHeader {
+    /// Original free-block start offset saved in the allocation’s inaccessible header.
     start: usize,
+    /// Initialized byte length or full backing charge represented by this record.
     length: usize,
+    /// Whether this allocation’s full backing is charged as retained.
     retained: bool,
 }
+/// One region’s free-list head and allocation accounting protected by the root gate.
 struct PartitionState {
+    /// Constructor-checked region or slot identity retained for indexed access.
     id: RegionId,
+    /// Free-list head offset or index, with the sentinel representing no free entry.
     head: usize,
+    /// Region allocation counters updated under the root metadata gate.
     usage: MemoryUsage,
 }
+/// Root lifecycle flags protected by the backing owner’s metadata gate.
 struct Control {
+    /// Whether preparation has ended and execution allocation rules now apply.
     sealed: bool,
+    /// Whether new admission has been closed while existing owners may still settle.
     closed: bool,
 }
+/// Shared ownership header retaining allocation layout, synchronization, and payload metadata.
 struct Header {
+    /// Counted owners retaining the initialized header or slot generation.
     references: AtomicUsize,
+    /// Atomic gate serializing mutable allocation and ownership metadata.
     locked: AtomicBool,
+    /// Root lifecycle flags or admitted control-resource counters.
     control: UnsafeCell<Control>,
+    /// Immutable allocation policy governing preparation and execution admission.
     policy: MemoryPolicy,
+    /// Immutable physical backing, control, and padding accounting computed during preparation.
     report: MemoryReport,
+    /// Retained partition descriptors or their checked offset in root storage.
     partitions: usize,
+    /// Fixed initialized element or partition count in this backing.
     count: usize,
+    /// Original allocator retained for matching final deallocation.
     allocator: usize,
+    /// Checked size and alignment used for matching payload placement and deallocation.
     layout: Layout,
-    release: unsafe fn(NonNull<Header>),
+    /// Type-specific final release callback paired with the original owner.
+    release: unsafe fn(NonNull<Self>),
 }
 
+/// Counted backing owner retaining either allocated storage or its exclusive borrowed lifetime.
 pub(super) struct Shared<'a> {
+    /// Non-null pointer into backing retained by this ownership capability.
     pointer: NonNull<Header>,
     // An owned instance uses 'static. Borrowed instances retain the exclusive
     // input borrow until EVERY cloned handle/allocator/allocation is gone.
+    /// Exclusive borrowed-backing lifetime retained by every shared alias.
     lifetime: PhantomData<&'a mut [MaybeUninit<u8>]>,
 }
 // SAFETY: only immutable header fields are read without the atomic lock. Every
@@ -59,6 +89,7 @@ unsafe impl Send for Shared<'_> {}
 unsafe impl Sync for Shared<'_> {}
 
 impl Shared<'_> {
+    /// Retain another counted owner, returning `OwnerLimit` before publishing an alias if the reference count is exhausted.
     pub(super) fn try_clone(&self) -> Result<Self, MemoryError> {
         self.header()
             .references
@@ -77,6 +108,7 @@ impl Shared<'_> {
     }
 }
 impl Drop for Shared<'_> {
+    /// Release this capability’s ownership, completing its guarded retirement before backing can be reused.
     fn drop(&mut self) {
         if self.header().references.fetch_sub(1, Ordering::Release) == 1 {
             fence(Ordering::Acquire);
@@ -87,6 +119,7 @@ impl Drop for Shared<'_> {
     }
 }
 
+/// Round up to a power-of-two alignment, returning invalid-layout or arithmetic-overflow refusal.
 pub(super) fn align_up(value: usize, alignment: usize) -> Result<usize, MemoryError> {
     if !alignment.is_power_of_two() {
         return Err(MemoryError::InvalidLayout);
@@ -97,18 +130,27 @@ pub(super) fn align_up(value: usize, alignment: usize) -> Result<usize, MemoryEr
         .ok_or(MemoryError::ArithmeticOverflow)
 }
 
+/// Checked root layout and offsets for control, retained allocator, region descriptors, and payload.
 struct Shape {
+    /// Checked size and alignment used for matching payload placement and deallocation.
     layout: Layout,
+    /// Original allocator retained for matching final deallocation.
     allocator: usize,
+    /// Retained partition descriptors or their checked offset in root storage.
     partitions: usize,
+    /// Offset at which the checked root layout’s usable payload begins.
     payload: usize,
+    /// Leading alignment bytes charged before the initialized root control.
     prefix: usize,
+    /// Optional region identifier charged for root control and descriptor backing.
     metadata: Option<RegionId>,
+    /// Immutable physical backing, control, and padding accounting computed during preparation.
     report: MemoryReport,
 }
 impl Shape {
     // Called only after checked total/control arithmetic and Layout validation.
     // Every partition's declared allowance includes its leading/trailing padding.
+    /// Compute the aligned usable byte span for the indexed partition from the prevalidated root shape.
     fn span(&self, partitions: &[Partition], index: usize) -> (usize, usize) {
         let metadata = self
             .metadata
@@ -139,6 +181,49 @@ impl Shape {
         (0, 0)
     }
 }
+/// Layout of the actual root control, retained allocator, and copied descriptors.
+pub(super) fn control_layout(allocator: Layout, partitions: usize) -> Result<Layout, MemoryError> {
+    let (control, _) = Layout::new::<Header>()
+        .extend(allocator)
+        .map_err(|_| MemoryError::InvalidLayout)?;
+    let descriptors = Layout::array::<UnsafeCell<PartitionState>>(partitions)
+        .map_err(|_| MemoryError::InvalidLayout)?;
+    control
+        .extend(descriptors)
+        .map(|(layout, _)| layout)
+        .map_err(|_| MemoryError::InvalidLayout)
+}
+
+/// Compute the complete owned root layout including allocator and descriptor control storage.
+pub(super) fn owned_layout(
+    total: Bytes,
+    alignment: usize,
+    partitions: &[Partition],
+    metadata: Option<RegionId>,
+    allocator: Layout,
+) -> Result<Layout, MemoryError> {
+    shape(total, alignment, partitions, metadata, allocator, 0).map(|shape| shape.layout)
+}
+
+/// Minimum fresh, aligned partition spanning one allocation and its exact prefix.
+pub(super) fn fresh_partition_capacity(layout: Layout) -> Result<Bytes, MemoryError> {
+    if layout.size() == 0 {
+        return Ok(Bytes::new(0));
+    }
+    let payload = align_up(
+        size_of::<AllocationHeader>(),
+        layout.align().max(align_of::<AllocationHeader>()),
+    )?;
+    let end = align_up(
+        payload
+            .checked_add(layout.size())
+            .ok_or(MemoryError::ArithmeticOverflow)?,
+        BLOCK_ALIGN,
+    )?;
+    Ok(Bytes::new(end.max(size_of::<FreeBlock>())))
+}
+
+/// Validate root layout, alignment, metadata charge, partition demand, and backing-budget arithmetic.
 fn shape(
     total: Bytes,
     alignment: usize,
@@ -222,10 +307,14 @@ fn shape(
     Ok(shape)
 }
 
+/// Move out the original allocator, retire control, then free the complete backing with its original layout.
+///
+/// # Safety
+/// The pointer must identify the initialized root header allocated with A; all other owners, client allocations, and metadata guards must already be gone.
 unsafe fn release_owned<A: Allocator>(pointer: NonNull<Header>) {
     // SAFETY: last Shared owns the complete initialized block. Move A out before
     // freeing its containing block, and deallocate with the original layout/A.
-    unsafe {
+    let (layout, allocator) = unsafe {
         let header = pointer.as_ref();
         let layout = header.layout;
         let allocator = pointer
@@ -234,10 +323,24 @@ unsafe fn release_owned<A: Allocator>(pointer: NonNull<Header>) {
             .add(header.allocator)
             .cast::<A>()
             .read();
-        std::ptr::drop_in_place(pointer.as_ptr());
-        allocator.deallocate(pointer.cast(), layout);
-    }
+        (layout, allocator)
+    };
+    let mut failures = crate::defect::CleanupUnwinds::new();
+    failures.capture(|| {
+        // SAFETY: the last owner uniquely retires the initialized header.
+        unsafe { std::ptr::drop_in_place(pointer.as_ptr()) };
+    });
+    failures.capture(|| {
+        // SAFETY: the original allocator and layout outlive header retirement.
+        unsafe { allocator.deallocate(pointer.cast(), layout) };
+    });
+    failures.capture(|| drop(allocator));
+    failures.finish();
 }
+/// Destroy initialized root control without freeing the caller-owned backing slice.
+///
+/// # Safety
+/// The pointer must identify the initialized borrowed root header after every other owner and client allocation has retired.
 unsafe fn release_borrowed(pointer: NonNull<Header>) {
     // SAFETY: last Shared ends initialized control lifetime. Caller owns backing;
     // no free occurs. Descriptors contain only atomics/plain values, no drops.
@@ -276,9 +379,9 @@ unsafe fn initialize<'a>(
             let (cursor, usable) = shape.span(partitions, index);
             let head = if usable >= size_of::<FreeBlock>() {
                 pointer
-                    .as_ptr()
                     .add(cursor)
                     .cast::<FreeBlock>()
+                    .as_ptr()
                     .write(FreeBlock {
                         length: usable,
                         next: NONE,
@@ -288,10 +391,10 @@ unsafe fn initialize<'a>(
                 NONE
             };
             pointer
-                .as_ptr()
                 .add(shape.partitions)
                 .cast::<UnsafeCell<PartitionState>>()
                 .add(index)
+                .as_ptr()
                 .write(UnsafeCell::new(PartitionState {
                     id: partition.id,
                     head,
@@ -309,6 +412,7 @@ unsafe fn initialize<'a>(
     }
 }
 
+/// Allocate and initialize one complete checked backing block, retaining the original allocator for final release.
 pub(super) fn owned<A: Allocator + Send + Sync + 'static>(
     total: Bytes,
     alignment: usize,
@@ -329,8 +433,13 @@ pub(super) fn owned<A: Allocator + Send + Sync + 'static>(
         .allocate(shape.layout)
         .map_err(|_| MemoryError::BackingAllocationFailed)?;
     let guard = DropGuard::new((allocation, allocator), |(pointer, allocator)| {
-        // SAFETY: guard exclusively owns the live, not-yet-published allocation.
-        unsafe { allocator.deallocate(pointer.cast(), shape.layout) };
+        let mut failures = crate::defect::CleanupUnwinds::new();
+        failures.capture(|| {
+            // SAFETY: guard exclusively owns the live, not-yet-published allocation.
+            unsafe { allocator.deallocate(pointer.cast(), shape.layout) };
+        });
+        failures.capture(|| drop(allocator));
+        failures.finish();
     });
     if allocation.len() > total.get() {
         return Err(MemoryError::BackingExceedsBudget {
@@ -349,11 +458,12 @@ pub(super) fn owned<A: Allocator + Send + Sync + 'static>(
             .as_ptr()
             .add(shape.allocator)
             .cast::<A>()
-            .write(allocator)
+            .write(allocator);
     };
     Ok(shared)
 }
 
+/// Initialize control and partitions in exclusive borrowed backing, charging alignment prefix and checked total demand.
 pub(super) fn borrowed<'a>(
     total: Bytes,
     alignment: usize,
@@ -390,19 +500,27 @@ pub(super) fn borrowed<'a>(
     Ok(shared)
 }
 
+/// Exclusive metadata access guard that releases its atomic gate when dropped.
 struct Locked<'s, 'a> {
+    /// Retained ownership capability keeping control and backing live.
     shared: &'s Shared<'a>,
 }
 impl Drop for Locked<'_, '_> {
+    /// Release this capability’s ownership, completing its guarded retirement before backing can be reused.
     fn drop(&mut self) {
         self.shared.header().locked.store(false, Ordering::Release);
     }
 }
 impl Locked<'_, '_> {
+    /// Borrow mutable root lifecycle flags while the exclusive metadata gate is held.
     fn control(&mut self) -> &mut Control {
         // SAFETY: this guard holds the unique metadata lock until dropped.
         unsafe { &mut *self.shared.header().control.get() }
     }
+    /// Borrow the indexed initialized region descriptor under the exclusive metadata gate.
+    ///
+    /// # Safety
+    /// The index must be below the initialized descriptor count while this guard holds the root metadata gate.
     unsafe fn partition_unchecked(&mut self, index: usize) -> &mut PartitionState {
         // SAFETY: caller proves index < initialized descriptor count; guard owns
         // the metadata lock. Descriptor storage is separate from user payloads.
@@ -411,13 +529,14 @@ impl Locked<'_, '_> {
                 .shared
                 .pointer
                 .cast::<u8>()
-                .as_ptr()
                 .add(self.shared.header().partitions)
                 .cast::<UnsafeCell<PartitionState>>()
-                .add(index))
+                .add(index)
+                .as_ptr())
             .get()
         }
     }
+    /// Borrow the selected region descriptor if its index exists while holding the metadata gate.
     fn partition(&mut self, index: usize) -> Option<&mut PartitionState> {
         let header = self.shared.header();
         // SAFETY: initialized descriptor slice is disjoint from payload/header;
@@ -427,9 +546,9 @@ impl Locked<'_, '_> {
                 self.shared
                     .pointer
                     .cast::<u8>()
-                    .as_ptr()
                     .add(header.partitions)
-                    .cast::<UnsafeCell<PartitionState>>(),
+                    .cast::<UnsafeCell<PartitionState>>()
+                    .as_ptr(),
                 header.count,
             );
             descriptors.get(index).map(|cell| &mut *cell.get())
@@ -437,13 +556,16 @@ impl Locked<'_, '_> {
     }
 }
 impl Shared<'_> {
-    pub(super) fn policy(&self) -> MemoryPolicy {
+    /// Read the immutable allocation policy selected when this backing was prepared.
+    pub(super) const fn policy(&self) -> MemoryPolicy {
         self.header().policy
     }
-    fn header(&self) -> &Header {
+    /// Borrow the initialized shared header retained by this counted owner.
+    const fn header(&self) -> &Header {
         // SAFETY: every Shared retains a reference to the initialized header.
         unsafe { self.pointer.as_ref() }
     }
+    /// Wait for the short exclusive metadata gate; this does not wait for free payload capacity.
     fn lock(&self) -> Locked<'_, '_> {
         while self
             .header()
@@ -455,12 +577,15 @@ impl Shared<'_> {
         }
         Locked { shared: self }
     }
-    pub(super) fn report(&self) -> MemoryReport {
+    /// Read the immutable root backing and padding report computed at preparation.
+    pub(super) const fn report(&self) -> MemoryReport {
         self.header().report
     }
+    /// Compare backing identity without relying on possibly identical zero-sized payload addresses.
     pub(super) fn same_owner(&self, other: &Self) -> bool {
         self.pointer == other.pointer
     }
+    /// Find the region descriptor by identifier, returning unknown-region refusal if absent.
     pub(super) fn index(&self, id: RegionId) -> Result<usize, MemoryError> {
         let mut lock = self.lock();
         for index in 0..self.header().count {
@@ -470,15 +595,19 @@ impl Shared<'_> {
         }
         Err(MemoryError::UnknownRegion(id))
     }
+    /// Read the selected region’s allocation accounting under the metadata gate.
     pub(super) fn usage(&self, index: usize) -> Option<MemoryUsage> {
         self.lock().partition(index).map(|p| p.usage)
     }
+    /// End preparation admission so the selected execution policy can govern later allocations.
     pub(super) fn seal(&self) {
         self.lock().control().sealed = true;
     }
+    /// Close new admission and retire unused backing while preserving outstanding owners.
     pub(super) fn close(&self) {
         self.lock().control().closed = true;
     }
+    /// Require a sealed bounded-allocation root, rejecting prepared-only or unsealed execution allocation.
     pub(super) fn execution_allocator(&self) -> Result<(), MemoryError> {
         if self.header().policy == MemoryPolicy::PreparedReuse {
             return Err(MemoryError::PreparedOnly);
@@ -488,15 +617,14 @@ impl Shared<'_> {
         }
         Ok(())
     }
-    pub(super) fn allocate(
+    /// Check closed, sealed, prepared-only, and unsupported-alignment refusal before free-list allocation.
+    fn allocation_error(
         &self,
-        index: usize,
+        control: &Control,
         layout: Layout,
         preparation: bool,
-    ) -> Result<NonNull<[u8]>, MemoryError> {
-        let mut lock = self.lock();
-        let control = lock.control();
-        let error = if control.closed {
+    ) -> Option<MemoryError> {
+        if control.closed {
             Some(MemoryError::Closed)
         } else if preparation && control.sealed {
             Some(MemoryError::Sealed)
@@ -511,7 +639,18 @@ impl Shared<'_> {
             })
         } else {
             None
-        };
+        }
+    }
+    /// Allocate from the selected region or bootstrap domain while preserving its layout and lifecycle admission rules.
+    pub(super) fn allocate(
+        &self,
+        index: usize,
+        layout: Layout,
+        preparation: bool,
+    ) -> Result<NonNull<[u8]>, MemoryError> {
+        let mut lock = self.lock();
+        let control = lock.control();
+        let error = self.allocation_error(control, layout, preparation);
         let partition = lock.partition(index).ok_or(MemoryError::InvalidLayout)?;
         if let Some(error) = error {
             partition.usage.rejected_allocations =
@@ -527,13 +666,13 @@ impl Shared<'_> {
                 0,
             ));
         }
-        let base = self.pointer.cast::<u8>().as_ptr();
+        let base = self.pointer.cast::<u8>();
         let mut previous = NONE;
         let mut current = partition.head;
         while current != NONE {
             // SAFETY: the sorted free list is initialized and accessed only under
             // lock; live clients have no access to any of its free ranges.
-            let block = unsafe { base.add(current).cast::<FreeBlock>().read() };
+            let block = unsafe { base.add(current).cast::<FreeBlock>().as_ptr().read() };
             let payload = align_up(
                 current
                     .checked_add(size_of::<AllocationHeader>())
@@ -563,7 +702,7 @@ impl Shared<'_> {
                 // free block; payload alignment was checked. Ranges are disjoint.
                 unsafe {
                     if remainder >= size_of::<FreeBlock>() {
-                        base.add(end).cast::<FreeBlock>().write(FreeBlock {
+                        base.add(end).cast::<FreeBlock>().as_ptr().write(FreeBlock {
                             length: remainder,
                             next: block.next,
                         });
@@ -571,10 +710,11 @@ impl Shared<'_> {
                     if previous == NONE {
                         partition.head = next;
                     } else {
-                        (*base.add(previous).cast::<FreeBlock>()).next = next;
+                        (*base.add(previous).cast::<FreeBlock>().as_ptr()).next = next;
                     }
                     base.add(payload - size_of::<AllocationHeader>())
                         .cast::<AllocationHeader>()
+                        .as_ptr()
                         .write(AllocationHeader {
                             start: current,
                             length: consumed,
@@ -593,7 +733,7 @@ impl Shared<'_> {
                 // SAFETY: nonzero aligned payload is inside the exclusive chosen
                 // block. It remains reserved until matching client deallocation.
                 return Ok(NonNull::slice_from_raw_parts(
-                    unsafe { NonNull::new_unchecked(base.add(payload)) },
+                    unsafe { base.add(payload) },
                     layout.size(),
                 ));
             }
@@ -625,9 +765,9 @@ impl Shared<'_> {
         unsafe {
             let partition = lock.partition_unchecked(index);
             let header = &mut *pointer
-                .as_ptr()
                 .sub(size_of::<AllocationHeader>())
-                .cast::<AllocationHeader>();
+                .cast::<AllocationHeader>()
+                .as_ptr();
             if header.retained != retained {
                 if retained {
                     partition.usage.retained_backing =
@@ -644,6 +784,10 @@ impl Shared<'_> {
             }
         }
     }
+    /// Return the matching live allocation to its original allocator and update physical backing accounting.
+    ///
+    /// # Safety
+    /// The pointer and layout must describe a live allocation from this exact region or allocator; it must no longer be accessed and must be returned exactly once.
     pub(super) unsafe fn deallocate(&self, index: usize, pointer: NonNull<u8>, layout: Layout) {
         if layout.size() == 0 {
             return;
@@ -652,14 +796,16 @@ impl Shared<'_> {
         // SAFETY: every allocator index came from Shared::index on this owner;
         // descriptors are immutable in number/identity for the owner's lifetime.
         let partition = unsafe { lock.partition_unchecked(index) };
-        let base = self.pointer.cast::<u8>().as_ptr();
+        let base = self.pointer.cast::<u8>();
         // SAFETY: caller supplies a live pointer/layout allocated by this exact
         // partition; the inaccessible prefix is initialized and exclusively ours.
         unsafe {
-            let offset = pointer.as_ptr().offset_from(base) as usize;
+            // The matching partition allocation lies at or after this backing base.
+            let offset = pointer.as_ptr().offset_from(base.as_ptr()).cast_unsigned();
             let allocation = base
                 .add(offset - size_of::<AllocationHeader>())
                 .cast::<AllocationHeader>()
+                .as_ptr()
                 .read();
             if allocation.retained {
                 partition.usage.retained_backing =
@@ -669,29 +815,33 @@ impl Shared<'_> {
             let mut current = partition.head;
             while current != NONE && current < allocation.start {
                 previous = current;
-                current = (*base.add(current).cast::<FreeBlock>()).next;
+                current = (*base.add(current).cast::<FreeBlock>().as_ptr()).next;
             }
             let mut block = FreeBlock {
                 length: allocation.length,
                 next: current,
             };
             if current != NONE && allocation.start + block.length == current {
-                let successor = base.add(current).cast::<FreeBlock>().read();
+                let successor = base.add(current).cast::<FreeBlock>().as_ptr().read();
                 block.length += successor.length;
                 block.next = successor.next;
             }
             if previous != NONE
-                && previous + (*base.add(previous).cast::<FreeBlock>()).length == allocation.start
+                && previous + (*base.add(previous).cast::<FreeBlock>().as_ptr()).length
+                    == allocation.start
             {
-                let predecessor = &mut *base.add(previous).cast::<FreeBlock>();
+                let predecessor = &mut *base.add(previous).cast::<FreeBlock>().as_ptr();
                 predecessor.length += block.length;
                 predecessor.next = block.next;
             } else {
-                base.add(allocation.start).cast::<FreeBlock>().write(block);
+                base.add(allocation.start)
+                    .cast::<FreeBlock>()
+                    .as_ptr()
+                    .write(block);
                 if previous == NONE {
                     partition.head = allocation.start;
                 } else {
-                    (*base.add(previous).cast::<FreeBlock>()).next = allocation.start;
+                    (*base.add(previous).cast::<FreeBlock>().as_ptr()).next = allocation.start;
                 }
             }
             partition.usage.active_payload =

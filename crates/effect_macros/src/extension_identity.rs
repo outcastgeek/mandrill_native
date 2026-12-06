@@ -18,10 +18,10 @@ struct Entry {
     /// Explicit inline callback parameters and Effect body.
     inline: Option<Expr>,
     /// Nested typed route roles are parsed by this DSL, rather than as a Rust block.
-    route: Option<Vec<Entry>>,
+    route: Option<Vec<Self>>,
 }
 /// Ordered domain entries preserve configuration evaluation and group ordering.
-struct Entries(Vec<Entry>);
+struct Entries(#[doc = "Identity route entries in their original written order."] Vec<Entry>);
 impl Parse for Entries {
     /// Parse named fields, call-shaped operations and inline Effect error renderers.
     fn parse(input: ParseStream<'_>) -> syn::Result<Self> {
@@ -44,7 +44,7 @@ impl Parse for Entries {
             } else if input.peek(syn::token::Brace) {
                 let content;
                 braced!(content in input);
-                let Entries(route) = content.parse()?;
+                let Self(route) = content.parse()?;
                 (Vec::new(), None, Some(route))
             } else {
                 (
@@ -107,7 +107,7 @@ impl Entry {
     }
 }
 /// Resolve renamed extension dependencies and dispatch the exact required DSL.
-pub(crate) fn expand(name: &str, input: TokenStream) -> syn::Result<TokenStream> {
+pub fn expand(name: &str, input: TokenStream) -> syn::Result<TokenStream> {
     let path = crate::extension_support::crate_path("effect-server-identity")?;
     if matches!(input.clone().into_iter().next(), Some(proc_macro2::TokenTree::Ident(mode))
         if matches!(mode.to_string().as_str(), "sqlx" | "sqlx_kernel" | "initialize"
@@ -134,8 +134,21 @@ fn configured(
 ) -> syn::Result<TokenStream> {
     let allowed: &[&str] = match name {
         "identity" => &["configure"],
-        "identity_store" => &["sqlx", "sqlx_kernel", "initialize", "prepare_invocations", "invocation_pool", "atomic_accounts", "record_adapter"],
-        _ => return Err(syn::Error::new(Span::call_site(), "unsupported Identity configuration mode")),
+        "identity_store" => &[
+            "sqlx",
+            "sqlx_kernel",
+            "initialize",
+            "prepare_invocations",
+            "invocation_pool",
+            "atomic_accounts",
+            "record_adapter",
+        ],
+        _ => {
+            return Err(syn::Error::new(
+                Span::call_site(),
+                "unsupported Identity configuration mode",
+            ));
+        }
     };
     let mode = input.mode(allowed, "")?;
     let mut fields = input.fields;
@@ -183,7 +196,12 @@ fn configured(
             let admission = fields.take("prepared_admission")?;
             quote!(#definition.with_prepared_admission(#admission))
         }
-        _ => return Err(syn::Error::new(Span::call_site(), "missing Identity configuration mode")),
+        _ => {
+            return Err(syn::Error::new(
+                Span::call_site(),
+                "missing Identity configuration mode",
+            ));
+        }
     };
     fields.finish(output)
 }
@@ -388,97 +406,100 @@ fn future_role(entry: &Entry, arity: usize) -> syn::Result<TokenStream> {
 type CallbackRoles = &'static [(&'static str, usize)];
 /// One existing method, ordered input count and its native callback contract.
 type CallbackOperation = (&'static str, usize, CallbackRoles);
+/// Action names that select the supported identity workflow constructors.
+const ACTION_WORKFLOWS: &[(&str, usize)] = &[
+    ("register", 1),
+    ("login", 1),
+    ("account", 1),
+    ("change_password", 1),
+    ("remove_password", 1),
+    ("password_recovery_token", 1),
+    ("recover_password", 1),
+    ("complete_authenticator", 1),
+    ("complete_recovery_code", 1),
+    ("complete_external_authenticator", 1),
+    ("complete_external_recovery_code", 1),
+    ("complete_registry_factor", 1),
+    ("complete_external_registry_factor", 1),
+    ("pending_factor_providers", 1),
+    ("pending_factor_token", 2),
+    ("reset_authenticator", 1),
+    ("disable_two_factor", 1),
+    ("enable_authenticator", 2),
+    ("regenerate_recovery_codes", 2),
+    ("begin_passkey_enrollment", 2),
+    ("enroll_passkey", 1),
+    ("passkey_login_options", 1),
+    ("passkey_login", 1),
+    ("remove_passkey", 2),
+    ("verify_external", 1),
+    ("external_login", 2),
+    ("link_external", 2),
+    ("unlink_external", 3),
+    ("email_confirmation_token", 1),
+    ("confirm_email", 2),
+    ("set_email", 2),
+    ("set_phone_number", 2),
+    ("sign_in_cookie", 1),
+    ("authenticate_cookie", 1),
+    ("sign_in_bearer", 1),
+    ("refresh_bearer", 1),
+    ("logout_bearer", 1),
+    ("store_session", 2),
+    ("authenticate_stored_session", 2),
+    ("revoke_session", 3),
+    ("preferences", 2),
+    ("update_preferences", 5),
+    ("account_snapshot", 1),
+    ("delete_account", 1),
+    ("personal_data_job", 2),
+    ("cookie_stage", 0),
+    ("prepared_cookie_stage", 1),
+    ("selected_bearer_stage", 0),
+    ("prepared_bearer_stage", 1),
+    ("retain_pending_browser", 2),
+    ("resume_pending_browser", 1),
+    ("issue_antiforgery", 1),
+    ("selected_antiforgery_stage", 0),
+    ("logout_cookie", 2),
+    ("reserve_prepared_invocation", 0),
+    ("bearer_stage", 1),
+    ("antiforgery_stage", 1),
+];
+/// Action names that select the supported identity operation constructors.
+const ACTION_OPERATIONS: &[CallbackOperation] = &[
+    ("authorize_once", 1, &[("authorize", 3)]),
+    ("authorization_stage", 1, &[]),
+    ("authorization_guard", 1, &[("guard", 2)]),
+    ("invoke", 0, &[("native", 4)]),
+    ("invoke_once", 1, &[("native", 4)]),
+    ("invoke_prepared_once", 2, &[("native", 4)]),
+    ("invoke_capability_once", 1, &[("native", 5)]),
+    ("native_http", 1, &[("native", 4)]),
+    ("accounts_page", 3, &[("decide", 3), ("allow", 2)]),
+    ("roles_page", 3, &[("decide", 3), ("allow", 2)]),
+    ("administer_account", 4, &[("decide", 3), ("operation", 3)]),
+    ("administer_role", 3, &[("decide", 3), ("operation", 3)]),
+    ("create_role", 4, &[("decide", 3)]),
+    ("rename_role", 2, &[("decide", 3)]),
+    ("delete_role", 1, &[("decide", 3)]),
+    ("add_role_claim", 2, &[("decide", 3)]),
+    ("remove_role_claim", 2, &[("decide", 3)]),
+    ("add_account_to_role", 5, &[("decide", 3)]),
+    ("remove_account_from_role", 5, &[("decide", 3)]),
+    ("mutate_account_snapshot", 2, &[("transform", 3)]),
+    ("deliver", 4, &[("transport", 1)]),
+    ("notify", 4, &[("dispatch", 1)]),
+    ("request_personal_data_job", 4, &[("accept", 1)]),
+];
+
 /// Finite callback-bearing Identity operations retain their actual typed native owners.
 /// Ordinary Effect-returning workflows compose directly in Effect bodies; these forms
 /// remove native async callback boilerplate without inventing another runtime or grant.
 fn action(Entries(entries): Entries, path: &TokenStream) -> syn::Result<TokenStream> {
-    let workflows: &[(&str, usize)] = &[
-        ("register", 1),
-        ("login", 1),
-        ("account", 1),
-        ("change_password", 1),
-        ("remove_password", 1),
-        ("password_recovery_token", 1),
-        ("recover_password", 1),
-        ("complete_authenticator", 1),
-        ("complete_recovery_code", 1),
-        ("complete_external_authenticator", 1),
-        ("complete_external_recovery_code", 1),
-        ("complete_registry_factor", 1),
-        ("complete_external_registry_factor", 1),
-        ("pending_factor_providers", 1),
-        ("pending_factor_token", 2),
-        ("reset_authenticator", 1),
-        ("disable_two_factor", 1),
-        ("enable_authenticator", 2),
-        ("regenerate_recovery_codes", 2),
-        ("begin_passkey_enrollment", 2),
-        ("enroll_passkey", 1),
-        ("passkey_login_options", 1),
-        ("passkey_login", 1),
-        ("remove_passkey", 2),
-        ("verify_external", 1),
-        ("external_login", 2),
-        ("link_external", 2),
-        ("unlink_external", 3),
-        ("email_confirmation_token", 1),
-        ("confirm_email", 2),
-        ("set_email", 2),
-        ("set_phone_number", 2),
-        ("sign_in_cookie", 1),
-        ("authenticate_cookie", 1),
-        ("sign_in_bearer", 1),
-        ("refresh_bearer", 1),
-        ("logout_bearer", 1),
-        ("store_session", 2),
-        ("authenticate_stored_session", 2),
-        ("revoke_session", 3),
-        ("preferences", 2),
-        ("update_preferences", 5),
-        ("account_snapshot", 1),
-        ("delete_account", 1),
-        ("personal_data_job", 2),
-        ("cookie_stage", 0),
-        ("prepared_cookie_stage", 1),
-        ("selected_bearer_stage", 0),
-        ("prepared_bearer_stage", 1),
-        ("retain_pending_browser", 2),
-        ("resume_pending_browser", 1),
-        ("issue_antiforgery", 1),
-        ("selected_antiforgery_stage", 0),
-        ("logout_cookie", 2),
-        ("reserve_prepared_invocation", 0),
-        ("bearer_stage", 1),
-        ("antiforgery_stage", 1),
-    ];
-    let operations: &[CallbackOperation] = &[
-        ("authorize_once", 1, &[("authorize", 3)]),
-        ("authorization_stage", 1, &[]),
-        ("authorization_guard", 1, &[("guard", 2)]),
-        ("invoke", 0, &[("native", 4)]),
-        ("invoke_once", 1, &[("native", 4)]),
-        ("invoke_prepared_once", 2, &[("native", 4)]),
-        ("invoke_capability_once", 1, &[("native", 5)]),
-        ("native_http", 1, &[("native", 4)]),
-        ("accounts_page", 3, &[("decide", 3), ("allow", 2)]),
-        ("roles_page", 3, &[("decide", 3), ("allow", 2)]),
-        ("administer_account", 4, &[("decide", 3), ("operation", 3)]),
-        ("administer_role", 3, &[("decide", 3), ("operation", 3)]),
-        ("create_role", 4, &[("decide", 3)]),
-        ("rename_role", 2, &[("decide", 3)]),
-        ("delete_role", 1, &[("decide", 3)]),
-        ("add_role_claim", 2, &[("decide", 3)]),
-        ("remove_role_claim", 2, &[("decide", 3)]),
-        ("add_account_to_role", 5, &[("decide", 3)]),
-        ("remove_account_from_role", 5, &[("decide", 3)]),
-        ("mutate_account_snapshot", 2, &[("transform", 3)]),
-        ("deliver", 4, &[("transport", 1)]),
-        ("notify", 4, &[("dispatch", 1)]),
-        ("request_personal_data_job", 4, &[("accept", 1)]),
-    ];
     if let [definition, call] = entries.as_slice()
         && definition.name == "identity"
-        && let Some((name, count)) = workflows.iter().find(|(name, _)| call.name == *name)
+        && let Some((name, count)) = ACTION_WORKFLOWS.iter().find(|(name, _)| call.name == *name)
     {
         let definition = definition.value()?;
         let arguments = call.arguments(*count)?;
@@ -487,7 +508,11 @@ fn action(Entries(entries): Entries, path: &TokenStream) -> syn::Result<TokenStr
     }
     let selected = entries
         .iter()
-        .filter_map(|entry| operations.iter().find(|(name, _, _)| entry.name == *name))
+        .filter_map(|entry| {
+            ACTION_OPERATIONS
+                .iter()
+                .find(|(name, _, _)| entry.name == *name)
+        })
         .collect::<Vec<_>>();
     let [selected] = selected.as_slice() else {
         return Err(syn::Error::new(
@@ -496,7 +521,10 @@ fn action(Entries(entries): Entries, path: &TokenStream) -> syn::Result<TokenStr
         ));
     };
     let (name, count, roles) = **selected;
-    if matches!(name, "invoke_once" | "invoke_prepared_once" | "invoke_capability_once") {
+    if matches!(
+        name,
+        "invoke_once" | "invoke_prepared_once" | "invoke_capability_once"
+    ) {
         return invoke_action(entries, path, name);
     }
     let mut evaluate = Vec::new();
@@ -532,24 +560,7 @@ fn action(Entries(entries): Entries, path: &TokenStream) -> syn::Result<TokenStr
                 ));
             }
             let callback = if name == "authorization_guard" {
-                let value = if let Some(expression) = &entry.inline {
-                    crate::domain_expand::role(
-                        expression.clone(),
-                        *arity,
-                        crate::domain_expand::BodyCategory::Effect,
-                    )?
-                } else {
-                    let value = entry.value()?;
-                    quote!(#value)
-                };
-                quote!({
-                    fn __identity_guard<D, E, R, F>(callback: F) -> F
-                    where D: Send + Sync + 'static, E: Send + 'static, R: Send + Sync + 'static,
-                        F: Fn(::std::sync::Arc<D>, #path::__private::effect_server::Request) -> #path::__private::effect::Effect<(), E, R> + Send + Sync + 'static {
-                        callback
-                    }
-                    __identity_guard(#value)
-                })
+                authorization_guard_callback(&entry, *arity, path)?
             } else {
                 future_role(&entry, *arity)?
             };
@@ -583,6 +594,34 @@ fn action(Entries(entries): Entries, path: &TokenStream) -> syn::Result<TokenStr
         );
     }
     Ok(quote!({ #(#evaluate)* #identity.#method(#(#arguments,)* #(#callbacks),*) }))
+}
+
+/// Lower the explicit authorization guard while retaining its borrowed callback inputs.
+fn authorization_guard_callback(
+    entry: &Entry,
+    arity: usize,
+    path: &TokenStream,
+) -> syn::Result<TokenStream> {
+    Ok({
+        let value = if let Some(expression) = &entry.inline {
+            crate::domain_expand::role(
+                expression.clone(),
+                arity,
+                crate::domain_expand::BodyCategory::Effect,
+            )?
+        } else {
+            let value = entry.value()?;
+            quote!(#value)
+        };
+        quote!({
+            fn __identity_guard<D, E, R, F>(callback: F) -> F
+            where D: Send + Sync + 'static, E: Send + 'static, R: Send + Sync + 'static,
+                F: Fn(::std::sync::Arc<D>, #path::__private::effect_server::Request) -> #path::__private::effect::Effect<(), E, R> + Send + Sync + 'static {
+                callback
+            }
+            __identity_guard(#value)
+        })
+    })
 }
 
 /// Type native invocation callbacks against the selected definition before
@@ -635,15 +674,16 @@ fn invoke_action(
             )
         } else if entry.name == method {
             if input.is_some() {
-                return Err(syn::Error::new(entry.name.span(), "duplicate Identity invocation field"));
+                return Err(syn::Error::new(
+                    entry.name.span(),
+                    "duplicate Identity invocation field",
+                ));
             }
             let arguments = entry.arguments(count)?;
             let mut inputs = Vec::with_capacity(count);
             for (position, value) in arguments.iter().enumerate() {
-                let argument = Ident::new(
-                    &format!("__identity_input_{position}"),
-                    Span::mixed_site(),
-                );
+                let argument =
+                    Ident::new(&format!("__identity_input_{position}"), Span::mixed_site());
                 let ty = if prepared && position == 0 {
                     quote!(#path::PreparedIdentityInvocation<S::Backend>)
                 } else {
@@ -697,7 +737,7 @@ fn invoke_action(
 /// Parse route braces as the common ordered Identity entries without interpreting Rust bodies.
 fn route_entries(
     entries: Vec<Entry>,
-    kind: TokenStream,
+    kind: &TokenStream,
     path: &TokenStream,
     route_index: usize,
 ) -> syn::Result<(Vec<TokenStream>, TokenStream)> {
@@ -733,7 +773,7 @@ fn route_entries(
             let inputs = &closure.inputs;
             let (prefix, statements) =
                 crate::context_expand::split_prefix(body.block.stmts.clone());
-            let body = crate::extension_support::effect_body_once(statements, path);
+            let body = crate::extension_support::effect_body_once(&statements, path);
             quote!(move |#inputs| { #(#prefix)* #body })
         } else {
             let value = entry.value()?;
@@ -816,44 +856,7 @@ fn endpoints(Entries(entries): Entries, path: &TokenStream) -> syn::Result<Token
                         "duplicate Identity endpoint group",
                     ));
                 }
-                let inline = entry.inline.is_some();
-                let value = if entry.route.is_some() {
-                    TokenStream::new()
-                } else {
-                    entry.role(1)?
-                };
-                if !inline && entry.route.is_none() {
-                    evaluate.push(quote!(let #local=#value;));
-                }
-                let variant = Ident::new(
-                    match name.as_str() {
-                        "registration" => "Registration",
-                        "login" => "Login",
-                        "recovery" => "Recovery",
-                        "authenticator" => "Authenticator",
-                        "passkeys" => "Passkeys",
-                        "external" => "External",
-                        "management" => "Management",
-                        "logout" => "Logout",
-                        "refresh" => "Refresh",
-                        _ => "Antiforgery",
-                    },
-                    entry.name.span(),
-                );
-                if let Some(route) = entry.route {
-                    let (initializers, route) = route_entries(
-                        route,
-                        quote!(::core::option::Option::Some(#path::endpoints::EndpointGroup::#variant)),
-                        path,
-                        index,
-                    )?;
-                    evaluate.extend(initializers);
-                    operations.push(quote!(let __identity_endpoints = #route;));
-                } else if inline {
-                    operations.push(quote!(let __identity_endpoints = __identity_endpoints.group_with(#path::endpoints::EndpointGroup::#variant, #value)?;));
-                } else {
-                    operations.push(quote!(let __identity_endpoints=__identity_endpoints.group(#path::endpoints::EndpointGroup::#variant,#local)?;));
-                }
+                emit_endpoint_group(entry, &local, index, path, &mut evaluate, &mut operations)?;
             }
             "route" => {
                 let route = entry.route.ok_or_else(|| {
@@ -863,7 +866,7 @@ fn endpoints(Entries(entries): Entries, path: &TokenStream) -> syn::Result<Token
                     )
                 })?;
                 let (initializers, route) =
-                    route_entries(route, quote!(::core::option::Option::None), path, index)?;
+                    route_entries(route, &quote!(::core::option::Option::None), path, index)?;
                 evaluate.extend(initializers);
                 operations.push(quote!(let __identity_endpoints = #route;));
             }
@@ -879,22 +882,7 @@ fn endpoints(Entries(entries): Entries, path: &TokenStream) -> syn::Result<Token
                 operations.push(quote!(let (__identity_route,__identity_handler)=#local;let __identity_custom=#path::__private::effect_server::mount_route(#path::__private::effect_server::Router::new(),#path::__private::effect_server::HttpMethodSet::new(::std::vec![#path::native::http::Method::#method])?,__identity_route,__identity_handler)?;let __identity_endpoints=__identity_endpoints.include(__identity_custom);));
             }
             "protect" => {
-                let [policy, routes] = entry.arguments(2)? else {
-                    return Err(syn::Error::new(
-                        entry.name.span(),
-                        "protect requires a native policy and a Router",
-                    ));
-                };
-                evaluate.push(quote!(let #local = (#policy, #routes);));
-                operations.push(quote! {
-                    let (__identity_policy, __identity_routes) = #local;
-                    let __identity_protected = #path::__private::effect_server::Router::new().pipe_through(
-                        #path::__private::effect_server::Pipeline::new().before(
-                            __identity_definition.authorization_stage(__identity_policy)
-                        )
-                    ).include(__identity_routes);
-                    let __identity_endpoints = __identity_endpoints.include(__identity_protected);
-                });
+                emit_protected_routes(&entry, &local, path, &mut evaluate, &mut operations)?;
             }
             "include" | "pipe_through" => {
                 let value = entry.value()?;
@@ -907,30 +895,7 @@ fn endpoints(Entries(entries): Entries, path: &TokenStream) -> syn::Result<Token
                     .push(quote!(let __identity_endpoints=__identity_endpoints.#method(#local);));
             }
             "on_error" => {
-                let value = if let Some(expression) = &entry.inline {
-                    // Shared validation retains typed patterns; the extension path keeps
-                    // owned callback lowering usable through renamed façade dependencies.
-                    let _validated = entry.role(1)?;
-                    let Expr::Closure(closure) = expression else {
-                        return Err(syn::Error::new_spanned(
-                            expression,
-                            "on_error requires one error parameter",
-                        ));
-                    };
-                    let Expr::Block(body) = closure.body.as_ref() else {
-                        return Err(syn::Error::new_spanned(
-                            expression,
-                            "on_error body must be braced",
-                        ));
-                    };
-                    let parameters = &closure.inputs;
-                    let effect =
-                        crate::extension_support::effect_body_once(body.block.stmts.clone(), path);
-                    quote!(move |#parameters| #effect)
-                } else {
-                    let value = entry.value()?;
-                    quote!(#value)
-                };
+                let value = endpoint_error_callback(&entry, path)?;
                 evaluate.push(quote!(let #local=#value;));
                 operations
                     .push(quote!(let __identity_endpoints=__identity_endpoints.on_error(#local);));
@@ -952,6 +917,112 @@ fn endpoints(Entries(entries): Entries, path: &TokenStream) -> syn::Result<Token
     )
 }
 
+/// Emit protected route registrations using the selected authorization and endpoint fields.
+fn emit_protected_routes(
+    entry: &Entry,
+    local: &Ident,
+    path: &TokenStream,
+    evaluate: &mut Vec<TokenStream>,
+    operations: &mut Vec<TokenStream>,
+) -> syn::Result<()> {
+    let [policy, routes] = entry.arguments(2)? else {
+        return Err(syn::Error::new(
+            entry.name.span(),
+            "protect requires a native policy and a Router",
+        ));
+    };
+    evaluate.push(quote!(let #local = (#policy, #routes);));
+    operations.push(quote! {
+        let (__identity_policy, __identity_routes) = #local;
+        let __identity_protected = #path::__private::effect_server::Router::new().pipe_through(
+            #path::__private::effect_server::Pipeline::new().before(
+                __identity_definition.authorization_stage(__identity_policy)
+            )
+        ).include(__identity_routes);
+        let __identity_endpoints = __identity_endpoints.include(__identity_protected);
+    });
+    Ok(())
+}
+
+/// Emit the endpoint group from its ordered identity endpoint declarations.
+fn emit_endpoint_group(
+    entry: Entry,
+    local: &Ident,
+    index: usize,
+    path: &TokenStream,
+    evaluate: &mut Vec<TokenStream>,
+    operations: &mut Vec<TokenStream>,
+) -> syn::Result<()> {
+    let name = entry.name.to_string();
+    let inline = entry.inline.is_some();
+    let value = if entry.route.is_some() {
+        TokenStream::new()
+    } else {
+        entry.role(1)?
+    };
+    if !inline && entry.route.is_none() {
+        evaluate.push(quote!(let #local=#value;));
+    }
+    let variant = Ident::new(
+        match name.as_str() {
+            "registration" => "Registration",
+            "login" => "Login",
+            "recovery" => "Recovery",
+            "authenticator" => "Authenticator",
+            "passkeys" => "Passkeys",
+            "external" => "External",
+            "management" => "Management",
+            "logout" => "Logout",
+            "refresh" => "Refresh",
+            _ => "Antiforgery",
+        },
+        entry.name.span(),
+    );
+    if let Some(route) = entry.route {
+        let (initializers, route) = route_entries(
+            route,
+            &quote!(::core::option::Option::Some(#path::endpoints::EndpointGroup::#variant)),
+            path,
+            index,
+        )?;
+        evaluate.extend(initializers);
+        operations.push(quote!(let __identity_endpoints = #route;));
+    } else if inline {
+        operations.push(quote!(let __identity_endpoints = __identity_endpoints.group_with(#path::endpoints::EndpointGroup::#variant, #value)?;));
+    } else {
+        operations.push(quote!(let __identity_endpoints=__identity_endpoints.group(#path::endpoints::EndpointGroup::#variant,#local)?;));
+    }
+    Ok(())
+}
+
+/// Lower the selected callback translating an identity endpoint failure.
+fn endpoint_error_callback(entry: &Entry, path: &TokenStream) -> syn::Result<TokenStream> {
+    Ok(if let Some(expression) = &entry.inline {
+        // Shared validation retains typed patterns; the extension path keeps
+        // owned callback lowering usable through renamed façade dependencies.
+        let _validated = entry.role(1)?;
+        let Expr::Closure(closure) = expression else {
+            return Err(syn::Error::new_spanned(
+                expression,
+                "on_error requires one error parameter",
+            ));
+        };
+        let Expr::Block(body) = closure.body.as_ref() else {
+            return Err(syn::Error::new_spanned(
+                expression,
+                "on_error body must be braced",
+            ));
+        };
+        let parameters = &closure.inputs;
+        let effect = crate::extension_support::effect_body_once(&body.block.stmts, path);
+        quote!(move |#parameters| #effect)
+    } else {
+        let value = entry.value()?;
+        quote!(#value)
+    })
+}
+
+/// Regression coverage for identity DSL parsing and generated endpoint boundaries.
 #[cfg(test)]
 mod tests {
     use super::*;

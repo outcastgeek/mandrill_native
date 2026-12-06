@@ -1,3 +1,4 @@
+extern crate effect as fx;
 use effect::LibraryDefect;
 use effect::{
     Cancellation, CleanupFailure, Defect, Effect, Exit, Finalization, PrimaryOutcome, Release,
@@ -21,10 +22,200 @@ mod drive;
 // Intentionally neither Clone nor Sync: shared close cannot copy these errors.
 #[derive(Debug, PartialEq, Eq)]
 enum Error {
+    Capacity(effect::memory::MemoryError),
     Body(std::cell::Cell<usize>),
     Release(std::cell::Cell<usize>),
 }
 
+#[path = "support/scope_memory.rs"]
+mod scope_memory;
+/// Prepares the bounded scope memory used by the fixture.
+fn memory() -> scope_memory::ScopeMemory<Error> {
+    scope_memory::ScopeMemory::prepare(32, 4).unwrap()
+}
+
+#[test]
+/// Verify mapped RPC child admission refuses before acquisition and admitted resources release once in reverse order.
+fn mapped_rpc_child_refuses_before_acquisition_then_releases_lifo_once() {
+    use effect::rpc::{RpcServiceMiddleware, RpcServiceMiddlewareError as Mapped};
+    let child_memory = scope_memory::ScopeMemory::<Error>::prepare(4, 1).unwrap();
+    let child_storage = child_memory.construction(Error::Capacity).unwrap();
+    let parent_memory = scope_memory::ScopeMemory::<Mapped<Error, Error>>::prepare(4, 1).unwrap();
+    let parent_storage = parent_memory
+        .construction(|error| Mapped::Acquire(Error::Capacity(error)))
+        .unwrap();
+    let entered = Arc::new(AtomicUsize::new(0));
+    let releases = Arc::new(Mutex::new(Vec::new()));
+    let entries = entered.clone();
+    let released = releases.clone();
+    let middleware: RpcServiceMiddleware<ResourceValue<i64>, Error, ()> = effect::rpc_middleware! { acquire {
+        let released = released.clone();
+        let entries = entries.clone();
+        entries.fetch_add(1, Ordering::SeqCst);
+        let first_release = released.clone();
+        let _first = effect_resource! { binding; acquire: effect_sync! { body: || 1_i64, },
+            release: move |_, _| {
+                let released = first_release.clone();
+                effect_try_sync! { body: move || { released.lock().unwrap().push(1); Err(Error::Release(std::cell::Cell::new(1))) }, on_error: std::convert::identity, }
+            },
+        }?;
+        effect_resource! { binding; acquire: effect_sync! { body: || 42_i64, },
+            release: move |_, _| {
+                let released = released.clone();
+                effect_try_sync! { body: move || { released.lock().unwrap().push(2); Err(Error::Release(std::cell::Cell::new(2))) }, on_error: std::convert::identity, }
+            },
+        }?
+    }};
+    let program = middleware.apply(
+        &effect::rpc::RpcServiceMiddlewareExecution {
+            storage: &parent_storage,
+            execution: &parent_memory.execution,
+            acquisition_storage: &child_storage,
+            acquisition_execution: &child_memory.execution,
+        },
+        |service, _: &()| { assert_eq!(service.with(|value| *value), Ok(42)); },
+        |(): ()| effect_try_sync! { body: || Err::<(), _>(Error::Body(std::cell::Cell::new(7))), on_error: std::convert::identity, },
+        (),
+    );
+    assert_eq!(entered.load(Ordering::SeqCst), 0);
+    let held = child_memory.scopes.checkout().unwrap();
+    let refused =
+        block_on(program.run_with_frames(Arc::new(()), parent_memory.frames.try_clone().unwrap()));
+    assert!(
+        matches!(
+            refused,
+            Exit::Fail(Mapped::Acquire(Error::Capacity(
+                effect::memory::MemoryError::NoSlot
+            )))
+        ),
+        "child refusal: {refused:?}"
+    );
+    assert_eq!(entered.load(Ordering::SeqCst), 0);
+    assert!(releases.lock().unwrap().is_empty());
+    assert_eq!(parent_memory.scopes.active(), 0);
+    drop(held);
+    let actual =
+        block_on(program.run_with_frames(Arc::new(()), parent_memory.frames.try_clone().unwrap()));
+    let Exit::FinalizationFailed(details) = actual else {
+        panic!("mapped middleware did not preserve both error channels: {actual:?}")
+    };
+    assert!(
+        matches!(details.primary, PrimaryOutcome::Failed(Mapped::Handler(Error::Body(ref value))) if value.get() == 7)
+    );
+    assert!(
+        matches!(details.first, CleanupFailure::ReleaseFailure(Mapped::Acquire(Error::Release(ref value))) if value.get() == 2)
+    );
+    assert!(
+        matches!(details.rest.iter().next(), Some(CleanupFailure::ReleaseFailure(Mapped::Acquire(Error::Release(value)))) if value.get() == 1)
+    );
+    assert_eq!(details.rest.len(), 1);
+    assert_eq!(entered.load(Ordering::SeqCst), 1);
+    assert_eq!(releases.lock().unwrap().as_slice(), &[2, 1]);
+    assert_eq!(parent_memory.scopes.active(), 0);
+    assert_eq!(child_memory.scopes.active(), 0);
+}
+
+#[test]
+/// Verify mapped entity child refusal precedes acquisition and admitted execution preserves cleanup.
+fn mapped_entity_child_refuses_before_acquisition_then_preserves_cleanup() {
+    use effect::cluster::*;
+    #[derive(Debug)]
+    enum Mapped {
+        Capacity(effect::memory::MemoryError),
+        Source(Error),
+    }
+    struct Domain;
+    impl effect::KeyDomain for Domain {
+        const TAG: &'static str = "mapped-scope-lifecycle";
+    }
+    let namespace = effect::KeyNamespace::<Domain>::new("entity").unwrap();
+    let key = |name: &'static str| {
+        effect::StableKey::new(&namespace, [effect::KeySegment::Text(name.into())]).unwrap()
+    };
+    let owner = ClusterOwner {
+        address: ClusterAddress {
+            entity_type: ClusterEntityType::new("mapped").unwrap(),
+            entity: ClusterEntityId::from_stable(key("entity")),
+            shard: ClusterShardId::from_stable(key("shard")),
+        },
+        activation: ActivationId::from_stable(key("activation")),
+        generation: OwnershipGeneration::new(std::num::NonZeroU64::MIN),
+    };
+    let child_memory = scope_memory::ScopeMemory::<Error>::prepare(4, 1).unwrap();
+    let child_storage = child_memory.construction(Error::Capacity).unwrap();
+    let parent_memory = scope_memory::ScopeMemory::<Mapped>::prepare(4, 1).unwrap();
+    let parent_storage = parent_memory.construction(Mapped::Capacity).unwrap();
+    let entered = Arc::new(AtomicUsize::new(0));
+    let releases = Arc::new(AtomicUsize::new(0));
+    let entries = entered.clone();
+    let released = releases.clone();
+    let source: EntityResourcePlan<(), Error, ()> = effect::entity_resource! {
+        let entries = entries.clone();
+        let released = released.clone();
+        entries.fetch_add(1, Ordering::SeqCst);
+        let _resource = effect_resource! { binding; acquire: effect_sync! { body: || (), },
+            release: move |_, _| {
+                let released = released.clone();
+                effect_try_sync! { body: move || { released.fetch_add(1, Ordering::SeqCst); Err(Error::Release(std::cell::Cell::new(9))) }, on_error: std::convert::identity, }
+            },
+        }?;
+        effect_try_sync! { body: || Err::<(), _>(Error::Body(std::cell::Cell::new(7))), on_error: std::convert::identity, }?;
+    };
+    let mapper_owner = Arc::new(AtomicUsize::new(0));
+    let mapper_witness = Arc::downgrade(&mapper_owner);
+    let mapped = source.map_error(
+        &child_storage,
+        &parent_storage,
+        &child_memory.execution,
+        move |error| {
+            mapper_owner.fetch_add(1, Ordering::SeqCst);
+            Mapped::Source(error)
+        },
+    );
+    let program = effect_scope! { storage: &parent_storage,
+            execution: &parent_memory.execution,
+        body: move |scope| mapped.acquire(scope, owner.clone()),
+    };
+    let held = child_memory.scopes.checkout().unwrap();
+    let refused =
+        block_on(program.run_with_frames(Arc::new(()), parent_memory.frames.try_clone().unwrap()));
+    assert!(
+        matches!(
+            refused,
+            Exit::Fail(Mapped::Capacity(effect::memory::MemoryError::NoSlot))
+        ),
+        "child refusal: {refused:?}"
+    );
+    assert_eq!(entered.load(Ordering::SeqCst), 0);
+    assert_eq!(releases.load(Ordering::SeqCst), 0);
+    assert_eq!(parent_memory.scopes.active(), 0);
+    assert_eq!(mapper_witness.upgrade().unwrap().load(Ordering::SeqCst), 0);
+    drop(held);
+    let actual =
+        block_on(program.run_with_frames(Arc::new(()), parent_memory.frames.try_clone().unwrap()));
+    let Exit::FinalizationFailed(details) = actual else {
+        panic!("mapped entity did not preserve both error channels: {actual:?}")
+    };
+    assert!(
+        matches!(details.primary, PrimaryOutcome::Failed(Mapped::Source(Error::Body(ref value))) if value.get() == 7)
+    );
+    assert!(
+        matches!(details.first, CleanupFailure::ReleaseFailure(Mapped::Source(Error::Release(ref value))) if value.get() == 9)
+    );
+    assert!(details.rest.is_empty());
+    assert_eq!(entered.load(Ordering::SeqCst), 1);
+    assert_eq!(releases.load(Ordering::SeqCst), 1);
+    assert_eq!(parent_memory.scopes.active(), 0);
+    assert_eq!(child_memory.scopes.active(), 0);
+    assert_eq!(mapper_witness.upgrade().unwrap().load(Ordering::SeqCst), 2);
+    let last_alias = program.clone();
+    drop(program);
+    assert!(mapper_witness.upgrade().is_some());
+    drop(last_alias);
+    assert!(mapper_witness.upgrade().is_none());
+}
+
+/// Creates a synchronous release callback that increments the shared counter once when run.
 fn count_release(counter: Arc<AtomicUsize>) -> Release<Error> {
     effect_resource! { release_sync; body: move || {
         let _ = counter.fetch_add(1, Ordering::SeqCst);
@@ -32,7 +223,11 @@ fn count_release(counter: Arc<AtomicUsize>) -> Release<Error> {
 }
 
 #[test]
+/// Verify abandoned scopes invalidate owned resources before notifying closed observers.
 fn abandoned_scope_invalidates_owned_resources_before_waking_closed_observers() {
+    let scope_memory = memory();
+    let scope_storage = scope_memory.construction(Error::Capacity).unwrap();
+
     struct Witness {
         resource: ResourceValue<String>,
         invalid_when_woken: AtomicBool,
@@ -47,7 +242,7 @@ fn abandoned_scope_invalidates_owned_resources_before_waking_closed_observers() 
     let witness = Arc::clone(&slot);
     let count = Arc::new(AtomicUsize::new(0));
     let released = Arc::clone(&count);
-    let program: Effect<(), Error> = effect_scope! {
+    let program: Effect<(), Error> = effect_scope! { storage:&scope_storage,execution:&scope_memory.execution,
     body: move |scope| {
             let released = Arc::clone(&released);
             let witness = Arc::clone(&witness);
@@ -72,7 +267,7 @@ fn abandoned_scope_invalidates_owned_resources_before_waking_closed_observers() 
      }
         },
     };
-    let (mut driver, observer) = program.owned_run(Arc::new(()));
+    let (mut driver, observer) = scope_memory.owned(&program, Arc::new(()));
     drive::suspended(Pin::new(&mut driver));
     let handles = slot
         .lock()
@@ -81,7 +276,7 @@ fn abandoned_scope_invalidates_owned_resources_before_waking_closed_observers() 
     assert!(handles.is_some());
     if let Some((scope, resource)) = handles {
         let witness = Arc::new(Witness {
-            resource: resource.clone(),
+            resource,
             invalid_when_woken: AtomicBool::new(false),
         });
         let wake = Waker::from(Arc::clone(&witness));
@@ -93,7 +288,7 @@ fn abandoned_scope_invalidates_owned_resources_before_waking_closed_observers() 
         assert!(matches!(block_on(observer), Exit::Die(_)));
         assert_eq!(block_on(closed), ScopeCloseStatus::Failed);
         assert_eq!(
-            resource.with(String::len),
+            witness.resource.with(String::len),
             Err(Defect::from(LibraryDefect::ResourceScopeEnded))
         );
     }
@@ -101,12 +296,16 @@ fn abandoned_scope_invalidates_owned_resources_before_waking_closed_observers() 
 }
 
 #[test]
+/// Verify scopes construct lazily per run and drain releases in reverse order after primary failure.
 fn scopes_are_lazy_fresh_and_drain_reverse_order_after_primary_failure() {
+    let scope_memory = memory();
+    let scope_storage = scope_memory.construction(Error::Capacity).unwrap();
+
     let started = Arc::new(AtomicUsize::new(0));
     let order = Arc::new(Mutex::new(Vec::new()));
     let started_witness = Arc::clone(&started);
     let order_witness = Arc::clone(&order);
-    let program = effect_scope! {
+    let program = effect_scope! { storage:&scope_storage,execution:&scope_memory.execution,
     body: move |scope| {
             let _ = started_witness.fetch_add(1, Ordering::SeqCst);
             let order = Arc::clone(&order_witness);
@@ -135,15 +334,39 @@ fn scopes_are_lazy_fresh_and_drain_reverse_order_after_primary_failure() {
         },
     };
     assert_eq!(started.load(Ordering::SeqCst), 0);
+    let held = (0..scope_memory.scopes.capacity())
+        .map(|_| scope_memory.scopes.checkout())
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap();
+    assert_eq!(
+        block_on(program.run_with_frames(Arc::new(()), scope_memory.frames.try_clone().unwrap())),
+        Exit::Fail(Error::Capacity(effect::memory::MemoryError::NoSlot)),
+    );
+    assert_eq!(
+        started.load(Ordering::SeqCst),
+        0,
+        "body entered without a scope row"
+    );
+    assert!(
+        order
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_empty()
+    );
+    drop(held);
+    assert_eq!(scope_memory.scopes.active(), 0);
     for _ in 0..2 {
         assert_eq!(
-            block_on(program.run(Arc::new(()))),
+            block_on(
+                program.run_with_frames(Arc::new(()), scope_memory.frames.try_clone().unwrap())
+            ),
             Exit::FinalizationFailed(Finalization {
                 primary: PrimaryOutcome::Failed(Error::Body(std::cell::Cell::new(42))),
                 first: CleanupFailure::ReleaseFailure(Error::Release(std::cell::Cell::new(2))),
                 rest: vec![CleanupFailure::ReleaseFailure(Error::Release(
                     std::cell::Cell::new(1)
-                ))].into(),
+                ))]
+                .into(),
             })
         );
     }
@@ -157,18 +380,66 @@ fn scopes_are_lazy_fresh_and_drain_reverse_order_after_primary_failure() {
 }
 
 #[test]
-fn concurrent_closers_join_one_drain_and_owner_retains_non_clone_errors() {
+/// Verify native close transfers cleanup ownership once to the lexical scope owner.
+fn native_close_transfers_cleanup_once_to_lexical_scope_owner() {
+    let memory = scope_memory::ScopeMemory::prepare(2, 1).unwrap();
+    let storage = memory.construction(Error::Capacity).unwrap();
     let releases = Arc::new(AtomicUsize::new(0));
-    let entered = Cancellation::new();
-    let release_gate = Cancellation::new();
-    let body_gate = Cancellation::new();
+    let released = Arc::clone(&releases);
+    let program: Effect<(), Error> = effect_scope! {
+        storage: &storage, execution: &memory.execution,
+        body: move |scope| {
+            let released = Arc::clone(&released);
+            let registration = effect_finalizer! {
+                release; scope: scope,
+                release: move || {
+                    let released = Arc::clone(&released);
+                    Release::try_future(move |_| async move {
+                        released.fetch_add(1, Ordering::SeqCst);
+                        Err(Error::Release(std::cell::Cell::new(9)))
+                    })
+                },
+            };
+            let closing = effect_scope! { close_owned; scope: scope, };
+            effect! {
+                let registration = registration.clone();
+                let closing = closing.clone();
+                registration?;
+                closing?;
+            }
+        },
+    };
+    let exit = block_on(program.run_with_frames(Arc::new(()), memory.frames.try_clone().unwrap()));
+    assert_eq!(
+        exit,
+        Exit::FinalizationFailed(Finalization {
+            primary: PrimaryOutcome::Succeeded,
+            first: CleanupFailure::ReleaseFailure(Error::Release(std::cell::Cell::new(9))),
+            rest: Vec::new().into(),
+        })
+    );
+    assert_eq!(releases.load(Ordering::SeqCst), 1);
+    assert_eq!(memory.scopes.active(), 0);
+}
+
+#[test]
+/// Verify concurrent closers share one drain and the owner retains non-`Clone` errors.
+fn concurrent_closers_join_one_drain_and_owner_retains_non_clone_errors()
+-> Result<(), Box<dyn std::error::Error>> {
+    let scope_memory = memory();
+    let scope_storage = scope_memory.construction(Error::Capacity).unwrap();
+
+    let releases = Arc::new(AtomicUsize::new(0));
+    let entered = Cancellation::try_new()?;
+    let release_gate = Cancellation::try_new()?;
+    let body_gate = Cancellation::try_new()?;
     let slot = Arc::new(Mutex::new(None::<Scope<Error>>));
     let slot_witness = Arc::clone(&slot);
     let released = Arc::clone(&releases);
     let entered_witness = entered.clone();
     let release_witness = release_gate.clone();
     let body_witness = body_gate.clone();
-    let program: Effect<(), Error> = effect_scope! {
+    let program: Effect<(), Error> = effect_scope! { storage:&scope_storage,execution:&scope_memory.execution,
     body: move |scope| {
             *slot_witness
                 .lock()
@@ -206,7 +477,7 @@ fn concurrent_closers_join_one_drain_and_owner_retains_non_clone_errors() {
      }
         },
     };
-    let (mut driver, observer) = program.owned_run(Arc::new(()));
+    let (mut driver, observer) = scope_memory.owned(&program, Arc::new(()));
     drive::suspended(Pin::new(&mut driver));
     let scope = slot
         .lock()
@@ -214,11 +485,17 @@ fn concurrent_closers_join_one_drain_and_owner_retains_non_clone_errors() {
         .take();
     assert!(scope.is_some());
     if let Some(scope) = scope {
-        let mut first = Box::pin(scope.close::<()>().run(Arc::new(())));
+        let mut first = Box::pin(
+            scope
+                .close::<()>()
+                .run_with_frames(Arc::new(()), scope_memory.frames.try_clone().unwrap()),
+        );
         drive::suspended(first.as_mut());
         assert!(entered.is_requested());
         let second_program = scope.close::<()>();
-        let mut second = Box::pin(second_program.run(Arc::new(())));
+        let mut second = Box::pin(
+            second_program.run_with_frames(Arc::new(()), scope_memory.frames.try_clone().unwrap()),
+        );
         drive::suspended(second.as_mut());
         assert_eq!(releases.load(Ordering::SeqCst), 1);
         assert!(release_gate.request());
@@ -242,17 +519,26 @@ fn concurrent_closers_join_one_drain_and_owner_retains_non_clone_errors() {
         );
         // The acknowledgement remains available after the owner takes E.
         assert_eq!(
-            block_on(scope.close::<()>().run(Arc::new(()))),
+            block_on(
+                scope
+                    .close::<()>()
+                    .run_with_frames(Arc::new(()), scope_memory.frames.try_clone().unwrap())
+            ),
             Exit::Success(ScopeCloseStatus::Failed)
         );
     }
+    Ok(())
 }
 
 #[test]
+/// Verify scoped handles become invalid after release and failed acquisition installs no obligation.
 fn scoped_handles_are_invalidated_and_failed_acquisition_installs_no_release() {
+    let scope_memory = memory();
+    let scope_storage = scope_memory.construction(Error::Capacity).unwrap();
+
     let count = Arc::new(AtomicUsize::new(0));
     let witness = Arc::clone(&count);
-    let program: Effect<_, Error> = effect_scope! {
+    let program: Effect<_, Error> = effect_scope! { storage:&scope_storage,execution:&scope_memory.execution,
     body: move |scope| {
             let witness = Arc::clone(&witness);
             effect_scope_acquire! {
@@ -266,7 +552,9 @@ fn scoped_handles_are_invalidated_and_failed_acquisition_installs_no_release() {
     }
         },
     };
-    let handle = match block_on(program.run(Arc::new(()))) {
+    let handle = match block_on(
+        program.run_with_frames(Arc::new(()), scope_memory.frames.try_clone().unwrap()),
+    ) {
         Exit::Success(handle) => Some(handle),
         Exit::Fail(_) | Exit::Die(_) | Exit::Interrupted | Exit::FinalizationFailed(_) => None,
     };
@@ -279,7 +567,7 @@ fn scoped_handles_are_invalidated_and_failed_acquisition_installs_no_release() {
     }
     assert_eq!(count.load(Ordering::SeqCst), 1);
     let witness = Arc::clone(&count);
-    let failed: Effect<_, Error> = effect_scope! {
+    let failed: Effect<_, Error> = effect_scope! { storage:&scope_storage,execution:&scope_memory.execution,
     body: move |scope| {
             let witness = Arc::clone(&witness);
             effect_scope_acquire! {
@@ -287,15 +575,22 @@ fn scoped_handles_are_invalidated_and_failed_acquisition_installs_no_release() {
     }
         },
     };
-    assert!(matches!(block_on(failed.run(Arc::new(()))), Exit::Fail(_)));
+    assert!(matches!(
+        block_on(failed.run_with_frames(Arc::new(()), scope_memory.frames.try_clone().unwrap())),
+        Exit::Fail(_)
+    ));
     assert_eq!(count.load(Ordering::SeqCst), 1);
 }
 
 #[test]
+/// Verify closed-scope acquisition awaits cancellation-masked release before rejection.
 fn acquisition_into_closed_scope_awaits_masked_release_before_rejection() {
+    let scope_memory = memory();
+    let scope_storage = scope_memory.construction(Error::Capacity).unwrap();
+
     let count = Arc::new(AtomicUsize::new(0));
     let witness = Arc::clone(&count);
-    let program: Effect<(), Error> = effect_scope! {
+    let program: Effect<(), Error> = effect_scope! { storage:&scope_storage,execution:&scope_memory.execution,
     body: move |scope| {
             let witness = Arc::clone(&witness);
             let acquisition = effect_map! { program: effect_scope_acquire! {
@@ -328,7 +623,7 @@ fn acquisition_into_closed_scope_awaits_masked_release_before_rejection() {
         },
     };
     assert_eq!(
-        block_on(program.run(Arc::new(()))),
+        block_on(program.run_with_frames(Arc::new(()), scope_memory.frames.try_clone().unwrap())),
         Exit::FinalizationFailed(Finalization {
             primary: PrimaryOutcome::Defected(Defect::from(LibraryDefect::ScopeRegistrationClosed)),
             first: CleanupFailure::ReleaseFailure(Error::Release(std::cell::Cell::new(1))),
@@ -339,11 +634,15 @@ fn acquisition_into_closed_scope_awaits_masked_release_before_rejection() {
 }
 
 #[test]
+/// Verify registered finalizers retain their original environment across scoped provision.
 fn registered_finalizers_keep_their_environment_across_scoped_provision() {
+    let scope_memory = memory();
+    let scope_storage = scope_memory.construction(Error::Capacity).unwrap();
+
     struct Environment(&'static str);
     let seen = Arc::new(Mutex::new(Vec::new()));
     let witness = Arc::clone(&seen);
-    let program: Effect<(), Error> = effect_scope! {
+    let program: Effect<(), Error> = effect_scope! { storage:&scope_storage,execution:&scope_memory.execution,
     body: move |scope| {
             let make = |name| {
                 let witness = Arc::clone(&witness);
@@ -361,7 +660,10 @@ fn registered_finalizers_keep_their_environment_across_scoped_provision() {
             effect_map! { program: { let __dsl_left_program = make("first"); let __dsl_right_program = make("second"); effect! { let __dsl_right_program = __dsl_right_program.clone(); let __dsl_left_program = __dsl_left_program.clone(); let __dsl_left = __dsl_left_program?; let __dsl_right = __dsl_right_program?; (__dsl_left, __dsl_right) } }, map: |_| (), }
         },
     };
-    assert_eq!(block_on(program.run(Arc::new(()))), Exit::Success(()));
+    assert_eq!(
+        block_on(program.run_with_frames(Arc::new(()), scope_memory.frames.try_clone().unwrap())),
+        Exit::Success(())
+    );
     assert_eq!(
         *seen
             .lock()
@@ -371,10 +673,14 @@ fn registered_finalizers_keep_their_environment_across_scoped_provision() {
 }
 
 #[test]
+/// Verify a release factory defect does not prevent remaining finalizers from running.
 fn release_factory_defect_does_not_skip_remaining_finalizers() {
+    let scope_memory = memory();
+    let scope_storage = scope_memory.construction(Error::Capacity).unwrap();
+
     let count = Arc::new(AtomicUsize::new(0));
     let witness = Arc::clone(&count);
-    let program: Effect<(), Error> = effect_scope! {
+    let program: Effect<(), Error> = effect_scope! { storage:&scope_storage,execution:&scope_memory.execution,
     body: move |scope| {
             let witness = Arc::clone(&witness);
             let first = effect_finalizer! { release; scope: scope, release: move || count_release(Arc::clone(&witness)), };
@@ -383,7 +689,7 @@ fn release_factory_defect_does_not_skip_remaining_finalizers() {
         },
     };
     assert_eq!(
-        block_on(program.run(Arc::new(()))),
+        block_on(program.run_with_frames(Arc::new(()), scope_memory.frames.try_clone().unwrap())),
         Exit::FinalizationFailed(Finalization {
             primary: PrimaryOutcome::Succeeded,
             first: CleanupFailure::ReleaseDefect(Defect::from_panic(Box::new(
@@ -396,12 +702,17 @@ fn release_factory_defect_does_not_skip_remaining_finalizers() {
 }
 
 #[test]
-fn abandoned_close_driver_wakes_joiners_and_owner_publishes_cleanup_defect() {
+/// Verify abandoning the close driver wakes joiners and publishes its cleanup defect.
+fn abandoned_close_driver_wakes_joiners_and_owner_publishes_cleanup_defect()
+-> Result<(), Box<dyn std::error::Error>> {
+    let scope_memory = memory();
+    let scope_storage = scope_memory.construction(Error::Capacity).unwrap();
+
     let slot = Arc::new(Mutex::new(None::<Scope<Error>>));
     let witness = Arc::clone(&slot);
-    let body_gate = Cancellation::new();
+    let body_gate = Cancellation::try_new()?;
     let body_witness = body_gate.clone();
-    let program: Effect<(), Error> = effect_scope! {
+    let program: Effect<(), Error> = effect_scope! { storage:&scope_storage,execution:&scope_memory.execution,
     body: move |scope| {
             *witness
                 .lock()
@@ -420,7 +731,7 @@ fn abandoned_close_driver_wakes_joiners_and_owner_publishes_cleanup_defect() {
      }
         },
     };
-    let (mut driver, observer) = program.owned_run(Arc::new(()));
+    let (mut driver, observer) = scope_memory.owned(&program, Arc::new(()));
     drive::suspended(Pin::new(&mut driver));
     let scope = slot
         .lock()
@@ -428,7 +739,11 @@ fn abandoned_close_driver_wakes_joiners_and_owner_publishes_cleanup_defect() {
         .take();
     assert!(scope.is_some());
     if let Some(scope) = scope {
-        let mut closer = Box::pin(scope.close::<()>().run(Arc::new(())));
+        let mut closer = Box::pin(
+            scope
+                .close::<()>()
+                .run_with_frames(Arc::new(()), scope_memory.frames.try_clone().unwrap()),
+        );
         drive::suspended(closer.as_mut());
         let mut joined = Box::pin(scope.closed());
         let mut context = Context::from_waker(Waker::noop());
@@ -450,13 +765,18 @@ fn abandoned_close_driver_wakes_joiners_and_owner_publishes_cleanup_defect() {
             )
         );
     }
+    Ok(())
 }
 
 #[test]
+/// Verify late finalizer registration releases immediately and retains any failure.
 fn late_registration_releases_immediately_and_retains_its_failure() {
+    let scope_memory = memory();
+    let scope_storage = scope_memory.construction(Error::Capacity).unwrap();
+
     let count = Arc::new(AtomicUsize::new(0));
     let witness = Arc::clone(&count);
-    let program: Effect<(), Error> = effect_scope! {
+    let program: Effect<(), Error> = effect_scope! { storage:&scope_storage,execution:&scope_memory.execution,
     body: move |scope| {
             let late = effect_finalizer! { release; scope: scope, release: {
                 let witness = Arc::clone(&witness);
@@ -477,7 +797,7 @@ fn late_registration_releases_immediately_and_retains_its_failure() {
         },
     };
     assert_eq!(
-        block_on(program.run(Arc::new(()))),
+        block_on(program.run_with_frames(Arc::new(()), scope_memory.frames.try_clone().unwrap())),
         Exit::FinalizationFailed(Finalization {
             primary: PrimaryOutcome::Defected(Defect::from(LibraryDefect::ScopeRegistrationClosed)),
             first: CleanupFailure::ReleaseFailure(Error::Release(std::cell::Cell::new(9))),
@@ -488,13 +808,18 @@ fn late_registration_releases_immediately_and_retains_its_failure() {
 }
 
 #[test]
-fn scoped_acquisition_owns_late_success_before_cancellation() {
+/// Verify scoped acquisition installs ownership of late success before observing cancellation.
+fn scoped_acquisition_owns_late_success_before_cancellation()
+-> Result<(), Box<dyn std::error::Error>> {
+    let scope_memory = memory();
+    let scope_storage = scope_memory.construction(Error::Capacity).unwrap();
+
     let releases = Arc::new(AtomicUsize::new(0));
     let witness = Arc::clone(&releases);
     let bodies = Arc::new(AtomicUsize::new(0));
     let body_witness = Arc::clone(&bodies);
-    let token = Arc::new(Cancellation::new());
-    let program: Effect<(), Error, Cancellation> = effect_scope! {
+    let token = Arc::new(Cancellation::try_new()?);
+    let program: Effect<(), Error, Cancellation> = effect_scope! { storage:&scope_storage,execution:&scope_memory.execution,
     body: move |scope| {
             let witness = Arc::clone(&witness);
             let body_witness = Arc::clone(&body_witness);
@@ -519,23 +844,28 @@ fn scoped_acquisition_owns_late_success_before_cancellation() {
      }
         },
     };
-    let (mut driver, observer) = program.owned_run_cancellable(Arc::clone(&token));
+    let (mut driver, observer) = scope_memory.owned_cancellable(&program, Arc::clone(&token));
     drive::suspended(Pin::new(&mut driver));
     assert!(token.request());
     let ((), outcome) = block_on(join(driver, observer));
     assert_eq!(outcome, Exit::Interrupted);
     assert_eq!(bodies.load(Ordering::SeqCst), 0);
     assert_eq!(releases.load(Ordering::SeqCst), 1);
+    Ok(())
 }
 
 #[test]
+/// Verify racing registration and scope closure release every obligation exactly once.
 fn registration_close_races_release_each_obligation_once() -> Result<(), Box<dyn std::error::Error>>
 {
-    let body_gate = Cancellation::new();
+    let scope_memory = memory();
+    let scope_storage = scope_memory.construction(Error::Capacity).unwrap();
+
+    let body_gate = Cancellation::try_new()?;
     let witness = body_gate.clone();
     let slot = Arc::new(Mutex::new(None::<Scope<Error>>));
     let slot_witness = Arc::clone(&slot);
-    let program: Effect<(), Error> = effect_scope! {
+    let program: Effect<(), Error> = effect_scope! { storage:&scope_storage,execution:&scope_memory.execution,
     body: move |scope| {
             *slot_witness
                 .lock()
@@ -547,7 +877,7 @@ fn registration_close_races_release_each_obligation_once() -> Result<(), Box<dyn
             }, }
         },
     };
-    let (mut driver, observer) = program.owned_run(Arc::new(()));
+    let (mut driver, observer) = scope_memory.owned(&program, Arc::new(()));
     drive::suspended(Pin::new(&mut driver));
     let scope = slot
         .lock()
@@ -563,28 +893,36 @@ fn registration_close_races_release_each_obligation_once() -> Result<(), Box<dyn
         let barrier = Arc::clone(&barrier);
         let count = Arc::clone(&count);
         let sent = sent.clone();
+        let worker_frames = scope_memory.frames.try_clone().unwrap();
         workers.push(std::thread::spawn(move || {
             barrier.wait();
             let result = block_on(
                 effect_finalizer! { release; scope: scope, release: move || count_release(Arc::clone(&count)), }
-                    .run(Arc::new(())),
+                    .run_with_frames(Arc::new(()),worker_frames.try_clone().unwrap()),
             );
-            let _ = sent.send(matches!(result, Exit::Success(()) | Exit::Die(_)));
+            let _ = sent.send(matches!(result,Exit::Success(())|Exit::Die(_)));
         }));
     }
     let closer = scope.clone();
     let sent = sent.clone();
+    let worker_frames = scope_memory.frames.try_clone().unwrap();
     workers.push(std::thread::spawn(move || {
         barrier.wait();
-        let result = block_on(closer.close::<()>().run(Arc::new(())));
+        let result = block_on(
+            closer
+                .close::<()>()
+                .run_with_frames(Arc::new(()), worker_frames.try_clone().unwrap()),
+        );
         let _ = sent.send(result == Exit::Success(ScopeCloseStatus::Clean));
     }));
+    let mut outcomes = Vec::new();
     for _ in 0..33 {
-        assert!(received.recv_timeout(std::time::Duration::from_secs(5))?);
+        outcomes.push(received.recv_timeout(std::time::Duration::from_secs(5))?);
     }
     for worker in workers {
         assert!(worker.join().is_ok());
     }
+    assert!(outcomes.into_iter().all(std::convert::identity));
     assert_eq!(count.load(Ordering::SeqCst), 32);
     assert!(body_gate.request());
     assert_eq!(block_on(join(driver, observer)), ((), Exit::Success(())));
@@ -592,10 +930,14 @@ fn registration_close_races_release_each_obligation_once() -> Result<(), Box<dyn
 }
 
 #[test]
+/// Verify owner abandonment notifies closed observers with a failure outcome.
 fn abandoned_owner_wakes_closed_observers_with_failure() {
+    let scope_memory = memory();
+    let scope_storage = scope_memory.construction(Error::Capacity).unwrap();
+
     let slot = Arc::new(Mutex::new(None::<Scope<Error>>));
     let witness = Arc::clone(&slot);
-    let program: Effect<(), Error> = effect_scope! {
+    let program: Effect<(), Error> = effect_scope! { storage:&scope_storage,execution:&scope_memory.execution,
     body: move |scope| {
             *witness
                 .lock()
@@ -603,7 +945,7 @@ fn abandoned_owner_wakes_closed_observers_with_failure() {
             effect_future! { body: |_| std::future::pending(), }
         },
     };
-    let (mut driver, observer) = program.owned_run(Arc::new(()));
+    let (mut driver, observer) = scope_memory.owned(&program, Arc::new(()));
     drive::suspended(Pin::new(&mut driver));
     let scope = slot
         .lock()

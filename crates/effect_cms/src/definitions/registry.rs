@@ -10,13 +10,14 @@
 //! definition is caller-supplied data. Consumers that need a lookup inside an
 //! effectful workflow lift these pure functions at their own boundary.
 
-use effect::memory::{Bytes, FixedVector, MemoryError, PreparedMemory, RegionId};
+use effect::memory::{
+    Bytes, FixedVector, MemoryError, PreparedMemory, RegionAllocator, RegionId, RegionalOwner,
+};
 use std::alloc::Layout;
 use std::collections::BTreeMap;
 use std::fmt;
 use std::num::NonZeroUsize;
 use std::ops::ControlFlow;
-use std::sync::Arc;
 
 use super::Registry;
 use super::builders::{normalize_owned_resource_definition, normalize_resource_definition};
@@ -31,13 +32,13 @@ pub struct UnknownResourceKind {
 }
 
 impl UnknownResourceKind {
-    pub(crate) fn new(kind: ResourceKind) -> Self {
+    pub(crate) const fn new(kind: ResourceKind) -> Self {
         Self { kind }
     }
 
     /// The kind that was not registered.
     #[must_use]
-    pub fn kind(&self) -> &ResourceKind {
+    pub const fn kind(&self) -> &ResourceKind {
         &self.kind
     }
 }
@@ -58,7 +59,7 @@ impl std::error::Error for UnknownResourceKind {}
 ///
 /// There is no public field, no setter and no `Default`: the registry exists only
 /// through its constructor, which registers the complete supplied definition set.
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 pub struct DefinitionRegistry {
     registrations: Registrations,
 }
@@ -72,13 +73,13 @@ pub struct PreparedDefinitionCapacity {
     pub metadata: NonZeroUsize,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 enum Registrations {
     Ordinary {
         definitions: BTreeMap<ResourceKind, ResourceDefinition>,
         order: Vec<ResourceKind>,
     },
-    Prepared(Arc<PreparedRegistrations>),
+    Prepared(RegionalOwner<PreparedRegistrations, RegionAllocator<'static>>),
 }
 
 struct PreparedRegistrations {
@@ -119,7 +120,11 @@ impl DefinitionRegistry {
         }
     }
 
-    /// Region payload for the fixed definition and registration-order tables.
+    /// Region payload for the owner and both fixed tables.
+    ///
+    /// # Errors
+    ///
+    /// Returns layout or arithmetic errors when the selected registration capacity cannot be represented.
     pub fn prepared_storage_bytes(
         capacity: PreparedDefinitionCapacity,
     ) -> Result<Bytes, MemoryError> {
@@ -127,13 +132,22 @@ impl DefinitionRegistry {
             .map_err(|_| MemoryError::InvalidLayout)?;
         let order = Layout::array::<usize>(capacity.registrations.get())
             .map_err(|_| MemoryError::InvalidLayout)?;
-        Bytes::new(definitions.size()).checked_add(Bytes::new(order.size()))
+        Bytes::new(definitions.size())
+            .checked_add(Bytes::new(order.size()))?
+            .checked_add(RegionalOwner::<
+                PreparedRegistrations,
+                RegionAllocator<'static>,
+            >::storage_bytes())
     }
 
     /// Move the complete registration into fixed tables in the selected startup
     /// region. Caller-owned definition payloads move into the table. Borrowed
     /// visits reuse that storage and compatibility lookups return detached copies.
     /// Empty kinds are skipped and repeated registrations count toward both capacities.
+    ///
+    /// # Errors
+    ///
+    /// Propagates selected-region allocation failures and refuses registration or metadata capacity overflow.
     pub fn prepare(
         memory: &PreparedMemory<'static>,
         region: RegionId,
@@ -165,11 +179,12 @@ impl DefinitionRegistry {
                     .map_err(|_| MemoryError::NoSlot)?;
             }
         }
+        let owner = RegionalOwner::try_new_in(
+            PreparedRegistrations { definitions, order },
+            memory.allocator(region)?,
+        )?;
         Ok(Self {
-            registrations: Registrations::Prepared(Arc::new(PreparedRegistrations {
-                definitions,
-                order,
-            })),
+            registrations: Registrations::Prepared(owner),
         })
     }
 
@@ -187,10 +202,10 @@ impl DefinitionRegistry {
 
 impl Registry for DefinitionRegistry {
     fn definition(&self, kind: &ResourceKind) -> Result<ResourceDefinition, UnknownResourceKind> {
-        match self.find(kind) {
-            Some(definition) => Ok(lookup_copy(definition)),
-            None => Err(UnknownResourceKind::new(kind.clone())),
-        }
+        self.find(kind).map_or_else(
+            || Err(UnknownResourceKind::new(kind.clone())),
+            |definition| Ok(lookup_copy(definition)),
+        )
     }
 
     fn definitions(&self) -> Vec<ResourceDefinition> {
@@ -260,4 +275,117 @@ impl Registry for DefinitionRegistry {
 /// are observable in both directions.
 fn lookup_copy(definition: &ResourceDefinition) -> ResourceDefinition {
     definition.clone()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use effect::memory::{MemoryPlan, Partition};
+
+    #[test]
+    fn prepared_registration_tables_retire_with_their_regional_owner() -> Result<(), MemoryError> {
+        let region = RegionId(0);
+        let bytes = Bytes::new(64 * 1024);
+        let memory = MemoryPlan::new(
+            bytes,
+            &[Partition {
+                id: region,
+                capacity: bytes,
+            }],
+        )?
+        .metadata(region)?
+        .prepare()?;
+        let capacity = PreparedDefinitionCapacity {
+            registrations: NonZeroUsize::MIN.saturating_add(2),
+            metadata: NonZeroUsize::MIN.saturating_add(32 * 1024 - 1),
+        };
+        let demand = DefinitionRegistry::prepared_storage_bytes(capacity)?;
+        let before = memory.usage(region)?.active_payload;
+        let registry = DefinitionRegistry::prepare(
+            &memory,
+            region,
+            capacity,
+            [
+                ResourceDefinition {
+                    kind: ResourceKind::new("article"),
+                    ..Default::default()
+                },
+                ResourceDefinition {
+                    kind: ResourceKind::new("page"),
+                    ..Default::default()
+                },
+                ResourceDefinition {
+                    kind: ResourceKind::new("article"),
+                    management_route_mode: super::super::ResourceManagementRouteMode::new(
+                        super::super::RESOURCE_MANAGEMENT_ROUTE_MODE_UNIFIED,
+                    ),
+                    management_routes: super::super::ResourceRouteSet {
+                        dashboard: "  /articles  ".into(),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+            ],
+        )?;
+        assert_eq!(
+            memory.usage(region)?.active_payload,
+            before.checked_add(demand)?
+        );
+        let memory = memory.seal();
+        let Registrations::Prepared(owner) = &registry.registrations else {
+            return Err(MemoryError::UnsupportedRunContract);
+        };
+        let alias = DefinitionRegistry {
+            registrations: Registrations::Prepared(owner.try_clone()?),
+        };
+        drop(registry);
+        let mut count = 0;
+        let expected = [
+            ("article", "/articles"),
+            ("page", ""),
+            ("article", "/articles"),
+        ];
+        assert_eq!(
+            alias.visit_prepared_definitions(&mut |definition| {
+                assert_eq!(
+                    expected.get(count).copied(),
+                    Some((
+                        definition.kind.as_str(),
+                        definition.management_routes.list.as_str()
+                    ))
+                );
+                count += 1;
+                ControlFlow::Continue(())
+            })?,
+            ControlFlow::Continue(())
+        );
+        assert_eq!(count, expected.len());
+        assert_eq!(
+            memory.usage(region)?.active_payload,
+            before.checked_add(demand)?
+        );
+        drop(alias);
+        assert_eq!(memory.usage(region)?.active_payload, before);
+        Ok(())
+    }
+
+    #[test]
+    fn unified_routes_reuse_the_list_buffer_for_trimmed_paths() {
+        let mut list = String::with_capacity(32);
+        list.push_str("\u{2003}/fallback\u{2002}");
+        let original = list.as_ptr();
+        let fallback = super::super::unified_management_route_set(super::super::ResourceRouteSet {
+            list,
+            dashboard: " ".into(),
+            ..Default::default()
+        });
+        assert_eq!(fallback.list, "/fallback");
+        assert_eq!(fallback.list.as_ptr(), original);
+        let selected = super::super::unified_management_route_set(super::super::ResourceRouteSet {
+            dashboard: "  /manage  ".into(),
+            ..fallback
+        });
+        assert_eq!(selected.list, "/manage");
+        assert_eq!(selected.list.as_ptr(), original);
+    }
 }

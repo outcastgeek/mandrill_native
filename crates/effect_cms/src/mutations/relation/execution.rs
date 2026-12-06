@@ -14,8 +14,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use effect::{Effect, effect, effect_sync};
 
-use crate::validation::{RelationRowsClaim, RelationRowsDraft};
 use crate::validation::RelationRowIssue;
+use crate::validation::{RelationRowsClaim, RelationRowsDraft};
 
 use super::bindings::{
     RelationMutationBindingValue, RelationMutationInput, RelationMutationService,
@@ -23,8 +23,8 @@ use super::bindings::{
 use super::observation::{
     RelationBeforeObservationValue, RelationMutationApplied, RelationMutationCause,
     RelationMutationFailed, RelationMutationObservation, RelationMutationObservationValue,
-    RelationMutationOutcome,
-    RelationMutationRejected, RelationMutationRequest, RelationMutationUnresolved,
+    RelationMutationOutcome, RelationMutationRejected, RelationMutationRequest,
+    RelationMutationUnresolved,
 };
 
 /// One private execution owner for a validated relation mutation.
@@ -60,7 +60,6 @@ where
     ///
     /// The returned effect is lazy. An unconstructed zero service publishes the zero
     /// outcome (`None`) and invokes no callback.
-    #[must_use]
     pub fn execute(
         &self,
         input: RelationMutationInput,
@@ -71,15 +70,20 @@ where
         let service = self.clone();
         effect! {
             let service = service.clone();
-            let input = input.clone();
-            let prepared = prepare_relation_mutation(&service, input);
+            let prepared = {
+                let input = input.clone();
+                prepare_relation_mutation(&service, &input)
+            };
             match prepared {
                 Err(outcome) => Some(outcome),
                 Ok(prepared) => {
                     let ready = before_relation_mutation(prepared)?;
                     match ready {
                         Err(outcome) => Some(outcome),
-                        Ok(ready) => Some(execute_relation_mutation(ready)?),
+                        Ok(ready) => {
+                            let outcome = execute_relation_mutation(ready)?;
+                            Some(outcome)
+                        },
                     }
                 }
             }
@@ -88,18 +92,16 @@ where
 }
 
 /// Build a rejection outcome.
-fn rejected<E>(
+const fn rejected<E>(
     draft: RelationRowsDraft,
     issues: Vec<RelationRowIssue>,
     cause: Option<RelationMutationCause<E>>,
 ) -> RelationMutationOutcome<E> {
-    RelationMutationOutcome::Rejected(RelationMutationRejected::new(
-        draft, issues, cause,
-    ))
+    RelationMutationOutcome::Rejected(RelationMutationRejected::new(draft, issues, cause))
 }
 
 /// Build a failure outcome.
-fn failed<E>(
+const fn failed<E>(
     draft: RelationRowsDraft,
     cause: RelationMutationCause<E>,
 ) -> RelationMutationOutcome<E> {
@@ -107,7 +109,7 @@ fn failed<E>(
 }
 
 /// Build an unresolved outcome.
-fn unresolved<E>(
+const fn unresolved<E>(
     draft: RelationRowsDraft,
     cause: RelationMutationCause<E>,
 ) -> RelationMutationOutcome<E> {
@@ -124,7 +126,7 @@ fn cancellation_requested(draft: &RelationRowsDraft) -> bool {
 /// Prepare one mutation from the owner-issued validated rows.
 fn prepare_relation_mutation<E, R>(
     service: &RelationMutationService<E, R>,
-    input: RelationMutationInput,
+    input: &RelationMutationInput,
 ) -> Result<PreparedMutation<E, R>, RelationMutationOutcome<E>>
 where
     E: Send + 'static,
@@ -221,10 +223,7 @@ where
     E: Send + 'static,
     R: Send + Sync + 'static,
 {
-    let PreparedMutation {
-        readiness,
-        binding,
-    } = prepared;
+    let PreparedMutation { readiness, binding } = prepared;
     if !readiness.claim.is_valid()
         || readiness
             .execution
@@ -311,10 +310,7 @@ where
     E: Send + 'static,
     R: Send + Sync + 'static,
 {
-    let ReadyMutation {
-        readiness,
-        binding,
-    } = ready;
+    let ReadyMutation { readiness, binding } = ready;
     let request = RelationMutationRequest::from_readiness(Arc::clone(&readiness));
     if !request.is_valid()
         || readiness
@@ -375,7 +371,10 @@ fn finish_execution<E>(
         | RelationMutationObservationValue::Failed { readiness, .. }
         | RelationMutationObservationValue::Unresolved { readiness, .. } => readiness,
     };
-    if !expected.as_ref().is_some_and(|expected| Arc::ptr_eq(expected, observed)) {
+    if !expected
+        .as_ref()
+        .is_some_and(|expected| Arc::ptr_eq(expected, observed))
+    {
         return unresolved_mismatch(&draft);
     }
     match value {
@@ -386,9 +385,7 @@ fn finish_execution<E>(
             rejected(draft, issues, cause)
         }
         RelationMutationObservationValue::Failed { cause, .. } => failed(draft, cause),
-        RelationMutationObservationValue::Unresolved { cause, .. } => {
-            unresolved(draft, cause)
-        }
+        RelationMutationObservationValue::Unresolved { cause, .. } => unresolved(draft, cause),
     }
 }
 

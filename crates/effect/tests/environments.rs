@@ -18,17 +18,19 @@ impl HasCancellation for Environment {
     }
 }
 
-fn environment(value: usize) -> Arc<Environment> {
-    Arc::new(Environment {
+/// Prepares an environment containing the supplied value and a fresh service-access counter.
+fn environment(value: usize) -> Result<Arc<Environment>, effect::memory::MemoryError> {
+    Ok(Arc::new(Environment {
         value,
-        cancellation: Cancellation::new(),
+        cancellation: Cancellation::try_new()?,
         accesses: Arc::new(AtomicUsize::new(0)),
-    })
+    }))
 }
 
 #[test]
-fn cancellation_capability_is_read_lazily_once_per_run() {
-    let env = environment(7);
+/// Verify each run resolves its cancellation capability lazily and exactly once.
+fn cancellation_capability_is_read_lazily_once_per_run() -> Result<(), Box<dyn std::error::Error>> {
+    let env = environment(7)?;
     let calls = Arc::new(AtomicUsize::new(0));
     let witness = Arc::clone(&calls);
     let program: Effect<usize, (), Environment> = effect_sync! { body: move || {
@@ -42,11 +44,14 @@ fn cancellation_capability_is_read_lazily_once_per_run() {
     assert_eq!(block_on(pending), Exit::Interrupted);
     assert_eq!(env.accesses.load(Ordering::SeqCst), 1);
     assert_eq!(calls.load(Ordering::SeqCst), 0);
+    Ok(())
 }
 
 #[test]
-fn concurrent_runs_share_recipe_without_sharing_cancellation() {
-    let entered = Cancellation::new();
+/// Verify concurrent executions share the recipe while retaining independent cancellation state.
+fn concurrent_runs_share_recipe_without_sharing_cancellation()
+-> Result<(), Box<dyn std::error::Error>> {
+    let entered = Cancellation::try_new()?;
     let entered_witness = entered.clone();
     let program: Effect<usize, (), Environment> = effect! {
         let entered_witness = entered_witness.clone();
@@ -62,8 +67,8 @@ fn concurrent_runs_share_recipe_without_sharing_cancellation() {
             }
         }, }?
     };
-    let first = environment(1);
-    let second = environment(2);
+    let first = environment(1)?;
+    let second = environment(2)?;
     let request = first.cancellation.clone();
     let ((cancelled, successful), ()) = block_on(join(
         join(
@@ -80,12 +85,15 @@ fn concurrent_runs_share_recipe_without_sharing_cancellation() {
     assert!(!second.cancellation.is_requested());
     assert_eq!(first.accesses.load(Ordering::SeqCst), 1);
     assert_eq!(second.accesses.load(Ordering::SeqCst), 1);
+    Ok(())
 }
 
 #[test]
-fn projection_preserves_the_current_run_token_instead_of_restarting_it() {
-    let root = environment(7);
-    let other = Cancellation::new();
+/// Verify environment projection preserves the active run cancellation token.
+fn projection_preserves_the_current_run_token_instead_of_restarting_it()
+-> Result<(), Box<dyn std::error::Error>> {
+    let root = environment(7)?;
+    let other = Cancellation::try_new()?;
     assert!(other.request());
     let projected_accesses = Arc::new(AtomicUsize::new(0));
     let accesses = Arc::clone(&projected_accesses);
@@ -93,7 +101,7 @@ fn projection_preserves_the_current_run_token_instead_of_restarting_it() {
     let witnessed = Arc::clone(&initially_cancelled);
     let settled = Arc::new(AtomicBool::new(false));
     let finished = Arc::clone(&settled);
-    let entered = Cancellation::new();
+    let entered = Cancellation::try_new()?;
     let entered_witness = entered.clone();
     let program: Effect<usize, (), Environment> = effect! {
         let entered_witness = entered_witness.clone();
@@ -131,10 +139,13 @@ fn projection_preserves_the_current_run_token_instead_of_restarting_it() {
     assert!(settled.load(Ordering::SeqCst));
     assert_eq!(root.accesses.load(Ordering::SeqCst), 1);
     assert_eq!(projected_accesses.load(Ordering::SeqCst), 0);
+    Ok(())
 }
 
 #[test]
-fn uncancellable_boundary_requires_no_capability_and_does_not_probe_one() {
+/// Verify an uncancellable native boundary executes without accessing cancellation capability.
+fn uncancellable_boundary_requires_no_capability_and_does_not_probe_one()
+-> Result<(), Box<dyn std::error::Error>> {
     struct Config {
         value: usize,
     }
@@ -144,14 +155,16 @@ fn uncancellable_boundary_requires_no_capability_and_does_not_probe_one() {
         Exit::Success(42)
     );
 
-    let env = environment(7);
+    let env = environment(7)?;
     assert!(env.cancellation.request());
     let program: Effect<usize, (), Environment> = service! { env: |env: &Environment| env.value, };
     assert_eq!(block_on(program.run(Arc::clone(&env))), Exit::Success(7));
     assert_eq!(env.accesses.load(Ordering::SeqCst), 0);
+    Ok(())
 }
 
 #[test]
+/// Verify capability accessor panics are returned as effect defects.
 fn accessor_panics_are_reported_as_defects() {
     struct Broken;
     impl HasCancellation for Broken {

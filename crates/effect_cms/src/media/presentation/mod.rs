@@ -30,21 +30,29 @@
 //! No database, SQL, schema, migration, pool, backend, host, scanner or runtime is
 //! declared or constructed here.
 
+/// Media Datastar action strings.
 mod actions;
+/// Small media HTML primitives authored with Maud.
 mod components;
+/// Media contract payload projections.
 mod contract;
+/// Media presentation contracts shared by the media views and their renderers.
 mod contracts;
+/// Media inline-create presentation props.
 mod inline;
+/// Media labels, reference counts and stable presenter identities.
 mod labels;
+/// Media content view derivation over stored hero/collection values.
 mod media_views;
+/// Media picker view model and item projection.
 mod picker;
+/// Stable media presenter identities.
 mod stable_id;
 
 pub use self::actions::{
     js_string, media_dismiss_action, media_js_string, media_mount_clear_action,
-    media_mount_clear_only_action, media_picker_dismiss_action,
-    media_picker_mount_clear_action, media_scroll_lock_action,
-    media_scroll_unlock_when_idle_action,
+    media_mount_clear_only_action, media_picker_dismiss_action, media_picker_mount_clear_action,
+    media_scroll_lock_action, media_scroll_unlock_when_idle_action,
 };
 pub use self::components::{
     media_attachment_payload_inputs, media_mount_root, media_preview_frame, media_type_badge,
@@ -56,7 +64,6 @@ pub use self::inline::{
     build_media_inline_create_preview_props, build_media_inline_create_props,
     media_inline_create_preview_root_id,
 };
-pub use crate::media::assets::resolve_media_asset_form_provider;
 pub use self::labels::{
     MEDIA_ATTACHMENTS_SECTION_TITLE_KEY, MEDIA_DASHBOARD_RECENT_PAGE_PARAM,
     MEDIA_DASHBOARD_TOOLS_TITLE_KEY, MEDIA_PICKER_ATTACH_SELECTED_LABEL_KEY,
@@ -68,13 +75,14 @@ pub use self::media_views::{
     build_content_media_detail_section_props, build_content_video_detail_section_props,
     build_content_video_media_view, build_media_slide_items, build_resource_preview_image_map,
     content_hero_media_props, content_media_share_image_url, content_media_slide_items,
-    content_media_structured_video, content_video_player_props,
-    content_video_structured_video, media_slide_deck_props, media_slide_section_props,
-    parse_content_media, parse_content_video, select_content_media_hero_index,
+    content_media_structured_video, content_video_player_props, content_video_structured_video,
+    media_slide_deck_props, media_slide_section_props, parse_content_media, parse_content_video,
+    select_content_media_hero_index,
 };
 pub use self::picker::{
     MEDIA_PICKER_SORT_ALPHA, MEDIA_PICKER_SORT_NEWEST, MEDIA_PICKER_SORT_OLDEST,
-    default_media_picker, default_media_picker_render_options, build_media_picker_items, build_media_picker_page_from_state, build_media_picker_page_vm,
+    MediaPickerItemOptions, build_media_picker_items, build_media_picker_page_from_state,
+    build_media_picker_page_vm, default_media_picker, default_media_picker_render_options,
     media_asset_list_item_states, media_form_or_query_value, media_picker_asset_records,
     media_picker_attachment_state, media_picker_default_hero_role, media_picker_filter_pills,
     media_picker_filter_submit_action, media_picker_item_card_class, media_picker_item_meta,
@@ -83,6 +91,7 @@ pub use self::picker::{
     media_picker_sort_options, media_picker_sort_value,
 };
 pub use self::stable_id::stable_media_id;
+pub use crate::media::assets::resolve_media_asset_form_provider;
 
 /// The media player client asset name.
 pub const MEDIA_PLAYER_CLIENT_ASSET: &str = "contentmgmt-media-player";
@@ -92,6 +101,7 @@ pub(crate) fn view_text(value: impl AsRef<[u8]>) -> String {
     crate::byte_text::encoding_text(value.as_ref())
 }
 
+/// Source media templates rendered through Maud and the shared component library.
 mod render;
 pub use render::MediaRenderContext;
 
@@ -104,6 +114,7 @@ pub use render_library::*;
 mod render_picker;
 pub use render_picker::*;
 
+/// Source media fragment actions; strings here are JavaScript, never HTML.
 mod render_actions;
 pub use render_actions::*;
 
@@ -116,8 +127,15 @@ pub use render_inline::*;
 mod render_shortcode;
 pub use render_shortcode::*;
 
+/// Consumer-store media shortcode resolution through the canonical content catalog.
 mod shortcodes;
 pub use shortcodes::*;
 
+/// Media workbench production over the canonical dashboard values and consumer store.
 mod dashboard;
 pub use dashboard::*;
+
+pub(crate) use self::inline::{
+    build_media_inline_create_preview_props_borrowed, build_media_inline_create_props_borrowed,
+};
+pub(crate) use self::picker::build_media_picker_page_from_owned_state;

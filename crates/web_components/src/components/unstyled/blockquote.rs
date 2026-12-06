@@ -1,9 +1,12 @@
+//! Blockquote markup, configuration, and rendering helpers.
+
 #![allow(non_snake_case)]
 
 use crate::components::{ComponentInfo, shared};
 use maud::{Markup, html};
 use std::collections::BTreeMap;
 
+/// Registry entries identifying the renderers exported by this module.
 pub const COMPONENTS: &[ComponentInfo] = &[
     ComponentInfo {
         family: "unstyled",
@@ -33,20 +36,32 @@ pub const COMPONENTS: &[ComponentInfo] = &[
 ];
 
 #[derive(Clone, Debug, Eq, PartialEq)]
+/// Configuration for rendering blockquote markup.
 pub struct BlockquoteProps {
+    /// Cite used when rendering this component.
     pub cite: String,
+    /// Author used when rendering this component.
     pub author: String,
+    /// Displayed author title.
     pub author_title: String,
+    /// Source used when rendering this component.
     pub source: String,
+    /// Visual variant token used to choose colors and emphasis.
     pub variant: &'static str,
+    /// Size token used to choose dimensions, spacing, or typography.
     pub size: &'static str,
+    /// Whether to display icon.
     pub show_icon: bool,
+    /// Border position used when rendering this component.
     pub border_position: &'static str,
+    /// Additional CSS classes merged into the rendered element's class list.
     pub class: String,
+    /// Additional named HTML attributes available to the renderer.
     pub attributes: BTreeMap<String, String>,
 }
 
 impl Default for BlockquoteProps {
+    /// Creates the initial property values with `variant = shared::VARIANT_DEFAULT`, `size = shared::SIZE_MD`, `show_icon = false`.
     fn default() -> Self {
         Self {
             cite: String::new(),
@@ -65,74 +80,85 @@ impl Default for BlockquoteProps {
 
 impl BlockquoteProps {
     #[must_use]
+    /// Sets `cite` and returns the updated properties.
     pub fn with_cite(mut self, cite: impl Into<String>) -> Self {
         self.cite = cite.into();
         self
     }
 
     #[must_use]
+    /// Sets `author` and returns the updated properties.
     pub fn with_author(mut self, author: impl Into<String>) -> Self {
         self.author = author.into();
         self
     }
 
     #[must_use]
+    /// Sets `author_title` and returns the updated properties.
     pub fn with_author_title(mut self, title: impl Into<String>) -> Self {
         self.author_title = title.into();
         self
     }
 
     #[must_use]
+    /// Sets `source` and returns the updated properties.
     pub fn with_source(mut self, source: impl Into<String>) -> Self {
         self.source = source.into();
         self
     }
 
     #[must_use]
-    pub fn with_variant(mut self, variant: &'static str) -> Self {
+    /// Sets `variant` and returns the updated properties. Visual variant token used to choose colors and emphasis.
+    pub const fn with_variant(mut self, variant: &'static str) -> Self {
         self.variant = variant;
         self
     }
 
     #[must_use]
-    pub fn with_size(mut self, size: &'static str) -> Self {
+    /// Sets `size` and returns the updated properties. Size token used to choose dimensions, spacing, or typography.
+    pub const fn with_size(mut self, size: &'static str) -> Self {
         self.size = size;
         self
     }
 
     #[must_use]
+    /// Sets `show_icon` and returns the updated properties.
     pub const fn with_show_icon(mut self, show_icon: bool) -> Self {
         self.show_icon = show_icon;
         self
     }
 
     #[must_use]
-    pub fn with_border_position(mut self, position: &'static str) -> Self {
+    /// Sets `border_position` and returns the updated properties.
+    pub const fn with_border_position(mut self, position: &'static str) -> Self {
         self.border_position = position;
         self
     }
 
     #[must_use]
+    /// Sets `class` and returns the updated properties. Additional CSS classes merged into the rendered element's class list.
     pub fn with_class(mut self, class: impl Into<String>) -> Self {
         self.class = class.into();
         self
     }
 
     #[must_use]
+    /// Adds or replaces one named attribute and returns the updated properties.
     pub fn with_attribute(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
         self.attributes.insert(name.into(), value.into());
         self
     }
 
     #[must_use]
-    pub fn has_citation(&self) -> bool {
+    /// Reports whether the component has citation for the current configuration.
+    pub const fn has_citation(&self) -> bool {
         !self.author.is_empty() || !self.source.is_empty()
     }
 
     #[must_use]
+    /// Computes border class from `border_position`.
     pub fn border_class(&self, color_class: &str) -> String {
         match self.border_position {
-            "left" => format!("border-l-4 {color_class}"),
             "top" => format!("border-t-4 {color_class}"),
             "none" => String::new(),
             _ => format!("border-l-4 {color_class}"),
@@ -140,11 +166,11 @@ impl BlockquoteProps {
     }
 
     #[must_use]
+    /// Computes classes from `size`, `variant`, `border_class`, `class`.
     pub fn build_classes(&self) -> String {
         let size_class = match self.size {
             shared::SIZE_XS => "text-xs p-2",
             shared::SIZE_SM => "text-sm p-3",
-            shared::SIZE_MD => "text-base p-4",
             shared::SIZE_LG => "text-lg p-5",
             shared::SIZE_XL => "text-xl p-6",
             _ => "text-base p-4",
@@ -167,6 +193,7 @@ impl BlockquoteProps {
     }
 
     #[must_use]
+    /// Computes quote classes from `show_icon`.
     pub fn build_quote_classes(&self) -> String {
         shared::build_classes(&[
             "quote-content italic",
@@ -175,18 +202,22 @@ impl BlockquoteProps {
     }
 
     #[must_use]
-    pub fn build_cite_classes(&self) -> &'static str {
+    /// Computes cite classes for the selected configuration.
+    pub const fn build_cite_classes(&self) -> &'static str {
         "mt-3 text-sm text-muted-foreground not-italic"
     }
 
     #[must_use]
+    /// Builds attributes from component configuration and supplied attribute values.
     pub fn build_attributes(&self) -> BTreeMap<String, String> {
         self.attributes.clone()
     }
 }
 
 #[must_use]
-pub fn Blockquote(props: &BlockquoteProps, children: Markup) -> Markup {
+/// Renders blockquote markup.
+pub fn Blockquote(props: &BlockquoteProps, children: impl std::borrow::Borrow<Markup>) -> Markup {
+    let children = children.borrow();
     let attrs = props.build_attributes();
     html! {
         blockquote
@@ -230,6 +261,7 @@ pub fn Blockquote(props: &BlockquoteProps, children: Markup) -> Markup {
 }
 
 #[must_use]
+/// Renders simple blockquote markup. Selects the `variant` visual variant.
 pub fn SimpleBlockquote(
     variant: &'static str,
     class: impl Into<String>,
@@ -246,6 +278,7 @@ pub fn SimpleBlockquote(
 }
 
 #[must_use]
+/// Renders blockquote with icon markup. Selects the `variant` visual variant.
 pub fn BlockquoteWithIcon(
     author: impl Into<String>,
     author_title: impl Into<String>,
@@ -264,6 +297,7 @@ pub fn BlockquoteWithIcon(
 }
 
 #[must_use]
+/// Renders blockquote with cite markup. Selects the `variant` visual variant.
 pub fn BlockquoteWithCite(
     author: impl Into<String>,
     source: impl Into<String>,
@@ -283,6 +317,7 @@ pub fn BlockquoteWithCite(
 }
 
 #[must_use]
+/// Renders pull quote markup. Selects the `VARIANT_PRIMARY` visual variant.
 pub fn PullQuote(author: impl Into<String>, class: impl Into<String>, children: Markup) -> Markup {
     Blockquote(
         &BlockquoteProps::default()
@@ -297,9 +332,11 @@ pub fn PullQuote(author: impl Into<String>, class: impl Into<String>, children: 
 }
 
 #[cfg(test)]
+/// Rendering and property contract checks for this module.
 mod tests {
     use super::*;
 
+    /// Supported sizes exercised by the rendering contract checks.
     const SIZES: &[(&str, &str)] = &[
         (shared::SIZE_XS, "text-xs p-2"),
         (shared::SIZE_SM, "text-sm p-3"),
@@ -308,6 +345,7 @@ mod tests {
         (shared::SIZE_XL, "text-xl p-6"),
         ("unknown", "text-base p-4"),
     ];
+    /// Supported variants exercised by the rendering contract checks.
     const VARIANTS: &[(&str, &str, &str)] = &[
         (
             shared::VARIANT_DEFAULT,
@@ -319,6 +357,7 @@ mod tests {
         ("muted", "bg-muted/50", "border-muted-foreground/30"),
         ("unknown", "bg-muted/30", "border-muted-foreground/50"),
     ];
+    /// Supported borders exercised by the rendering contract checks.
     const BORDERS: &[(&str, &str)] = &[
         ("left", "border-l-4"),
         ("top", "border-t-4"),
@@ -327,6 +366,7 @@ mod tests {
     ];
 
     #[test]
+    /// Verifies default props match go defaults.
     fn default_props_match_go_defaults() {
         let props = BlockquoteProps::default();
         assert_eq!(props.variant, shared::VARIANT_DEFAULT);
@@ -336,6 +376,7 @@ mod tests {
     }
 
     #[test]
+    /// Verifies helper methods cover citation border classes quote classes and attributes.
     fn helper_methods_cover_citation_border_classes_quote_classes_and_attributes() {
         assert!(!BlockquoteProps::default().has_citation());
         assert!(BlockquoteProps::default().with_author("A").has_citation());
@@ -373,6 +414,7 @@ mod tests {
     }
 
     #[test]
+    /// Verifies build classes covers all sizes variants and border positions.
     fn build_classes_covers_all_sizes_variants_and_border_positions() {
         for &(size, size_class) in SIZES {
             for &(variant, variant_class, border_color) in VARIANTS {
@@ -402,6 +444,7 @@ mod tests {
     }
 
     #[test]
+    /// Verifies blockquote renders icon citations cite attribute and escaped values.
     fn blockquote_renders_icon_citations_cite_attribute_and_escaped_values() {
         let html = Blockquote(
             &BlockquoteProps::default()
@@ -429,6 +472,7 @@ mod tests {
     }
 
     #[test]
+    /// Verifies blockquote omits optional sections when empty.
     fn blockquote_omits_optional_sections_when_empty() {
         let html = Blockquote(&BlockquoteProps::default(), html! { "Quote" }).into_string();
         assert!(!html.contains("<footer"));
@@ -437,6 +481,7 @@ mod tests {
     }
 
     #[test]
+    /// Verifies convenience components render expected variations.
     fn convenience_components_render_expected_variations() {
         let simple = SimpleBlockquote("accent", "simple", html! { "Simple" }).into_string();
         assert!(simple.contains("bg-accent/10"));

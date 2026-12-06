@@ -70,12 +70,15 @@ struct SecurityEnvelope<T> {
     value: T,
 }
 
+/// One invocation lane retaining its fixed pool of security-record byte buffers.
 struct SecurityLane {
+    /// Fixed private record-buffer pool belonging to this invocation lane.
     records: SlotPool<'static, Buffer<'static>>,
 }
 
 /// Startup-backed native store lanes for versioned security record bytes.
 pub struct PreparedSecurityRecords {
+    /// Independent security-record lanes admitted for concurrent native invocations.
     lanes: SlotPool<'static, SecurityLane>,
 }
 
@@ -111,19 +114,24 @@ impl PreparedSecurityRecords {
         })
     }
 
+    /// Check out one exclusive invocation lane, failing when no prepared lane is free.
     pub(super) fn reserve(&self) -> Result<SecurityScope, MemoryError> {
         Ok(SecurityScope(Some(self.lanes.try_checkout()?.share())))
     }
 }
 
 #[derive(Default)]
-pub(super) struct SecurityScope(Option<SharedSlot<'static, SecurityLane>>);
+/// Optional retained security-record lane shared by clones of one invocation store.
+/// An absent lane uses the existing ordinary codec path.
+pub(super) struct SecurityScope(#[doc = "Selected invocation lane; absence retains the ordinary codec path."] Option<SharedSlot<'static, SecurityLane>>);
 
 impl Clone for SecurityScope {
     #[expect(
         clippy::expect_used,
         reason = "existing native store clones must retain their exact admitted security lane"
     )]
+    /// Retain the exact selected lane; reference-count refusal follows the native
+    /// Clone contract by panicking instead of switching storage.
     fn clone(&self) -> Self {
         self.try_clone()
             .expect("identity security lane reference count")
@@ -131,16 +139,20 @@ impl Clone for SecurityScope {
 }
 
 impl SecurityScope {
+    /// Report whether this invocation owns prepared security-record backing.
     pub(super) fn is_prepared(&self) -> bool {
         self.0.is_some()
     }
 
+    /// Retain the same lane with an explicit memory-refusal result.
     pub(super) fn try_clone(&self) -> Result<Self, MemoryError> {
         Ok(Self(
             self.0.as_ref().map(SharedSlot::try_clone).transpose()?,
         ))
     }
 
+    /// Reserve record bytes and retain the lane until those bytes have retired.
+    /// Return None only for an invocation that selected ordinary codec storage.
     fn buffer(&self) -> Result<Option<SecurityBuffer>, MemoryError> {
         self.0
             .as_ref()
@@ -154,6 +166,9 @@ impl SecurityScope {
             .transpose()
     }
 
+    /// Serialize the versioned security envelope into this invocation's selected storage.
+    /// Prepared byte exhaustion remains a memory failure; serialization failure is
+    /// reported as corrupt native data.
     pub(super) fn encode<T: serde::Serialize + ?Sized>(
         &self,
         value: &T,
@@ -181,6 +196,8 @@ impl SecurityScope {
         Ok(SecurityText::Prepared(buffer))
     }
 
+    /// Decode the exact supported envelope generation using the selected lane's
+    /// bounded staging buffer, or the ordinary codec when no lane is installed.
     pub(super) fn decode<T: serde::de::DeserializeOwned>(
         &self,
         payload: &str,
@@ -194,45 +211,62 @@ impl SecurityScope {
     }
 }
 
+/// Keep native record corruption distinct from prepared backing refusal.
 pub(super) enum SecurityFailure {
-    Native(StoreError),
-    Memory(MemoryError),
+    /// Native envelope validation or serialization failure.
+    Native(#[doc = "Original native corruption category."] StoreError),
+    /// Prepared security-record backing refusal.
+    Memory(#[doc = "Original bounded-storage or ownership failure."] MemoryError),
 }
 
 impl From<MemoryError> for SecurityFailure {
+    /// Keep prepared record backing failure distinct from native corruption.
     fn from(error: MemoryError) -> Self {
         Self::Memory(error)
     }
 }
 
+/// Encoded envelope text retaining either ordinary storage or its admitted lane.
 pub(super) enum SecurityText {
-    Ordinary(String),
-    Prepared(SecurityBuffer),
+    /// Encoded envelope using ordinary owned text.
+    Ordinary(#[doc = "Owned versioned private security envelope."] String),
+    /// Encoded envelope retaining an admitted security lane.
+    Prepared(#[doc = "Zeroed-on-drop private security backing."] SecurityBuffer),
 }
 
+/// Security bytes whose lane remains retained until the final buffer owner drops.
+/// Drop zeroes the bytes before returning the lease.
 pub(super) struct SecurityBuffer {
+    /// Bounded retained storage for private security envelope bytes.
     bytes: BufferLease<'static>,
+    /// Lane owner excluding reuse while encoded security bytes remain live.
     _lane: SharedSlot<'static, SecurityLane>,
 }
 
 impl Drop for SecurityBuffer {
+    /// Zero security bytes before the backing buffer is returned to its lane.
     fn drop(&mut self) {
         self.bytes.clear_zeroed();
     }
 }
 
 impl SecurityBuffer {
+    /// Borrow validated UTF-8 from the retained encoded envelope bytes.
     pub(super) fn text(&self) -> Result<&str, std::str::Utf8Error> {
         std::str::from_utf8(self.bytes.as_slice())
     }
 }
 
+/// Bounded JSON writer that retains the original memory refusal for typed reporting.
 struct SecurityWriter<'a> {
+    /// Bounded retained storage for private security envelope bytes.
     bytes: &'a mut Buffer<'static>,
+    /// Original bounded-writer memory error retained alongside the I/O failure.
     refusal: Option<MemoryError>,
 }
 
 impl io::Write for SecurityWriter<'_> {
+    /// Append the entire slice or preserve the backing refusal and return WriteZero.
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
         if let Err(error) = self.bytes.extend_from_slice(bytes) {
             self.refusal = Some(error);
@@ -241,6 +275,7 @@ impl io::Write for SecurityWriter<'_> {
         Ok(bytes.len())
     }
 
+    /// Finish without extra work because all writes target the in-memory buffer.
     fn flush(&mut self) -> io::Result<()> {
         Ok(())
     }
@@ -262,6 +297,7 @@ pub(crate) fn decode_security<T: serde::de::DeserializeOwned>(
     decode_envelope(serde_json::from_str(payload))
 }
 
+/// Reject malformed JSON and unknown codec versions before exposing native values.
 fn decode_envelope<T>(result: serde_json::Result<SecurityEnvelope<T>>) -> Result<T, StoreError> {
     let envelope = result.map_err(|_| StoreError::CorruptStoredData)?;
     if envelope.version != SECURITY_CODEC_VERSION {

@@ -57,7 +57,7 @@ pub struct ContentStorageColumns {
 
 /// The owner-private format decision.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum StorageFormat {
+pub enum StorageFormat {
     /// The markdown format.
     Markdown,
     /// The org format.
@@ -68,7 +68,7 @@ pub(crate) enum StorageFormat {
 
 impl StorageFormat {
     /// The public format name of this decision.
-    pub(crate) fn format_value(self) -> &'static str {
+    pub(crate) const fn format_value(self) -> &'static str {
         match self {
             Self::Markdown => CONTENT_FORMAT_MARKDOWN,
             Self::Org => CONTENT_FORMAT_ORG,
@@ -122,7 +122,7 @@ impl StorageFormat {
 ///
 /// The name is trimmed and lowercased; `org` and `edn` are recognized and every
 /// other value, including a blank one, is markdown.
-pub(crate) fn decide_content_format(raw: &str) -> StorageFormat {
+pub fn decide_content_format(raw: &str) -> StorageFormat {
     let normalized = raw.trim().to_lowercase();
     if normalized == CONTENT_FORMAT_ORG {
         StorageFormat::Org
@@ -134,20 +134,14 @@ pub(crate) fn decide_content_format(raw: &str) -> StorageFormat {
 }
 
 /// Decide a format without altering malformed input bytes.
-pub(crate) fn decide_content_format_bytes(raw: &[u8]) -> StorageFormat {
-    match std::str::from_utf8(raw) {
-        Ok(text) => decide_content_format(text),
-        Err(_) => StorageFormat::Markdown,
-    }
+pub fn decide_content_format_bytes(raw: &[u8]) -> StorageFormat {
+    std::str::from_utf8(raw).map_or(StorageFormat::Markdown, decide_content_format)
 }
 
 /// Decide the format of already-stored columns.
 ///
 /// Org wins over EDN and EDN wins over markdown.
-pub(crate) fn decide_stored_content_format(
-    markdown: Option<&str>,
-    org: Option<&str>,
-) -> StorageFormat {
+pub fn decide_stored_content_format(markdown: Option<&str>, org: Option<&str>) -> StorageFormat {
     if let Some(org) = org
         && !org.trim().is_empty()
     {

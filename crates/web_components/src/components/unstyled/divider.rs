@@ -1,26 +1,36 @@
+//! Divider markup, configuration, and rendering helpers.
+
 #![allow(non_snake_case)]
 
 use crate::components::{ComponentInfo, shared};
 use maud::{Markup, html};
 use std::collections::BTreeMap;
 
+/// Registry entries identifying the renderers exported by this module.
 pub const COMPONENTS: &[ComponentInfo] = &[ComponentInfo {
     family: "unstyled",
     module: "divider",
     name: "Divider",
 }];
 
+/// Token selecting divider horizontal (`horizontal`).
 pub const DIVIDER_HORIZONTAL: &str = "horizontal";
+/// Token selecting divider vertical (`vertical`).
 pub const DIVIDER_VERTICAL: &str = "vertical";
 
 #[derive(Clone, Debug, Eq, PartialEq)]
+/// Configuration for rendering divider markup.
 pub struct DividerProps {
+    /// Axis along which the component lays out its content.
     pub orientation: &'static str,
+    /// Additional CSS classes merged into the rendered element's class list.
     pub class: String,
+    /// Additional named HTML attributes available to the renderer.
     pub attributes: BTreeMap<String, String>,
 }
 
 impl Default for DividerProps {
+    /// Creates the initial property values used by this component.
     fn default() -> Self {
         Self {
             orientation: DIVIDER_HORIZONTAL,
@@ -32,24 +42,28 @@ impl Default for DividerProps {
 
 impl DividerProps {
     #[must_use]
-    pub fn with_orientation(mut self, orientation: &'static str) -> Self {
+    /// Sets `orientation` and returns the updated properties. Axis along which the component lays out its content.
+    pub const fn with_orientation(mut self, orientation: &'static str) -> Self {
         self.orientation = orientation;
         self
     }
 
     #[must_use]
+    /// Sets `class` and returns the updated properties. Additional CSS classes merged into the rendered element's class list.
     pub fn with_class(mut self, class: impl Into<String>) -> Self {
         self.class = class.into();
         self
     }
 
     #[must_use]
+    /// Adds or replaces one named attribute and returns the updated properties.
     pub fn with_attribute(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
         self.attributes.insert(name.into(), value.into());
         self
     }
 
     #[must_use]
+    /// Computes classes from `orientation`, `class`.
     pub fn build_classes(&self) -> String {
         let orientation_classes = if self.orientation == DIVIDER_VERTICAL {
             "h-full w-[1px]"
@@ -64,6 +78,7 @@ impl DividerProps {
     }
 
     #[must_use]
+    /// Builds attributes from component configuration and supplied attribute values.
     pub fn build_attributes(&self) -> BTreeMap<String, String> {
         let mut attrs = self.attributes.clone();
         attrs.insert("role".to_string(), "separator".to_string());
@@ -73,6 +88,7 @@ impl DividerProps {
 }
 
 #[must_use]
+/// Renders divider markup. Emits client-side event bindings for its controls.
 pub fn Divider(props: &DividerProps) -> Markup {
     let attrs = props.build_attributes();
     html! {
@@ -91,10 +107,12 @@ pub fn Divider(props: &DividerProps) -> Markup {
 }
 
 #[cfg(test)]
+/// Rendering and property contract checks for this module.
 mod tests {
     use super::*;
 
     #[test]
+    /// Verifies default props match templ defaults.
     fn default_props_match_templ_defaults() {
         let props = DividerProps::default();
         assert_eq!(props.orientation, DIVIDER_HORIZONTAL);
@@ -103,6 +121,7 @@ mod tests {
     }
 
     #[test]
+    /// Verifies build classes covers horizontal vertical and custom class.
     fn build_classes_covers_horizontal_vertical_and_custom_class() {
         let horizontal = DividerProps::default().with_class("custom").build_classes();
         let vertical = DividerProps::default()
@@ -115,6 +134,7 @@ mod tests {
     }
 
     #[test]
+    /// Verifies build attributes covers semantic and custom attributes.
     fn build_attributes_covers_semantic_and_custom_attributes() {
         let attrs = DividerProps::default()
             .with_orientation(DIVIDER_VERTICAL)
@@ -130,6 +150,7 @@ mod tests {
     }
 
     #[test]
+    /// Verifies renders html for all orientation variations.
     fn renders_html_for_all_orientation_variations() {
         for &(orientation, expected_size) in &[
             (DIVIDER_HORIZONTAL, "h-[1px] w-full"),

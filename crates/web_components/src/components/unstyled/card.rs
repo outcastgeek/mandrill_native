@@ -1,9 +1,12 @@
+//! Card markup, configuration, and rendering helpers.
+
 #![allow(non_snake_case)]
 
 use crate::components::{ComponentInfo, shared};
 use maud::{Markup, html};
 use std::collections::BTreeMap;
 
+/// Registry entries identifying the renderers exported by this module.
 pub const COMPONENTS: &[ComponentInfo] = &[
     ComponentInfo {
         family: "unstyled",
@@ -72,75 +75,77 @@ pub const COMPONENTS: &[ComponentInfo] = &[
     },
 ];
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, Default)]
+/// Configuration for rendering card markup.
 pub struct CardProps {
+    /// Additional CSS classes merged into the rendered element's class list.
     pub class: String,
+    /// Additional named HTML attributes available to the renderer.
     pub attributes: BTreeMap<String, String>,
+    /// Whether to enable interactive for this component.
     pub interactive: bool,
+    /// Whether to include the component's hover styling.
     pub hoverable: bool,
+    /// Accessible name supplied to assistive technology.
     pub aria_label: String,
+    /// IDs of elements that provide an accessible description.
     pub aria_described_by: String,
+    /// Semantic role used by the component.
     pub role: String,
-}
-
-impl Default for CardProps {
-    fn default() -> Self {
-        Self {
-            class: String::new(),
-            attributes: BTreeMap::new(),
-            interactive: false,
-            hoverable: false,
-            aria_label: String::new(),
-            aria_described_by: String::new(),
-            role: String::new(),
-        }
-    }
 }
 
 impl CardProps {
     #[must_use]
+    /// Sets `class` and returns the updated properties. Additional CSS classes merged into the rendered element's class list.
     pub fn with_class(mut self, class: impl Into<String>) -> Self {
         self.class = class.into();
         self
     }
 
     #[must_use]
+    /// Adds or replaces one named attribute and returns the updated properties.
     pub fn with_attribute(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
         self.attributes.insert(name.into(), value.into());
         self
     }
 
     #[must_use]
+    /// Sets `interactive` and returns the updated properties.
     pub const fn with_interactive(mut self, interactive: bool) -> Self {
         self.interactive = interactive;
         self
     }
 
     #[must_use]
+    /// Sets `hoverable` and returns the updated properties. Whether to include the component's hover styling.
     pub const fn with_hoverable(mut self, hoverable: bool) -> Self {
         self.hoverable = hoverable;
         self
     }
 
     #[must_use]
+    /// Sets `aria_label` and returns the updated properties. Accessible name supplied to assistive technology.
     pub fn with_aria_label(mut self, aria_label: impl Into<String>) -> Self {
         self.aria_label = aria_label.into();
         self
     }
 
     #[must_use]
+    /// Sets `aria_described_by` and returns the updated properties. IDs of elements that provide an accessible description.
     pub fn with_aria_described_by(mut self, aria_described_by: impl Into<String>) -> Self {
         self.aria_described_by = aria_described_by.into();
         self
     }
 
     #[must_use]
+    /// Sets `role` and returns the updated properties. Semantic role used by the component.
     pub fn with_role(mut self, role: impl Into<String>) -> Self {
         self.role = role.into();
         self
     }
 
     #[must_use]
+    /// Computes classes from `interactive`, `hoverable`, `class`.
     pub fn build_classes(&self) -> String {
         shared::build_classes(&[
             "rounded-lg border bg-card text-card-foreground shadow-sm transition-all duration-200 ease-out",
@@ -159,6 +164,7 @@ impl CardProps {
     }
 
     #[must_use]
+    /// Builds attributes from component configuration and supplied attribute values.
     pub fn build_attributes(&self) -> BTreeMap<String, String> {
         let mut attrs = self.attributes.clone();
         if !self.aria_label.is_empty() {
@@ -181,38 +187,49 @@ impl CardProps {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Default)]
+/// Configuration for rendering card header markup.
 pub struct CardHeaderProps {
+    /// Additional CSS classes merged into the rendered element's class list.
     pub class: String,
+    /// Additional named HTML attributes available to the renderer.
     pub attributes: BTreeMap<String, String>,
 }
 
 impl CardHeaderProps {
     #[must_use]
+    /// Sets `class` and returns the updated properties. Additional CSS classes merged into the rendered element's class list.
     pub fn with_class(mut self, class: impl Into<String>) -> Self {
         self.class = class.into();
         self
     }
 
     #[must_use]
+    /// Adds or replaces one named attribute and returns the updated properties.
     pub fn with_attribute(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
         self.attributes.insert(name.into(), value.into());
         self
     }
 
     #[must_use]
+    /// Computes classes from `class`.
     pub fn build_classes(&self) -> String {
         shared::build_classes(&["flex flex-col space-y-1.5 p-6", self.class.as_str()])
     }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
+/// Configuration for rendering card title markup.
 pub struct CardTitleProps {
+    /// Level used when rendering this component.
     pub level: &'static str,
+    /// Additional CSS classes merged into the rendered element's class list.
     pub class: String,
+    /// Additional named HTML attributes available to the renderer.
     pub attributes: BTreeMap<String, String>,
 }
 
 impl Default for CardTitleProps {
+    /// Creates the initial property values with `level = shared::HEADING_H3`.
     fn default() -> Self {
         Self {
             level: shared::HEADING_H3,
@@ -224,24 +241,28 @@ impl Default for CardTitleProps {
 
 impl CardTitleProps {
     #[must_use]
-    pub fn with_level(mut self, level: &'static str) -> Self {
+    /// Sets `level` and returns the updated properties.
+    pub const fn with_level(mut self, level: &'static str) -> Self {
         self.level = level;
         self
     }
 
     #[must_use]
+    /// Sets `class` and returns the updated properties. Additional CSS classes merged into the rendered element's class list.
     pub fn with_class(mut self, class: impl Into<String>) -> Self {
         self.class = class.into();
         self
     }
 
     #[must_use]
+    /// Adds or replaces one named attribute and returns the updated properties.
     pub fn with_attribute(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
         self.attributes.insert(name.into(), value.into());
         self
     }
 
     #[must_use]
+    /// Computes classes from `class`.
     pub fn build_classes(&self) -> String {
         shared::build_classes(&[
             "text-2xl font-semibold leading-none tracking-tight",
@@ -251,57 +272,71 @@ impl CardTitleProps {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Default)]
+/// Configuration for rendering card description markup.
 pub struct CardDescriptionProps {
+    /// Additional CSS classes merged into the rendered element's class list.
     pub class: String,
+    /// Additional named HTML attributes available to the renderer.
     pub attributes: BTreeMap<String, String>,
 }
 
 impl CardDescriptionProps {
     #[must_use]
+    /// Sets `class` and returns the updated properties. Additional CSS classes merged into the rendered element's class list.
     pub fn with_class(mut self, class: impl Into<String>) -> Self {
         self.class = class.into();
         self
     }
 
     #[must_use]
+    /// Adds or replaces one named attribute and returns the updated properties.
     pub fn with_attribute(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
         self.attributes.insert(name.into(), value.into());
         self
     }
 
     #[must_use]
+    /// Computes classes from `class`.
     pub fn build_classes(&self) -> String {
         shared::build_classes(&["text-sm text-muted-foreground", self.class.as_str()])
     }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Default)]
+/// Configuration for rendering card content markup.
 pub struct CardContentProps {
+    /// Additional CSS classes merged into the rendered element's class list.
     pub class: String,
+    /// Additional named HTML attributes available to the renderer.
     pub attributes: BTreeMap<String, String>,
+    /// Whether to enable no padding for this component.
     pub no_padding: bool,
 }
 
 impl CardContentProps {
     #[must_use]
+    /// Sets `class` and returns the updated properties. Additional CSS classes merged into the rendered element's class list.
     pub fn with_class(mut self, class: impl Into<String>) -> Self {
         self.class = class.into();
         self
     }
 
     #[must_use]
+    /// Adds or replaces one named attribute and returns the updated properties.
     pub fn with_attribute(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
         self.attributes.insert(name.into(), value.into());
         self
     }
 
     #[must_use]
+    /// Sets `no_padding` and returns the updated properties.
     pub const fn with_no_padding(mut self, no_padding: bool) -> Self {
         self.no_padding = no_padding;
         self
     }
 
     #[must_use]
+    /// Computes classes from `no_padding`, `class`.
     pub fn build_classes(&self) -> String {
         shared::build_classes(&[
             if self.no_padding { "" } else { "p-6 pt-0" },
@@ -311,13 +346,18 @@ impl CardContentProps {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
+/// Configuration for rendering card footer markup.
 pub struct CardFooterProps {
+    /// Additional CSS classes merged into the rendered element's class list.
     pub class: String,
+    /// Additional named HTML attributes available to the renderer.
     pub attributes: BTreeMap<String, String>,
+    /// Alignment token for content within the available space.
     pub align: &'static str,
 }
 
 impl Default for CardFooterProps {
+    /// Creates the initial property values used by this component.
     fn default() -> Self {
         Self {
             class: String::new(),
@@ -329,24 +369,28 @@ impl Default for CardFooterProps {
 
 impl CardFooterProps {
     #[must_use]
+    /// Sets `class` and returns the updated properties. Additional CSS classes merged into the rendered element's class list.
     pub fn with_class(mut self, class: impl Into<String>) -> Self {
         self.class = class.into();
         self
     }
 
     #[must_use]
+    /// Adds or replaces one named attribute and returns the updated properties.
     pub fn with_attribute(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
         self.attributes.insert(name.into(), value.into());
         self
     }
 
     #[must_use]
-    pub fn with_align(mut self, align: &'static str) -> Self {
+    /// Sets `align` and returns the updated properties. Alignment token for content within the available space.
+    pub const fn with_align(mut self, align: &'static str) -> Self {
         self.align = align;
         self
     }
 
     #[must_use]
+    /// Computes classes from `align`, `class`.
     pub fn build_classes(&self) -> String {
         let align_classes = match self.align {
             "center" => "justify-center",
@@ -363,7 +407,9 @@ impl CardFooterProps {
 }
 
 #[must_use]
-pub fn Card(props: &CardProps, children: Markup) -> Markup {
+/// Renders card markup. Initializes the client-side signals used by its bindings. Emits client-side event bindings for its controls.
+pub fn Card(props: &CardProps, children: impl std::borrow::Borrow<Markup>) -> Markup {
+    let children = children.borrow();
     let attrs = props.build_attributes();
     html! {
         div
@@ -386,7 +432,9 @@ pub fn Card(props: &CardProps, children: Markup) -> Markup {
 }
 
 #[must_use]
-pub fn CardHeader(props: &CardHeaderProps, children: Markup) -> Markup {
+/// Renders card header markup.
+pub fn CardHeader(props: &CardHeaderProps, children: impl std::borrow::Borrow<Markup>) -> Markup {
+    let children = children.borrow();
     html! {
         div
             class=(props.build_classes())
@@ -399,7 +447,13 @@ pub fn CardHeader(props: &CardHeaderProps, children: Markup) -> Markup {
     }
 }
 
-fn render_title_tag(tag: &str, props: &CardTitleProps, children: Markup) -> Markup {
+/// Render title tag for the component's rendered output.
+fn render_title_tag(
+    tag: &str,
+    props: &CardTitleProps,
+    children: impl std::borrow::Borrow<Markup>,
+) -> Markup {
+    let children = children.borrow();
     let classes = props.build_classes();
     match tag {
         shared::HEADING_H1 => html! {
@@ -424,12 +478,18 @@ fn render_title_tag(tag: &str, props: &CardTitleProps, children: Markup) -> Mark
 }
 
 #[must_use]
+/// Renders card title markup.
 pub fn CardTitle(props: &CardTitleProps, children: Markup) -> Markup {
     render_title_tag(props.level, props, children)
 }
 
 #[must_use]
-pub fn CardDescription(props: &CardDescriptionProps, children: Markup) -> Markup {
+/// Renders card description markup.
+pub fn CardDescription(
+    props: &CardDescriptionProps,
+    children: impl std::borrow::Borrow<Markup>,
+) -> Markup {
+    let children = children.borrow();
     html! {
         p
             class=(props.build_classes())
@@ -442,7 +502,9 @@ pub fn CardDescription(props: &CardDescriptionProps, children: Markup) -> Markup
 }
 
 #[must_use]
-pub fn CardContent(props: &CardContentProps, children: Markup) -> Markup {
+/// Renders card content markup.
+pub fn CardContent(props: &CardContentProps, children: impl std::borrow::Borrow<Markup>) -> Markup {
+    let children = children.borrow();
     html! {
         div
             class=(props.build_classes())
@@ -456,7 +518,9 @@ pub fn CardContent(props: &CardContentProps, children: Markup) -> Markup {
 }
 
 #[must_use]
-pub fn CardFooter(props: &CardFooterProps, children: Markup) -> Markup {
+/// Renders card footer markup.
+pub fn CardFooter(props: &CardFooterProps, children: impl std::borrow::Borrow<Markup>) -> Markup {
+    let children = children.borrow();
     html! {
         div
             class=(props.build_classes())
@@ -470,6 +534,7 @@ pub fn CardFooter(props: &CardFooterProps, children: Markup) -> Markup {
 }
 
 #[must_use]
+/// Renders simple card markup.
 pub fn SimpleCard(
     title: &str,
     description: &str,
@@ -491,6 +556,7 @@ pub fn SimpleCard(
 }
 
 #[must_use]
+/// Renders card with footer markup.
 pub fn CardWithFooter(
     title: &str,
     description: &str,
@@ -513,6 +579,7 @@ pub fn CardWithFooter(
 }
 
 #[must_use]
+/// Renders interactive card markup.
 pub fn InteractiveCard(title: &str, description: &str, on_click: &str, children: Markup) -> Markup {
     Card(
         &CardProps::default()
@@ -532,6 +599,7 @@ pub fn InteractiveCard(title: &str, description: &str, on_click: &str, children:
 }
 
 #[must_use]
+/// Renders link card markup.
 pub fn LinkCard(title: &str, description: &str, href: &str, children: Markup) -> Markup {
     html! {
         a href=(href) class="block focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 rounded-lg" {
@@ -552,6 +620,7 @@ pub fn LinkCard(title: &str, description: &str, href: &str, children: Markup) ->
 }
 
 #[must_use]
+/// Renders stats card markup.
 pub fn StatsCard(title: &str, value: &str, description: &str, trend: &str) -> Markup {
     Card(
         &CardProps::default(),
@@ -576,6 +645,7 @@ pub fn StatsCard(title: &str, value: &str, description: &str, trend: &str) -> Ma
 }
 
 #[must_use]
+/// Renders feature card markup.
 pub fn FeatureCard(title: &str, description: &str, icon_class: &str, children: Markup) -> Markup {
     Card(
         &CardProps::default().with_hoverable(true),
@@ -595,6 +665,7 @@ pub fn FeatureCard(title: &str, description: &str, icon_class: &str, children: M
 }
 
 #[must_use]
+/// Renders product card markup.
 pub fn ProductCard(
     title: &str,
     price: &str,
@@ -625,9 +696,11 @@ pub fn ProductCard(
 }
 
 #[cfg(test)]
+/// Rendering and property contract checks for this module.
 mod tests {
     use super::*;
 
+    /// Supported title levels exercised by the rendering contract checks.
     const TITLE_LEVELS: &[(&str, &str)] = &[
         (shared::HEADING_H1, "h1"),
         (shared::HEADING_H2, "h2"),
@@ -637,6 +710,7 @@ mod tests {
         (shared::HEADING_H6, "h6"),
         ("unknown", "h3"),
     ];
+    /// Supported footer aligns exercised by the rendering contract checks.
     const FOOTER_ALIGNS: &[(&str, &str)] = &[
         ("left", "justify-start"),
         ("center", "justify-center"),
@@ -646,6 +720,7 @@ mod tests {
     ];
 
     #[test]
+    /// Verifies default props match go defaults.
     fn default_props_match_go_defaults() {
         assert_eq!(
             CardProps::default(),
@@ -657,6 +732,7 @@ mod tests {
     }
 
     #[test]
+    /// Verifies helper classes cover card state combinations.
     fn helper_classes_cover_card_state_combinations() {
         for interactive in [false, true] {
             for hoverable in [false, true] {
@@ -678,6 +754,7 @@ mod tests {
     }
 
     #[test]
+    /// Verifies helper attributes cover aria role tabindex and preserved custom tabindex.
     fn helper_attributes_cover_aria_role_tabindex_and_preserved_custom_tabindex() {
         let attrs = CardProps::default()
             .with_interactive(true)
@@ -701,6 +778,7 @@ mod tests {
     }
 
     #[test]
+    /// Verifies section helpers render actual html and escape attributes.
     fn section_helpers_render_actual_html_and_escape_attributes() {
         let header = CardHeader(
             &CardHeaderProps::default()
@@ -737,6 +815,7 @@ mod tests {
     }
 
     #[test]
+    /// Verifies title renders every heading level and default branch.
     fn title_renders_every_heading_level_and_default_branch() {
         for &(level, tag) in TITLE_LEVELS {
             let html = CardTitle(
@@ -756,6 +835,7 @@ mod tests {
     }
 
     #[test]
+    /// Verifies footer classes and html cover all alignments.
     fn footer_classes_and_html_cover_all_alignments() {
         for &(align, expected) in FOOTER_ALIGNS {
             let props = CardFooterProps::default()
@@ -776,6 +856,7 @@ mod tests {
     }
 
     #[test]
+    /// Verifies card renders interactive attributes datastar and children.
     fn card_renders_interactive_attributes_datastar_and_children() {
         let html = Card(
             &CardProps::default()
@@ -797,6 +878,7 @@ mod tests {
     }
 
     #[test]
+    /// Verifies convenience cards render expected conditional content.
     fn convenience_cards_render_expected_conditional_content() {
         let simple = SimpleCard(
             "Hello",
@@ -833,6 +915,7 @@ mod tests {
     }
 
     #[test]
+    /// Verifies stats feature and product cards render all conditional sections.
     fn stats_feature_and_product_cards_render_all_conditional_sections() {
         let stats = StatsCard("Users", "42", "Active", "+3%").into_string();
         assert!(stats.contains(">Users</p>"));

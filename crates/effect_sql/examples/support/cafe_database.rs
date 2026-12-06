@@ -17,7 +17,7 @@ use std::{
 
 /// Demonstration-only pool admission and native lock-wait policy, not library defaults.
 const DEMO_POOL_CONNECTIONS: u32 = 2;
-/// A local demonstration may wait this long for another SQLite/Turso writer.
+/// A local demonstration may wait this long for another `SQLite`/Turso writer.
 const DEMO_WRITE_WAIT: Duration = Duration::from_secs(2);
 /// Stable application schema identity, shared by up and down declarations.
 const CAFE_SCHEMA_VERSION: i64 = 1;
@@ -33,8 +33,14 @@ pub struct CafeDatabase {
 }
 impl CafeDatabase {
     /// Acquire a fresh file-backed local database and apply the declared application migration.
-    #[expect(clippy::result_large_err, reason = "retains the complete SQL failure without boxing")]
-    pub async fn acquire(native_memory: Option<MemoryPolicy>) -> Result<Self, SqlStartupError> {
+    #[expect(
+        clippy::result_large_err,
+        reason = "retains the complete SQL failure without boxing"
+    )]
+    pub async fn acquire(
+        native_memory: Option<MemoryPolicy>,
+        recipes: effect::memory::FramePool<'static>,
+    ) -> Result<Self, SqlStartupError> {
         let stamp = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_err(|_| SqlError::Configuration("demo clock precedes epoch".into()))?
@@ -42,7 +48,7 @@ impl CafeDatabase {
         let directory =
             std::env::temp_dir().join(format!("effect-sql-cafe-{}-{stamp}", std::process::id()));
         let client = sql! {
-            open; memory: native_memory, pool: || async {
+            open; memory: native_memory, recipes:recipes, pool: || async {
                 std::fs::create_dir(&directory)
                     .map_err(|error| SqlError::Configuration(error.to_string()))?;
                 let options = TursoConnectOptions::new()
@@ -91,7 +97,10 @@ impl CafeDatabase {
         Ok(database)
     }
     /// Join native pool shutdown before removing the temporary demonstration directory.
-    #[expect(clippy::result_large_err, reason = "retains the complete SQL failure without boxing")]
+    #[expect(
+        clippy::result_large_err,
+        reason = "retains the complete SQL failure without boxing"
+    )]
     pub async fn close(self) -> Result<(), SqlError> {
         self.pool.close().await;
         std::fs::remove_dir_all(&self.directory)

@@ -9,9 +9,8 @@ effect = { path = "../../crates/effect" }
 effect-tokio = { path = "../../crates/effect_tokio" }
 effect-rayon = { path = "../../crates/effect_rayon" }
 effect-native-runtime = { path = "../../crates/effect_native_runtime" }
-native-async-runtime = { path = "../../native_build/rust_async" }
 tokio = { workspace = true, features = ["fs", "signal"] }
-rayon = "1.12.0"
+rayon = { workspace = true }
 futures-util = { workspace = true }
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }

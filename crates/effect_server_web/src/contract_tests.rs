@@ -93,7 +93,7 @@ fn environment()
     .map_err(|defect| std::io::Error::other(defect.message().to_owned()))?;
     let request = Request::from_native(
         http::Request::new(axum::body::Body::empty()),
-        Cancellation::new(),
+        Cancellation::try_new()?,
     );
     Ok((
         runtime.clone(),
@@ -104,6 +104,77 @@ fn environment()
         }),
     ))
 }
+struct TestExecution<E: Send + 'static> {
+    /// Prepared recipe construction authority for contract fixtures.
+    storage: effect::EffectConstruction<Environment, E>,
+    /// Prepared fixture scope and cleanup execution authority.
+    execution: effect::PreparedScopedExecution<E>,
+    /// Finite run and result backing retained by fixture invocations.
+    frames: effect::memory::RunFrames,
+}
+
+impl<E: Send + 'static> TestExecution<E> {
+    fn new(
+        on_capacity: fn(effect::memory::MemoryError) -> E,
+    ) -> Result<Self, effect::memory::MemoryError> {
+        use effect::memory::{Bytes, MemoryPlan, Partition, RegionId, RunFrames};
+        let region = RegionId::named("web-contract-execution");
+        let capacity = Bytes::new(16 * 1024 * 1024);
+        let memory = MemoryPlan::new(
+            capacity,
+            &[Partition {
+                id: region,
+                capacity,
+            }],
+        )?
+        .metadata(region)?
+        .alignment(64)?
+        .prepare()?;
+        let layout = std::alloc::Layout::from_size_align(16384, 64)
+            .map_err(|_| effect::memory::MemoryError::InvalidLayout)?;
+        let recipes = memory.frames(region, 64, layout)?;
+        let frames = RunFrames::new(
+            memory.frames(region, 256, layout)?,
+            memory.frames(region, 128, layout)?,
+        )?
+        .with_cancellation(&memory, region, 32, 32)?
+        .with_child_cancellation_groups(
+            &memory,
+            region,
+            32,
+            32,
+            NonZeroUsize::MIN.saturating_add(15),
+            NonZeroUsize::MIN.saturating_add(7),
+        )?;
+        let cleanup = effect::PreparedCleanupConfig::new(
+            effect::PreparedCleanupPool::<E>::prepare(&memory, region, 32, 16)?,
+            memory.frames(region, 32, effect::PreparedCleanupPool::<E>::frame_layout())?,
+        );
+        let panics = effect::PreparedPanicPool::prepare(
+            &memory,
+            region,
+            effect::PreparedPanicConfig {
+                slots: 16,
+                bytes_per_message: Bytes::new(256),
+                overflow: effect::PanicMessageOverflow::Utf8Prefix,
+            },
+        )?;
+        let scopes = effect_scope! {
+            prepare_pool; memory: &memory, metadata: region, scopes: 4,
+            limits: effect::PreparedScopeLimits { finalizers: 8, segments: 2 },
+            callbacks: memory.frames(region, 32, layout)?, cleanup: cleanup, panic_diagnostics: panics,
+        }?;
+        let execution = effect_scope! { prepare_execution; scopes: &scopes, frames: &frames, }?;
+        let storage = effect! { construction; pool: &recipes, on_capacity: on_capacity, }?;
+        let _sealed = memory.seal();
+        Ok(Self {
+            storage,
+            execution,
+            frames,
+        })
+    }
+}
+
 /// Literal positive bounds are scenario inputs; no unwrap/expect is needed.
 fn positive(value: usize) -> Result<NonZeroUsize, Box<dyn std::error::Error>> {
     NonZeroUsize::new(value).ok_or_else(|| "positive fixture bound".into())
@@ -138,6 +209,7 @@ fn csp_nonce_and_outer_headers() -> Result<(), Box<dyn std::error::Error>> {
     assert!(headers.contains_key("content-security-policy"));
     Ok(())
 }
+
 /// Forged left-prefix forwarding cannot override the first untrusted client; an
 /// untrusted native socket ignores forwarding entirely.
 #[test]
@@ -153,7 +225,7 @@ fn trusted_forwarding_suffix() -> Result<(), Box<dyn std::error::Error>> {
     );
     let result = policy.resolve("127.0.0.1:8080".parse()?, &headers)?;
     assert_eq!(result.client.to_string(), "198.51.100.4");
-    assert_eq!(result.scheme.as_deref(), Some("https"));
+    assert_eq!(result.scheme, Some(http::uri::Scheme::HTTPS));
     let ignored = policy.resolve("203.0.113.7:8080".parse()?, &headers)?;
     assert_eq!(ignored.client.to_string(), "203.0.113.7");
     assert!(ignored.scheme.is_none());
@@ -172,7 +244,9 @@ fn local_admission_and_scope_permit() -> Result<(), Box<dyn std::error::Error>> 
     let (runtime, env) = environment()?;
     let admission = SessionAdmission::new(NonZeroUsize::MIN);
     let selected = admission.clone();
+    let funding = TestExecution::new(WebError::Memory)?;
     let owned = effect_scope! {
+    storage: &funding.storage, execution: &funding.execution,
     body: move |scope| {
             let owner = selected.clone();
             effect_map! {
@@ -180,12 +254,12 @@ fn local_admission_and_scope_permit() -> Result<(), Box<dyn std::error::Error>> 
                 .acquire(scope, |_| WebError::Rejected("capacity")), map: move |()| assert_eq!(owner.active(), 1), }
         },
     };
-    assert!(matches!(
-        runtime.block_on(owned.run(env.clone())),
-        Exit::Success(())
-    ));
+    let outcome = runtime.block_on(owned.run_with_frames(env.clone(), funding.frames));
+    assert!(matches!(outcome, Exit::Success(())), "{outcome:?}");
     assert_eq!(admission.active(), 0);
-    runtime.block_on(env.tasks.stop().wait());
+    runtime
+        .block_on(env.tasks.stop().wait())
+        .expect("provider drains");
     Ok(())
 }
 /// One typed catalogue identity and argument contract, with no generic stringifier.
@@ -209,6 +283,42 @@ impl MessageContract for Greeting {
 #[test]
 fn catalog_reload_failure_and_request_pin() -> Result<(), Box<dyn std::error::Error>> {
     let (runtime, env) = environment()?;
+    const REGION: effect::memory::RegionId = effect::memory::RegionId(182);
+    let bytes = effect::memory::Bytes::new(32 * 1024 * 1024);
+    let memory = effect::memory::MemoryPlan::new(
+        bytes,
+        &[effect::memory::Partition {
+            id: REGION,
+            capacity: bytes,
+        }],
+    )?
+    .metadata(REGION)?
+    .alignment(64)?
+    .prepare()?;
+    let layout = std::alloc::Layout::from_size_align(32768, 64)?;
+    let recipes = memory.frames(REGION, 96, layout)?;
+    let work = memory.frames(REGION, 256, layout)?;
+    let cleanup_work = memory.frames(REGION, 64, layout)?;
+    let frames = effect::memory::RunFrames::new(work.try_clone()?, cleanup_work)?
+        .with_cancellation(&memory, REGION, 8, 8)?;
+    let cleanup = effect::PreparedCleanupConfig::new(
+        effect::PreparedCleanupPool::<LocalizationError>::prepare(&memory, REGION, 16, 8)?,
+        memory.frames(
+            REGION,
+            16,
+            effect::PreparedCleanupPool::<LocalizationError>::frame_layout(),
+        )?,
+    );
+    let scopes = effect_scope! {prepare_pool;memory:&memory,metadata:REGION,scopes:3,
+    limits:effect::PreparedScopeLimits{finalizers:1,segments:0},callbacks:memory.frames(REGION,16,layout)?,cleanup:cleanup,}?;
+    let execution = effect_scope! {prepare_execution;scopes:&scopes,frames:&frames,}?;
+    let gates =
+        effect::SemaphoreMemory::prepare(&memory, REGION, NonZeroUsize::MIN, 4, 1, &recipes)?;
+    let services = crate::localization::LocalizationRuntimeMemory::<Messages>::prepare(
+        &memory, REGION, 1, 4, &gates, &recipes, &execution,
+    )?;
+    let startup = effect! {construction;pool:&recipes,on_capacity:LocalizationError::Memory,}?;
+    let _memory = memory.seal();
     let version = Arc::new(AtomicUsize::new(0));
     let source = version.clone();
     let culture = CultureId::new("en-CA")?;
@@ -258,24 +368,28 @@ fn catalog_reload_failure_and_request_pin() -> Result<(), Box<dyn std::error::Er
         missing: MissingMessage::Fail,
     }?;
     let request = env.request.clone();
+    let outer = startup.try_clone()?;
     let program = effect_scope! {
+    storage: &outer, execution: &execution,
     body: move |scope| {
             let version = version.clone();
             let request = request.clone();
             effect! {
      bind;
-     program: localization.scoped(scope, |error| error),
+     program: localization.scoped(scope, |error| error, &services, &startup),
      body: move |catalog| {
                 let version = version.clone(); let request = request.clone();
                 effect_future! {
                     exit_with_context; body: move |environment: Arc<Environment>, context| {
-                    let catalog = catalog.clone(); let version = version.clone(); let request = request.clone();
+                    let catalog = catalog.try_clone().map_err(LocalizationError::Memory); let version = version.clone(); let request = request.clone();
                     async move {
+                        let catalog=match catalog{Ok(catalog)=>catalog,Err(error)=>return Exit::Fail(error)};
                         let Exit::Success(pinned) = context.run(catalog.for_request(request.clone()), environment.clone()).await else { return Exit::Fail(LocalizationError::Admission); };
                         let message = match message_arguments! { message: Message::<Greeting>::new(), field("customer", String::from("Maya")); } { Ok(message) => message, Err(error) => return Exit::Fail(error) };
                         assert_eq!(pinned.text(&message).as_deref(), Ok("Ready for Maya"));
                         version.store(1, Ordering::Release);
-                        assert!(matches!(context.run(catalog.reload(), environment.clone()).await, Exit::Success(())));
+                        let reloaded = context.run(catalog.reload(), environment.clone()).await;
+                        assert!(matches!(reloaded, Exit::Success(())), "{reloaded:?}");
                         version.store(2, Ordering::Release);
                         assert!(matches!(context.run(catalog.reload(), environment.clone()).await, Exit::Fail(_)));
                         let Exit::Success(status) = context.run(catalog.status(), environment.clone()).await else { return Exit::Fail(LocalizationError::Admission); };
@@ -290,10 +404,12 @@ fn catalog_reload_failure_and_request_pin() -> Result<(), Box<dyn std::error::Er
         },
     };
     assert!(matches!(
-        runtime.block_on(program.run(env.clone())),
+        runtime.block_on(program.run_with_frames(env.clone(), frames.try_clone()?)),
         Exit::Success(())
     ));
-    runtime.block_on(env.tasks.stop().wait());
+    runtime
+        .block_on(env.tasks.stop().wait())
+        .expect("provider drains");
     Ok(())
 }
 /// A cached finite response still executes its authorization/precondition gate on
@@ -330,7 +446,9 @@ fn finite_output_gate_before_retained_hit() -> Result<(), Box<dyn std::error::Er
         }
     })?;
     let counted = gates.clone();
+    let funding = TestExecution::new(|error| SharedValue::new(WebError::Memory(error)))?;
     let program = effect_scope! {
+    storage: &funding.storage, execution: &funding.execution,
     body: move |scope| {
             let counted = counted.clone();
             let partition = audience.clone();
@@ -386,11 +504,14 @@ fn finite_output_gate_before_retained_hit() -> Result<(), Box<dyn std::error::Er
      }
         },
     };
-    let outcome: Exit<(), SharedValue<WebError>> = runtime.block_on(program.run(env.clone()));
+    let outcome: Exit<(), SharedValue<WebError>> =
+        runtime.block_on(program.run_with_frames(env.clone(), funding.frames));
     assert!(matches!(outcome, Exit::Success(())));
     assert_eq!(gates.load(Ordering::Acquire), 3);
     assert_eq!(renders.load(Ordering::Acquire), 2);
-    runtime.block_on(env.tasks.stop().wait());
+    runtime
+        .block_on(env.tasks.stop().wait())
+        .expect("provider drains");
     Ok(())
 }
 /// Required readiness failure rejects traffic; optional health failure degrades;
@@ -398,8 +519,19 @@ fn finite_output_gate_before_retained_hit() -> Result<(), Box<dyn std::error::Er
 #[test]
 fn distinct_availability_and_deadline_results() -> Result<(), Box<dyn std::error::Error>> {
     let (runtime, env) = environment()?;
+    use crate::availability::{AvailabilityScopes, CollectionFailure, ProbeFailure};
     let parallelism = positive(FIXTURE_PROBE_PARALLELISM)?;
+    let collection = TestExecution::new(CollectionFailure::Memory)?;
+    let probe = TestExecution::new(ProbeFailure::Memory)?;
+    let frames = collection.frames.try_clone()?;
+    let scopes = AvailabilityScopes {
+        collection_storage: collection.storage,
+        collection_execution: collection.execution,
+        probe_storage: probe.storage,
+        probe_execution: probe.execution,
+    };
     let availability = availability! {
+        scopes: scopes,
         service: "cafe",
         errors: |error| error,
         readiness("database", effect_sync! { body { false }, });
@@ -422,8 +554,11 @@ fn distinct_availability_and_deadline_results() -> Result<(), Box<dyn std::error
         },
         parallelism: parallelism,
     }?;
-    let ready: Exit<_, AvailabilityError> =
-        runtime.block_on(availability.collect(ProbeRole::Readiness).run(env.clone()));
+    let ready: Exit<_, AvailabilityError> = runtime.block_on(
+        availability
+            .collect(ProbeRole::Readiness)
+            .run_with_frames(env.clone(), frames.try_clone()?),
+    );
     let Exit::Success(ready) = ready else {
         return Err(match ready {
             Exit::Die(defect) => defect.message().to_owned(),
@@ -446,18 +581,24 @@ fn distinct_availability_and_deadline_results() -> Result<(), Box<dyn std::error
             |signal| signal.name.as_ref() == "waiting" && signal.state == SignalState::TimedOut
         )
     );
-    let Exit::Success(health) =
-        runtime.block_on(availability.collect(ProbeRole::Health).run(env.clone()))
-    else {
+    let Exit::Success(health) = runtime.block_on(
+        availability
+            .collect(ProbeRole::Health)
+            .run_with_frames(env.clone(), frames.try_clone()?),
+    ) else {
         return Err("health did not settle".into());
     };
     assert!(health.accepting_traffic && health.degraded);
-    let Exit::Success(live) =
-        runtime.block_on(availability.collect(ProbeRole::Liveness).run(env.clone()))
-    else {
+    let Exit::Success(live) = runtime.block_on(
+        availability
+            .collect(ProbeRole::Liveness)
+            .run_with_frames(env.clone(), frames.try_clone()?),
+    ) else {
         return Err("liveness did not settle".into());
     };
     assert!(live.accepting_traffic && !live.degraded);
-    runtime.block_on(env.tasks.stop().wait());
+    runtime
+        .block_on(env.tasks.stop().wait())
+        .expect("provider drains");
     Ok(())
 }

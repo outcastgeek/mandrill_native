@@ -48,25 +48,38 @@
 //! declarations and the mechanics, while this module is the owner's deliberate public
 //! surface.
 
+/// The W6 action-validation workflow: action support, target decision, command-input
+/// parsing, list-query validation, supplied binder/validator sequencing and invalid
+/// result projection.
 mod action_validation;
+/// Consumer-supplied validation binding and validator algebra.
 mod bindings;
+/// Native contract validation for the content document selectors.
 mod contracts;
-mod native_contracts;
+/// Validation issues and the owner's issue error contract.
 mod issues;
+/// Validation issue localization.
 mod localization;
+/// Native caller contracts and typed DTO preparation. Consumers supply codecs;
+/// this owner routes selectors and reports issues without a foreign schema runtime.
+mod native_contracts;
+/// Validation path bindings and issue application.
 mod paths;
+/// Region-owned issue records, argument records and their shared text.
 mod prepared_result;
+/// Relation row validation (workflow W20).
 mod relation;
+/// Validation results: the W6 terminal projection.
 mod result;
 
+pub(crate) use self::action_validation::PreparedValidationInput;
 pub(crate) use self::action_validation::trim_unicode_whitespace;
 pub use self::action_validation::{
-    build_command_input_from_form, form_values_from_form, ActionValidationAccepted, ActionValidationCause, ActionValidationError,
+    ActionValidationAccepted, ActionValidationCause, ActionValidationError,
     ActionValidationOutcome, ActionValidationRejected, ActionValidationService,
     ActionValidationStopped, PreparedActionValidationError, PreparedActionValidationOutcome,
-    build_command_input, form_values,
+    build_command_input, build_command_input_from_form, form_values, form_values_from_form,
 };
-pub(crate) use self::action_validation::PreparedValidationInput;
 pub use self::bindings::{
     ActionValidator, Binder, Bindings, CommandInputValidator, Options, ValidationResultValidator,
     Validators, new_bindings, new_bindings_from,
@@ -78,8 +91,8 @@ pub use self::contracts::{
     SELECTOR_SITEMAP_DOCUMENT, SELECTOR_SITEMAP_INDEX, SELECTOR_VALIDATION_RESULT,
     builtin_contract, builtin_contract_decode_effect, builtin_contract_issues,
     builtin_contract_selectors, builtin_validation_effect, is_builtin_contract_selector,
-    validate_builtin_contract, validate_builtin_contract_in, validate_builtin_contract_serializable,
-    validate_builtin_contract_serialized,
+    validate_builtin_contract, validate_builtin_contract_in,
+    validate_builtin_contract_serializable, validate_builtin_contract_serialized,
 };
 pub use self::issues::{
     SCOPE_FIELD, SCOPE_FORM, VALIDATION_ISSUE_DUPLICATE, VALIDATION_ISSUE_INVALID_DATETIME,
@@ -118,5 +131,10 @@ pub use self::result::{
     invalid_validation_result_with_issues, success_validation_result,
 };
 
-pub use native_contracts::{validate_native_value, validate_native_command_input, NativeContractValidator, NativeContractHandle, NativeContractError, NativeContractDocument, route_native_contract, native_command_input_document, native_mutation_result_document, native_validation_result_document};
+pub use native_contracts::{
+    NativeContractDocument, NativeContractError, NativeContractHandle, NativeContractValidator,
+    native_command_input_document, native_mutation_result_document,
+    native_validation_result_document, route_native_contract, validate_native_command_input,
+    validate_native_value,
+};
 pub use native_contracts::{PreparedNativeContractError, PreparedNativeContractRejection};

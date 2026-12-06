@@ -1,9 +1,10 @@
 //! Typed binding bridge for the effect macro.
 
-use super::destruction::FlatDrop;
 use super::runtime::{self, Context, Finish, Step};
+use super::runtime_storage::{Consume, InstrumentationReservation, Once};
 use crate::LibraryDefect;
-use crate::{Defect, Effect, Exit, ResourceBinding, ResourceValue};
+use crate::memory::MemoryError;
+use crate::{Defect, Effect, EffectConstruction, Exit, ResourceBinding, ResourceValue};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
 
@@ -13,7 +14,54 @@ use std::sync::Arc;
 /// - `A`: Application value type.
 /// - `E`: Domain-error type.
 /// - `R`: Environment type.
-type Operation<A, E, R> = Box<dyn FnOnce(Arc<R>, Context, Finish<A, E>) -> Step + Send>;
+type Operation<A, E, R> = Once<(Arc<R>, Context, Finish<A, E>), Step>;
+/// Ordinary or prepared representation of the executable description.
+enum Recipe<A: Send + 'static, E: Send + 'static, R: 'static> {
+    /// Run the operation with the current ordinary context.
+    Ordinary(#[doc = "Operation retained until execution begins."] Operation<A, E, R>),
+    /// Run the operation using checked regional backing.
+    Region(
+        /// Operation whose invocation needs regional backing.
+        Operation<A, E, R>,
+        /// Maps a refusal to the workflow's expected error.
+        fn(MemoryError) -> E,
+    ),
+    /// Publish a storage refusal without invoking an application callback.
+    Refused(
+        /// Storage error captured before dispatch.
+        MemoryError,
+        /// Maps the stored refusal to the workflow's expected error.
+        fn(MemoryError) -> E,
+    ),
+    /// Publish an already-computed exit.
+    Exit(#[doc = "Owned terminal outcome awaiting delivery."] Exit<A, E>),
+}
+/// Execution state retained while starting a region-backed operation.
+struct RegionStart<A: Send + 'static, E: Send + 'static, R: 'static> {
+    /// Concrete operation to execute or retain through settlement.
+    operation: Operation<A, E, R>,
+    /// Environment retained for the duration of this operation.
+    environment: Arc<R>,
+    /// Execution context retained across this operation.
+    context: Context,
+    /// Continuation that receives the completed operation outcome.
+    finish: Finish<A, E>,
+    /// Whether cancellation must be checked before invocation.
+    check_cancellation: bool,
+}
+impl<A: Send + 'static, E: Send + 'static, R: Send + Sync + 'static> Consume<(), Step>
+    for RegionStart<A, E, R>
+{
+    /// Consume this retained state and perform its typed handoff.
+    fn consume(self, (): ()) -> Step {
+        if self.check_cancellation && self.context.cancelled() {
+            return self.finish.call(Exit::Interrupted).unwrap_or(Step::Done);
+        }
+        self.operation
+            .call((self.environment, self.context, self.finish))
+            .unwrap_or(Step::Done)
+    }
+}
 
 /// Single-run typed construction used by `effect!`; contains no public runtime access.
 ///
@@ -22,7 +70,9 @@ type Operation<A, E, R> = Box<dyn FnOnce(Arc<R>, Context, Finish<A, E>) -> Step 
 /// - `E`: Domain-error type. Bound or type: `Send + 'static`.
 /// - `R`: Environment type. Bound or type: `Send + Sync + 'static`.
 pub struct Workflow<A: Send + 'static, E: Send + 'static, R: Send + Sync + 'static> {
-    operation: FlatDrop<Operation<A, E, R>>,
+    /// Concrete operation to execute or retain through settlement.
+    operation: Recipe<A, E, R>,
+    /// Whether cancellation must be checked before invocation.
     check_cancellation: bool,
 }
 
@@ -41,8 +91,35 @@ impl<A: Send + 'static, E: Send + 'static, R: Send + Sync + 'static> Workflow<A,
         operation: impl FnOnce(Arc<R>, Context, Finish<A, E>) -> Step + Send + 'static,
     ) -> Self {
         Self {
-            operation: FlatDrop::new(Box::new(operation)),
+            operation: Recipe::Ordinary(Once::system(move |(env, context, finish)| {
+                operation(env, context, finish)
+            })),
             check_cancellation: true,
+        }
+    }
+
+    /// Construct a one-shot operation using the selected regional storage.
+    fn new_in<F>(storage: &EffectConstruction<R, E>, operation: F) -> Self
+    where
+        F: FnOnce(Arc<R>, Context, Finish<A, E>) -> Step + Send + 'static,
+    {
+        let callback =
+            move |(environment, context, finish)| operation(environment, context, finish);
+        let operation = match storage.recipes.reserve() {
+            Ok(frame) => Recipe::Region(Once::prepared(frame, callback), storage.on_capacity),
+            Err(error) => Recipe::Refused(error, storage.on_capacity),
+        };
+        Self {
+            operation,
+            check_cancellation: true,
+        }
+    }
+    /// Construct a workflow refusal using the selected construction storage and memory error.
+    #[must_use]
+    pub fn refused_in(storage: &EffectConstruction<R, E>, error: MemoryError) -> Self {
+        Self {
+            operation: Recipe::Refused(error, storage.on_capacity),
+            check_cancellation: false,
         }
     }
 
@@ -56,10 +133,11 @@ impl<A: Send + 'static, E: Send + 'static, R: Send + Sync + 'static> Workflow<A,
     ///
     /// # Returns
     /// Type: `Self`.
-    pub(crate) fn from_exit(outcome: Exit<A, E>) -> Self {
-        let mut workflow = Self::new(move |_, _, finish| runtime::finish(finish, outcome));
-        workflow.check_cancellation = false;
-        workflow
+    pub(crate) const fn from_exit(outcome: Exit<A, E>) -> Self {
+        Self {
+            operation: Recipe::Exit(outcome),
+            check_cancellation: false,
+        }
     }
 
     /// # Type parameters
@@ -77,22 +155,106 @@ impl<A: Send + 'static, E: Send + 'static, R: Send + Sync + 'static> Workflow<A,
     /// Preserve native instrumentation across this one-shot transition and restore
     /// its entry context before continuing through the shared trampoline.
     pub(crate) fn execute(self, env: Arc<R>, context: Context, finish: Finish<A, E>) -> Step {
-        let instrumentation_context = context.clone();
-        let finish = runtime::instrument_finish(finish, context.clone());
+        let (operation, mapper) = match self.operation {
+            Recipe::Refused(error, mapper) => {
+                return finish
+                    .call(runtime::capacity_failure(mapper, error))
+                    .unwrap_or(Step::Done);
+            }
+            Recipe::Region(operation, mapper) => (operation, Some(mapper)),
+            Recipe::Ordinary(operation) => (operation, None),
+            Recipe::Exit(outcome) => return complete_exit(outcome, env, context, finish),
+        };
+        let refuse = |finish: Finish<A, E>, error| {
+            finish
+                .call(runtime::frame_capacity_failure(mapper, error))
+                .unwrap_or(Step::Done)
+        };
+        let admitted =
+            (|| Ok::<_, MemoryError>((context.try_capture()?, context.try_capture()?)))();
+        let (finish_context, operation_context) = match admitted {
+            Ok(contexts) => contexts,
+            Err(error) => return refuse(finish, error),
+        };
+        if let Some(pool) = context.frames() {
+            let start = match pool.reserve() {
+                Ok(frame) => frame,
+                Err(error) => return refuse(finish, error),
+            };
+            let instrumentation = match InstrumentationReservation::reserve(pool) {
+                Ok(reservation) => reservation,
+                Err(error) => return refuse(finish, error),
+            };
+            let (finish, tag) = instrumentation.finish(finish, finish_context);
+            let step = Step::More(Once::prepared(
+                start,
+                RegionStart {
+                    operation,
+                    environment: env,
+                    context: operation_context,
+                    finish,
+                    check_cancellation: self.check_cancellation,
+                },
+            ));
+            return runtime::instrument_step_reserved(step, context, tag);
+        }
+        if mapper.is_some() {
+            return refuse(finish, MemoryError::MissingRuntimeStorage);
+        }
+        let instrumentation_context = operation_context;
+        let finish = runtime::instrument_finish(finish, finish_context);
         let step = runtime::more(move || {
             if self.check_cancellation && context.cancelled() {
                 return runtime::finish(finish, Exit::Interrupted);
             }
-            match self.operation.take() {
-                Some(operation) => operation(env, context, finish),
-                None => runtime::finish(
-                    finish,
-                    Exit::Die(Defect::from(LibraryDefect::WorkflowConsumed)),
-                ),
-            }
+            operation.call((env, context, finish)).unwrap_or(Step::Done)
         });
         runtime::instrument_step(step, instrumentation_context)
     }
+}
+
+/// Deliver the exit with the context and retention needed for publication.
+fn complete_exit<A: Send + 'static, E: Send + 'static, R: Send + Sync + 'static>(
+    outcome: Exit<A, E>,
+    environment: Arc<R>,
+    context: Context,
+    finish: Finish<A, E>,
+) -> Step {
+    let finish_context = match context.try_capture() {
+        Ok(context) => context,
+        Err(error) => {
+            return runtime::finish(
+                finish,
+                crate::internal::outcome::append_cleanup(outcome, Exit::Die(error.into())),
+            );
+        }
+    };
+    let complete = move |finish| {
+        drop(environment);
+        runtime::finish(finish, outcome)
+    };
+    let Some(pool) = context.frames() else {
+        let finish = runtime::instrument_finish(finish, finish_context);
+        let step = runtime::more(move || complete(finish));
+        return runtime::instrument_step(step, context);
+    };
+    let reservation = pool.reserve().and_then(|step| {
+        InstrumentationReservation::reserve(pool).map(|instrumentation| (step, instrumentation))
+    });
+    let (step, instrumentation) = match reservation {
+        Ok(reservation) => reservation,
+        Err(error) => {
+            return finish
+                .call(runtime::frame_capacity_failure(None, error))
+                .unwrap_or(Step::Done);
+        }
+    };
+    let (finish, tag) = instrumentation.finish(finish, finish_context);
+    runtime::instrument_step_reserved(
+        Step::More(Once::prepared(step, move |()| complete(finish))),
+        context,
+        tag,
+    )
 }
 
 /// Move this run's value into its success channel without requiring Clone.
@@ -107,7 +269,7 @@ impl<A: Send + 'static, E: Send + 'static, R: Send + Sync + 'static> Workflow<A,
 ///
 /// # Returns
 /// Type: `Workflow<A, E, R>`.
-pub fn success<A: Send + 'static, E: Send + 'static, R: Send + Sync + 'static>(
+pub const fn success<A: Send + 'static, E: Send + 'static, R: Send + Sync + 'static>(
     value: A,
 ) -> Workflow<A, E, R> {
     Workflow::from_exit(Exit::Success(value))
@@ -168,6 +330,7 @@ where
     program.bind_workflow(next)
 }
 
+/// Sealing traits for the concrete descriptions accepted by this module.
 mod sealed {
     /// Seals the Effect binding bridge to supported workflow operations.
     pub trait Sealed {}
@@ -341,28 +504,26 @@ where
     R: Send + Sync + 'static,
 {
     Workflow::new(move |env, context, finish| {
-        let next = FlatDrop::new(Box::new(next));
+        if context.frames().is_some() {
+            return bind_in_run(execute, next, env, context, finish, None);
+        }
+        let execution_context = match context.try_capture() {
+            Ok(context) => context,
+            Err(error) => {
+                return runtime::finish(finish, runtime::frame_capacity_failure(None, error));
+            }
+        };
         execute(
             Arc::clone(&env),
-            context.clone(),
+            execution_context,
             runtime::continuation(move |outcome| {
                 runtime::more(move || match outcome.into_failure() {
                     Err(failure) => runtime::finish(finish, failure),
                     Ok(_) if context.cancelled() => runtime::finish(finish, Exit::Interrupted),
-                    Ok(value) => {
-                        let workflow =
-                            catch_unwind(AssertUnwindSafe(|| next.take().map(|next| next(value))));
-                        match workflow {
-                            Ok(Some(workflow)) => workflow.execute(env, context, finish),
-                            Ok(None) => runtime::finish(
-                                finish,
-                                Exit::Die(Defect::from(LibraryDefect::BindingConsumed)),
-                            ),
-                            Err(panic) => {
-                                runtime::finish(finish, Exit::Die(Defect::from_panic(panic)))
-                            }
-                        }
-                    }
+                    Ok(value) => match catch_unwind(AssertUnwindSafe(|| next(value))) {
+                        Ok(workflow) => workflow.execute(env, context, finish),
+                        Err(panic) => runtime::finish(finish, Exit::Die(Defect::from_panic(panic))),
+                    },
                 })
             }),
         )
@@ -398,6 +559,202 @@ where
     )
 }
 
+/// Explicit construction counterpart used by storage-prefixed computation
+/// blocks. Every run receives the retained construction authority by borrow.
+pub fn reusable_in<A, E, R>(
+    storage: &EffectConstruction<R, E>,
+    factory: impl Fn(&EffectConstruction<R, E>) -> Workflow<A, E, R> + Send + Sync + 'static,
+) -> Effect<A, E, R>
+where
+    A: Send + 'static,
+    E: Send + 'static,
+    R: Send + Sync + 'static,
+{
+    let retained = match storage.try_clone() {
+        Ok(retained) => retained,
+        Err(error) => return Effect::construction_refused(storage, error),
+    };
+    Effect::new_in(
+        storage,
+        move |environment, context, finish| match catch_unwind(AssertUnwindSafe(|| {
+            factory(&retained)
+        })) {
+            Ok(workflow) => workflow.execute(environment, context, finish),
+            Err(panic) => finish
+                .call(Exit::Die(Defect::from_panic(panic)))
+                .unwrap_or(Step::Done),
+        },
+    )
+}
+/// Construct workflow success using explicitly selected storage.
+pub fn success_in<A, E, R>(storage: &EffectConstruction<R, E>, value: A) -> Workflow<A, E, R>
+where
+    A: Send + 'static,
+    E: Send + 'static,
+    R: Send + Sync + 'static,
+{
+    let mut result = Workflow::new_in(storage, move |_, _, finish| {
+        finish.call(Exit::Success(value)).unwrap_or(Step::Done)
+    });
+    result.check_cancellation = false;
+    result
+}
+
+/// Defer workflow construction using the selected storage and scope authority.
+pub fn defer_in<A, E, R>(
+    storage: &EffectConstruction<R, E>,
+    factory: impl FnOnce() -> Workflow<A, E, R> + Send + 'static,
+) -> Workflow<A, E, R>
+where
+    A: Send + 'static,
+    E: Send + 'static,
+    R: Send + Sync + 'static,
+{
+    Workflow::new_in(
+        storage,
+        move |environment, context, finish| match catch_unwind(AssertUnwindSafe(factory)) {
+            Ok(workflow) => workflow.execute(environment, context, finish),
+            Err(panic) => finish
+                .call(Exit::Die(Defect::from_panic(panic)))
+                .unwrap_or(Step::Done),
+        },
+    )
+}
+
+/// Binding contract constructing a continuation with explicit `Effect` storage and scope authority.
+pub trait StoredBindable<E: Send + 'static, R: Send + Sync + 'static>: sealed::Sealed {
+    /// Successful value produced by this computation.
+    type Value: Send + 'static;
+    /// Bind a continuation using the explicitly supplied construction storage and scopes.
+    fn bind_stored<B: Send + 'static>(
+        self,
+        storage: &EffectConstruction<R, E>,
+        next: impl FnOnce(Self::Value) -> Workflow<B, E, R> + Send + 'static,
+    ) -> Workflow<B, E, R>;
+}
+
+impl<A: Send + 'static, E: Send + 'static, R: Send + Sync + 'static> StoredBindable<E, R>
+    for Effect<A, E, R>
+{
+    /// Success value produced by this description.
+    type Value = A;
+    /// Attach the continuation using the selected stored backing.
+    fn bind_stored<B: Send + 'static>(
+        self,
+        storage: &EffectConstruction<R, E>,
+        next: impl FnOnce(A) -> Workflow<B, E, R> + Send + 'static,
+    ) -> Workflow<B, E, R> {
+        bind_operation_in(
+            storage,
+            move |environment, context, finish| self.execute(environment, context, finish),
+            next,
+        )
+    }
+}
+impl<A: Send + 'static, E: Send + 'static, R: Send + Sync + 'static> StoredBindable<E, R>
+    for Workflow<A, E, R>
+{
+    /// Success value produced by this description.
+    type Value = A;
+    /// Attach the continuation using the selected stored backing.
+    fn bind_stored<B: Send + 'static>(
+        self,
+        storage: &EffectConstruction<R, E>,
+        next: impl FnOnce(A) -> Workflow<B, E, R> + Send + 'static,
+    ) -> Workflow<B, E, R> {
+        bind_operation_in(
+            storage,
+            move |environment, context, finish| self.execute(environment, context, finish),
+            next,
+        )
+    }
+}
+/// Bind the selected workflow value using explicit construction storage.
+pub fn bind_in<P, B, E, R>(
+    storage: &EffectConstruction<R, E>,
+    program: P,
+    next: impl FnOnce(P::Value) -> Workflow<B, E, R> + Send + 'static,
+) -> Workflow<B, E, R>
+where
+    P: StoredBindable<E, R>,
+    B: Send + 'static,
+    E: Send + 'static,
+    R: Send + Sync + 'static,
+{
+    program.bind_stored(storage, next)
+}
+/// Build a continuation recipe using the supplied construction storage.
+fn bind_operation_in<A, B, E, R>(
+    storage: &EffectConstruction<R, E>,
+    execute: impl FnOnce(Arc<R>, Context, Finish<A, E>) -> Step + Send + 'static,
+    next: impl FnOnce(A) -> Workflow<B, E, R> + Send + 'static,
+) -> Workflow<B, E, R>
+where
+    A: Send + 'static,
+    B: Send + 'static,
+    E: Send + 'static,
+    R: Send + Sync + 'static,
+{
+    let on_capacity = storage.on_capacity;
+    Workflow::new_in(storage, move |environment, context, finish| {
+        bind_in_run(
+            execute,
+            next,
+            environment,
+            context,
+            finish,
+            Some(on_capacity),
+        )
+    })
+}
+
+/// Bind a one-shot operation using the current run's frame and environment ownership.
+fn bind_in_run<A, B, E, R>(
+    execute: impl FnOnce(Arc<R>, Context, Finish<A, E>) -> Step + Send + 'static,
+    next: impl FnOnce(A) -> Workflow<B, E, R> + Send + 'static,
+    environment: Arc<R>,
+    context: Context,
+    finish: Finish<B, E>,
+    on_capacity: Option<fn(MemoryError) -> E>,
+) -> Step
+where
+    A: Send + 'static,
+    B: Send + 'static,
+    E: Send + 'static,
+    R: Send + Sync + 'static,
+{
+    let reservation = context
+        .frames()
+        .ok_or(MemoryError::MissingRuntimeStorage)
+        .and_then(crate::memory::FramePool::reserve);
+    let reservation = match reservation {
+        Ok(reservation) => reservation,
+        Err(error) => {
+            return finish
+                .call(runtime::frame_capacity_failure(on_capacity, error))
+                .unwrap_or(Step::Done);
+        }
+    };
+    let next_environment = Arc::clone(&environment);
+    let next_context = match context.try_capture() {
+        Ok(context) => context,
+        Err(error) => {
+            return runtime::finish(finish, runtime::frame_capacity_failure(on_capacity, error));
+        }
+    };
+    let callback = move |outcome: Exit<A, E>| match outcome.into_failure() {
+        Err(failure) => finish.call(failure).unwrap_or(Step::Done),
+        Ok(_) if next_context.cancelled() => finish.call(Exit::Interrupted).unwrap_or(Step::Done),
+        Ok(value) => match catch_unwind(AssertUnwindSafe(|| next(value))) {
+            Ok(workflow) => workflow.execute(next_environment, next_context, finish),
+            Err(panic) => finish
+                .call(Exit::Die(Defect::from_panic(panic)))
+                .unwrap_or(Step::Done),
+        },
+    };
+    execute(environment, context, Once::prepared(reservation, callback))
+}
+
 /// One-shot deferred body used when an RPC/activity callback transfers its owned input.
 /// The factory runs on execution, never callback construction. Reusing the resulting Effect
 /// reports the existing consumed-workflow defect instead of cloning the input payload.
@@ -427,56 +784,4 @@ where
             ),
         }
     })
-}
-
-/// Adapt a reusable one-input body factory into a lazy callback. The owned input
-/// enters the existing one-shot Effect adapter; user initializers run only at execution.
-/// Cloning descriptions shares only the factory handle and never copies input payloads.
-#[doc(hidden)]
-pub fn defer_callback1<I, A, E, R>(
-    factory: impl Fn(I) -> Effect<A, E, R> + Send + Sync + 'static,
-) -> impl Fn(I) -> Effect<A, E, R> + Send + Sync + 'static
-where
-    I: Send + 'static,
-    A: Send + 'static,
-    E: Send + 'static,
-    R: Send + Sync + 'static,
-{
-    let factory = std::sync::Arc::new(factory);
-    move |input| {
-        let factory = std::sync::Arc::clone(&factory);
-        Effect::sync_once(move || input).flat_map(move |input| factory(input))
-    }
-}
-/// Adapt a zero-input body factory without invoking it when its Effect is constructed.
-#[doc(hidden)]
-pub fn defer_callback0<A, E, R>(
-    factory: impl Fn() -> Effect<A, E, R> + Send + Sync + 'static,
-) -> impl Fn() -> Effect<A, E, R> + Send + Sync + 'static
-where
-    A: Send + 'static,
-    E: Send + 'static,
-    R: Send + Sync + 'static,
-{
-    let factory = std::sync::Arc::new(factory);
-    move || {
-        let factory = std::sync::Arc::clone(&factory);
-        Effect::defer(move || factory())
-    }
-}
-/// Adapt a typed two-input body factory while moving both invocation values once.
-/// The pair is an internal ownership carrier, never an erased runtime message.
-#[doc(hidden)]
-pub fn defer_callback2<I, J, A, E, R>(
-    factory: impl Fn(I, J) -> Effect<A, E, R> + Send + Sync + 'static,
-) -> impl Fn(I, J) -> Effect<A, E, R> + Send + Sync + 'static
-where
-    I: Send + 'static,
-    J: Send + 'static,
-    A: Send + 'static,
-    E: Send + 'static,
-    R: Send + Sync + 'static,
-{
-    let invoke = defer_callback1(move |(left, right)| factory(left, right));
-    move |left, right| invoke((left, right))
 }

@@ -56,6 +56,9 @@ impl MetricName {
     ///
     /// # Returns
     /// Type: `Result<Self, MetricError>`.
+    ///
+    /// # Errors
+    /// Returns `EmptyName` if the supplied name is blank after trimming.
     pub fn new(name: impl Into<Arc<str>>) -> Result<Self, MetricError> {
         let name = name.into();
         if name.trim().is_empty() {
@@ -184,6 +187,9 @@ impl MetricLabels {
     ///
     /// # Returns
     /// Type: `Result<Self, MetricError>`.
+    ///
+    /// # Errors
+    /// Returns `EmptyLabel` if any supplied label key is blank after trimming.
     pub fn new(labels: BTreeMap<Arc<str>, Arc<str>>) -> Result<Self, MetricError> {
         if labels.keys().any(|key| key.trim().is_empty()) {
             return Err(MetricError::EmptyLabel);
@@ -196,7 +202,7 @@ impl MetricLabels {
     ///
     /// # Returns
     /// Type: `&BTreeMap<Arc<str>, Arc<str>>`.
-    pub fn as_map(&self) -> &BTreeMap<Arc<str>, Arc<str>> {
+    pub const fn as_map(&self) -> &BTreeMap<Arc<str>, Arc<str>> {
         &self.0
     }
 }
@@ -252,6 +258,9 @@ impl MetricSample {
     ///
     /// # Returns
     /// Type: `Result<Self, MetricError>`.
+    ///
+    /// # Errors
+    /// Returns the measurement-validation error if the value is not valid for the descriptor's metric kind.
     pub fn new(
         descriptor: MetricDescriptor,
         labels: MetricLabels,
@@ -309,6 +318,9 @@ pub trait MetricRecorder: Send + Sync + 'static {
     ///
     /// # Returns
     /// Type: `Result<(), Self::Error>`.
+    ///
+    /// # Errors
+    /// Returns the recorder's error if the supplied measurement cannot be accepted or recorded.
     fn record(&self, sample: &MetricSample) -> Result<(), Self::Error>;
 }
 
@@ -467,8 +479,7 @@ struct MemoryMetrics {
 
 /// In-memory semantic implementation. Its capacity is explicit; full
 /// cardinality returns an error instead of dropping measurements silently.
-#[derive(Clone)]
-#[derive(crate::EffectEnvironment)]
+#[derive(Clone, crate::EffectEnvironment)]
 #[effect_environment(metric_recorder(provider = Self, get = self))]
 pub struct MemoryMetricRecorder {
     state: Arc<Mutex<MemoryMetrics>>,
@@ -547,7 +558,9 @@ impl MetricRecorder for MemoryMetricRecorder {
             .get_mut(&sample.descriptor)
             .and_then(|group| group.get_mut(&sample.labels))
         {
-            return existing.add(sample.value);
+            let result = existing.add(sample.value);
+            drop(state);
+            return result;
         }
         if !self.capacity.permits(state.count) {
             return Err(MetricError::CapacityReached);
@@ -559,6 +572,7 @@ impl MetricRecorder for MemoryMetricRecorder {
             .or_default()
             .insert(sample.labels.clone(), MetricAggregate::first(sample.value));
         state.count = next_count;
+        drop(state);
         Ok(())
     }
 }

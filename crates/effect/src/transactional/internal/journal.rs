@@ -11,22 +11,28 @@ use std::num::NonZeroU64;
 use std::sync::{Arc, Mutex};
 
 /// Typed cell used by transactional internal journal.
-pub(crate) struct Cell {
+pub struct Cell {
+    /// Cell version recorded or observed for optimistic conflict detection.
     pub version: u64,
+    /// Type-erased current value retained by the authoritative cell.
     pub value: ErasedValue,
 }
 
 #[derive(Default)]
 /// Typed domain state used by transactional internal journal.
-pub(crate) struct DomainState {
+pub struct DomainState {
+    /// Domain commit epoch advanced after a successful write set.
     pub epoch: u64,
+    /// Last assigned cell identity used to prevent identity reuse.
     pub next_id: u64,
     cells: Records<Cell>,
 }
 
 /// Typed domain inner used by transactional internal journal.
-pub(crate) struct DomainInner {
+pub struct DomainInner {
+    /// Authoritative cells and commit counters protected by the domain lock.
     pub state: Mutex<DomainState>,
+    /// Ordinary notification event used to wake retrying transactions.
     pub changed: Event,
     prepared: Option<PreparedJournals>,
 }
@@ -55,9 +61,10 @@ struct PreparedJournals {
 type ReleaseSlot = Mutex<Option<JournalBranch>>;
 
 /// An affine prepared cleanup control and the journal awaiting protected release.
-pub(crate) struct ReleaseJournal(SlotLease<'static, ReleaseSlot>);
+pub struct ReleaseJournal(SlotLease<'static, ReleaseSlot>);
 
 impl ReleaseJournal {
+    /// Consume the reserved journal branch once, refusing an already retired cleanup owner.
     pub fn take(&self) -> Result<JournalBranch, MemoryError> {
         self.0
             .lock()
@@ -79,9 +86,11 @@ impl Drop for ReleaseJournal {
 }
 
 impl DomainInner {
-    pub fn is_prepared(&self) -> bool {
+    /// Report whether this domain uses physically prepared journal storage.
+    pub const fn is_prepared(&self) -> bool {
         self.prepared.is_some()
     }
+    /// Compute prepared cell, read, write, retry, notification, and cleanup backing demand.
     pub fn storage_bytes(capacity: PreparedTransactionCapacity) -> Result<Bytes, MemoryError> {
         RecordPool::<Cell>::storage_bytes(1, capacity.cells.get())?
             .checked_add(RecordPool::<ReadRecord>::storage_bytes(
@@ -104,6 +113,7 @@ impl DomainInner {
             )?)
     }
 
+    /// Provision the transaction domain and its bounded journal and retry pools.
     pub fn prepare(
         memory: &PreparedMemory<'static>,
         region: RegionId,
@@ -159,6 +169,7 @@ impl DomainInner {
         })
     }
 
+    /// Admit protected cleanup control together with its transaction journal branch.
     pub fn reserve_cleanup(&self) -> Result<Option<ReleaseJournal>, MemoryError> {
         let Some(prepared) = &self.prepared else {
             return Ok(None);
@@ -172,6 +183,7 @@ impl DomainInner {
         Ok(Some(control))
     }
 
+    /// Register a retry notification before suspending the transaction attempt.
     pub fn reserve_retry(&self) -> Result<impl Future<Output = ()> + Send + use<>, MemoryError> {
         let listener = match &self.prepared {
             Some(prepared) => futures_util::future::Either::Left(prepared.changed.listen()?),
@@ -189,15 +201,18 @@ impl DomainInner {
 
     fn notify_committed(&self) {
         if let Some(prepared) = &self.prepared {
-            // Keep existing committed observers live even if a custom waker panics.
-            let _ordinary =
-                std::mem::DropGuard::new(&self.changed, crate::internal::notification::notify_all);
-            prepared.changed.notify_all();
+            // Both committed observer groups get an independent attempt before
+            // the first ordinary wake failure can propagate.
+            let mut failures = crate::defect::CleanupUnwinds::new();
+            failures.capture(|| prepared.changed.notify_all());
+            failures.capture(|| crate::internal::notification::notify_all(&self.changed));
+            failures.finish();
         } else {
             self.changed.notify(usize::MAX);
         }
     }
 
+    /// Admit a new authoritative cell and assign its next nonzero domain identity.
     pub fn create_cell(
         &self,
         capacity: usize,
@@ -222,20 +237,23 @@ impl DomainInner {
             .map_err(|_| TransactionDomainError::Capacity)?;
         state.cells.insert_reserved(id, Cell { version: 0, value });
         state.next_id = id.get();
+        drop(state);
         Ok(id)
     }
 
+    /// Remove an authoritative cell and drop its value outside the domain lock.
     pub fn remove_cell(&self, id: NonZeroU64) {
         let removed = self
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .cells
-            .remove(&id);
+            .remove(id);
         // A value's destructor can reenter the domain.
         drop(removed);
     }
 
+    /// Read the authoritative cell version and retain its typed ordinary value.
     pub fn inspect<T: Any + Send + Sync>(
         &self,
         id: NonZeroU64,
@@ -244,45 +262,57 @@ impl DomainInner {
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let cell = state.cells.get(&id).ok_or(JournalError::MissingCell)?;
+        let cell = state.cells.get(id).ok_or(JournalError::MissingCell)?;
         let value = cell
             .value
             .try_clone()
             .map_err(JournalError::Memory)?
             .into_ordinary::<T>()?;
-        Ok((cell.version, value))
+        let inspected = (cell.version, value);
+        drop(state);
+        Ok(inspected)
     }
 }
 
 /// Typed journal branch used by transactional internal journal.
-pub(crate) struct JournalBranch {
+pub struct JournalBranch {
     reads: Records<ReadRecord>,
     writes: Records<ErasedValue>,
 }
 
-pub(crate) struct Observed(Records<ReadRecord>);
+/// Read-set snapshot retained while a transaction waits for observed changes.
+pub struct Observed(Records<ReadRecord>);
 
 #[derive(Clone)]
 /// Typed read record used by transactional internal journal.
-pub(crate) struct ReadRecord {
+pub struct ReadRecord {
+    /// Cell version recorded or observed for optimistic conflict detection.
     pub version: u64,
     _handle: Arc<ReferenceHandle>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 /// Typed failure cases for transactional internal journal.
-pub(crate) enum JournalError {
+pub enum JournalError {
+    /// The observed domain epoch or cell version no longer matches the snapshot.
     Conflict,
+    /// A referenced cell belongs to a different transaction domain.
     MixedDomain,
+    /// The requested authoritative cell is no longer present.
     MissingCell,
+    /// The retained cell value cannot be recovered as the requested type.
     WrongValueType,
+    /// A commit version or epoch cannot advance without overflow.
     VersionExhausted,
+    /// Prepared journal or retained-value admission failed.
     Memory(MemoryError),
 }
 
 /// Typed tx journal used by transactional internal journal.
-pub(crate) struct TxJournal {
+pub struct TxJournal {
+    /// Shared transaction domain governing this journal attempt.
     pub domain: Arc<DomainInner>,
+    /// Domain epoch captured before evaluating this transaction attempt.
     pub snapshot_epoch: u64,
     /// Atomic execution cancellation observed by native transaction body checkpoints.
     pub cancellation: Option<crate::Cancellation>,
@@ -320,6 +350,7 @@ impl TxJournal {
         })
     }
 
+    /// Clear attempt observations and writes while returning their reusable journal backing.
     pub fn recycle(self) -> JournalBranch {
         let Self {
             mut reads,
@@ -331,6 +362,7 @@ impl TxJournal {
         JournalBranch { reads, writes }
     }
 
+    /// Report whether the journal has observed any authoritative cells.
     pub fn has_reads(&self) -> bool {
         !self.reads.is_empty()
     }
@@ -352,6 +384,7 @@ impl TxJournal {
         self.read_erased(handle, false)?.into_ordinary()
     }
 
+    /// Read a typed value while admitting the eventual write record first.
     pub fn read_for_write<T: Any + Send + Sync>(
         &mut self,
         handle: &Arc<ReferenceHandle>,
@@ -361,6 +394,7 @@ impl TxJournal {
 
     // Check both selected tables before recording an observation for a write.
     // All branch records are private to this running attempt.
+    /// Read staged or authoritative erased data and optionally admit a write observation.
     pub fn read_erased(
         &mut self,
         handle: &Arc<ReferenceHandle>,
@@ -379,15 +413,15 @@ impl TxJournal {
         }
         let cell = state
             .cells
-            .get(&handle.id)
+            .get(handle.id)
             .ok_or(JournalError::MissingCell)?;
-        let staged = self.writes.get(&handle.id);
+        let staged = self.writes.get(handle.id);
         if reserve_write && staged.is_none() {
             self.writes
                 .reserve_entries(1)
                 .map_err(JournalError::Memory)?;
         }
-        let new_read = self.reads.get(&handle.id).is_none();
+        let new_read = self.reads.get(handle.id).is_none();
         if new_read {
             self.reads
                 .reserve_entries(1)
@@ -406,6 +440,7 @@ impl TxJournal {
                 },
             );
         }
+        drop(state);
         Ok(value)
     }
 
@@ -428,6 +463,7 @@ impl TxJournal {
         self.write_erased(handle, ErasedValue::ordinary(value))
     }
 
+    /// Stage an erased value for atomic publication after snapshot validation.
     pub fn write_erased(
         &mut self,
         handle: &Arc<ReferenceHandle>,
@@ -446,16 +482,16 @@ impl TxJournal {
         }
         let cell = state
             .cells
-            .get(&handle.id)
+            .get(handle.id)
             .ok_or(JournalError::MissingCell)?;
-        let staged = self.writes.get(&handle.id);
+        let staged = self.writes.get(handle.id);
         staged.unwrap_or(&cell.value).check_type(&value)?;
         if staged.is_none() {
             self.writes
                 .reserve_entries(1)
                 .map_err(JournalError::Memory)?;
         }
-        if self.reads.get(&handle.id).is_none() {
+        if self.reads.get(handle.id).is_none() {
             self.reads
                 .reserve_entries(1)
                 .map_err(JournalError::Memory)?;
@@ -468,7 +504,7 @@ impl TxJournal {
             );
         }
         drop(state);
-        if let Some(staged) = self.writes.get_mut(&handle.id) {
+        if let Some(staged) = self.writes.get_mut(handle.id) {
             *staged = value;
         } else {
             self.writes.insert_reserved(handle.id, value);
@@ -523,15 +559,19 @@ impl TxJournal {
     ///
     /// # Returns
     /// Type: `Result<(), MemoryError>`.
-    pub fn merge_observed(&mut self, other: Observed) -> Result<(), MemoryError> {
+    pub fn merge_observed(
+        &mut self,
+        other: impl std::borrow::Borrow<Observed>,
+    ) -> Result<(), MemoryError> {
+        let other: &Observed = std::borrow::Borrow::borrow(&other);
         let missing = other
             .0
             .iter()
-            .filter(|(id, _)| self.reads.get(id).is_none())
+            .filter(|(id, _)| self.reads.get(**id).is_none())
             .count();
         self.reads.reserve_entries(missing)?;
         for (&id, record) in other.0.iter() {
-            if self.reads.get(&id).is_none() {
+            if self.reads.get(id).is_none() {
                 self.reads.insert_reserved(id, record.clone());
             }
         }
@@ -552,7 +592,7 @@ impl TxJournal {
             return Err(JournalError::Conflict);
         }
         for (id, record) in self.reads.iter() {
-            if state.cells.get(id).map(|cell| cell.version) != Some(record.version) {
+            if state.cells.get(*id).map(|cell| cell.version) != Some(record.version) {
                 return Err(JournalError::Conflict);
             }
         }
@@ -566,7 +606,7 @@ impl TxJournal {
         for (id, _) in self.writes.iter() {
             state
                 .cells
-                .get(id)
+                .get(*id)
                 .ok_or(JournalError::MissingCell)?
                 .version
                 .checked_add(1)
@@ -575,7 +615,7 @@ impl TxJournal {
         // Reuse the write set to carry replaced values out of the commit gate.
         // A user value's Drop may reenter this domain.
         for (id, value) in self.writes.iter_mut() {
-            let cell = state.cells.get_mut(id).ok_or(JournalError::MissingCell)?;
+            let cell = state.cells.get_mut(*id).ok_or(JournalError::MissingCell)?;
             cell.version += 1;
             std::mem::swap(&mut cell.value, value);
         }
@@ -588,13 +628,14 @@ impl TxJournal {
 }
 
 impl Observed {
+    /// Check whether any retained observation differs from the authoritative cell version.
     pub fn is_stale(&self, domain: &DomainInner) -> bool {
         let state = domain
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         self.0.iter().any(|(id, record)| {
-            state.cells.get(id).map(|cell| cell.version) != Some(record.version)
+            state.cells.get(*id).map(|cell| cell.version) != Some(record.version)
         })
     }
 }

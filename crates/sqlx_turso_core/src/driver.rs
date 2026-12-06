@@ -1,3 +1,5 @@
+//! Translate adapter options into local or synchronized native database handles.
+
 use std::{io, path::Path};
 
 use sqlx_core::error::Error;
@@ -9,15 +11,20 @@ use crate::{
     executor::map_turso_error_with_options, options::TursoConnectOptions,
 };
 
-pub(crate) struct TursoDriver;
+/// Internal boundary that translates validated adapter options into native Turso databases.
+pub struct TursoDriver;
 
-pub(crate) struct TursoDriverConnection {
+/// Native connection and optional sync database ownership returned by driver initialization.
+pub struct TursoDriverConnection {
+    /// Initialized native connection returned with connection options already applied.
     pub(crate) raw: turso::Connection,
     #[cfg(feature = "sync")]
+    /// Sync database owner retained alongside connections created from it.
     pub(crate) sync: Option<turso::sync::Database>,
 }
 
 impl TursoDriver {
+    /// Open or reuse the selected database and apply connection PRAGMAs before publication.
     pub(crate) async fn connect(
         options: &TursoConnectOptions,
     ) -> Result<TursoDriverConnection, Error> {
@@ -55,6 +62,8 @@ impl TursoDriver {
             .connect()
             .map_err(|error| map_turso_error_with_options(error, options))?;
         Self::apply_connection_options(options, &connection).await?;
+        drop(database);
+
         Ok(TursoDriverConnection {
             raw: connection,
             #[cfg(feature = "sync")]
@@ -63,6 +72,7 @@ impl TursoDriver {
     }
 
     #[cfg(feature = "sync")]
+    /// Build and retain a sync database, rejecting options unsupported by the sync builder.
     async fn connect_sync(
         options: &TursoConnectOptions,
         sync: &TursoSyncOptions,
@@ -76,10 +86,10 @@ impl TursoDriver {
         }
 
         let path = match options.target() {
-            TursoDatabaseTarget::Memory { .. } => ":memory:".to_owned(),
+            TursoDatabaseTarget::Memory { .. } => std::borrow::Cow::Borrowed(":memory:"),
             TursoDatabaseTarget::File(path) => {
                 Self::validate_file_target(options, path)?;
-                path.to_string_lossy().into_owned()
+                path.to_string_lossy()
             }
         };
 
@@ -180,15 +190,19 @@ impl TursoDriver {
     }
 
     #[cfg(not(feature = "sync"))]
-    async fn connect_sync(
-        _options: &TursoConnectOptions,
-        _sync: &TursoSyncOptions,
-    ) -> Result<TursoDriverConnection, Error> {
-        Err(unsupported_sqlx(
-            "Turso sync connections require the `sync` feature",
-        ))
+    /// Return the feature-gated sync refusal without constructing native resources.
+    fn connect_sync<'a>(
+        options: &'a TursoConnectOptions,
+        sync: &'a TursoSyncOptions,
+    ) -> impl std::future::Future<Output = Result<TursoDriverConnection, Error>> + Send + 'a {
+        futures_util::FutureExt::map(std::future::ready((options, sync)), |_| {
+            Err(unsupported_sqlx(
+                "Turso sync connections require the `sync` feature",
+            ))
+        })
     }
 
+    /// Validate local open support and select file-backed or shared-memory initialization.
     async fn database(options: &TursoConnectOptions) -> Result<turso::Database, Error> {
         Self::validate_open_support(options)?;
 
@@ -202,6 +216,7 @@ impl TursoDriver {
         }
     }
 
+    /// Enforce create-if-missing before asking the native builder to open a file.
     fn validate_file_target(options: &TursoConnectOptions, path: &Path) -> Result<(), Error> {
         if options.get_create_if_missing() || path.exists() {
             return Ok(());
@@ -213,6 +228,7 @@ impl TursoDriver {
         )))
     }
 
+    /// Reject local builder modes the adapter cannot faithfully implement.
     fn validate_open_support(options: &TursoConnectOptions) -> Result<(), Error> {
         if options.get_immutable() {
             return Err(unsupported_sqlx("immutable Turso connections"));
@@ -221,12 +237,16 @@ impl TursoDriver {
         Ok(())
     }
 
+    /// Reuse shared in-memory state under its initialization mutex or create an isolated database.
     async fn memory_database(options: &TursoConnectOptions) -> Result<turso::Database, Error> {
         if !options.get_shared_cache() {
             return Self::build_database(options, ":memory:").await;
         }
 
-        let mut database = options.memory_state().database.lock().await;
+        let memory = options
+            .memory_state()
+            .ok_or_else(|| Error::Protocol("missing in-memory database state".into()))?;
+        let mut database = memory.database.lock().await;
 
         if let Some(database) = database.as_ref() {
             return Ok(database.clone());
@@ -237,6 +257,7 @@ impl TursoDriver {
         Ok(created)
     }
 
+    /// Apply local IO, encryption, and experimental builder settings before native database creation.
     async fn build_database(
         options: &TursoConnectOptions,
         path: &str,
@@ -289,6 +310,7 @@ impl TursoDriver {
             .map_err(|error| map_turso_error_with_options(error, options))
     }
 
+    /// Apply busy timeout and every configured connection-local PRAGMA before use.
     async fn apply_connection_options(
         options: &TursoConnectOptions,
         connection: &turso::Connection,

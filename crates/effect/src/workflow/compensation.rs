@@ -134,6 +134,8 @@ impl<A: Send + 'static, E: Send + 'static> WorkflowCompensation<A, E> {
     ///
     /// # Returns
     /// Type: `Result<EncodedWorkflowOutcome, WorkflowCodecError>`.
+    /// # Errors
+    /// Returns schema encoding or JSON serialization/limit errors before producing a recorded outcome.
     pub fn encode(
         &self,
         result: &Result<A, E>,
@@ -169,6 +171,8 @@ impl<A: Send + 'static, E: Send + 'static> WorkflowCompensation<A, E> {
     ///
     /// # Returns
     /// Type: `Result<Result<A, E>, WorkflowCodecError>`.
+    /// # Errors
+    /// Returns JSON decoding/limit or schema validation errors when reconstructing the recorded outcome.
     pub fn decode(
         &self,
         outcome: &EncodedWorkflowOutcome,
@@ -331,28 +335,24 @@ impl<A: Send + 'static, E: Send + 'static> WorkflowCompensation<A, E> {
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .take();
-                let failure = match original {
-                    Some(original) => match result {
-                        Exit::Success(Ok(_)) => CompensatedFailure::Original(original),
-                        Exit::Success(Err(compensation)) => CompensatedFailure::OriginalAndDomain {
-                            original,
-                            compensation,
-                        },
-                        Exit::Fail(compensation) => CompensatedFailure::OriginalAndExecution {
-                            original,
-                            compensation,
-                        },
-                        Exit::Die(defect) => {
-                            CompensatedFailure::OriginalAndDefect { original, defect }
-                        }
-                        Exit::Interrupted => {
-                            CompensatedFailure::OriginalAndInterruption { original }
-                        }
-                        Exit::FinalizationFailed(details) => {
-                            CompensatedFailure::OriginalAndFinalization { original, details }
-                        }
+                let Some(original) = original else {
+                    return Effect::from_result_once(Err(CompensatedFailure::InputConsumed));
+                };
+                let failure = match result {
+                    Exit::Success(Ok(_)) => CompensatedFailure::Original(original),
+                    Exit::Success(Err(compensation)) => CompensatedFailure::OriginalAndDomain {
+                        original,
+                        compensation,
                     },
-                    None => CompensatedFailure::InputConsumed,
+                    Exit::Fail(compensation) => CompensatedFailure::OriginalAndExecution {
+                        original,
+                        compensation,
+                    },
+                    Exit::Die(defect) => CompensatedFailure::OriginalAndDefect { original, defect },
+                    Exit::Interrupted => CompensatedFailure::OriginalAndInterruption { original },
+                    Exit::FinalizationFailed(details) => {
+                        CompensatedFailure::OriginalAndFinalization { original, details }
+                    }
                 };
                 Effect::from_result_once(Err(failure))
             })

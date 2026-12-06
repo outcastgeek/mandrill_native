@@ -21,11 +21,11 @@ use std::sync::Arc;
 #[derive(Debug)]
 pub enum CafeError {
     /// A checked OTel operation failed.
-    Otel(effect_otel::NativeError),
+    Otel(#[doc = "Original typed cause retained for this failure."] effect_otel::NativeError),
     /// Owned acquisition/flush/shutdown retained its ordered failures.
-    Lifecycle(effect_otel::LifecycleError),
+    Lifecycle(#[doc = "Original typed cause retained for this failure."] effect_otel::LifecycleError),
     /// Server input or transport failed.
-    Server(effect_server::ServerError),
+    Server(#[doc = "Original typed cause retained for this failure."] effect_server::ServerError),
 }
 impl std::fmt::Display for CafeError {
     /// Retain a safe category and its actual native cause.
@@ -52,8 +52,7 @@ pub struct TelemetryCapacity {
 }
 
 /// Shared services keep request projections on the same clock and native span map.
-#[derive(Clone)]
-#[derive(effect_server::EffectEnvironment)]
+#[derive(Clone, effect_server::EffectEnvironment)]
 #[effect_environment(
     tokio = self.runtime.handle(),
     server_error(error = CafeError, map = CafeError::Server),
@@ -64,6 +63,7 @@ pub struct TelemetryCapacity {
     task_spawner(provider = TokioTasks, get = &self.tasks),
     blocking_executor(provider = TokioBlocking, get = &self.blocking),
 )]
+/// Capability environment retaining the providers and storage used by this example or test.
 pub struct Environment {
     /// Caller-owned reactor survives all managed work and provider shutdown.
     pub runtime: Arc<tokio::runtime::Runtime>,
@@ -76,7 +76,7 @@ pub struct Environment {
     /// Core tracer and OTel backend use the same existing tracing span map.
     pub tracer: Tracer,
     /// Native bridge selected through R, with no global fallback.
-    pub otel: OtelBackend,
+    pub otel: effect::memory::RegionalOwner<OtelBackend, effect::memory::RegionAllocator<'static>>,
     /// Request projection replaces only its cooperative token.
     pub cancellation: Cancellation,
 }
@@ -86,12 +86,19 @@ impl Environment {
         runtime: Arc<tokio::runtime::Runtime>,
         providers: BorrowedProviders,
         capacity: TelemetryCapacity,
+        memory: &effect::memory::PreparedMemory<'static>,
+        region: effect::memory::RegionId,
+        controls: &effect::memory::FramePool<'static>,
     ) -> Result<Self, String> {
         let diagnostics = Diagnostics::new(
             DiagnosticCapacity::Unbounded,
             DiagnosticOverflow::DiscardOldest,
         );
-        let TokioProviders { tasks, blocking, clock } = TokioProviders::new(
+        let TokioProviders {
+            tasks,
+            blocking,
+            clock,
+        } = TokioProviders::new(
             runtime.clone(),
             AdmissionCapacity::Unbounded,
             AdmissionCapacity::Unbounded,
@@ -129,23 +136,38 @@ impl Environment {
         let dispatch = OtelBackend::dispatch(&providers, scope, LogRouting::EffectLogsOnly)
             .map_err(|e| e.to_string())?;
         let redaction = Redaction::new(|a| Ok(a.clone()), |a| Ok(a.to_vec()), |m| Ok(Arc::from(m)));
+        let storage =
+            effect_otel::TracingStorage::prepare(controls, memory, region, capacity.active_spans)
+                .map_err(|error| error.to_string())?;
         let otel = OtelBackend::new(
             dispatch,
-            capacity.active_spans,
+            &effect_otel::OtelBackendStorage {
+                tracing: &storage,
+                controls,
+            },
             diagnostics,
             providers,
             OtelContext::default(),
             redaction,
             metrics,
-        );
+        )
+        .map_err(|error| error.to_string())?;
+        let tracer = otel.tracer().map_err(|error| error.to_string())?;
+        let otel = effect::memory::RegionalOwner::try_new_in(
+            otel,
+            memory
+                .allocator(region)
+                .map_err(|error| error.to_string())?,
+        )
+        .map_err(|error| error.to_string())?;
         Ok(Self {
             clock: Arc::new(clock),
             runtime,
             tasks,
             blocking,
-            tracer: otel.tracer(),
+            tracer,
             otel,
-            cancellation: Cancellation::new(),
+            cancellation: Cancellation::try_new().map_err(|error| error.to_string())?,
         })
     }
 }

@@ -1,11 +1,15 @@
+//! Alert markup, configuration, and rendering helpers.
+
 #![allow(non_snake_case)]
 
 use crate::components::{ComponentInfo, shared};
 use maud::{Markup, html};
 use std::collections::BTreeMap;
 
+/// Client action that removes the nearest alert when its dismissal control is clicked.
 const ALERT_CLOSE_ON_CLICK: &str = "const el = evt.currentTarget.closest('[role=alert]'); el.classList.add('animate-alert-dismiss'); setTimeout(() => el.remove(), 200)";
 
+/// Registry entries identifying the renderers exported by this module.
 pub const COMPONENTS: &[ComponentInfo] = &[
     ComponentInfo {
         family: "unstyled",
@@ -65,19 +69,30 @@ pub const COMPONENTS: &[ComponentInfo] = &[
 ];
 
 #[derive(Clone, Debug, Eq, PartialEq)]
+/// Configuration for rendering alert markup.
 pub struct AlertProps {
+    /// Visual variant token used to choose colors and emphasis.
     pub variant: &'static str,
+    /// Whether a dismissal control is included.
     pub dismissible: bool,
+    /// DOM identifier used to associate this element with labels and controls.
     pub id: String,
+    /// Additional CSS classes merged into the rendered element's class list.
     pub class: String,
+    /// Additional named HTML attributes available to the renderer.
     pub attributes: BTreeMap<String, String>,
+    /// Accessible name supplied to assistive technology.
     pub aria_label: String,
+    /// Live-region announcement mode for content updates.
     pub aria_live: &'static str,
+    /// IDs of elements that provide an accessible description.
     pub aria_described_by: String,
+    /// Semantic role used by the component.
     pub role: &'static str,
 }
 
 impl Default for AlertProps {
+    /// Creates the initial property values with `variant = shared::VARIANT_DEFAULT`, `dismissible = false`.
     fn default() -> Self {
         Self {
             variant: shared::VARIANT_DEFAULT,
@@ -95,60 +110,70 @@ impl Default for AlertProps {
 
 impl AlertProps {
     #[must_use]
-    pub fn with_variant(mut self, variant: &'static str) -> Self {
+    /// Sets `variant` and returns the updated properties. Visual variant token used to choose colors and emphasis.
+    pub const fn with_variant(mut self, variant: &'static str) -> Self {
         self.variant = variant;
         self
     }
 
     #[must_use]
+    /// Sets `dismissible` and returns the updated properties. Whether a dismissal control is included.
     pub const fn with_dismissible(mut self, dismissible: bool) -> Self {
         self.dismissible = dismissible;
         self
     }
 
     #[must_use]
+    /// Sets `id` and returns the updated properties. DOM identifier used to associate this element with labels and controls.
     pub fn with_id(mut self, id: impl Into<String>) -> Self {
         self.id = id.into();
         self
     }
 
     #[must_use]
+    /// Sets `class` and returns the updated properties. Additional CSS classes merged into the rendered element's class list.
     pub fn with_class(mut self, class: impl Into<String>) -> Self {
         self.class = class.into();
         self
     }
 
     #[must_use]
+    /// Adds or replaces one named attribute and returns the updated properties.
     pub fn with_attribute(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
         self.attributes.insert(name.into(), value.into());
         self
     }
 
     #[must_use]
+    /// Sets `aria_label` and returns the updated properties. Accessible name supplied to assistive technology.
     pub fn with_aria_label(mut self, aria_label: impl Into<String>) -> Self {
         self.aria_label = aria_label.into();
         self
     }
 
     #[must_use]
-    pub fn with_aria_live(mut self, aria_live: &'static str) -> Self {
+    /// Sets `aria_live` and returns the updated properties. Live-region announcement mode for content updates.
+    pub const fn with_aria_live(mut self, aria_live: &'static str) -> Self {
         self.aria_live = aria_live;
         self
     }
 
     #[must_use]
+    /// Sets `aria_described_by` and returns the updated properties. IDs of elements that provide an accessible description.
     pub fn with_aria_described_by(mut self, aria_described_by: impl Into<String>) -> Self {
         self.aria_described_by = aria_described_by.into();
         self
     }
 
     #[must_use]
-    pub fn with_role(mut self, role: &'static str) -> Self {
+    /// Sets `role` and returns the updated properties. Semantic role used by the component.
+    pub const fn with_role(mut self, role: &'static str) -> Self {
         self.role = role;
         self
     }
 
     #[must_use]
+    /// Computes classes from `variant`, `class`.
     pub fn build_classes(&self) -> String {
         shared::build_classes(&[
             "relative w-full rounded-lg p-4 transition-all duration-200",
@@ -158,6 +183,7 @@ impl AlertProps {
     }
 
     #[must_use]
+    /// Builds attributes from component configuration and supplied attribute values.
     pub fn build_attributes(&self) -> BTreeMap<String, String> {
         let mut attrs = self.attributes.clone();
         if !self.id.is_empty() {
@@ -186,42 +212,58 @@ impl AlertProps {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Default)]
+/// Configuration for rendering alert title markup.
 pub struct AlertTitleProps {
+    /// Additional CSS classes merged into the rendered element's class list.
     pub class: String,
+    /// Additional named HTML attributes available to the renderer.
     pub attributes: BTreeMap<String, String>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Default)]
+/// Configuration for rendering alert description markup.
 pub struct AlertDescriptionProps {
+    /// Additional CSS classes merged into the rendered element's class list.
     pub class: String,
+    /// Additional named HTML attributes available to the renderer.
     pub attributes: BTreeMap<String, String>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Default)]
+/// Configuration for rendering alert icon markup.
 pub struct AlertIconProps {
+    /// Additional CSS classes merged into the rendered element's class list.
     pub class: String,
+    /// Additional named HTML attributes available to the renderer.
     pub attributes: BTreeMap<String, String>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Default)]
+/// Configuration for rendering alert close markup.
 pub struct AlertCloseProps {
+    /// Additional CSS classes merged into the rendered element's class list.
     pub class: String,
+    /// Additional named HTML attributes available to the renderer.
     pub attributes: BTreeMap<String, String>,
+    /// Accessible name supplied to assistive technology.
     pub aria_label: String,
 }
 
 impl AlertTitleProps {
     #[must_use]
+    /// Sets `class` and returns the updated properties. Additional CSS classes merged into the rendered element's class list.
     pub fn with_class(mut self, class: impl Into<String>) -> Self {
         self.class = class.into();
         self
     }
     #[must_use]
+    /// Adds or replaces one named attribute and returns the updated properties.
     pub fn with_attribute(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
         self.attributes.insert(name.into(), value.into());
         self
     }
     #[must_use]
+    /// Computes classes from `class`.
     pub fn build_classes(&self) -> String {
         shared::build_classes(&[
             "font-medium leading-tight tracking-tight text-foreground",
@@ -232,16 +274,19 @@ impl AlertTitleProps {
 
 impl AlertDescriptionProps {
     #[must_use]
+    /// Sets `class` and returns the updated properties. Additional CSS classes merged into the rendered element's class list.
     pub fn with_class(mut self, class: impl Into<String>) -> Self {
         self.class = class.into();
         self
     }
     #[must_use]
+    /// Adds or replaces one named attribute and returns the updated properties.
     pub fn with_attribute(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
         self.attributes.insert(name.into(), value.into());
         self
     }
     #[must_use]
+    /// Computes classes from `class`.
     pub fn build_classes(&self) -> String {
         shared::build_classes(&["mt-1 text-sm text-muted-foreground", self.class.as_str()])
     }
@@ -249,16 +294,19 @@ impl AlertDescriptionProps {
 
 impl AlertIconProps {
     #[must_use]
+    /// Sets `class` and returns the updated properties. Additional CSS classes merged into the rendered element's class list.
     pub fn with_class(mut self, class: impl Into<String>) -> Self {
         self.class = class.into();
         self
     }
     #[must_use]
+    /// Adds or replaces one named attribute and returns the updated properties.
     pub fn with_attribute(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
         self.attributes.insert(name.into(), value.into());
         self
     }
     #[must_use]
+    /// Computes classes from `class`.
     pub fn build_classes(&self) -> String {
         shared::build_classes(&["flex-shrink-0", self.class.as_str()])
     }
@@ -266,21 +314,25 @@ impl AlertIconProps {
 
 impl AlertCloseProps {
     #[must_use]
+    /// Sets `class` and returns the updated properties. Additional CSS classes merged into the rendered element's class list.
     pub fn with_class(mut self, class: impl Into<String>) -> Self {
         self.class = class.into();
         self
     }
     #[must_use]
+    /// Adds or replaces one named attribute and returns the updated properties.
     pub fn with_attribute(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
         self.attributes.insert(name.into(), value.into());
         self
     }
     #[must_use]
+    /// Sets `aria_label` and returns the updated properties. Accessible name supplied to assistive technology.
     pub fn with_aria_label(mut self, aria_label: impl Into<String>) -> Self {
         self.aria_label = aria_label.into();
         self
     }
     #[must_use]
+    /// Computes classes from `class`.
     pub fn build_classes(&self) -> String {
         shared::build_classes(&[
             "flex-shrink-0 -mt-1 -mr-1 p-1.5 rounded-md text-muted-foreground hover:text-foreground hover:bg-muted transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2",
@@ -290,7 +342,8 @@ impl AlertCloseProps {
 }
 
 #[must_use]
-pub fn resolveAlertCloseAriaLabel(props: &AlertCloseProps) -> &str {
+/// Returns alert close aria label for the current component configuration.
+pub const fn resolveAlertCloseAriaLabel(props: &AlertCloseProps) -> &str {
     if props.aria_label.is_empty() {
         "Close alert"
     } else {
@@ -299,7 +352,9 @@ pub fn resolveAlertCloseAriaLabel(props: &AlertCloseProps) -> &str {
 }
 
 #[must_use]
-pub fn Alert(props: &AlertProps, children: Markup) -> Markup {
+/// Renders alert markup.
+pub fn Alert(props: &AlertProps, children: impl std::borrow::Borrow<Markup>) -> Markup {
+    let children = children.borrow();
     let attrs = props.build_attributes();
     html! {
         div
@@ -318,7 +373,9 @@ pub fn Alert(props: &AlertProps, children: Markup) -> Markup {
 }
 
 #[must_use]
-pub fn AlertIcon(props: &AlertIconProps, children: Markup) -> Markup {
+/// Renders alert icon markup.
+pub fn AlertIcon(props: &AlertIconProps, children: impl std::borrow::Borrow<Markup>) -> Markup {
+    let children = children.borrow();
     html! {
         div class=(props.build_classes()) title=[shared::attr_value(&props.attributes, "title")] {
             (children)
@@ -327,7 +384,9 @@ pub fn AlertIcon(props: &AlertIconProps, children: Markup) -> Markup {
 }
 
 #[must_use]
-pub fn AlertTitle(props: &AlertTitleProps, children: Markup) -> Markup {
+/// Renders alert title markup.
+pub fn AlertTitle(props: &AlertTitleProps, children: impl std::borrow::Borrow<Markup>) -> Markup {
+    let children = children.borrow();
     html! {
         h5 class=(props.build_classes()) id=[shared::attr_value(&props.attributes, "id")] title=[shared::attr_value(&props.attributes, "title")] {
             (children)
@@ -336,7 +395,12 @@ pub fn AlertTitle(props: &AlertTitleProps, children: Markup) -> Markup {
 }
 
 #[must_use]
-pub fn AlertDescription(props: &AlertDescriptionProps, children: Markup) -> Markup {
+/// Renders alert description markup.
+pub fn AlertDescription(
+    props: &AlertDescriptionProps,
+    children: impl std::borrow::Borrow<Markup>,
+) -> Markup {
+    let children = children.borrow();
     html! {
         div class=(props.build_classes()) id=[shared::attr_value(&props.attributes, "id")] title=[shared::attr_value(&props.attributes, "title")] {
             (children)
@@ -345,6 +409,7 @@ pub fn AlertDescription(props: &AlertDescriptionProps, children: Markup) -> Mark
 }
 
 #[must_use]
+/// Renders alert close markup. Emits client-side event bindings for its controls.
 pub fn AlertClose(props: &AlertCloseProps) -> Markup {
     html! {
         button
@@ -363,6 +428,7 @@ pub fn AlertClose(props: &AlertCloseProps) -> Markup {
 }
 
 #[must_use]
+/// Renders simple alert markup. Selects the `variant` visual variant.
 pub fn SimpleAlert(
     variant: &'static str,
     title: &str,
@@ -398,6 +464,7 @@ pub fn SimpleAlert(
 }
 
 #[must_use]
+/// Renders alert with icon markup. Selects the `variant` visual variant.
 pub fn AlertWithIcon(
     variant: &'static str,
     title: &str,
@@ -431,29 +498,35 @@ pub fn AlertWithIcon(
 }
 
 #[must_use]
+/// Renders info alert markup.
 pub fn InfoAlert(title: &str, description: &str, dismissible: bool) -> Markup {
     SimpleAlert(shared::VARIANT_INFO, title, description, dismissible)
 }
 
 #[must_use]
+/// Renders success alert markup.
 pub fn SuccessAlert(title: &str, description: &str, dismissible: bool) -> Markup {
     SimpleAlert(shared::VARIANT_SUCCESS, title, description, dismissible)
 }
 
 #[must_use]
+/// Renders warning alert markup.
 pub fn WarningAlert(title: &str, description: &str, dismissible: bool) -> Markup {
     SimpleAlert(shared::VARIANT_WARNING, title, description, dismissible)
 }
 
 #[must_use]
+/// Renders error alert markup.
 pub fn ErrorAlert(title: &str, description: &str, dismissible: bool) -> Markup {
     SimpleAlert(shared::VARIANT_DESTRUCTIVE, title, description, dismissible)
 }
 
 #[cfg(test)]
+/// Rendering and property contract checks for this module.
 mod tests {
     use super::*;
 
+    /// Supported variants exercised by the rendering contract checks.
     const VARIANTS: &[&str] = &[
         shared::VARIANT_DEFAULT,
         shared::VARIANT_INFO,
@@ -464,6 +537,7 @@ mod tests {
     ];
 
     #[test]
+    /// Verifies default props match go defaults.
     fn default_props_match_go_defaults() {
         let props = AlertProps::default();
         assert_eq!(props.variant, shared::VARIANT_DEFAULT);
@@ -473,6 +547,7 @@ mod tests {
     }
 
     #[test]
+    /// Verifies helper classes and attributes cover variants and dismissible state.
     fn helper_classes_and_attributes_cover_variants_and_dismissible_state() {
         for &variant in VARIANTS {
             let props = AlertProps::default()
@@ -498,6 +573,7 @@ mod tests {
     }
 
     #[test]
+    /// Verifies section helpers render expected html and custom classes.
     fn section_helpers_render_expected_html_and_custom_classes() {
         assert_eq!(
             AlertIcon(&AlertIconProps::default().with_class("icon"), html! { "!" }).into_string(),
@@ -533,6 +609,7 @@ mod tests {
     }
 
     #[test]
+    /// Verifies alert close renders datastar colon attribute icon and label variations.
     fn alert_close_renders_datastar_colon_attribute_icon_and_label_variations() {
         assert_eq!(
             resolveAlertCloseAriaLabel(&AlertCloseProps::default()),
@@ -562,6 +639,7 @@ mod tests {
     }
 
     #[test]
+    /// Verifies alert renders actual attributes children and escaping.
     fn alert_renders_actual_attributes_children_and_escaping() {
         let html = Alert(
             &AlertProps::default()
@@ -579,6 +657,7 @@ mod tests {
     }
 
     #[test]
+    /// Verifies simple alert renders title description and dismissible combinations.
     fn simple_alert_renders_title_description_and_dismissible_combinations() {
         for dismissible in [false, true] {
             let html =
@@ -598,6 +677,7 @@ mod tests {
     }
 
     #[test]
+    /// Verifies alert with icon and variant wrappers render expected variants.
     fn alert_with_icon_and_variant_wrappers_render_expected_variants() {
         let with_icon = AlertWithIcon(
             shared::VARIANT_SUCCESS,

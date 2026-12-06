@@ -62,7 +62,7 @@ impl<A: Send + 'static, E: Send + 'static, R: Send + Sync + 'static> Durable<A, 
     ///
     /// # Returns
     /// Type: `Self`.
-    pub(crate) fn from_effect(effect: Effect<A, E, R>) -> Self {
+    pub(crate) const fn from_effect(effect: Effect<A, E, R>) -> Self {
         Self { effect }
     }
 
@@ -92,20 +92,38 @@ impl<A: Send + 'static, E: Send + 'static, R: Send + Sync + 'static> Durable<A, 
     /// The supplied context accepts only Durable operations. Ordinary Effects remain
     /// confined to recorded activity bodies; this is not an unrestricted lift operation.
     #[doc(hidden)]
-    pub fn from_body<F>(factory: impl Fn(DurableContext<E, R>) -> F + Send + Sync + 'static) -> Self
+    pub fn from_body<F>(
+        storage: &crate::EffectConstruction<R, E>,
+        scopes: &crate::PreparedScopePool<E>,
+        factory: impl Fn(DurableContext<E, R>) -> F + Send + Sync + 'static,
+    ) -> Self
     where
         F: std::future::Future<Output = Result<A, crate::Exit<A, E>>> + Send + 'static,
     {
-        let factory = std::sync::Arc::new(factory);
-        Self::from_effect(crate::internal::workflow::reusable(move || {
-            let factory = std::sync::Arc::clone(&factory);
-            crate::internal::macro_future::async_workflow(move |context| async move {
-                match factory(DurableContext { context }).await {
-                    Ok(value) => crate::Exit::Success(value),
-                    Err(failure) => failure,
+        let factory = match storage.capture(factory) {
+            Ok(factory) => factory,
+            Err(error) => return Self::from_effect(Effect::construction_refused(storage, error)),
+        };
+        let on_capacity = storage.on_capacity;
+        Self::from_effect(crate::internal::macro_future::reusable_macro_scoped_in(
+            storage,
+            scopes,
+            move |context| {
+                let factory = factory.try_clone();
+                async move {
+                    let factory = match factory {
+                        Ok(factory) => factory,
+                        Err(error) => {
+                            return crate::internal::runtime::capacity_failure(on_capacity, error);
+                        }
+                    };
+                    match (factory.value())(DurableContext { context }).await {
+                        Ok(value) => crate::Exit::Success(value),
+                        Err(failure) => failure,
+                    }
                 }
-            })
-        }))
+            },
+        ))
     }
 
     /// Construct one callback invocation's durable body with owned, non-Clone inputs.
@@ -113,19 +131,23 @@ impl<A: Send + 'static, E: Send + 'static, R: Send + Sync + 'static> Durable<A, 
     /// reports the existing consumed-workflow defect instead of copying its input.
     #[doc(hidden)]
     pub fn from_body_once<F>(
+        storage: &crate::EffectConstruction<R, E>,
+        scopes: &crate::PreparedScopePool<E>,
         factory: impl FnOnce(DurableContext<E, R>) -> F + Send + 'static,
     ) -> Self
     where
         F: std::future::Future<Output = Result<A, crate::Exit<A, E>>> + Send + 'static,
     {
-        Self::from_effect(crate::internal::workflow::once(move || {
-            crate::internal::macro_future::async_workflow(move |context| async move {
+        Self::from_effect(crate::internal::macro_future::async_workflow_with_storage(
+            storage,
+            scopes,
+            move |context| async move {
                 match factory(DurableContext { context }).await {
                     Ok(value) => crate::Exit::Success(value),
                     Err(failure) => failure,
                 }
-            })
-        }))
+            },
+        ))
     }
 
     /// Consume an owned Result as a durable success or typed failure.
@@ -248,14 +270,14 @@ impl<E: Send + 'static, R: Send + Sync + 'static> Durable<(), E, R> {
     /// Type: `Self`.
     pub fn for_each<Items>(
         items: impl Fn() -> Items + Send + Sync + 'static,
-        body: impl Fn(Items::Item) -> Durable<(), E, R> + Send + Sync + 'static,
+        body: impl Fn(Items::Item) -> Self + Send + Sync + 'static,
     ) -> Self
     where
         Items: IntoIterator + 'static,
         Items::Item: Send + 'static,
         Items::IntoIter: Send + 'static,
     {
-        Durable::from_effect(Effect::for_each_sequential(items, move |item| {
+        Self::from_effect(Effect::for_each_sequential(items, move |item| {
             body(item).effect
         }))
     }
@@ -278,7 +300,7 @@ impl<E: Send + 'static, R: Send + Sync + 'static> Durable<(), E, R> {
     /// # Returns
     /// Type: `Durable<Result<A, DomainError>, ActivityRunError<EngineError<R>, BodyError>, R>`.
     pub fn activity<A: Send + 'static, DomainError: Send + 'static, BodyError: Send + 'static>(
-        description: WorkflowActivity<A, DomainError>,
+        description: impl std::borrow::Borrow<WorkflowActivity<A, DomainError>>,
         run: WorkflowRunId,
         attempt: NonZeroU32,
         body: impl Fn() -> Effect<Result<A, DomainError>, BodyError, R> + Send + Sync + 'static,
@@ -286,6 +308,8 @@ impl<E: Send + 'static, R: Send + Sync + 'static> Durable<(), E, R> {
     where
         R: HasWorkflowEngine,
     {
+        let description: &WorkflowActivity<A, DomainError> =
+            std::borrow::Borrow::borrow(&description);
         Durable::from_effect(description.run(run, attempt, body))
     }
 
@@ -303,11 +327,12 @@ impl<E: Send + 'static, R: Send + Sync + 'static> Durable<(), E, R> {
     /// # Returns
     /// Type: `Durable<DurableSignalWait<A>, DurableSignalError<EngineError<R>>, R>`.
     pub fn signal<A: Send + 'static>(
-        token: DurableDeferred<A>,
+        token: impl std::borrow::Borrow<DurableDeferred<A>>,
     ) -> Durable<DurableSignalWait<A>, DurableSignalError<EngineError<R>>, R>
     where
         R: HasWorkflowEngine,
     {
+        let token: &DurableDeferred<A> = std::borrow::Borrow::borrow(&token);
         Durable::from_effect(token.wait())
     }
 
@@ -404,6 +429,8 @@ impl<E: Send + 'static, R: Send + Sync + 'static> Durable<(), E, R> {
     /// # Returns
     /// Type: `Durable<BranchResults<A, DomainError>, DurableParallelError<EngineError<R>, BodyError>, R>`.
     pub fn parallel<A: Send + 'static, DomainError: Send + 'static, BodyError: Send + 'static>(
+        storage: &crate::EffectConstruction<R, DurableParallelError<EngineError<R>, BodyError>>,
+        execution: &crate::PreparedScopedExecution<DurableParallelError<EngineError<R>, BodyError>>,
         run: WorkflowRunId,
         attempt: NonZeroU32,
         concurrency: NonZeroUsize,
@@ -412,7 +439,14 @@ impl<E: Send + 'static, R: Send + Sync + 'static> Durable<(), E, R> {
     where
         R: HasWorkflowEngine + HasTaskSpawner,
     {
-        Durable::from_effect(DurableParallel::all(run, attempt, concurrency, branches))
+        Durable::from_effect(DurableParallel::all(
+            storage,
+            execution,
+            run,
+            attempt,
+            concurrency,
+            branches,
+        ))
     }
 
     #[must_use]
@@ -438,6 +472,8 @@ impl<E: Send + 'static, R: Send + Sync + 'static> Durable<(), E, R> {
         DomainError: Send + 'static,
         BodyError: Send + 'static,
     >(
+        storage: &crate::EffectConstruction<R, DurableRetryError<EngineError<R>, BodyError>>,
+        execution: &crate::PreparedScopedExecution<DurableRetryError<EngineError<R>, BodyError>>,
         run: WorkflowRunId,
         concurrency: NonZeroUsize,
         policy: DurableRetryPolicy,
@@ -447,6 +483,8 @@ impl<E: Send + 'static, R: Send + Sync + 'static> Durable<(), E, R> {
         R: HasWorkflowEngine + HasTaskSpawner,
     {
         Durable::from_effect(DurableParallel::all_retry(
+            storage,
+            execution,
             run,
             concurrency,
             policy,
@@ -474,6 +512,8 @@ impl<E: Send + 'static, R: Send + Sync + 'static> Durable<(), E, R> {
     /// # Returns
     /// Type: `Durable<Result<A, DomainError>, DurableRaceError<EngineError<R>, BodyError>, R>`.
     pub fn race<A: Send + 'static, DomainError: Send + 'static, BodyError: Send + 'static>(
+        storage: &crate::EffectConstruction<R, DurableRaceError<EngineError<R>, BodyError>>,
+        execution: &crate::PreparedScopedExecution<DurableRaceError<EngineError<R>, BodyError>>,
         run: WorkflowRunId,
         race: WorkflowRaceId,
         attempt: NonZeroU32,
@@ -483,7 +523,9 @@ impl<E: Send + 'static, R: Send + Sync + 'static> Durable<(), E, R> {
     where
         R: HasWorkflowEngine + HasTaskSpawner,
     {
-        Durable::from_effect(DurableRace::first(run, race, attempt, left, right))
+        Durable::from_effect(DurableRace::first(
+            storage, execution, run, race, attempt, left, right,
+        ))
     }
 }
 
@@ -504,7 +546,7 @@ impl<E: Send + 'static, R: Send + Sync + 'static> Durable<(), E, R> {
 /// # Returns
 /// Type: `Durable<Result<A, DomainError>, ActivityRunError<EngineError<R>, BodyError>, R>`.
 pub fn activity<A, DomainError, BodyError, R>(
-    description: WorkflowActivity<A, DomainError>,
+    description: impl std::borrow::Borrow<WorkflowActivity<A, DomainError>>,
     run: WorkflowRunId,
     attempt: NonZeroU32,
     body: impl Fn() -> Effect<Result<A, DomainError>, BodyError, R> + Send + Sync + 'static,
@@ -515,6 +557,7 @@ where
     BodyError: Send + 'static,
     R: HasWorkflowEngine + Send + Sync + 'static,
 {
+    let description: &WorkflowActivity<A, DomainError> = std::borrow::Borrow::borrow(&description);
     Durable::from_effect(description.run(run, attempt, body))
 }
 
@@ -526,6 +569,8 @@ pub struct DurableContext<E: Send + 'static, R: Send + Sync + 'static> {
 }
 impl<E: Send + 'static, R: Send + Sync + 'static> DurableContext<E, R> {
     /// Evaluate a supported durable description under the current runtime and tracing context.
+    /// # Errors
+    /// Returns the non-success workflow exit, preserving domain errors, defects, interruption and finalization failures.
     pub async fn bind<A: Send + 'static, B: Send + 'static>(
         &self,
         program: Durable<A, E, R>,

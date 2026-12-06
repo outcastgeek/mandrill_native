@@ -27,10 +27,20 @@
 //! from the supplied schema policy. Borrowed and serialized convenience entries also
 //! carry explicit contexts through the native codec boundary.
 
+/// Shared record, collection, enum, and scalar codec constructors.
+///
 mod codec;
+/// Codecs for command input and the validation and mutation results.
+///
 mod command;
+/// Codecs for the form, list, detail, and dashboard page documents.
+///
 mod pages;
+/// Reusable contract fragments and issue handling for prepared values.
+///
 mod shared;
+/// Codecs for sitemap documents and indexes.
+///
 mod sitemap;
 
 use std::collections::BTreeMap;
@@ -91,7 +101,10 @@ pub const BUILTIN_CONTRACT_SELECTORS: [&str; 10] = [
 #[derive(Debug)]
 pub enum BuiltinContractError {
     /// No builtin contract is registered under the selector.
-    UnknownSelector(String),
+    UnknownSelector(
+        /// Contract selector that could not be resolved.
+        String,
+    ),
     /// The selector is registered but its contract could not be built.
     Unavailable {
         /// The selector whose contract is unavailable.
@@ -113,9 +126,9 @@ impl BuiltinContractError {
     #[must_use]
     pub fn selector(&self) -> &str {
         match self {
-            Self::UnknownSelector(selector) => selector,
-            Self::Unavailable { selector, .. } => selector,
-            Self::Invalid { selector, .. } => selector,
+            Self::UnknownSelector(selector)
+            | Self::Unavailable { selector, .. }
+            | Self::Invalid { selector, .. } => selector,
         }
     }
 
@@ -130,27 +143,29 @@ impl BuiltinContractError {
 
     /// The retained violation wrapper for the invalid variant.
     #[must_use]
-    pub fn validation_error(&self) -> Option<&ValidationError> {
+    pub const fn validation_error(&self) -> Option<&ValidationError> {
         match self {
             Self::Invalid { error, .. } => Some(error),
             Self::UnknownSelector(_) | Self::Unavailable { .. } => None,
         }
     }
 
+    /// Convert schema violations to normalized issues and retain the original schema failure.
     pub(super) fn invalid(selector: &str, issue: SchemaIssue) -> Self {
         let issues = builtin_contract_issues(&issue);
-        match ValidationError::wrap(Some(Box::new(issue.clone())), issues) {
-            Some(error) => Self::Invalid {
-                selector: selector.to_owned(),
-                error,
-            },
-            None => Self::Unavailable {
+        ValidationError::wrap(Some(Box::new(issue.clone())), issues).map_or_else(
+            || Self::Unavailable {
                 selector: selector.to_owned(),
                 cause: Box::new(issue),
             },
-        }
+            |error| Self::Invalid {
+                selector: selector.to_owned(),
+                error,
+            },
+        )
     }
 
+    /// Attach a serialization failure to the selected contract as a form-level issue.
     fn serialization(selector: &str, error: serde_json::Error) -> Self {
         let detail = format!("value could not be serialized as JSON: {error}");
         let issue = ValidationIssue {
@@ -160,22 +175,23 @@ impl BuiltinContractError {
             message: detail.clone(),
             ..ValidationIssue::default()
         };
-        match ValidationError::wrap(Some(Box::new(error)), vec![issue]) {
-            Some(error) => Self::Invalid {
-                selector: selector.to_owned(),
-                error,
-            },
-            None => Self::Unavailable {
+        ValidationError::wrap(Some(Box::new(error)), vec![issue]).map_or_else(
+            || Self::Unavailable {
                 selector: selector.to_owned(),
                 cause: Box::new(SchemaIssue::new(SchemaIssueKind::JsonEncoding {
                     detail: detail.into(),
                 })),
             },
-        }
+            |error| Self::Invalid {
+                selector: selector.to_owned(),
+                error,
+            },
+        )
     }
 }
 
 impl fmt::Display for BuiltinContractError {
+    /// Report selector resolution or construction failures, or display normalized validation issues.
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::UnknownSelector(selector) => {
@@ -193,6 +209,7 @@ impl fmt::Display for BuiltinContractError {
 }
 
 impl Error for BuiltinContractError {
+    /// Expose the schema construction or validation cause, when present.
     fn source(&self) -> Option<&(dyn Error + 'static)> {
         match self {
             Self::UnknownSelector(_) => None,
@@ -210,7 +227,7 @@ pub fn is_builtin_contract_selector(selector: &str) -> bool {
 
 /// All builtin selectors.
 #[must_use]
-pub fn builtin_contract_selectors() -> &'static [&'static str] {
+pub const fn builtin_contract_selectors() -> &'static [&'static str] {
     &BUILTIN_CONTRACT_SELECTORS
 }
 
@@ -221,6 +238,9 @@ pub fn builtin_contract_selectors() -> &'static [&'static str] {
 /// writing the value back to the same JSON shape; it is not a general-purpose
 /// encoder for application models. Records with required fields compose two
 /// validation branches, so the policy's collection limit must allow at least two.
+///
+/// # Errors
+/// Returns an unknown-selector or contract schema-construction error.
 pub fn builtin_contract(
     selector: &str,
     policy: ParsePolicy,
@@ -245,6 +265,9 @@ pub fn builtin_contract(
 }
 
 /// Validate a borrowed document with a fresh explicit traversal policy.
+///
+/// # Errors
+/// Returns a selector/schema-construction error or a document validation issue under the supplied policy.
 pub fn validate_builtin_contract(
     selector: &str,
     value: &JsonValue,
@@ -254,6 +277,9 @@ pub fn validate_builtin_contract(
 }
 
 /// Continue validation with the caller's existing paths and traversal budgets.
+///
+/// # Errors
+/// Returns a selector/schema-construction error or a document/context traversal validation issue.
 pub fn validate_builtin_contract_in(
     selector: &str,
     value: &JsonValue,
@@ -267,6 +293,9 @@ pub fn validate_builtin_contract_in(
 }
 
 /// Parse serialized JSON and validate using one fresh traversal context.
+///
+/// # Errors
+/// Returns a selector/schema-construction, serialized JSON parsing, policy, or contract validation error.
 pub fn validate_builtin_contract_serialized(
     selector: &str,
     text: &str,
@@ -280,6 +309,9 @@ pub fn validate_builtin_contract_serialized(
 }
 
 /// Serialize a DTO and validate its representation with the supplied policy.
+///
+/// # Errors
+/// Returns a serialization error or a selector/schema/document validation error.
 pub fn validate_builtin_contract_serializable<T: Serialize>(
     selector: &str,
     value: &T,
@@ -301,6 +333,9 @@ pub fn validate_builtin_contract_serializable<T: Serialize>(
 /// [`builtin_contract_issues`] to map that issue to the owner's validation issues,
 /// or [`builtin_contract_decode_effect`] to continue an existing context after
 /// parsing elsewhere.
+///
+/// # Errors
+/// Returns a selector/schema-construction or policy configuration error before returning the lazy validation effect.
 pub fn builtin_validation_effect(
     selector: &str,
     text: impl Into<Arc<str>>,
@@ -326,6 +361,9 @@ pub fn builtin_validation_effect(
 /// The context's policy also supplies this contract's construction policy, so
 /// widths, issue budgets and reported paths follow the caller's state rather than
 /// a fresh one. The returned effect is lazy; the caller selects the executor.
+///
+/// # Errors
+/// Returns a selector/schema-construction error before returning the lazy decode effect.
 pub fn builtin_contract_decode_effect(
     selector: &str,
     value: JsonValue,
@@ -353,6 +391,7 @@ pub fn builtin_contract_issues(issue: &SchemaIssue) -> Vec<ValidationIssue> {
     output
 }
 
+/// Append normalized leaf issues in traversal order, flattening nonempty issue groups.
 fn collect_issues(issue: &SchemaIssue, output: &mut Vec<ValidationIssue>) {
     if matches!(issue.kind(), SchemaIssueKind::Multiple) && !issue.children().is_empty() {
         for child in issue.children() {
@@ -363,6 +402,7 @@ fn collect_issues(issue: &SchemaIssue, output: &mut Vec<ValidationIssue>) {
     output.push(map_issue(issue));
 }
 
+/// Normalize a schema issue with a form or field scope derived from its path.
 fn map_issue(issue: &SchemaIssue) -> ValidationIssue {
     let path = issue_path(issue);
     let (code, args, message) = issue_diagnostic(issue.kind());
@@ -382,6 +422,7 @@ fn map_issue(issue: &SchemaIssue) -> ValidationIssue {
     })
 }
 
+/// Render named and indexed path components and append an unknown field name.
 fn issue_path(issue: &SchemaIssue) -> String {
     let mut parts: Vec<String> = Vec::with_capacity(issue.path().len());
     for segment in issue.path() {
@@ -406,120 +447,212 @@ fn issue_path(issue: &SchemaIssue) -> String {
     }
 }
 
+/// Up to two named length values for a validation diagnostic.
 pub(super) type DiagnosticLengths = [Option<(&'static str, usize)>; 2];
 
+/// Materialize the diagnostic code, typed length arguments, and display message.
 fn issue_diagnostic(
     kind: &SchemaIssueKind,
-) -> (ValidationIssueCode, BTreeMap<String, ValidationArgument>, String) {
+) -> (
+    ValidationIssueCode,
+    BTreeMap<String, ValidationArgument>,
+    String,
+) {
     with_issue_diagnostic(kind, |code, message, lengths| {
-        let args = lengths.into_iter().flatten()
+        let args = lengths
+            .into_iter()
+            .flatten()
             .map(|(name, value)| (name.to_owned(), length_argument(value)))
             .collect();
         (ValidationIssueCode::from(code), args, message.to_string())
     })
 }
 
+/// Invoke a diagnostic visitor with formatted arguments and no length metadata.
+macro_rules! issue_diagnostic {
+    ($visit:ident; $code:expr, $($message:tt)+) => {
+        $visit($code, format_args!($($message)+), [None, None])
+    };
+}
+
+/// Classify a schema issue and pass its borrowed message and length arguments to a visitor.
 pub(super) fn with_issue_diagnostic<R>(
     kind: &SchemaIssueKind,
     visit: impl FnOnce(&'static str, fmt::Arguments<'_>, DiagnosticLengths) -> R,
 ) -> R {
-    macro_rules! diagnostic {
-        ($code:expr, $($message:tt)+) => {
-            visit($code, format_args!($($message)+), [None, None])
-        };
-    }
+    use IssueDetail::{
+        Duplicate, Invalid, JsonEncoding, JsonSyntax, Representation, Required, Unknown,
+    };
+
     match kind {
-        SchemaIssueKind::Memory(error) => diagnostic!(
-            VALIDATION_ISSUE_SCHEMA, "validation storage refused: {error}",
+        SchemaIssueKind::Memory(error) => issue_diagnostic!(visit;
+            VALIDATION_ISSUE_SCHEMA,
+            "validation storage refused: {error}",
         ),
-        SchemaIssueKind::MissingField(name) => diagnostic!(
-            VALIDATION_ISSUE_REQUIRED, "missing required field: {name}",
-        ),
-        SchemaIssueKind::UnknownField(name) => diagnostic!(
-            VALIDATION_ISSUE_INVALID_OPTION, "unknown field: {name}",
-        ),
-        SchemaIssueKind::PreparedUnknownField(name) => diagnostic!(
-            VALIDATION_ISSUE_INVALID_OPTION, "unknown field: {}", name.as_str(),
-        ),
-        SchemaIssueKind::DuplicateField(name) => diagnostic!(
-            VALIDATION_ISSUE_DUPLICATE, "duplicate field: {name}",
-        ),
-        SchemaIssueKind::PreparedDuplicateField(name) => diagnostic!(
-            VALIDATION_ISSUE_DUPLICATE, "duplicate field: {}", name.as_str(),
-        ),
+        SchemaIssueKind::MissingField(name) => with_detail(&Required(name), visit),
+        SchemaIssueKind::UnknownField(name) => with_detail(&Unknown(name), visit),
+        SchemaIssueKind::PreparedUnknownField(name) => with_detail(&Unknown(name.as_str()), visit),
+        SchemaIssueKind::DuplicateField(name) => with_detail(&Duplicate(name), visit),
+        SchemaIssueKind::PreparedDuplicateField(name) => {
+            with_detail(&Duplicate(name.as_str()), visit)
+        }
         SchemaIssueKind::LiteralMismatch
         | SchemaIssueKind::InvalidTag
         | SchemaIssueKind::NoAlternative
-        | SchemaIssueKind::AmbiguousAlternatives { .. } => diagnostic!(
-            VALIDATION_ISSUE_INVALID_OPTION, "value is not one of the permitted values",
+        | SchemaIssueKind::AmbiguousAlternatives { .. } => issue_diagnostic!(visit;
+            VALIDATION_ISSUE_INVALID_OPTION,
+            "value is not one of the permitted values",
         ),
-        SchemaIssueKind::PatternMismatch => diagnostic!(
-            VALIDATION_ISSUE_INVALID_FORMAT, "value does not match the required format",
+        SchemaIssueKind::PatternMismatch => issue_diagnostic!(visit;
+            VALIDATION_ISSUE_INVALID_FORMAT,
+            "value does not match the required format",
         ),
-        SchemaIssueKind::TypeMismatch { expected, actual } => diagnostic!(
-            VALIDATION_ISSUE_SCHEMA, "expected {expected:?} but received {actual:?}",
+        SchemaIssueKind::TypeMismatch { expected, actual } => issue_diagnostic!(visit;
+            VALIDATION_ISSUE_SCHEMA,
+            "expected {expected:?} but received {actual:?}",
         ),
-        SchemaIssueKind::VersionMismatch { expected, actual } => diagnostic!(
-            VALIDATION_ISSUE_SCHEMA, "expected version {expected} but received {actual:?}",
+        SchemaIssueKind::VersionMismatch { expected, actual } => issue_diagnostic!(visit;
+            VALIDATION_ISSUE_SCHEMA,
+            "expected version {expected} but received {actual:?}",
         ),
-        SchemaIssueKind::LengthMismatch { expected, actual } => diagnostic!(
-            VALIDATION_ISSUE_SCHEMA, "expected length {expected} but received {actual}",
+        SchemaIssueKind::LengthMismatch { expected, actual } => issue_diagnostic!(visit;
+            VALIDATION_ISSUE_SCHEMA,
+            "expected length {expected} but received {actual}",
         ),
-        SchemaIssueKind::OutOfRange => diagnostic!(
-            VALIDATION_ISSUE_SCHEMA, "numeric value is outside the permitted range",
+        SchemaIssueKind::OutOfRange => issue_diagnostic!(visit;
+            VALIDATION_ISSUE_SCHEMA,
+            "numeric value is outside the permitted range",
         ),
-        SchemaIssueKind::NonFinite => diagnostic!(
-            VALIDATION_ISSUE_SCHEMA, "numeric value must be finite",
+        SchemaIssueKind::NonFinite => {
+            issue_diagnostic!(visit; VALIDATION_ISSUE_SCHEMA, "numeric value must be finite",)
+        }
+        SchemaIssueKind::InvalidValue { code } => with_detail(&Invalid(code), visit),
+        SchemaIssueKind::Constraint { name, operand } => {
+            with_constraint_diagnostic(name, operand, visit)
+        }
+        SchemaIssueKind::JsonSyntax { detail } => with_detail(&JsonSyntax(detail), visit),
+        SchemaIssueKind::PreparedJsonSyntax { detail } => {
+            with_detail(&JsonSyntax(detail.as_str()), visit)
+        }
+        SchemaIssueKind::JsonEncoding { detail } => with_detail(&JsonEncoding(detail), visit),
+        SchemaIssueKind::PreparedJsonEncoding { detail } => {
+            with_detail(&JsonEncoding(detail.as_str()), visit)
+        }
+        SchemaIssueKind::UnsupportedRepresentation { kind } => {
+            with_detail(&Representation(kind), visit)
+        }
+        SchemaIssueKind::LimitExceeded { resource } => issue_diagnostic!(visit;
+            VALIDATION_ISSUE_SCHEMA,
+            "validation limit exceeded: {resource:?}",
         ),
-        SchemaIssueKind::InvalidValue { code } => diagnostic!(
-            VALIDATION_ISSUE_SCHEMA, "invalid value: {code}",
+        SchemaIssueKind::ResourceDemand {
+            resource,
+            limit,
+            observed,
+        } => issue_diagnostic!(visit;
+            VALIDATION_ISSUE_SCHEMA,
+            "validation demand {observed} for {resource:?} exceeds limit {limit}",
         ),
-        SchemaIssueKind::Constraint { name, operand } => with_constraint_diagnostic(name, operand, visit),
-        SchemaIssueKind::JsonSyntax { detail } => diagnostic!(
-            VALIDATION_ISSUE_INVALID_FORMAT, "invalid JSON: {detail}",
+        SchemaIssueKind::PatternBudget => issue_diagnostic!(visit;
+            VALIDATION_ISSUE_SCHEMA,
+            "validation pattern budget exceeded",
         ),
-        SchemaIssueKind::PreparedJsonSyntax { detail } => diagnostic!(
-            VALIDATION_ISSUE_INVALID_FORMAT, "invalid JSON: {}", detail.as_str(),
+        SchemaIssueKind::InvalidDefinition => {
+            issue_diagnostic!(visit; VALIDATION_ISSUE_SCHEMA, "contract definition is invalid",)
+        }
+        SchemaIssueKind::MissingValidator => issue_diagnostic!(visit;
+            VALIDATION_ISSUE_SCHEMA,
+            "contract validation path is unavailable",
         ),
-        SchemaIssueKind::JsonEncoding { detail } => diagnostic!(
-            VALIDATION_ISSUE_INVALID_FORMAT, "value could not be encoded as JSON: {detail}",
+        SchemaIssueKind::MissingWriter => issue_diagnostic!(visit;
+            VALIDATION_ISSUE_SCHEMA,
+            "contract encoding path is unavailable",
         ),
-        SchemaIssueKind::PreparedJsonEncoding { detail } => diagnostic!(
-            VALIDATION_ISSUE_INVALID_FORMAT, "value could not be encoded as JSON: {}", detail.as_str(),
+        SchemaIssueKind::InputConsumed => issue_diagnostic!(visit;
+            VALIDATION_ISSUE_SCHEMA,
+            "validation input was already consumed",
         ),
-        SchemaIssueKind::UnsupportedRepresentation { kind } => diagnostic!(
-            VALIDATION_ISSUE_SCHEMA, "unsupported representation: {kind}",
+        SchemaIssueKind::MergeConflict => {
+            issue_diagnostic!(visit; VALIDATION_ISSUE_SCHEMA, "encoded values conflict",)
+        }
+        SchemaIssueKind::Multiple => {
+            issue_diagnostic!(visit; VALIDATION_ISSUE_SCHEMA, "multiple contract issues",)
+        }
+    }
+}
+
+/// Borrowed details for schema diagnostics that share message formatting.
+enum IssueDetail<'a> {
+    /// A required field was missing.
+    Required(
+        /// Name of the missing field.
+        &'a str
+    ),
+    /// A field was unexpected under the contract.
+    Unknown(
+        /// Name of the unexpected field.
+        &'a str
+    ),
+    /// A field was supplied more than once.
+    Duplicate(
+        /// Name of the duplicate field.
+        &'a str
+    ),
+    /// A value violated a schema condition.
+    Invalid(
+        /// Code naming the violated condition.
+        &'a str
+    ),
+    /// The serialized JSON could not be parsed.
+    JsonSyntax(
+        /// Parser diagnostic text.
+        &'a str
+    ),
+    /// The value could not be written as JSON.
+    JsonEncoding(
+        /// Encoder diagnostic text.
+        &'a str
+    ),
+    /// The contract could not support the requested representation.
+    Representation(
+        /// Name of the unsupported representation.
+        &'a str
+    ),
+}
+
+/// Select the issue code and message for a borrowed diagnostic detail.
+fn with_detail<R>(
+    detail: &IssueDetail<'_>,
+    visit: impl FnOnce(&'static str, fmt::Arguments<'_>, DiagnosticLengths) -> R,
+) -> R {
+    match detail {
+        IssueDetail::Required(name) => {
+            issue_diagnostic!(visit; VALIDATION_ISSUE_REQUIRED, "missing required field: {name}")
+        }
+        IssueDetail::Unknown(name) => {
+            issue_diagnostic!(visit; VALIDATION_ISSUE_INVALID_OPTION, "unknown field: {name}")
+        }
+        IssueDetail::Duplicate(name) => {
+            issue_diagnostic!(visit; VALIDATION_ISSUE_DUPLICATE, "duplicate field: {name}")
+        }
+        IssueDetail::Invalid(code) => {
+            issue_diagnostic!(visit; VALIDATION_ISSUE_SCHEMA, "invalid value: {code}")
+        }
+        IssueDetail::JsonSyntax(detail) => {
+            issue_diagnostic!(visit; VALIDATION_ISSUE_INVALID_FORMAT, "invalid JSON: {detail}")
+        }
+        IssueDetail::JsonEncoding(detail) => issue_diagnostic!(visit;
+            VALIDATION_ISSUE_INVALID_FORMAT,
+            "value could not be encoded as JSON: {detail}"
         ),
-        SchemaIssueKind::LimitExceeded { resource } => diagnostic!(
-            VALIDATION_ISSUE_SCHEMA, "validation limit exceeded: {resource:?}",
-        ),
-        SchemaIssueKind::ResourceDemand { resource, limit, observed } => diagnostic!(
-            VALIDATION_ISSUE_SCHEMA, "validation demand {observed} for {resource:?} exceeds limit {limit}",
-        ),
-        SchemaIssueKind::PatternBudget => diagnostic!(
-            VALIDATION_ISSUE_SCHEMA, "validation pattern budget exceeded",
-        ),
-        SchemaIssueKind::InvalidDefinition => diagnostic!(
-            VALIDATION_ISSUE_SCHEMA, "contract definition is invalid",
-        ),
-        SchemaIssueKind::MissingValidator => diagnostic!(
-            VALIDATION_ISSUE_SCHEMA, "contract validation path is unavailable",
-        ),
-        SchemaIssueKind::MissingWriter => diagnostic!(
-            VALIDATION_ISSUE_SCHEMA, "contract encoding path is unavailable",
-        ),
-        SchemaIssueKind::InputConsumed => diagnostic!(
-            VALIDATION_ISSUE_SCHEMA, "validation input was already consumed",
-        ),
-        SchemaIssueKind::MergeConflict => diagnostic!(
-            VALIDATION_ISSUE_SCHEMA, "encoded values conflict",
-        ),
-        SchemaIssueKind::Multiple => diagnostic!(
-            VALIDATION_ISSUE_SCHEMA, "multiple contract issues",
+        IssueDetail::Representation(kind) => issue_diagnostic!(visit;
+            VALIDATION_ISSUE_SCHEMA,
+            "unsupported representation: {kind}"
         ),
     }
 }
 
+/// Format named schema constraints and expose parseable length limits as arguments.
 fn with_constraint_diagnostic<R>(
     name: &str,
     operand: &str,
@@ -555,9 +688,9 @@ fn with_constraint_diagnostic<R>(
         ),
         "arrayLength" | "propertyCount" => {
             let lengths = string_length_limits(operand)
-                .map_or([None, None], |(minimum, maximum)| [
-                    Some(("max", maximum)), Some(("min", minimum)),
-                ]);
+                .map_or([None, None], |(minimum, maximum)| {
+                    [Some(("max", maximum)), Some(("min", minimum))]
+                });
             visit(
                 VALIDATION_ISSUE_SCHEMA,
                 format_args!("{name} constraint failed: {operand}"),
@@ -572,14 +705,16 @@ fn with_constraint_diagnostic<R>(
     }
 }
 
+/// Parse an inclusive `minimum..=maximum` operand into two unsigned lengths.
 fn string_length_limits(operand: &str) -> Option<(usize, usize)> {
     let (minimum, maximum) = operand.split_once("..=")?;
     Some((minimum.parse().ok()?, maximum.parse().ok()?))
 }
 
+/// Use an integer validation argument when representable, otherwise preserve the exact digits as text.
 fn length_argument(value: usize) -> ValidationArgument {
-    match i64::try_from(value) {
-        Ok(length) => ValidationArgument::Integer(length),
-        Err(_) => ValidationArgument::Text(value.to_string()),
-    }
+    i64::try_from(value).map_or_else(
+        |_| ValidationArgument::Text(value.to_string()),
+        ValidationArgument::Integer,
+    )
 }

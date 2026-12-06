@@ -1,9 +1,12 @@
+//! Uploadarea markup, configuration, and rendering helpers.
+
 #![allow(non_snake_case)]
 
 use crate::components::{ComponentInfo, shared};
 use maud::{Markup, html};
 use std::collections::BTreeMap;
 
+/// Registry entries identifying the renderers exported by this module.
 pub const COMPONENTS: &[ComponentInfo] = &[
     ComponentInfo {
         family: "unstyled",
@@ -27,28 +30,53 @@ pub const COMPONENTS: &[ComponentInfo] = &[
     },
 ];
 
-#[derive(Clone, Debug, Default)]
-pub struct UploadAreaProps {
-    pub id: String,
-    pub name: String,
-    pub accept: String,
-    pub multiple: bool,
-    pub max_size: String,
-    pub title: String,
-    pub title_content: Option<Markup>,
-    pub description: String,
-    pub icon: String,
-    pub icon_content: Option<Markup>,
-    pub disabled: bool,
-    pub is_drag_active: bool,
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+/// Value describing upload area visibility in component rendering.
+pub struct UploadAreaVisibility {
+    /// Whether to hide description.
     pub hide_description: bool,
+    /// Whether to hide hints.
     pub hide_hints: bool,
+}
+
+#[derive(Clone, Debug, Default)]
+/// Configuration for rendering upload area markup.
+pub struct UploadAreaProps {
+    /// DOM identifier used to associate this element with labels and controls.
+    pub id: String,
+    /// Name used to identify this value in forms or component state.
+    pub name: String,
+    /// Accept used when rendering this component.
+    pub accept: String,
+    /// Whether more than one value can be selected.
+    pub multiple: bool,
+    /// Upper limit for size.
+    pub max_size: String,
+    /// Title used when rendering this component.
+    pub title: String,
+    /// Optional title content; `None` leaves this content or override unset.
+    pub title_content: Option<Markup>,
+    /// Description used when rendering this component.
+    pub description: String,
+    /// Icon used when rendering this component.
+    pub icon: String,
+    /// Optional icon content; `None` leaves this content or override unset.
+    pub icon_content: Option<Markup>,
+    /// Whether the control is rendered in its disabled state.
+    pub disabled: bool,
+    /// Whether this item is drag active.
+    pub is_drag_active: bool,
+    /// Visibility used when rendering this component.
+    pub visibility: UploadAreaVisibility,
+    /// Additional CSS classes merged into the rendered element's class list.
     pub class: String,
+    /// Additional named HTML attributes available to the renderer.
     pub attributes: BTreeMap<String, String>,
 }
 
 impl UploadAreaProps {
     #[must_use]
+    /// Constructs this value from the supplied configuration.
     pub fn new() -> Self {
         Self {
             icon_content: Some(upload_icon("folder", "text-muted-foreground")),
@@ -56,98 +84,114 @@ impl UploadAreaProps {
         }
     }
     #[must_use]
+    /// Sets `id` and returns the updated properties. DOM identifier used to associate this element with labels and controls.
     pub fn with_id(mut self, value: impl Into<String>) -> Self {
         self.id = value.into();
         self
     }
     #[must_use]
+    /// Sets `name` and returns the updated properties. Name used to identify this value in forms or component state.
     pub fn with_name(mut self, value: impl Into<String>) -> Self {
         self.name = value.into();
         self
     }
     #[must_use]
+    /// Sets `accept` and returns the updated properties.
     pub fn with_accept(mut self, value: impl Into<String>) -> Self {
         self.accept = value.into();
         self
     }
     #[must_use]
+    /// Sets `multiple` and returns the updated properties. Whether more than one value can be selected.
     pub const fn with_multiple(mut self, value: bool) -> Self {
         self.multiple = value;
         self
     }
     #[must_use]
+    /// Sets `max_size` and returns the updated properties.
     pub fn with_max_size(mut self, value: impl Into<String>) -> Self {
         self.max_size = value.into();
         self
     }
     #[must_use]
+    /// Sets `title` and returns the updated properties.
     pub fn with_title(mut self, value: impl Into<String>) -> Self {
         self.title = value.into();
         self
     }
     #[must_use]
+    /// Sets `title_content` and returns the updated properties.
     pub fn with_title_content(mut self, value: Markup) -> Self {
         self.title_content = Some(value);
         self
     }
     #[must_use]
+    /// Sets `description` and returns the updated properties.
     pub fn with_description(mut self, value: impl Into<String>) -> Self {
         self.description = value.into();
         self
     }
     #[must_use]
+    /// Sets `icon`, `icon_content` and returns the updated properties.
     pub fn with_icon(mut self, value: impl Into<String>) -> Self {
         self.icon = value.into();
         self.icon_content = None;
         self
     }
     #[must_use]
+    /// Sets `icon_content` and returns the updated properties.
     pub fn with_icon_content(mut self, value: Markup) -> Self {
         self.icon_content = Some(value);
         self.icon.clear();
         self
     }
     #[must_use]
+    /// Sets `disabled` and returns the updated properties. Whether the control is rendered in its disabled state.
     pub const fn with_disabled(mut self, value: bool) -> Self {
         self.disabled = value;
         self
     }
     #[must_use]
+    /// Sets `is_drag_active` and returns the updated properties.
     pub const fn with_drag_active(mut self, value: bool) -> Self {
         self.is_drag_active = value;
         self
     }
     #[must_use]
+    /// Sets `visibility.hide_description` and returns the updated properties.
     pub const fn with_hide_description(mut self, value: bool) -> Self {
-        self.hide_description = value;
+        self.visibility.hide_description = value;
         self
     }
     #[must_use]
+    /// Sets `visibility.hide_hints` and returns the updated properties.
     pub const fn with_hide_hints(mut self, value: bool) -> Self {
-        self.hide_hints = value;
+        self.visibility.hide_hints = value;
         self
     }
     #[must_use]
+    /// Sets `class` and returns the updated properties. Additional CSS classes merged into the rendered element's class list.
     pub fn with_class(mut self, value: impl Into<String>) -> Self {
         self.class = value.into();
         self
     }
     #[must_use]
+    /// Adds or replaces one named attribute and returns the updated properties.
     pub fn with_attribute(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
         self.attributes.insert(name.into(), value.into());
         self
     }
 
     #[must_use]
+    /// Returns  icon for the current component configuration.
     pub fn resolve_icon(&self) -> Option<Markup> {
-        if let Some(content) = self.icon_content.clone() {
-            Some(content)
-        } else {
-            icon_from_symbol(self.icon.trim())
-        }
+        self.icon_content
+            .clone()
+            .or_else(|| icon_from_symbol(self.icon.trim()))
     }
 
     #[must_use]
+    /// Computes classes from `is_drag_active`, `disabled`, `class`.
     pub fn build_classes(&self) -> String {
         let state = if self.is_drag_active {
             "border-primary bg-primary/5"
@@ -164,16 +208,19 @@ impl UploadAreaProps {
     }
 
     #[must_use]
+    /// Builds attributes from component configuration and supplied attribute values.
     pub fn build_attributes(&self) -> BTreeMap<String, String> {
         self.attributes.clone()
     }
 }
 
-fn optional(value: &str) -> Option<&str> {
+/// Computes optional for the component's markup or client-side bindings.
+const fn optional(value: &str) -> Option<&str> {
     if value.is_empty() { None } else { Some(value) }
 }
 
 #[must_use]
+/// Computes upload icon for the component's markup or client-side bindings.
 pub fn upload_icon(name: &str, class: &str) -> Markup {
     html! {
         svg class=(shared::build_classes(&["h-6 w-6", class])) data-icon=(name) xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="1.8" {
@@ -183,9 +230,9 @@ pub fn upload_icon(name: &str, class: &str) -> Markup {
 }
 
 #[must_use]
+/// Computes icon from symbol for the component's markup or client-side bindings.
 pub fn icon_from_symbol(symbol: &str) -> Option<Markup> {
     match symbol {
-        "" => None,
         "folder" | "Folder" => Some(upload_icon("folder", "text-muted-foreground")),
         "image" | "Image" => Some(upload_icon("image", "text-muted-foreground")),
         "file" | "document" | "FileText" => Some(upload_icon("file-text", "text-muted-foreground")),
@@ -194,6 +241,7 @@ pub fn icon_from_symbol(symbol: &str) -> Option<Markup> {
 }
 
 #[must_use]
+/// Returns upload title for the current component configuration.
 pub fn resolveUploadTitle(props: &UploadAreaProps) -> String {
     let title = props.title.trim();
     if title.is_empty() {
@@ -204,6 +252,7 @@ pub fn resolveUploadTitle(props: &UploadAreaProps) -> String {
 }
 
 #[must_use]
+/// Returns upload description for the current component configuration.
 pub fn resolveUploadDescription(props: &UploadAreaProps) -> String {
     let description = props.description.trim();
     if description.is_empty() {
@@ -214,7 +263,9 @@ pub fn resolveUploadDescription(props: &UploadAreaProps) -> String {
 }
 
 #[must_use]
-pub fn UploadArea(props: &UploadAreaProps, children: Markup) -> Markup {
+/// Renders upload area markup. Emits client-side event bindings for its controls.
+pub fn UploadArea(props: &UploadAreaProps, children: impl std::borrow::Borrow<Markup>) -> Markup {
+    let children: &Markup = children.borrow();
     let attrs = props.build_attributes();
     html! {
         label
@@ -252,14 +303,14 @@ pub fn UploadArea(props: &UploadAreaProps, children: Markup) -> Markup {
                             p class="text-sm font-medium sm:text-base" { (title) }
                         }
                     }
-                    @if !props.hide_description {
+                    @if !props.visibility.hide_description {
                         @let description = resolveUploadDescription(props);
                         @if !description.is_empty() {
                             p class="text-xs leading-relaxed text-muted-foreground sm:text-sm" { (description) }
                         }
                     }
                 }
-                @if !props.hide_hints {
+                @if !props.visibility.hide_hints {
                     div class="flex max-w-full flex-wrap justify-center gap-2 text-[11px] text-muted-foreground sm:text-xs" {
                         @if !props.accept.is_empty() {
                             span class="max-w-full break-all rounded bg-muted px-2 py-1 leading-relaxed whitespace-normal" { (&props.accept) }
@@ -276,6 +327,7 @@ pub fn UploadArea(props: &UploadAreaProps, children: Markup) -> Markup {
 }
 
 #[must_use]
+/// Renders simple upload area markup.
 pub fn SimpleUploadArea(name: &str, accept: &str, multiple: bool, class: &str) -> Markup {
     UploadArea(
         &UploadAreaProps::new()
@@ -288,6 +340,7 @@ pub fn SimpleUploadArea(name: &str, accept: &str, multiple: bool, class: &str) -
 }
 
 #[must_use]
+/// Renders image upload area markup.
 pub fn ImageUploadArea(name: &str, multiple: bool, class: &str) -> Markup {
     UploadArea(
         &UploadAreaProps::new()
@@ -304,6 +357,7 @@ pub fn ImageUploadArea(name: &str, multiple: bool, class: &str) -> Markup {
 }
 
 #[must_use]
+/// Renders document upload area markup.
 pub fn DocumentUploadArea(name: &str, multiple: bool, class: &str) -> Markup {
     UploadArea(
         &UploadAreaProps::new()
@@ -322,10 +376,12 @@ pub fn DocumentUploadArea(name: &str, multiple: bool, class: &str) -> Markup {
 }
 
 #[cfg(test)]
+/// Rendering and property contract checks for this module.
 mod tests {
     use super::*;
 
     #[test]
+    /// Verifies upload helpers cover defaults icons classes attrs titles and description.
     fn upload_helpers_cover_defaults_icons_classes_attrs_titles_and_description() {
         let props = UploadAreaProps::new();
         assert!(props.resolve_icon().is_some());
@@ -392,6 +448,7 @@ mod tests {
     }
 
     #[test]
+    /// Verifies upload area renders input icon text hints children and datastar attrs.
     fn upload_area_renders_input_icon_text_hints_children_and_datastar_attrs() {
         let props = UploadAreaProps::new()
             .with_id("upload")
@@ -432,6 +489,7 @@ mod tests {
     }
 
     #[test]
+    /// Verifies convenience upload areas render expected variations.
     fn convenience_upload_areas_render_expected_variations() {
         let simple = SimpleUploadArea("files", ".pdf", true, "simple").into_string();
         assert!(simple.contains("name=\"files\""));

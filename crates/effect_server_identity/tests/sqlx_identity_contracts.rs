@@ -14,7 +14,7 @@ use effect_server_identity::{
     capabilities::StorageBound,
     store::{
         components::{KeyDocument, KeyRepository},
-        records::{RecordCategory, RecordCodec, RecordError, RecordPolicy, SqlRecordAdapter},
+        records::{RecordCategory, RecordCodec, RecordError, RecordPolicy},
     },
 };
 use effect_server_identity::{identity_endpoints, identity_store};
@@ -40,14 +40,15 @@ async fn backend() -> Result<SqlxIdentityStore, Box<dyn std::error::Error>> {
         .max_connections(4)
         .connect_with(options)
         .await?;
-    let store = SqlxIdentityStore::new(
-        pool,
-        IdentityStoragePolicy {
+    let store = identity_store! {
+        sqlx;
+        pool: pool,
+        policy: IdentityStoragePolicy {
             challenge_capacity: NonZeroUsize::MIN,
             utc_now: OffsetDateTime::now_utc,
         },
-    )?;
-    store.initialize().await?;
+    }?;
+    identity_store! { initialize; backend: store, }.await?;
     Ok(store)
 }
 /// Prepare only validated creation fields; persistence supplies actual atomic state.
@@ -251,7 +252,7 @@ async fn challenges_and_browser_pending_are_consumed_once() -> Result<(), Box<dy
     Ok(())
 }
 /// Owned non-Clone auxiliary value proves the codec/adapter imposes no payload Clone.
-struct Receipt(bool);
+struct Receipt(#[doc = "Owned fixture state moved through the selected record codec."] bool);
 /// Explicit fixture codec/version; malformed values fail distinctly from absence.
 struct ReceiptCodec;
 impl RecordCodec<Receipt> for ReceiptCodec {
@@ -321,8 +322,10 @@ async fn keys_grants_and_selected_auxiliary_ownership() -> Result<(), Box<dyn st
         foreign.revalidate(&grant).await,
         Err(IdentityError::WrongConfiguration)
     ));
-    let receipts =
-        SqlRecordAdapter::new(store.clone(), RecordCategory::Consent, policy, ReceiptCodec);
+    let receipts = identity_store! {
+        record_adapter;
+        backend: store.clone(), category: RecordCategory::Consent, policy: policy, codec: ReceiptCodec,
+    };
     assert!(!StorageBound::belongs_to(&receipts, &other.configuration()));
     assert!(
         identity_store! {
@@ -480,7 +483,10 @@ async fn keys_grants_and_selected_auxiliary_ownership() -> Result<(), Box<dyn st
         authority.revalidate(&grant).await,
         Err(IdentityError::StaleGrant)
     ));
-    let receipts = SqlRecordAdapter::new(store, RecordCategory::Consent, policy, ReceiptCodec);
+    let receipts = identity_store! {
+        record_adapter;
+        backend: store, category: RecordCategory::Consent, policy: policy, codec: ReceiptCodec,
+    };
     let key = Uuid::new_v4();
     let revision = receipts.create("Maya", key, None, Receipt(true)).await?;
     assert!(
@@ -549,16 +555,31 @@ async fn dsl_factory_order_and_once_ownership() -> Result<(), Box<dyn std::error
     );
     assert_eq!(calls.load(Ordering::SeqCst), 0);
     /// This owned input intentionally does not implement Clone.
-    struct Receipt(String);
+    struct Receipt(#[doc = "Owned non-Clone workflow input retained until its single execution."] String);
+    /// Drop-counted callback capture proving one-shot workflow ownership retirement.
+    struct OperationCapture(#[doc = "Shared drop counter proving callback capture retirement."] Arc<AtomicUsize>);
+    impl Drop for OperationCapture {
+        /// Record callback capture retirement without cloning its owned input.
+        fn drop(&mut self) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+    let retired = Arc::new(AtomicUsize::new(0));
+    let capture = OperationCapture(retired.clone());
     let read: Effect<String, IdentityError> = identity! {
         identity: selected.clone(), invoke_once(Receipt("one receipt".into())),
-        native |_backend, receipt, _authority, _policies| { Ok(receipt.0) },
+        native: move |_backend, receipt: Receipt, _authority, _policies| {
+            let _capture = &capture;
+            async move { Ok(receipt.0) }
+        },
     };
     assert_eq!(calls.load(Ordering::SeqCst), 0);
+    assert_eq!(retired.load(Ordering::SeqCst), 0);
     assert!(
         matches!(read.clone().run(Arc::new(())).await, Exit::Success(value) if value == "one receipt")
     );
     assert_eq!(calls.load(Ordering::SeqCst), 1);
+    assert_eq!(retired.load(Ordering::SeqCst), 1);
     assert!(matches!(read.run(Arc::new(())).await, Exit::Die(_)));
     assert_eq!(calls.load(Ordering::SeqCst), 1);
     let rejected: Effect<(), IdentityError> = identity! {
@@ -665,7 +686,7 @@ async fn native_authorization_roles_permissions_and_guard_order()
         http::Request::builder()
             .uri("/pickup")
             .body(axum::body::Body::empty())?,
-        Cancellation::new(),
+        Cancellation::try_new()?,
     );
     // A public native ticket extension cannot supply this definition's private proof.
     request.insert_extension(AuthenticatedIdentity::new(AuthenticationTicket::new(
@@ -769,22 +790,26 @@ async fn defect_macro_retains_the_original_channel() {
 }
 
 /// A codec whose legacy methods refuse, so only the selected physical path can pass.
-struct PreparedTextCodec(std::sync::Arc<std::sync::atomic::AtomicUsize>);
+struct PreparedTextCodec(#[doc = "Count of prepared encode calls for admission-order assertions."] std::sync::Arc<std::sync::atomic::AtomicUsize>);
 impl RecordCodec<String> for PreparedTextCodec {
+    /// Use the first private prepared fixture codec generation.
     fn version(&self) -> NonZeroU16 {
         NonZeroU16::MIN
     }
 
+    /// Reject the ordinary path so this fixture can prove prepared encoding was selected.
     fn encode(&self, _: &String) -> Result<Vec<u8>, RecordError> {
         Err(RecordError::Corrupt)
     }
 
+    /// Reject the ordinary path so this fixture can prove prepared decoding was selected.
     fn decode(&self, _: NonZeroU16, _: &[u8]) -> Result<String, RecordError> {
         Err(RecordError::Corrupt)
     }
 }
 
 impl effect_server_identity::store::records::PreparedRecordCodec<String> for PreparedTextCodec {
+    /// Count one prepared encode and write the entire text into the admitted bounded writer.
     fn encode_prepared(
         &self,
         value: &String,
@@ -796,6 +821,7 @@ impl effect_server_identity::store::records::PreparedRecordCodec<String> for Pre
             .map_err(|_| RecordError::Bound)
     }
 
+    /// Reject unknown versions or invalid UTF-8 before constructing the fixture value.
     fn decode_prepared(&self, version: NonZeroU16, bytes: &[u8]) -> Result<String, RecordError> {
         if version != self.version() {
             return Err(RecordError::Corrupt);
@@ -807,6 +833,8 @@ impl effect_server_identity::store::records::PreparedRecordCodec<String> for Pre
 }
 
 #[tokio::test]
+/// Verify prepared record and transaction capacity refuse before SQL publication
+/// and oversized payloads do not bypass the selected physical writer.
 async fn prepared_record_refuses_sql_and_width_before_publication()
 -> Result<(), Box<dyn std::error::Error>> {
     use effect::memory::{
@@ -847,23 +875,25 @@ async fn prepared_record_refuses_sql_and_width_before_publication()
     )?);
     let _memory = memory.seal();
     let kernel = SqlKernel::new(pool.clone()).with_pending_checkout_admission(pending.clone())?;
-    let selected = SqlxIdentityStore::from_kernel(
-        kernel,
-        IdentityStoragePolicy {
+    let selected = identity_store! {
+        sqlx_kernel;
+        kernel: kernel,
+        policy: IdentityStoragePolicy {
             challenge_capacity: NonZeroUsize::MIN,
             utc_now: OffsetDateTime::now_utc,
         },
-    )?;
+    }?;
     let call_count = Arc::new(AtomicUsize::new(0));
-    let adapter = SqlRecordAdapter::new(
-        selected,
-        RecordCategory::Consent,
-        RecordPolicy {
+    let adapter = identity_store! {
+        record_adapter;
+        backend: selected,
+        category: RecordCategory::Consent,
+        policy: RecordPolicy {
             max_bytes: NonZeroUsize::MIN.saturating_add(3),
             page_limit: NonZeroU16::MIN,
         },
-        PreparedTextCodec(call_count.clone()),
-    )
+        codec: PreparedTextCodec(call_count.clone()),
+    }
     .with_prepared_memory(records)?;
 
     let owner = "prepared-record-fixture";
@@ -884,13 +914,18 @@ async fn prepared_record_refuses_sql_and_width_before_publication()
     ));
     let now = OffsetDateTime::now_utc();
     assert!(adapter.find(owner, id, now).await?.is_none());
-    let revision = adapter
-        .create(owner, id, None, String::from("abcd"))
-        .await?;
-    let found = adapter
-        .find(owner, id, now)
-        .await?
-        .ok_or("acknowledged record missing")?;
+    let create = adapter.create_once(owner.to_owned(), id, None, String::from("abcd"));
+    let effect::Exit::Success(revision) = create.run(Arc::new(())).await else {
+        return Err("selected record creation did not succeed".into());
+    };
+    assert!(
+        matches!(create.run(Arc::new(())).await, effect::Exit::Die(defect)
+        if defect.kind() == effect::DefectKind::Library(effect::LibraryDefect::FutureFactoryConsumed))
+    );
+    let find = adapter.find_effect(id, move |_: &()| owner.to_owned(), move |_| now);
+    let effect::Exit::Success(Some(found)) = find.run(Arc::new(())).await else {
+        return Err("acknowledged record missing".into());
+    };
     assert_eq!(found.revision, revision);
     assert_eq!(found.value, "abcd");
     assert_eq!(call_count.load(Ordering::Relaxed), 2);

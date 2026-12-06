@@ -9,6 +9,7 @@ use std::collections::BTreeMap;
 use std::num::NonZeroUsize;
 use std::sync::{Arc, Mutex};
 
+/// Byte-owned state and checkpoint publication for selected projections.
 mod prepared;
 pub use prepared::{
     PreparedMemoryProjectionStore, PreparedProjectionCapacity, PreparedProjectionError,
@@ -70,6 +71,9 @@ impl<S: Send + Sync + 'static> MemoryProjectionStore<S> {
     ///
     /// # Returns
     /// Type: `Result<Self, MemoryProjectionError>`.
+    ///
+    /// # Errors
+    /// Returns `MemoryProjectionError::DuplicateSnapshot` for repeated keys or `MemoryProjectionError::Capacity` when the selected capacity is exceeded.
     pub fn restore(
         capacity: NonZeroUsize,
         snapshots: impl IntoIterator<Item = ProjectionSnapshot<S>>,
@@ -154,10 +158,10 @@ impl<S: Send + Sync + 'static> AtomicProjectionStore<S> for MemoryProjectionStor
         let capacity = self.capacity;
         let next = Mutex::new(Some(next));
         effect_try_sync! { body: move || {
-            let mut next = next
+            let mut pending = next
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let proposed = next.as_ref().ok_or(MemoryProjectionError::InputConsumed)?;
+            let proposed = pending.as_ref().ok_or(MemoryProjectionError::InputConsumed)?;
             if proposed.key != key {
                 return Err(MemoryProjectionError::KeyMismatch);
             }
@@ -176,12 +180,15 @@ impl<S: Send + Sync + 'static> AtomicProjectionStore<S> for MemoryProjectionStor
             if existing.is_none() && state.len() >= capacity.get() {
                 return Err(MemoryProjectionError::Capacity);
             }
-            let next = next.take().ok_or(MemoryProjectionError::InputConsumed)?;
+            let next = pending.take().ok_or(MemoryProjectionError::InputConsumed)?;
             if expected.is_some_and(|checkpoint| next.checkpoint < checkpoint) {
+                drop(state);
+                drop(pending);
                 return Err(MemoryProjectionError::CheckpointRegression);
             }
             let retired = state.insert(key.clone(), next.clone());
             drop(state);
+            drop(pending);
             drop(retired);
             Ok(ProjectionWrite::Committed(next))
         }, on_error: std::convert::identity, }

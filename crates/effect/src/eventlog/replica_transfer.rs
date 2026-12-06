@@ -141,7 +141,7 @@ impl ProtectedReplicaTransfer {
     ///
     /// # Returns
     /// Type: `Self`.
-    pub fn new(codec: PureCodec<ReplicaBatch, JsonValue>, policy: ParsePolicy) -> Self {
+    pub const fn new(codec: PureCodec<ReplicaBatch, JsonValue>, policy: ParsePolicy) -> Self {
         Self { codec, policy }
     }
 
@@ -262,7 +262,7 @@ impl ProtectedReplicaTransfer {
             effect! {
                     let session = session.clone(); let bytes = __dsl_program.clone()?; {
                 {
-                    let __dsl_program = service! { env: |env: &R| env.replica_protection(), }; let session = session.clone(); effect! {
+                    let __dsl_program = service! { env: |env: &R| env.replica_protection(), }; let session = session; effect! {
                     let __dsl_program = __dsl_program.clone(); let bytes = bytes.clone(); let session = session.clone(); let protection = __dsl_program?; {
                         let expected = session.clone();
                         {
@@ -296,13 +296,14 @@ impl ProtectedReplicaTransfer {
     /// Returns a lazy `Effect` with the declared success, error, and environment types.
     pub fn open<R>(
         &self,
-        expected: ReplicaSessionId,
+        expected: impl std::borrow::Borrow<ReplicaSessionId>,
         payload: ProtectedReplicaPayload,
     ) -> Effect<ReplicaBatch, ReplicaTransferError<<R::Protection as ReplicaProtection>::Error>, R>
     where
         R: HasReplicaProtection + Send + Sync + 'static,
     {
-        if payload.session != expected {
+        let expected: &ReplicaSessionId = std::borrow::Borrow::borrow(&expected);
+        if payload.session != *expected {
             return crate::effect_fail! { error: ReplicaTransferError::SessionMismatch, };
         }
         let payload = Mutex::new(Some(payload));
@@ -317,13 +318,10 @@ impl ProtectedReplicaTransfer {
                                .lock()
                                .unwrap_or_else(std::sync::PoisonError::into_inner)
                                .take();
-                           match payload {
-                               Some(payload) => effect_provide_some! {
-                                   program: effect_map_error! {
-                                   program: protection
-                                   .open(payload), map: ReplicaTransferError::Protection, }, project: |_: &R| (), },
-                               None => crate::effect_from_result! { once; result: Err(ReplicaTransferError::InputConsumed), },
-                           }
+                           payload.map_or_else(|| { crate::effect_from_result! { once; result: Err(ReplicaTransferError::InputConsumed), } }, |payload| { effect_provide_some! {
+                           program: effect_map_error! {
+                           program: protection
+                           .open(payload), map: ReplicaTransferError::Protection, }, project: |_: &R| (), } })
                        },
             };
             effect! {

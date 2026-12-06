@@ -26,6 +26,9 @@ pub struct PreparedProjectionCapacity {
 impl PreparedProjectionCapacity {
     /// Inline key/record table, slot controls and physical snapshot demand.
     /// The enclosing memory plan accounts for allocation headers and alignment.
+    ///
+    /// # Errors
+    /// Returns an invalid-layout or arithmetic-overflow error if the requested backing cannot be represented.
     pub fn storage_bytes(self) -> Result<Bytes, MemoryError> {
         let records = Layout::array::<(ProjectionKey, ProjectionRecord)>(self.projections.get())
             .map_err(|_| MemoryError::InvalidLayout)?;
@@ -44,6 +47,9 @@ pub struct PreparedProjectionReservation(SlotLease<'static, Buffer<'static>>);
 
 impl PreparedProjectionReservation {
     /// Append bytes to the preadmitted state backing.
+    ///
+    /// # Errors
+    /// Returns actual byte-capacity or arithmetic refusal without partially appending the input.
     pub fn extend_from_slice(&mut self, bytes: &[u8]) -> Result<(), MemoryError> {
         self.0.extend_from_slice(bytes)
     }
@@ -131,6 +137,9 @@ pub struct PreparedMemoryProjectionStore {
 
 impl PreparedMemoryProjectionStore {
     /// Provision every index entry, snapshot buffer and lease control before sealing.
+    ///
+    /// # Errors
+    /// Returns the actual layout, arithmetic, region-selection, or allocation refusal while preparing the selected backing.
     pub fn prepare(
         memory: &PreparedMemory<'static>,
         region: RegionId,
@@ -152,6 +161,9 @@ impl PreparedMemoryProjectionStore {
     }
 
     /// Retain the current state and checkpoint, if present.
+    ///
+    /// # Errors
+    /// Returns actual ownership refusal while retaining the matching stored snapshot.
     pub fn load(
         &self,
         key: &ProjectionKey,
@@ -164,6 +176,9 @@ impl PreparedMemoryProjectionStore {
     }
 
     /// Claim one real byte slot before folding or encoding a replacement.
+    ///
+    /// # Errors
+    /// Returns actual closed, busy, exhausted-capacity, or ownership refusal before admitting the snapshot buffer.
     pub fn reserve_snapshot(&self) -> Result<PreparedProjectionReservation, MemoryError> {
         let mut buffer = self.snapshots.try_checkout()?;
         buffer.clear();
@@ -171,6 +186,9 @@ impl PreparedMemoryProjectionStore {
     }
 
     /// Retain initialized state without inserting a checkpoint into the store.
+    ///
+    /// # Errors
+    /// Returns key-byte capacity refusal or reservation ownership mismatch before publishing the snapshot.
     pub fn finish_snapshot(
         &self,
         key: ProjectionKey,
@@ -189,6 +207,9 @@ impl PreparedMemoryProjectionStore {
     }
 
     /// Transfer a writer from this store into the atomic checkpoint transition.
+    ///
+    /// # Errors
+    /// Returns actual reservation, ownership, key-byte or store-capacity refusal, or checkpoint regression. Version and expected-cursor conflicts are successful conflict decisions.
     pub fn compare_exchange(
         &self,
         key: ProjectionKey,

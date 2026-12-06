@@ -19,12 +19,14 @@ impl KeyDomain for CampaignDomain {
     const TAG: &'static str = "reactivity-campaign";
 }
 
+/// Constructs a graph identity from a stable key in the campaign namespace.
 fn id(namespace: &KeyNamespace<CampaignDomain>, name: &'static str) -> Result<AtomId, String> {
     StableKey::new(namespace, [KeySegment::Text(Arc::from(name))])
         .map(AtomId::from_stable)
         .map_err(|error| format!("atom identity: {error:?}"))
 }
 
+/// Advances the seeded xorshift generator used to select graph operations.
 fn next(state: &mut u64) -> u64 {
     *state ^= *state << 13;
     *state ^= *state >> 7;
@@ -32,6 +34,7 @@ fn next(state: &mut u64) -> u64 {
     *state
 }
 
+/// Drives a reactive operation and reports any non-success outcome to the fixture.
 fn success<A: Send + 'static, E: std::fmt::Debug + Send + 'static>(
     program: Effect<A, E>,
 ) -> Result<A, String> {
@@ -44,6 +47,7 @@ fn success<A: Send + 'static, E: std::fmt::Debug + Send + 'static>(
     }
 }
 
+/// Looks up an unsigned graph workload setting by its configuration path.
 fn number(config: &JsonValue, path: &[&str]) -> Result<u64, String> {
     path.iter()
         .try_fold(config, |value, field| {
@@ -56,6 +60,7 @@ fn number(config: &JsonValue, path: &[&str]) -> Result<u64, String> {
 }
 
 #[test]
+/// Checks generated dynamic graph histories against a model of dependency changes and invalidation.
 fn configured_dynamic_graph_histories_match_independent_model() -> Result<(), String> {
     let configured = std::env::var_os("EFFECT_CAMPAIGN_CONFIG")
         .map(std::fs::read_to_string)
@@ -82,20 +87,26 @@ fn configured_dynamic_graph_histories_match_independent_model() -> Result<(), St
         let right_id = id(&namespace, "right")?;
         let selector_id = id(&namespace, "selector")?;
         let derived_id = id(&namespace, "selected")?;
-        let left = reactive_source! { registry: registry.clone(), id: left_id.clone(), initial: 0_i64, capacity: NonZeroUsize::MIN, overflow: PubSubOverflow::Backpressure,  }
+        let left = reactive_source! { registry: registry.try_clone().map_err(|error| format!("registry owner: {error:?}"))?, id: left_id.clone(), initial: 0_i64, capacity: NonZeroUsize::MIN, overflow: PubSubOverflow::Backpressure,  }
         .map_err(|error| format!("left source: {error:?}"))?;
-        let right = reactive_source! { registry: registry.clone(), id: right_id.clone(), initial: 0_i64, capacity: NonZeroUsize::MIN, overflow: PubSubOverflow::Backpressure,  }
+        let right = reactive_source! { registry: registry.try_clone().map_err(|error| format!("registry owner: {error:?}"))?, id: right_id.clone(), initial: 0_i64, capacity: NonZeroUsize::MIN, overflow: PubSubOverflow::Backpressure,  }
         .map_err(|error| format!("right source: {error:?}"))?;
-        let selector = reactive_source! { registry: registry.clone(), id: selector_id.clone(), initial: false, capacity: NonZeroUsize::MIN, overflow: PubSubOverflow::Backpressure,  }
+        let selector = reactive_source! { registry: registry.try_clone().map_err(|error| format!("registry owner: {error:?}"))?, id: selector_id.clone(), initial: false, capacity: NonZeroUsize::MIN, overflow: PubSubOverflow::Backpressure,  }
         .map_err(|error| format!("selector source: {error:?}"))?;
-        let derived = { let __dsl_program: Result<Atom<i64, AtomRefError, ()>, effect::reactivity::AtomRegistryError> = reactive_derived! { registry: registry.clone(), id: derived_id.clone(), capacity: NonZeroUsize::MIN, overflow: PubSubOverflow::Backpressure, evaluate: {
-                let left = left.clone();
-                let right = right.clone();
-                let selector = selector.clone();
+        let derived = { let __dsl_program: Result<Atom<i64, AtomRefError, ()>, effect::reactivity::AtomRegistryError> = reactive_derived! { registry: registry.try_clone().map_err(|error| format!("registry owner: {error:?}"))?, id: derived_id.clone(), capacity: NonZeroUsize::MIN, overflow: PubSubOverflow::Backpressure, evaluate: {
+                let left = left.try_clone().map_err(|error| format!("source owner: {error:?}"))?;
+                let right = right.try_clone().map_err(|error| format!("source owner: {error:?}"))?;
+                let selector = selector.try_clone().map_err(|error| format!("source owner: {error:?}"))?;
                 move |context| {
                     let branches = context.clone();
-                    let left = left.clone();
-                    let right = right.clone();
+                    let left = match left.try_clone() {
+                        Ok(source) => source,
+                        Err(error) => return effect::effect_fail! {error: AtomRefError::Publication(effect::PubSubError::Memory(error)),},
+                    };
+                    let right = match right.try_clone() {
+                        Ok(source) => source,
+                        Err(error) => return effect::effect_fail! {error: AtomRefError::Publication(effect::PubSubError::Memory(error)),},
+                    };
                     effect! {
  bind;
  program: context.read(&selector),

@@ -209,7 +209,7 @@ impl<I: Send + 'static, A: Send + 'static, E: Send + 'static> WorkflowDefinition
     ///
     /// Input is encoded once per reusable run recipe and reconstructed for retries.
     /// Body failure or interruption resets only its exact execution checkpoint;
-    /// failed reset ownership is retained for later Effect::retry. Unrelated Running
+    /// failed reset ownership is retained for later `Effect::retry`. Unrelated Running
     /// work remains busy, and a completed run is acknowledged from recorded state.
     /// Physical persistence depends on the selected engine.
     pub fn execute_resumable<R, BodyError>(
@@ -228,7 +228,7 @@ impl<I: Send + 'static, A: Send + 'static, E: Send + 'static> WorkflowDefinition
         let pending_reset = Arc::new(Mutex::new(None::<WorkflowCheckpoint>));
         let body = Arc::new(body);
         let handle = WorkflowHandle {
-            run: run.clone(),
+            run,
             definition: definition.id.clone(),
             version: definition.version,
         };
@@ -248,7 +248,7 @@ impl<I: Send + 'static, A: Send + 'static, E: Send + 'static> WorkflowDefinition
                         let definition = run_definition.clone();
                         let body = Arc::clone(&body);
                         let pending_reset = Arc::clone(&pending_reset);
-                        let handle = handle.clone();
+                        let handle = handle;
                         {
                             let __dsl_program = service! { env: |env: &R| env.workflow_engine(), }; effect! {
                             let __dsl_program = __dsl_program.clone(); let body = body.clone(); let definition = definition.clone(); let encoded_input = encoded_input.clone(); let handle = handle.clone(); let pending_reset = pending_reset.clone(); let engine = __dsl_program?; {
@@ -259,7 +259,7 @@ impl<I: Send + 'static, A: Send + 'static, E: Send + 'static> WorkflowDefinition
                                 let encoded_input = Arc::clone(&encoded_input);
                                 {
                                     let __dsl_program = effect_provide_some! { program: effect_map_error! { program: engine.register(definition.registration()), map: WorkflowRunError::Engine, }, project: |_: &R| (), }; effect! {
-                                    let __dsl_program = __dsl_program.clone(); let body = body.clone(); let definition = definition.clone(); let encoded_input = encoded_input.clone(); let engine = engine.clone(); let handle = handle.clone(); let pending_reset = pending_reset.clone(); let _ = __dsl_program?; {
+                                    let __dsl_program = __dsl_program.clone(); let body = body.clone(); let definition = definition.clone(); let encoded_input = encoded_input.clone(); let engine = engine.clone(); let handle = handle.clone(); let pending_reset = pending_reset.clone(); let () = __dsl_program?; {
                                         let definition = definition.clone();
                                         let body = Arc::clone(&body);
                         let pending_reset = Arc::clone(&pending_reset);
@@ -272,7 +272,7 @@ impl<I: Send + 'static, A: Send + 'static, E: Send + 'static> WorkflowDefinition
             let pending=Arc::clone(&pending_reset);
             let expected_handle=handle_for_run.clone();
             let compatibility=Arc::clone(&definition.compatibility);
-            let input=Arc::clone(&expected_input); effect! { let __dsl_program = __dsl_program.clone(); let compatibility = compatibility.clone(); let engine = engine.clone(); let expected_handle = expected_handle.clone(); let input = input.clone(); let pending = pending.clone(); let snapshot = __dsl_program?; (move || {if snapshot.handle!=expected_handle||snapshot.compatibility!=compatibility||snapshot.encoded_input!=input{return effect_try_sync! { once; body: { let __dsl_result = Err(WorkflowRunError::StartedRunMismatch); move || __dsl_result }, on_error: ::core::convert::identity, };}recover_pending::<R,BodyError>(Arc::clone(&engine),snapshot,Arc::clone(&pending))})()? } }; effect! {
+            let input=Arc::clone(&expected_input); effect! { let __dsl_program = __dsl_program.clone(); let compatibility = compatibility.clone(); let engine = engine.clone(); let expected_handle = expected_handle.clone(); let input = input.clone(); let pending = pending.clone(); let snapshot = __dsl_program?; (move || {if snapshot.handle!=expected_handle||snapshot.compatibility!=compatibility||snapshot.encoded_input!=input{return effect_try_sync! { once; body: { let __dsl_result = Err(WorkflowRunError::StartedRunMismatch); move || __dsl_result }, on_error: ::core::convert::identity, };}recover_pending::<R,BodyError>(&engine,snapshot,Arc::clone(&pending))})()? } }; effect! {
                 let __dsl_program = __dsl_program.clone(); let body = body.clone(); let definition = definition.clone(); let engine = engine.clone(); let expected_input = expected_input.clone(); let handle_for_run = handle_for_run.clone(); let pending_reset = pending_reset.clone(); let snapshot = __dsl_program?; (move || {
                                                 if snapshot.handle != handle_for_run
                                                     || snapshot.compatibility != definition.compatibility
@@ -303,195 +303,7 @@ impl<I: Send + 'static, A: Send + 'static, E: Send + 'static> WorkflowDefinition
                                                 WorkflowStatus::Abandoned => {
                                                     effect_sync! { body: || WorkflowRunResult::Abandoned, }
                                                 }
-                                                WorkflowStatus::Ready => {
-                                                    let definition = definition.clone();
-                                                    let body = Arc::clone(&body);
-                        let pending_reset = Arc::clone(&pending_reset);
-                                                    let engine = Arc::clone(&engine);
-                                                    let run = handle_for_run.run.clone();
-                                                    let input = match definition
-                                                        .decode_input_bytes(&snapshot.encoded_input) {
-                                                        Ok(value) => value,
-                                                        Err(error) => return effect_try_sync! { once; body: { let __dsl_result = Err(WorkflowRunError::Codec(error)); move || __dsl_result }, on_error: ::core::convert::identity, },
-                                                    };
-                                                    let input = Arc::new(Mutex::new(Some(input)));
-                                                    {
-                                                        let __dsl_program = effect_provide_some! {
-                                                        program: effect_map_error! {
-                                                        program: engine.transition_head(
-                                                        run.clone(), snapshot.checkpoint(),
-                                                        WorkflowStatus::Running,
-                                                    ), map: WorkflowRunError::Engine, }, project: |_: &R| (), }; effect! {
-                                                        let __dsl_program = __dsl_program.clone(); let body = body.clone(); let definition = definition.clone(); let engine = engine.clone(); let input = input.clone(); let pending_reset = pending_reset.clone(); let run = run.clone(); let transitioned = __dsl_program.clone()?; (move || {
-                                                            if transitioned.handle.run != run
-                                                                || transitioned.status != WorkflowStatus::Running {
-                                                                return effect_try_sync! {
-                                                                    once; body: {
-                                                                    let __dsl_result = Err(
-                                                                    WorkflowRunError::RunningTransitionMismatch
-                                                                ); move || __dsl_result }, on_error: ::core::convert::identity, };
-                                                            }
-                                        let owned_input = input.lock()
-                                                                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                                            .take();
-                                        let input = match owned_input {
-                                                                Some(value) => value,
-                                                                None => return effect_try_sync! { once; body: { let __dsl_result = Err(WorkflowRunError::InputConsumed); move || __dsl_result }, on_error: ::core::convert::identity, },
-                                                            };
-                                                            let failure_checkpoint=transitioned.checkpoint();let interruption_checkpoint=failure_checkpoint.clone();let expected_execution=transitioned.execution;
-                                                            let pending_failure=Arc::clone(&pending_reset);let pending_interruption=Arc::clone(&pending_reset);
-                                                            let engine_for_failure = Arc::clone(&engine);
-                                                            let failure_run = run.clone();
-                                                            let engine_for_interruption = Arc::clone(&engine);
-                                                            let interrupted_run = run.clone();
-                                                            let definition = definition.clone();
-                                                            let engine_for_completion = Arc::clone(&engine);
-                                                            let run_for_result = run.clone();
-                                                            let body=Arc::clone(&body);let input=Arc::new(Mutex::new(Some(input)));
-                                                            {
-                                                                let __dsl_program = effect_recover! {
-                                                                program: {
-                                                                let __dsl_program = { let __dsl_factory = move ||{let input=input.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();match input{Some(input)=>effect_map_error! { program: body(input).into_effect(), map: WorkflowRunError::Body, },None=>effect_try_sync! { once; body: { let __dsl_result = Err(WorkflowRunError::InputConsumed); move || __dsl_result }, on_error: ::core::convert::identity, }}}; effect! { __dsl_factory()? } }; effect_resource! {
-                                                                acquire: effect_sync! { body: || (), }, release: move |(), outcome| match outcome {
-                                                                    PrimaryOutcomeRef::Defected(_)
-                                                                    | PrimaryOutcomeRef::WasInterrupted => {
-                                                                        let expected_run = interrupted_run.clone();
-                                                                        *pending_interruption.lock().unwrap_or_else(std::sync::PoisonError::into_inner)=Some(interruption_checkpoint.clone());
-                                                                        let pending=Arc::clone(&pending_interruption);let failed_run=interrupted_run.clone();let checkpoint=interruption_checkpoint.clone();
-                                                                        Release::from_effect(
-                                                                            {
-                                                                                let __dsl_program = effect_provide_some! {
-                                                                                program: effect_map_error! {
-                                                                                program: engine_for_interruption.transition_head(
-                                                                                interrupted_run.clone(),
-                                                                                interruption_checkpoint.clone(),
-                                                                                WorkflowStatus::Ready,
-                                                                            ), map: move |source| WorkflowRunError::Recovery {body:None,source,run:failed_run.clone(),checkpoint:checkpoint.clone()}, }, project: |_: &R| (), }; effect! {
-                                                                                let expected_run = expected_run.clone(); let pending = pending.clone(); let snapshot = __dsl_program.clone()?; {
-                                                                                if snapshot.handle.run != expected_run
-                                                                                    || snapshot.status != WorkflowStatus::Ready || snapshot.execution!=expected_execution {
-                                                                                    effect_try_sync! {
-                                                                                        once; body: {
-                                                                                        let __dsl_result = Err(
-                                                                                        WorkflowRunError::RecoveryTransitionMismatch {
-                                                                                            body: None,
-                                                                                        },
-                                                                                    ); move || __dsl_result }, on_error: ::core::convert::identity, }
-                                                                                } else {
-                                                                                    *pending.lock().unwrap_or_else(std::sync::PoisonError::into_inner)=None;
-                                                                                    effect_sync! { body: || (), }
-                                                                                }
-                                                                            }? } },
-                                                                        )
-                                                                    }
-                                                                    PrimaryOutcomeRef::Succeeded
-                                                                    | PrimaryOutcomeRef::Failed(_) => Release::sync(|| ()),
-                                                                }, body: move |_| __dsl_program.clone(), } }, recover: move |failure| {
-                                                                    let WorkflowRunError::Body(body) = failure
-                                                                        else { return effect_try_sync! { once; body: { let __dsl_result = Err(failure); move || __dsl_result }, on_error: ::core::convert::identity, }; };
-                                                                    *pending_failure.lock().unwrap_or_else(std::sync::PoisonError::into_inner)=Some(failure_checkpoint.clone());
-                                                                    let pending=Arc::clone(&pending_failure);let failed_run=failure_run.clone();let checkpoint=failure_checkpoint.clone();
-                                                                    let body = Arc::new(Mutex::new(Some(body)));
-                                                                    let body_for_error = Arc::clone(&body);
-                                                                    let expected_run = failure_run.clone();
-                                                                    {
-                                                                        let __dsl_program = effect_provide_some! {
-                                                                        program: effect_map_error! {
-                                                                        program: engine_for_failure.transition_head(
-                                                                        failure_run.clone(),
-                                                                        failure_checkpoint.clone(),
-                                                                        WorkflowStatus::Ready,
-                                                                    ), map: move |source| {
-                                                                        let body = body_for_error.lock()
-                                                                            .unwrap_or_else(std::sync::PoisonError::into_inner)
-                                                                            .take();
-                                                                        WorkflowRunError::Recovery { body, source, run:failed_run.clone(), checkpoint:checkpoint.clone() }
-                                                                    }, }, project: |_: &R| (), }; effect! {
-                                                                        let __dsl_program = __dsl_program.clone(); let body = body.clone(); let expected_run = expected_run.clone(); let pending = pending.clone(); let snapshot = __dsl_program.clone()?; (move || {
-                                                                            let body = body.lock()
-                                                                                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                                                                                .take();
-                                                                            if snapshot.handle.run != expected_run
-                                                                                || snapshot.status != WorkflowStatus::Ready || snapshot.execution!=expected_execution {
-                                                                                return effect_try_sync! {
-                                                                                    once; body: {
-                                                                                    let __dsl_result = Err(
-                                                                                    WorkflowRunError::RecoveryTransitionMismatch { body }
-                                                                                ); move || __dsl_result }, on_error: ::core::convert::identity, };
-                                                                            }
-                                                                            *pending.lock().unwrap_or_else(std::sync::PoisonError::into_inner)=None;
-                                                                            let body = body.ok_or(WorkflowRunError::InputConsumed);
-                                                                            effect_try_sync! {
-                                                                                once; body: {
-                                                                                let __dsl_result = Err(
-                                                                                match body {
-                                                                                    Ok(body) => WorkflowRunError::Body(body),
-                                                                                    Err(error) => error,
-                                                                                }
-                                                                            ); move || __dsl_result }, on_error: ::core::convert::identity, }
-                                                                        })()? } }
-                                                                }, }; effect! {
-                                                                    let __dsl_program = __dsl_program.clone(); let definition = definition.clone(); let engine_for_completion = engine_for_completion.clone(); let run_for_result = run_for_result.clone(); let step = __dsl_program.clone()?; match step {
-                                                                    WorkflowStep::Suspended => {
-                                                                        {
-                                                                            let __dsl_program = effect_provide_some! { program: effect_map_error! { program: engine_for_completion.inspect_head(run_for_result.clone()), map: WorkflowRunError::Engine, }, project: |_: &R| (), }; effect! {
-                                                                            let snapshot = __dsl_program.clone()?; match snapshot
-                                                                                .map(|value| value.status) {
-                                                                                Some(WorkflowStatus::Suspended) => {
-                                                                                    effect_sync! { body: || WorkflowRunResult::Suspended, }
-                                                                                }
-                                                                                Some(WorkflowStatus::Ready) => {
-                                                                                    effect_sync! { body: || WorkflowRunResult::Ready, }
-                                                                                }
-                                                                                _ => effect_try_sync! {
-                                                                                    once; body: {
-                                                                                    let __dsl_result = Err(
-                                                                                    WorkflowRunError::UnregisteredSuspension
-                                                                                ); move || __dsl_result }, on_error: ::core::convert::identity, },
-                                                                            }? } }
-                                                                    }
-                                                                    WorkflowStep::Completed(outcome) => {
-                                                                    let encoded = match definition
-                                                                        .encode_outcome(&outcome) {
-                                                                        Ok(value) => value,
-                                                                        Err(error) => return effect_try_sync! { once; body: { let __dsl_result = Err(WorkflowRunError::Codec(error)); move || __dsl_result }, on_error: ::core::convert::identity, }?,
-                                                                    };
-                                                                    let outcome = Arc::new(Mutex::new(Some(outcome)));
-                                                                    let failed_run = run_for_result.clone();
-                                                                    let expected_run = run_for_result.clone();
-                                                                    let expected = encoded.clone();
-                                                                    {
-                                                                        let __dsl_program = effect_provide_some! {
-                                                                        program: effect_map_error! {
-                                                                        program: engine_for_completion.complete_head(
-                                                                        run_for_result.clone(), encoded,
-                                                                    ), map: move |source| {
-                                                                        WorkflowRunError::UncertainCompletion {
-                                                                            run: failed_run.clone(), source,
-                                                                        }
-                                                                    }, }, project: |_: &R| (), }; effect! {
-                                                                        let __dsl_program = __dsl_program.clone(); let expected = expected.clone(); let expected_run = expected_run.clone(); let outcome = outcome.clone(); let snapshot = __dsl_program?; (move || {
-                                                                            if snapshot.handle.run != expected_run
-                                                                                || !matches!(snapshot.status,
-                                                                                    WorkflowStatus::Completed(ref recorded)
-                                                                                        if recorded == &expected) {
-                                                                                return effect_try_sync! {
-                                                                                    once; body: {
-                                                                                    let __dsl_result = Err(
-                                                                                    WorkflowRunError::RecordedCompletionMismatch
-                                                                                ); move || __dsl_result }, on_error: ::core::convert::identity, };
-                                                                            }
-                                                                            let result = outcome.lock()
-                                                                                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                                                                                .take()
-                                                                                .map(WorkflowRunResult::Completed)
-                                                                                .ok_or(WorkflowRunError::InputConsumed);
-                                                                            effect_try_sync! { once; body: { let __dsl_result = result; move || __dsl_result }, on_error: ::core::convert::identity, }
-                                                                        })()? } }
-                                                                    }
-                                                                }? } }
-                                                        })()? } }
-                                                }
+                                                WorkflowStatus::Ready => execute_ready_workflow::<I, A, E, R, BodyError, _>(&definition, &body, &pending_reset, &engine, &handle_for_run, &snapshot),
                                                 }
                                             })()? } }
                                     }? } }
@@ -501,11 +313,271 @@ impl<I: Send + 'static, A: Send + 'static, E: Send + 'static> WorkflowDefinition
     }
 }
 
+fn execute_ready_workflow<I, A, E, R, BodyError, F>(
+    definition: &WorkflowDefinition<I, A, E>,
+    body: &Arc<F>,
+    pending_reset: &Arc<Mutex<Option<WorkflowCheckpoint>>>,
+    engine: &Arc<R::Engine>,
+    handle_for_run: &WorkflowHandle,
+    snapshot: &WorkflowHead,
+) -> Effect<WorkflowRunResult<A, E>, WorkflowRunError<EngineError<R>, BodyError>, R>
+where
+    I: Send + 'static,
+    A: Send + 'static,
+    E: Send + 'static,
+    R: HasWorkflowEngine + Send + Sync + 'static,
+    BodyError: Send + 'static,
+    F: Fn(I) -> Durable<WorkflowStep<A, E>, BodyError, R> + Send + Sync + 'static,
+{
+    let definition = definition.clone();
+    let body = Arc::clone(body);
+    let pending_reset = Arc::clone(pending_reset);
+    let engine = Arc::clone(engine);
+    let run = handle_for_run.run.clone();
+    let input = match definition.decode_input_bytes(&snapshot.encoded_input) {
+        Ok(value) => value,
+        Err(error) => {
+            return effect_try_sync! { once; body: { let __dsl_result = Err(WorkflowRunError::Codec(error)); move || __dsl_result }, on_error: ::core::convert::identity, };
+        }
+    };
+    let input = Arc::new(Mutex::new(Some(input)));
+    {
+        let __dsl_program = effect_provide_some! {
+            program: effect_map_error! {
+            program: engine.transition_head(
+            run.clone(), snapshot.checkpoint(),
+            WorkflowStatus::Running,
+        ), map: WorkflowRunError::Engine, }, project: |_: &R| (), };
+        effect! {
+                        let __dsl_program = __dsl_program.clone(); let body = body.clone(); let definition = definition.clone(); let engine = engine.clone(); let input = input.clone(); let pending_reset = pending_reset.clone(); let run = run.clone(); let transitioned = __dsl_program?; (move || {
+                            if transitioned.handle.run != run
+                                || transitioned.status != WorkflowStatus::Running {
+                                return effect_try_sync! {
+                                    once; body: {
+                                    let __dsl_result = Err(
+                                    WorkflowRunError::RunningTransitionMismatch
+                                ); move || __dsl_result }, on_error: ::core::convert::identity, };
+                            }
+        let owned_input = input.lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        let Some(input) = owned_input else {
+                                return effect_try_sync! { once; body: { let __dsl_result = Err(WorkflowRunError::InputConsumed); move || __dsl_result }, on_error: ::core::convert::identity, };
+                            };
+                            let failure_checkpoint=transitioned.checkpoint();let interruption_checkpoint=failure_checkpoint.clone();let expected_execution=transitioned.execution;
+                            let pending_failure=Arc::clone(&pending_reset);let pending_interruption=Arc::clone(&pending_reset);
+                            let engine_for_failure = Arc::clone(&engine);
+                            let failure_run = run.clone();
+                            let engine_for_interruption = Arc::clone(&engine);
+                            let interrupted_run = run.clone();
+                            let definition = definition.clone();
+                            let engine_for_completion = Arc::clone(&engine);
+                            let run_for_result = run.clone();
+                            let body=Arc::clone(&body);let input=Arc::new(Mutex::new(Some(input)));
+                            {
+                                let __dsl_program = effect_recover! {
+                                program: {
+                                let __dsl_program = { let __dsl_factory = move ||{let input=input.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();input.map_or_else(|| { effect_try_sync! { once; body: { let __dsl_result = Err(WorkflowRunError::InputConsumed); move || __dsl_result }, on_error: ::core::convert::identity, } }, |input| { effect_map_error! { program: body(input).into_effect(), map: WorkflowRunError::Body, } })}; effect! { __dsl_factory()? } }; effect_resource! {
+                                acquire: effect_sync! { body: || (), }, release: move |(), outcome| match outcome {
+                                    PrimaryOutcomeRef::Defected(_)
+                                    | PrimaryOutcomeRef::WasInterrupted => recover_interrupted_run::<R, BodyError>(&engine_for_interruption, &interrupted_run, &interruption_checkpoint, &pending_interruption, expected_execution),
+                                    PrimaryOutcomeRef::Succeeded
+                                    | PrimaryOutcomeRef::Failed(_) => effect_resource! { release_sync; body: || (), },
+                                }, body: move |_| __dsl_program.clone(), } }, recover: move |failure| recover_body_failure::<A, E, R, BodyError>(failure, &engine_for_failure, &failure_run, &failure_checkpoint, &pending_failure, expected_execution), }; settle_resumable_step::<I, A, E, R, BodyError>(__dsl_program, definition, engine_for_completion, run_for_result) }
+                        })()? }
+    }
+}
+
+fn recover_body_failure<A, E, R, BodyError>(
+    failure: WorkflowRunError<EngineError<R>, BodyError>,
+    engine_for_failure: &Arc<R::Engine>,
+    failure_run: &WorkflowRunId,
+    failure_checkpoint: &WorkflowCheckpoint,
+    pending_failure: &Arc<Mutex<Option<WorkflowCheckpoint>>>,
+    expected_execution: u64,
+) -> Effect<WorkflowStep<A, E>, WorkflowRunError<EngineError<R>, BodyError>, R>
+where
+    A: Send + 'static,
+    E: Send + 'static,
+    R: HasWorkflowEngine + Send + Sync + 'static,
+    BodyError: Send + 'static,
+{
+    let WorkflowRunError::Body(body) = failure else {
+        return effect_try_sync! { once; body: { let __dsl_result = Err(failure); move || __dsl_result }, on_error: ::core::convert::identity, };
+    };
+    *pending_failure
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(failure_checkpoint.clone());
+    let pending = Arc::clone(pending_failure);
+    let failed_run = failure_run.clone();
+    let checkpoint = failure_checkpoint.clone();
+    let body = Arc::new(Mutex::new(Some(body)));
+    let body_for_error = Arc::clone(&body);
+    let expected_run = failure_run.clone();
+    {
+        let __dsl_program = effect_provide_some! {
+            program: effect_map_error! {
+            program: engine_for_failure.transition_head(
+            failure_run.clone(),
+            failure_checkpoint.clone(),
+            WorkflowStatus::Ready,
+        ), map: move |source| {
+            let body = body_for_error.lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .take();
+            WorkflowRunError::Recovery { body, source, run:failed_run.clone(), checkpoint:checkpoint.clone() }
+        }, }, project: |_: &R| (), };
+        effect! {
+        let __dsl_program = __dsl_program.clone(); let body = body.clone(); let expected_run = expected_run.clone(); let pending = pending.clone(); let snapshot = __dsl_program?; (move || {
+            let body = body.lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .take();
+            if snapshot.handle.run != expected_run
+                || snapshot.status != WorkflowStatus::Ready || snapshot.execution!=expected_execution {
+                return effect_try_sync! {
+                    once; body: {
+                    let __dsl_result = Err(
+                    WorkflowRunError::RecoveryTransitionMismatch { body }
+                ); move || __dsl_result }, on_error: ::core::convert::identity, };
+            }
+            *pending.lock().unwrap_or_else(std::sync::PoisonError::into_inner)=None;
+            let body = body.ok_or(WorkflowRunError::InputConsumed);
+            effect_try_sync! {
+                once; body: {
+                let __dsl_result = Err(
+                match body {
+                    Ok(body) => WorkflowRunError::Body(body),
+                    Err(error) => error,
+                }
+            ); move || __dsl_result }, on_error: ::core::convert::identity, }
+        })()? }
+    }
+}
+
+fn recover_interrupted_run<R, BodyError>(
+    engine_for_interruption: &Arc<R::Engine>,
+    interrupted_run: &WorkflowRunId,
+    interruption_checkpoint: &WorkflowCheckpoint,
+    pending_interruption: &Arc<Mutex<Option<WorkflowCheckpoint>>>,
+    expected_execution: u64,
+) -> Release<WorkflowRunError<EngineError<R>, BodyError>, R>
+where
+    R: HasWorkflowEngine + Send + Sync + 'static,
+    BodyError: Send + 'static,
+{
+    let expected_run = interrupted_run.clone();
+    *pending_interruption
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(interruption_checkpoint.clone());
+    let pending = Arc::clone(pending_interruption);
+    let failed_run = interrupted_run.clone();
+    let checkpoint = interruption_checkpoint.clone();
+    effect_resource! { release_effect; program: {
+        let __dsl_program = effect_provide_some! {
+            program: effect_map_error! {
+            program: engine_for_interruption.transition_head(
+            interrupted_run.clone(),
+            interruption_checkpoint.clone(),
+            WorkflowStatus::Ready,
+        ), map: move |source| WorkflowRunError::Recovery {body:None,source,run:failed_run.clone(),checkpoint:checkpoint.clone()}, }, project: |_: &R| (), };
+        effect! {
+            let expected_run = expected_run.clone(); let pending = pending.clone(); let snapshot = __dsl_program.clone()?; {
+            if snapshot.handle.run != expected_run
+                || snapshot.status != WorkflowStatus::Ready || snapshot.execution!=expected_execution {
+                effect_try_sync! {
+                    once; body: {
+                    let __dsl_result = Err(
+                    WorkflowRunError::RecoveryTransitionMismatch {
+                        body: None,
+                    },
+                ); move || __dsl_result }, on_error: ::core::convert::identity, }
+            } else {
+                *pending.lock().unwrap_or_else(std::sync::PoisonError::into_inner)=None;
+                effect_sync! { body: || (), }
+            }
+        }? }
+    }, }
+}
+
+fn settle_resumable_step<I, A, E, R, BodyError>(
+    __dsl_program: Effect<WorkflowStep<A, E>, WorkflowRunError<EngineError<R>, BodyError>, R>,
+    definition: WorkflowDefinition<I, A, E>,
+    engine_for_completion: Arc<R::Engine>,
+    run_for_result: WorkflowRunId,
+) -> Effect<WorkflowRunResult<A, E>, WorkflowRunError<EngineError<R>, BodyError>, R>
+where
+    I: Send + 'static,
+    A: Send + 'static,
+    E: Send + 'static,
+    R: HasWorkflowEngine + Send + Sync + 'static,
+    BodyError: Send + 'static,
+{
+    effect! {
+        let __dsl_program = __dsl_program.clone(); let definition = definition.clone(); let engine_for_completion = engine_for_completion.clone(); let run_for_result = run_for_result.clone(); let step = __dsl_program?; match step {
+        WorkflowStep::Suspended => {
+            {
+                let __dsl_program = effect_provide_some! { program: effect_map_error! { program: engine_for_completion.inspect_head(run_for_result.clone()), map: WorkflowRunError::Engine, }, project: |_: &R| (), }; effect! {
+                let snapshot = __dsl_program.clone()?; match snapshot
+                    .map(|value| value.status) {
+                    Some(WorkflowStatus::Suspended) => {
+                        effect_sync! { body: || WorkflowRunResult::Suspended, }
+                    }
+                    Some(WorkflowStatus::Ready) => {
+                        effect_sync! { body: || WorkflowRunResult::Ready, }
+                    }
+                    _ => effect_try_sync! {
+                        once; body: {
+                        let __dsl_result = Err(
+                        WorkflowRunError::UnregisteredSuspension
+                    ); move || __dsl_result }, on_error: ::core::convert::identity, },
+                }? } }
+        }
+        WorkflowStep::Completed(outcome) => {
+        let encoded = crate::effect_from_result! { once;
+            result: definition.encode_outcome(&outcome),
+            on_error: WorkflowRunError::Codec,
+        }?;
+        let outcome = Arc::new(Mutex::new(Some(outcome)));
+        let failed_run = run_for_result.clone();
+        let expected_run = run_for_result.clone();
+        let expected = encoded.clone();
+        {
+            let __dsl_program = effect_provide_some! {
+            program: effect_map_error! {
+            program: engine_for_completion.complete_head(
+            run_for_result.clone(), encoded,
+        ), map: move |source| {
+            WorkflowRunError::UncertainCompletion {
+                run: failed_run.clone(), source,
+            }
+        }, }, project: |_: &R| (), }; effect! {
+            let __dsl_program = __dsl_program.clone(); let expected = expected.clone(); let expected_run = expected_run.clone(); let outcome = outcome.clone(); let snapshot = __dsl_program?; (move || {
+                if snapshot.handle.run != expected_run
+                    || !matches!(snapshot.status,
+                        WorkflowStatus::Completed(ref recorded)
+                            if recorded == &expected) {
+                    return effect_try_sync! {
+                        once; body: {
+                        let __dsl_result = Err(
+                        WorkflowRunError::RecordedCompletionMismatch
+                    ); move || __dsl_result }, on_error: ::core::convert::identity, };
+                }
+                let result = outcome.lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .take()
+                    .map(WorkflowRunResult::Completed)
+                    .ok_or(WorkflowRunError::InputConsumed);
+                effect_try_sync! { once; body: { let __dsl_result = result; move || __dsl_result }, on_error: ::core::convert::identity, }
+            })()? } }
+        }
+    }? }
+}
+
 // The reusable run recipe retains only encoded bytes and its own failed reset fence.
 // Retrying this effect therefore cannot reset a replacement execution.
 /// Retry only the reset checkpoint retained by this run recipe; validate returned ownership before clearing it or acknowledging completion.
 fn recover_pending<R, BodyError>(
-    engine: Arc<R::Engine>,
+    engine: &Arc<R::Engine>,
     snapshot: WorkflowHead,
     pending: Arc<Mutex<Option<WorkflowCheckpoint>>>,
 ) -> Effect<WorkflowHead, WorkflowRunError<EngineError<R>, BodyError>, R>
@@ -521,7 +593,7 @@ where
         return effect_sync! { once; body: move || snapshot, };
     };
     if snapshot.status == WorkflowStatus::Running {
-        let run = snapshot.handle.run.clone();
+        let run = snapshot.handle.run;
         let failed_run = run.clone();
         let failed_checkpoint = checkpoint.clone();
         let expected_execution = checkpoint.execution;
@@ -537,7 +609,7 @@ where
                 checkpoint: failed_checkpoint.clone(),
             }, }, project: |_: &R| (), };
             effect! {
-                let __dsl_program = __dsl_program.clone(); let expected_run = expected_run.clone(); let pending = pending.clone(); let snapshot = __dsl_program.clone()?; (move || {
+                let __dsl_program = __dsl_program.clone(); let expected_run = expected_run.clone(); let pending = pending.clone(); let snapshot = __dsl_program?; (move || {
                 if snapshot.status != WorkflowStatus::Ready
                     || snapshot.execution != expected_execution
                     || snapshot.handle.run != expected_run
@@ -805,15 +877,12 @@ mod correction_tests {
         let observed = Arc::clone(&calls);
         let effect = definition.execute::<Env, String>(run.clone(), 7, move |input| {
             let calls = Arc::clone(&calls);
-            workflow! {
-                let calls = Arc::clone(&calls);
-                let result = if calls.fetch_add(1, Ordering::SeqCst) == 0 {
-                    Err(String::from("body"))
-                } else {
-                    Ok(Ok(input))
-                };
-                workflow! { result; value: result, }?
-            }
+            let result = if calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                Err(String::from("body"))
+            } else {
+                Ok(Ok(input))
+            };
+            workflow! { result; value: result, }
         });
         let env = Arc::new(Env(
             Arc::new(FailingReset {
@@ -860,15 +929,12 @@ mod correction_tests {
         program: definition
         .execute::<Env, String>(other, 9, move |input| {
             let calls = Arc::clone(&calls);
-            workflow! {
-                let calls = Arc::clone(&calls);
-                let result = if calls.fetch_add(1, Ordering::SeqCst) == 0 {
-                    Err(String::from("body"))
-                } else {
-                    Ok(Ok(input))
-                };
-                workflow! { result; value: result, }?
-            }
+            let result = if calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                Err(String::from("body"))
+            } else {
+                Ok(Ok(input))
+            };
+            workflow! { result; value: result, }
         }), schedule: crate::Schedule::recurs(1), };
         assert!(matches!(
             futures_executor::block_on(retry.run(env)),

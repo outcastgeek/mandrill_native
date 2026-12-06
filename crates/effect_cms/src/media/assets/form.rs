@@ -39,12 +39,12 @@ pub fn media_asset_form_input_from_record(record: &MediaAssetRecord) -> MediaAss
     MediaAssetFormInput {
         kind: normalize_media_kind(&record.kind),
         source_kind: normalize_media_source_kind(&record.source_kind),
-        url: record.url.trim().to_owned(),
-        provider: record.provider.trim().to_owned(),
-        title: record.title.trim().to_owned(),
-        description: record.description.trim().to_owned(),
-        thumbnail_url: record.thumbnail_url.trim().to_owned(),
-        alt: record.alt.trim().to_owned(),
+        url: record.url.trim(),
+        provider: record.provider.trim(),
+        title: record.title.trim(),
+        description: record.description.trim(),
+        thumbnail_url: record.thumbnail_url.trim(),
+        alt: record.alt.trim(),
         duration: record.duration.clone(),
         status: normalize_media_status(&record.status),
     }
@@ -56,8 +56,7 @@ pub fn media_asset_form_input_from_form(form: Option<&ByteFormData>) -> MediaAss
     from_values(|key| {
         form.and_then(|form| form.values.get(key.as_bytes()))
             .and_then(|values| values.first())
-            .map(Vec::as_slice)
-            .unwrap_or_default()
+            .map_or_default(Vec::as_slice)
     })
 }
 
@@ -109,7 +108,7 @@ pub fn media_asset_form_input_from_prepared_form(
 /// An initialized form bypasses parsing. Otherwise the native request owner supplies
 /// body and query values under the selected policy; parse diagnostics are ignored.
 /// This helper also supplies media surface and content identity reads.
-pub(crate) fn media_request_form<E, R>(
+pub fn media_request_form<E, R>(
     request: &Request,
     preinitialized: Option<Arc<ByteFormData>>,
     policy: MediaFormPolicy,

@@ -192,7 +192,7 @@ let sessions = Arc::new(effect_sql::sql! {
     prepared_session_pool; memory: memory, region: region,
     capacity: session_capacity,
 }?);
-let client = effect_sql::SqlClient::new(sqlx_pool).with_session_pool(sessions);
+let client = effect_sql::SqlClient::new(sqlx_pool, recipes).with_session_pool(sessions);
 ```
 
 Before wrapping the session pool in `Arc`, `with_cleanup(Arc<PreparedCleanupConfig<SqlError>>)`
@@ -354,7 +354,7 @@ let pending_checkouts = Arc::new(Admission::prepare(&memory, region, [ResourceCa
     unit: CapacityUnit::Slots, work: max_pending_checkouts, control: 0,
 }])?);
 let client = effect_sql::sql! {
-    client; pool: pool, pending_checkout_admission: pending_checkouts,
+    client; pool: pool, recipes: recipes, pending_checkout_admission: pending_checkouts,
 }?;
 ```
 
@@ -394,7 +394,7 @@ let rows: Arc<PreparedSqlRowsPool<_>> = Arc::new(effect_sql::sql! {
 let decoder = effect_sql::row! {
     project_with_env: |row: &TursoRow, env: &Services| {
         let name: &str = row.try_get(0).map_err(|source| RowError::Native {
-            column: "[0]".into(), source,
+            column: effect_sql::ColumnKey::Ordinal(0), source,
         })?;
         let mut bytes = env.names.checkout().map_err(RowError::Memory)?;
         bytes.clear();
@@ -414,6 +414,16 @@ VM, startup Arc/control metadata, and any other value pointees are separate
 from the prepared region demand. The explicitly atomic operation uses the
 existing transaction or savepoint path; projection side effects outside that
 transaction are not rolled back.
+
+Column identities and row-error labels share the same immutable `ColumnKey`.
+Static `&'static str` names and `usize` ordinals need no owned string. Prepare
+dynamic names with `ColumnKey::name_in(&prepared, region, name)`, or use
+`ColumnKey::name_in_memory(&memory, region, name)` from execution R under
+`BoundedAllocation`. The latter returns the existing `PreparedOnly` refusal
+under `PreparedReuse`; it never selects other storage. Pass the prepared key
+(or a borrowed key) to `native_column`, `native_column_ref`, or `refine`.
+Errors retain that regional name through their last alias and preserve the
+original SQLx/schema source. Implicit `String` conversion is no longer used.
 
 For a single text or blob column, `atomic_query` and `atomic_batch` accept
 `column`, `kind`, `rows` and `buffers`. The byte fields and the `decoder`
@@ -699,7 +709,7 @@ let capacity = effect_sql::sqlx::PreparedTursoRowsCapacity {
 let native_rows = Arc::new(effect_sql::sql! {
     prepared_native_rows; memory: memory, region: region, capacity: capacity,
 }?);
-let client = effect_sql::SqlClient::new(native_pool)
+let client = effect_sql::SqlClient::new(native_pool, recipes)
     .with_session_pool(session_pool)
     .with_rows_pool(native_rows);
 let query = effect_sql::sql! {
@@ -739,7 +749,7 @@ let row_lanes = Arc::new(effect_sql::sql! {
     prepared_native_rows; memory: memory, region: region,
     lanes: concurrent_cursors, capacity: capacity_per_lane,
 }?);
-let client = effect_sql::sql! { client; pool: native_pool, row_lanes: row_lanes, }?;
+let client = effect_sql::sql! { client; pool: native_pool, recipes: recipes, row_lanes: row_lanes, }?;
 ```
 
 `PreparedSqlRowLanes::demand` reports requested region storage and the startup
@@ -755,7 +765,7 @@ VM allocations still use their own storage.
 The following describes the selected APIs and actual owner lifetimes. It is
 source and scoped-check evidence, not a measured native-memory or RSS bound.
 
-Use `SqlClient::open(native_memory, acquire_pool)` when assembling SQL during
+Use `SqlClient::open(native_memory, recipes, acquire_pool)` when assembling SQL during
 host startup. It checks the requested **native SQL** memory policy before it
 calls the pool factory. Supplying `MemoryPolicy::PreparedReuse` or
 `MemoryPolicy::BoundedAllocation` as `Some(policy)` currently returns
@@ -766,7 +776,12 @@ separately can call `SqlClient::validate_native_memory` during configuration.
 `None` explicitly selects ordinary SQLx/Turso allocation for the native SQL
 domain. Prepared Effect-owned statements, rows and session controls can be
 used with that selection. A host choosing ordinary native SQL accounts for
-it outside those prepared capacities. `SqlClient::new` adopts an existing pool.
+it outside those prepared capacities. `SqlClient::new(pool, recipes)` adopts an existing pool and requires a caller-prepared
+`FramePool` retained by the service. Ordinary `execute` stores its factory and
+recipe there; execute programs must run with the caller's `RunFrames` (or an
+inherited context carrying those frames). Pool or frame exhaustion is a typed
+memory failure before statement-factory invocation. Kernel configuration and
+native provider controls remain separate allocation domains.
 
 | Owner and API | Claim, reuse and refusal | Separate native or caller storage |
 | --- | --- | --- |

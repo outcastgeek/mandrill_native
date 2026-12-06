@@ -24,6 +24,9 @@ pub trait ObjectRepresentation<Encoded>: Send + Sync + 'static {
     ///
     /// Preserve names and values, and report type or resource violations as
     /// [`SchemaIssue`]. Returning duplicate names allows the composite to reject them.
+    ///
+    /// # Errors
+    /// Returns a representation shape, duplicate-name, or resource-limit issue before application field callbacks run.
     fn read(
         &self,
         value: Encoded,
@@ -33,6 +36,9 @@ pub trait ObjectRepresentation<Encoded>: Send + Sync + 'static {
     ///
     /// Reject duplicate names or unsupported representation shape rather than
     /// silently overwriting data; do not run application field callbacks.
+    ///
+    /// # Errors
+    /// Returns a representation, duplicate-name, or resource-limit issue without invoking application codecs.
     fn write(
         &self,
         fields: Vec<(String, Encoded)>,
@@ -48,16 +54,23 @@ pub trait SequenceRepresentation<Encoded>: Send + Sync + 'static {
     ///
     /// Check shape and the supplied limits before element callbacks are dispatched;
     /// report representation failures as [`SchemaIssue`].
+    ///
+    /// # Errors
+    /// Returns a representation shape or resource-limit issue before application element callbacks run.
     fn read(&self, value: Encoded, limits: ParseLimits) -> Result<Vec<Encoded>, SchemaIssue>;
     /// Consume encoded elements in order to build a sequence under `limits`.
     ///
     /// Return representation or resource failures without invoking application codecs.
+    ///
+    /// # Errors
+    /// Returns a representation or resource-limit issue without invoking application codecs.
     fn write(&self, items: Vec<Encoded>, limits: ParseLimits) -> Result<Encoded, SchemaIssue>;
 }
 /// Object and sequence adapters for [`JsonValue`], with recursive representation limits and duplicate-name rejection.
 #[derive(Clone, Copy, Debug)]
 pub struct JsonRepresentation;
 impl ObjectRepresentation<JsonValue> for JsonRepresentation {
+    /// Admits and checks the actual input representation before any child codec callbacks run.
     fn read(
         &self,
         value: JsonValue,
@@ -76,6 +89,7 @@ impl ObjectRepresentation<JsonValue> for JsonRepresentation {
             })),
         }
     }
+    /// Writes the typed value through genuine direct witnesses using the caller's existing writer ownership.
     fn write(
         &self,
         fields: Vec<(String, JsonValue)>,
@@ -96,6 +110,7 @@ impl ObjectRepresentation<JsonValue> for JsonRepresentation {
     }
 }
 impl SequenceRepresentation<JsonValue> for JsonRepresentation {
+    /// Admits and checks the actual input representation before any child codec callbacks run.
     fn read(&self, value: JsonValue, limits: ParseLimits) -> Result<Vec<JsonValue>, SchemaIssue> {
         super::internal::parser::check_limits(&value, &limits)?;
         match value {
@@ -110,6 +125,7 @@ impl SequenceRepresentation<JsonValue> for JsonRepresentation {
             })),
         }
     }
+    /// Writes the typed value through genuine direct witnesses using the caller's existing writer ownership.
     fn write(&self, items: Vec<JsonValue>, limits: ParseLimits) -> Result<JsonValue, SchemaIssue> {
         let value = JsonValue::Array(items);
         super::internal::parser::check_limits(&value, &limits)?;
@@ -147,7 +163,7 @@ where
     let read = Arc::clone(&repr);
     let result = codec! {
         contextual; ast: ast, decode: move |input, context| {
-            let policy = active_policy::<Encoded>(&context, policy);
+            let policy = active_policy::<Encoded>(context.as_ref(), policy);
             let decode = decode.clone();
             let read = Arc::clone(&read);
             {
@@ -166,18 +182,18 @@ where
                         .enumerate()
                         .map(|(index, item)| {
                             effect_map_error! {
-                                program: match child_context(&context, IssueSegment::Index(index)) {
+                                program: match child_context(context.as_ref(), IssueSegment::Index(index)) {
                                 Ok(child) => decode.decode_in(item, child),
                                 Err(issue) => crate::effect_from_result! { once; result: Err(issue), },
                             }, map: move |issue| issue.at(IssueSegment::Index(index)), }
                         })
                         .collect(),
                     policy,
-                    budget_for(&context, policy),
+                    budget_for(context.as_ref(), policy),
                 )
             }? } }
         }, encode: move |items: Vec<A>, context| {
-            let policy = active_policy::<Encoded>(&context, policy);
+            let policy = active_policy::<Encoded>(context.as_ref(), policy);
             if items.len() > policy.limits.collection.get() {
                 return crate::effect_from_result! { once; result: Err(width()), };
             }
@@ -189,14 +205,14 @@ where
                     .enumerate()
                     .map(|(index, item)| {
                         effect_map_error! {
-                            program: match child_context(&context, IssueSegment::Index(index)) {
+                            program: match child_context(context.as_ref(), IssueSegment::Index(index)) {
                             Ok(child) => codec.encode_in(item, child),
                             Err(issue) => crate::effect_from_result! { once; result: Err(issue), },
                         }, map: move |issue| issue.at(IssueSegment::Index(index)), }
                     })
                     .collect(),
                 policy,
-                budget_for(&context, policy),
+                budget_for(context.as_ref(), policy),
             ); effect! {
                 let repr = repr.clone(); let items = __dsl_program.clone()?; {
                 let repr = Arc::clone(&repr);
@@ -204,7 +220,7 @@ where
             }? } }
         }, }
     .with_context_validator(move |items: Vec<A>, context| {
-        let policy = active_policy::<Encoded>(&context, policy);
+        let policy = active_policy::<Encoded>(context.as_ref(), policy);
         if items.len() > policy.limits.collection.get() {
             return crate::effect_from_result! { once; result: Err(width()), };
         }
@@ -214,39 +230,55 @@ where
                 .enumerate()
                 .map(|(index, item)| {
                     effect_map_error! {
-                        program: match child_context(&context, IssueSegment::Index(index)) {
+                        program: match child_context(context.as_ref(), IssueSegment::Index(index)) {
                         Ok(child) => validate.validate_in(item, child),
                         Err(issue) => crate::effect_from_result! { once; result: Err(issue), },
                     }, map: move |issue| issue.at(IssueSegment::Index(index)), }
                 })
                 .collect(),
             policy,
-            budget_for(&context, policy),
+            budget_for(context.as_ref(), policy),
         )
     });
     if writer_available {
-        result.with_writer(move |items: Vec<A>, mut writer| {
-            if items.len() > policy.limits.collection.get() {
-                return crate::effect_from_result! { once; result: Err(width()), };
-            }
-            if let Err(issue) = writer.begin_array() {
-                return crate::effect_from_result! { once; result: Err(issue), };
-            }
-            let mut result = crate::effect_from_result! { once; result: Ok(writer), };
-            for item in items {
-                let codec = writer_codec.clone();
-                result = { let __dsl_program = { let __dsl_left_program = result; let __dsl_right_program = crate::effect_from_result! { once; result: Ok(item), }; effect! { let __dsl_right_program = __dsl_right_program.clone(); let __dsl_left_program = __dsl_left_program.clone(); let __dsl_left = __dsl_left_program?; let __dsl_right = __dsl_right_program?; (__dsl_left, __dsl_right) } }; effect! { let codec = codec.clone(); let (writer , item) = __dsl_program.clone()?; codec.write_into_once(item, writer)? } };
-            }
-            { let __dsl_program = result; effect! {
-                let mut writer = __dsl_program.clone()?; {
-                crate::effect_from_result! { once; result: writer.end_array().map(|()| writer), }
-            }? } }
-        })
+        array_writer(result, writer_codec, policy)
     } else {
         result
     }
 }
-fn width() -> SchemaIssue {
+/// Composes an array writer only from a genuine direct element-writing witness.
+fn array_writer<A, Encoded, D, E>(
+    result: Codec<Vec<A>, Encoded, D, E>,
+    writer_codec: Codec<A, Encoded, D, E>,
+    policy: ParsePolicy,
+) -> Codec<Vec<A>, Encoded, D, E>
+where
+    A: Send + 'static,
+    Encoded: Send + 'static,
+    D: Send + Sync + 'static,
+    E: Send + Sync + 'static,
+{
+    result.with_writer(move |items: Vec<A>, mut writer| {
+        if items.len() > policy.limits.collection.get() {
+            return crate::effect_from_result! { once; result: Err(width()), };
+        }
+        if let Err(issue) = writer.begin_array() {
+            return crate::effect_from_result! { once; result: Err(issue), };
+        }
+        let mut result = crate::effect_from_result! { once; result: Ok(writer), };
+        for item in items {
+            let codec = writer_codec.clone();
+            result = { let __dsl_program = { let __dsl_left_program = result; let __dsl_right_program = crate::effect_from_result! { once; result: Ok(item), }; effect! { let __dsl_right_program = __dsl_right_program.clone(); let __dsl_left_program = __dsl_left_program.clone(); let __dsl_left = __dsl_left_program?; let __dsl_right = __dsl_right_program?; (__dsl_left, __dsl_right) } }; effect! { let codec = codec.clone(); let (writer , item) = __dsl_program.clone()?; codec.write_into_once(item, writer)? } };
+        }
+        { let __dsl_program = result; effect! {
+            let mut writer = __dsl_program.clone()?; {
+            crate::effect_from_result! { once; result: writer.end_array().map(|()| writer), }
+        }? } }
+    })
+}
+
+/// Refuses a new retained child when its parent reaches the caller's logical collection bound.
+const fn width() -> SchemaIssue {
     SchemaIssue::new(SchemaIssueKind::LimitExceeded {
         resource: SchemaResource::Width,
     })
@@ -278,7 +310,7 @@ where
     let read = Arc::clone(&repr);
     let result = codec! {
         contextual; ast: SchemaAst::opaque(), decode: move |input, context| {
-            let policy = active_policy::<Encoded>(&context, policy);
+            let policy = active_policy::<Encoded>(context.as_ref(), policy);
             let read = Arc::clone(&read);
             let decode = decode.clone();
             {
@@ -293,7 +325,7 @@ where
                             effect_map! {
                                 program: {
                                 let __dsl_left_program = effect_map_error! {
-                                program: match child_context(&context, IssueSegment::Field(Arc::clone(&path))) {
+                                program: match child_context(context.as_ref(), IssueSegment::Field(Arc::clone(&path))) {
                                 Ok(child) => decode.decode_in(item, child),
                                 Err(issue) => crate::effect_from_result! { once; result: Err(issue), },
                             }, map: move |issue| {
@@ -302,11 +334,11 @@ where
                         })
                         .collect(),
                     policy,
-                    budget_for(&context, policy),
+                    budget_for(context.as_ref(), policy),
                 ), map: |values| values.into_iter().collect(), }
             }? } }
         }, encode: move |items: BTreeMap<String, A>, context| {
-            let policy = active_policy::<Encoded>(&context, policy);
+            let policy = active_policy::<Encoded>(context.as_ref(), policy);
             if items.len() > policy.limits.collection.get() {
                 return crate::effect_from_result! { once; result: Err(width()), };
             }
@@ -320,14 +352,14 @@ where
                         effect_map! {
                             program: {
                             let __dsl_left_program = effect_map_error! {
-                            program: match child_context(&context, IssueSegment::Field(Arc::clone(&path))) {
+                            program: match child_context(context.as_ref(), IssueSegment::Field(Arc::clone(&path))) {
                             Ok(child) => codec.encode_in(item, child),
                             Err(issue) => crate::effect_from_result! { once; result: Err(issue), },
                         }, map: move |issue| issue.at(IssueSegment::Field(Arc::clone(&path))), }; let __dsl_right_program = crate::effect_from_result! { once; result: Ok(name), }; effect! { let __dsl_right_program = __dsl_right_program.clone(); let __dsl_left_program = __dsl_left_program.clone(); let __dsl_left = __dsl_left_program?; let __dsl_right = __dsl_right_program?; (__dsl_left, __dsl_right) } }, map: |(value, name)| (name, value), }
                     })
                     .collect(),
                 policy,
-                budget_for(&context, policy),
+                budget_for(context.as_ref(), policy),
             ); effect! {
                 let repr = repr.clone(); let fields = __dsl_program.clone()?; {
                 let repr = Arc::clone(&repr);
@@ -335,7 +367,7 @@ where
             }? } }
         }, }
     .with_context_validator(move |items: BTreeMap<String, A>, context| {
-        let policy = active_policy::<Encoded>(&context, policy);
+        let policy = active_policy::<Encoded>(context.as_ref(), policy);
         if items.len() > policy.limits.collection.get() {
             return crate::effect_from_result! { once; result: Err(width()), };
         }
@@ -348,44 +380,60 @@ where
                     effect_map! {
                         program: {
                         let __dsl_left_program = effect_map_error! {
-                        program: match child_context(&context, IssueSegment::Field(Arc::clone(&path))) {
+                        program: match child_context(context.as_ref(), IssueSegment::Field(Arc::clone(&path))) {
                         Ok(child) => validate.validate_in(item, child),
                         Err(issue) => crate::effect_from_result! { once; result: Err(issue), },
                     }, map: move |issue| issue.at(IssueSegment::Field(Arc::clone(&path))), }; let __dsl_right_program = crate::effect_from_result! { once; result: Ok(name), }; effect! { let __dsl_right_program = __dsl_right_program.clone(); let __dsl_left_program = __dsl_left_program.clone(); let __dsl_left = __dsl_left_program?; let __dsl_right = __dsl_right_program?; (__dsl_left, __dsl_right) } }, map: |(value, name)| (name, value), }
                 })
                 .collect(),
             policy,
-            budget_for(&context, policy),
+            budget_for(context.as_ref(), policy),
         ), map: |values| values.into_iter().collect(), }
     });
     if writer_available {
-        result.with_writer(move |items: BTreeMap<String, A>, mut writer| {
-            if items.len() > policy.limits.collection.get() {
-                return crate::effect_from_result! { once; result: Err(width()), };
-            }
-            if let Err(issue) = writer.begin_object() {
-                return crate::effect_from_result! { once; result: Err(issue), };
-            }
-            let mut result = crate::effect_from_result! { once; result: Ok(writer), };
-            for (name, item) in items {
-                let codec = writer_codec.clone();
-                result = { let __dsl_program = { let __dsl_left_program = result; let __dsl_right_program = crate::effect_from_result! { once; result: Ok((name, item)), }; effect! { let __dsl_right_program = __dsl_right_program.clone(); let __dsl_left_program = __dsl_left_program.clone(); let __dsl_left = __dsl_left_program?; let __dsl_right = __dsl_right_program?; (__dsl_left, __dsl_right) } }; effect! {
-                    let __dsl_program = __dsl_program.clone(); let codec = codec.clone(); let (mut writer , (name , item)) = __dsl_program.clone()?; (move || {
-                        if let Err(issue) = writer.property(&name) {
-                            return crate::effect_from_result! { once; result: Err(issue), };
-                        }
-                        codec.write_into_once(item, writer)
-                    })()? } };
-            }
-            { let __dsl_program = result; effect! {
-                let mut writer = __dsl_program.clone()?; {
-                crate::effect_from_result! { once; result: writer.end_object().map(|()| writer), }
-            }? } }
-        })
+        map_writer(result, writer_codec, policy)
     } else {
         result
     }
 }
+/// Composes object writing from genuine direct value witnesses while preserving property-name semantics.
+fn map_writer<A, Encoded, D, E>(
+    result: Codec<BTreeMap<String, A>, Encoded, D, E>,
+    writer_codec: Codec<A, Encoded, D, E>,
+    policy: ParsePolicy,
+) -> Codec<BTreeMap<String, A>, Encoded, D, E>
+where
+    A: Send + 'static,
+    Encoded: Send + 'static,
+    D: Send + Sync + 'static,
+    E: Send + Sync + 'static,
+{
+    result.with_writer(move |items: BTreeMap<String, A>, mut writer| {
+        if items.len() > policy.limits.collection.get() {
+            return crate::effect_from_result! { once; result: Err(width()), };
+        }
+        if let Err(issue) = writer.begin_object() {
+            return crate::effect_from_result! { once; result: Err(issue), };
+        }
+        let mut result = crate::effect_from_result! { once; result: Ok(writer), };
+        for (name, item) in items {
+            let codec = writer_codec.clone();
+            result = { let __dsl_program = { let __dsl_left_program = result; let __dsl_right_program = crate::effect_from_result! { once; result: Ok((name, item)), }; effect! { let __dsl_right_program = __dsl_right_program.clone(); let __dsl_left_program = __dsl_left_program.clone(); let __dsl_left = __dsl_left_program?; let __dsl_right = __dsl_right_program?; (__dsl_left, __dsl_right) } }; effect! {
+                let __dsl_program = __dsl_program.clone(); let codec = codec.clone(); let (mut writer , (name , item)) = __dsl_program?; (move || {
+                    if let Err(issue) = writer.property(&name) {
+                        return crate::effect_from_result! { once; result: Err(issue), };
+                    }
+                    codec.write_into_once(item, writer)
+                })()? } };
+        }
+        { let __dsl_program = result; effect! {
+            let mut writer = __dsl_program.clone()?; {
+            crate::effect_from_result! { once; result: writer.end_object().map(|()| writer), }
+        }? } }
+    })
+}
+
+/// Checks record names and field metadata before preparing its encoded schema.
 fn checked_fields<Encoded>(
     fields: Vec<(String, Encoded)>,
     limits: ParseLimits,
@@ -415,11 +463,17 @@ pub struct NativeField<
     E: Send + Sync + 'static,
     Rest,
 > {
+    /// Encoded field/property name used for selection, omission, and diagnostic paths.
     name: Arc<str>,
+    /// Retained typed child codec invoked after local admission and shape checks.
     codec: Codec<F, Encoded, D, E>,
+    /// Selected missing-field behavior, including optional/default construction.
     missing: Option<DefaultFactory<F, D>>,
+    /// Independent borrowed witness required before a default value can be accepted.
     default_validator: Option<DefaultValidator<F>>,
+    /// Caller predicate selecting fields to omit from encoded output.
     omit: Option<OmitField<F>>,
+    /// Remaining typed record-field list, preserving declaration order.
     rest: Arc<Rest>,
 }
 /// Typed field-list contract used by [`NativeRecordBuilder`] and generated native records.
@@ -445,6 +499,9 @@ pub trait NativeFields<Encoded: Send + 'static, D: Send + Sync + 'static, E: Sen
         writer: super::JsonWriter,
     ) -> Effect<super::JsonWriter, SchemaIssue, E>;
     /// Append field metadata, returning a schema issue for invalid names or definitions.
+    ///
+    /// # Errors
+    /// Returns a field metadata/default validation or schema definition issue.
     fn properties(&self, output: &mut Vec<SchemaProperty>) -> Result<(), SchemaIssue>;
     /// Remove this list's owned fields from `object` and lazily decode them in `D`.
     ///
@@ -483,16 +540,25 @@ pub trait NativeFields<Encoded: Send + 'static, D: Send + Sync + 'static, E: Sen
 impl<Encoded: Send + 'static, D: Send + Sync + 'static, E: Send + Sync + 'static>
     NativeFields<Encoded, D, E> for NativeNil
 {
+    /// Typed nested field-value tuple produced by the checked record field list.
     type Values = ();
+    /// Reports whether all required child fields provide genuine direct JSON writer witnesses.
     fn writer_available(&self) -> bool {
         true
     }
-    fn write(&self, _: (), writer: super::JsonWriter) -> Effect<super::JsonWriter, SchemaIssue, E> {
+    /// Writes the typed value through genuine direct witnesses using the caller's existing writer ownership.
+    fn write(
+        &self,
+        (): (),
+        writer: super::JsonWriter,
+    ) -> Effect<super::JsonWriter, SchemaIssue, E> {
         crate::effect_from_result! { once; result: Ok(writer), }
     }
+    /// Appends checked encoded field metadata and independently validated defaults in declaration order.
     fn properties(&self, _: &mut Vec<SchemaProperty>) -> Result<(), SchemaIssue> {
         Ok(())
     }
+    /// Decodes selected child input into typed values while preserving invocation context and located schema failures.
     fn decode(
         &self,
         _: &mut BTreeMap<String, Encoded>,
@@ -502,18 +568,20 @@ impl<Encoded: Send + 'static, D: Send + Sync + 'static, E: Send + Sync + 'static
     ) -> Effect<(), SchemaIssue, D> {
         effect_sync! { body { () }, }
     }
+    /// Encodes typed values into the selected owned representation while respecting omission and child failure paths.
     fn encode(
         &self,
-        _: (),
+        (): (),
         _: Option<ParseContext>,
         _: ParsePolicy,
         _: IssueBudget,
     ) -> Effect<Vec<(String, Encoded)>, SchemaIssue, E> {
         effect_sync! { body: Vec::new, }
     }
+    /// Checks borrowed typed values through independent validators without synthesizing encoded output.
     fn validate(
         &self,
-        _: (),
+        (): (),
         _: Option<ParseContext>,
         _: ParsePolicy,
         _: IssueBudget,
@@ -529,10 +597,13 @@ where
     E: Send + Sync + 'static,
     Rest: NativeFields<Encoded, D, E>,
 {
+    /// Typed nested field-value tuple produced by the checked record field list.
     type Values = (F, Rest::Values);
+    /// Reports whether all required child fields provide genuine direct JSON writer witnesses.
     fn writer_available(&self) -> bool {
         self.codec.has_writer() && self.rest.writer_available()
     }
+    /// Writes the typed value through genuine direct witnesses using the caller's existing writer ownership.
     fn write(
         &self,
         (value, rest): Self::Values,
@@ -557,6 +628,7 @@ where
         }
     }
 
+    /// Appends checked encoded field metadata and independently validated defaults in declaration order.
     fn properties(&self, output: &mut Vec<SchemaProperty>) -> Result<(), SchemaIssue> {
         output.push(SchemaProperty::new(
             Arc::clone(&self.name),
@@ -566,6 +638,7 @@ where
         )?);
         self.rest.properties(output)
     }
+    /// Decodes selected child input into typed values while preserving invocation context and located schema failures.
     fn decode(
         &self,
         object: &mut BTreeMap<String, Encoded>,
@@ -575,19 +648,22 @@ where
     ) -> Effect<Self::Values, SchemaIssue, D> {
         let field = match object.remove(self.name.as_ref()) {
             Some(value) => {
-                match child_context(&context, IssueSegment::Field(Arc::clone(&self.name))) {
+                match child_context(
+                    context.as_ref(),
+                    IssueSegment::Field(Arc::clone(&self.name)),
+                ) {
                     Ok(child) => self.codec.decode_in(value, child),
                     Err(issue) => {
                         crate::effect_from_result! { once; result: Err(issue), }
                     }
                 }
             }
-            None => match &self.missing {
-                Some(default) => {
+            None => {
+                if let Some(default) = &self.missing {
                     let default = Arc::clone(default);
                     let validate = self.default_validator.as_ref().map(Arc::clone);
                     let child = match child_context(
-                        &context,
+                        context.as_ref(),
                         IssueSegment::Field(Arc::clone(&self.name)),
                     ) {
                         Ok(child) => child,
@@ -615,22 +691,20 @@ where
                                 }, on_error: std::convert::identity, }
                         }? }
                     }
-                }
-                None => {
+                } else {
                     let name = Arc::clone(&self.name);
                     crate::effect_fail! { error: {
                         SchemaIssue::new(SchemaIssueKind::MissingField(Arc::clone(&name)))
                     }, }
                 }
-            },
+            }
         };
         let name = Arc::clone(&self.name);
         let field = effect_map_error! { program: field, map: move |issue| issue.at(IssueSegment::Field(Arc::clone(&name))), };
-        let rest = self
-            .rest
-            .decode(object, context.clone(), policy, budget.clone());
+        let rest = self.rest.decode(object, context, policy, budget.clone());
         collect_pair(field, rest, policy, budget)
     }
+    /// Encodes typed values into the selected owned representation while respecting omission and child failure paths.
     fn encode(
         &self,
         (value, rest): Self::Values,
@@ -642,7 +716,10 @@ where
             effect_sync! { body: Vec::new, }
         } else {
             let path = Arc::clone(&self.name);
-            let child = match child_context(&context, IssueSegment::Field(Arc::clone(&self.name))) {
+            let child = match child_context(
+                context.as_ref(),
+                IssueSegment::Field(Arc::clone(&self.name)),
+            ) {
                 Ok(child) => child,
                 Err(issue) => {
                     return crate::effect_from_result! { once; result: Err(
@@ -667,6 +744,7 @@ where
             field
         }, }
     }
+    /// Checks borrowed typed values through independent validators without synthesizing encoded output.
     fn validate(
         &self,
         (value, rest): Self::Values,
@@ -677,7 +755,10 @@ where
         let field = if self.omit.as_ref().is_some_and(|omit| omit(&value)) {
             crate::effect_from_result! { once; result: Ok(value), }
         } else {
-            match child_context(&context, IssueSegment::Field(Arc::clone(&self.name))) {
+            match child_context(
+                context.as_ref(),
+                IssueSegment::Field(Arc::clone(&self.name)),
+            ) {
                 Ok(child) => self.codec.validate_in(value, child),
                 Err(issue) => {
                     return crate::effect_from_result! { once; result: Err(
@@ -697,10 +778,14 @@ where
     }
 }
 
+/// Typed missing-field factory invoked only when the encoded field is absent.
 type DefaultFactory<A, D> = Arc<dyn Fn() -> Effect<A, SchemaIssue, D> + Send + Sync>;
+/// Independent validator used to check a newly constructed default without encoding it.
 type DefaultValidator<A> =
     Arc<dyn Fn(&A, Option<&ParseContext>) -> Result<(), SchemaIssue> + Send + Sync>;
+/// Borrowed predicate deciding whether a typed field is omitted from output.
 type OmitField<A> = Arc<dyn Fn(&A) -> bool + Send + Sync>;
+/// Compile-time application-record and field-value type witness.
 type RecordMarker<Encoded, D, E> = std::marker::PhantomData<fn() -> (Encoded, D, E)>;
 /// A typed, ownership-preserving record builder with separate decode and encode environments.
 ///
@@ -709,10 +794,13 @@ type RecordMarker<Encoded, D, E> = std::marker::PhantomData<fn() -> (Encoded, D,
 /// unknown-field policy and constructor/destructor callbacks. The `schema!` macro
 /// builds the same machinery for named Rust fields.
 pub struct NativeRecordBuilder<Encoded, D, E, Fields = NativeNil> {
+    /// Retained object fields or typed field definitions in the selected representation order.
     fields: Fields,
+    /// Compile-time application, encoded, future, or environment type witness without an extra runtime payload.
     marker: RecordMarker<Encoded, D, E>,
 }
 impl<Encoded, D, E> Default for NativeRecordBuilder<Encoded, D, E> {
+    /// Constructs the selected absent-field default and validates it independently before acceptance.
     fn default() -> Self {
         Self::new()
     }
@@ -851,6 +939,9 @@ impl<
     /// preparation limits fail eagerly; field effects remain lazy. Unknown-field
     /// handling applies before construction, and writers are available only when all
     /// fields have genuine witnesses.
+    ///
+    /// # Errors
+    /// Returns a field metadata/default validation, duplicate property, invalid object definition, or schema preparation limit issue.
     pub fn finish<T: Send + 'static, Repr: ObjectRepresentation<Encoded>>(
         self,
         representation: Repr,
@@ -882,7 +973,7 @@ impl<
         let codec = Codec::with_context(
             ast,
             move |input, context| {
-                let policy = active_policy::<Encoded>(&context, policy);
+                let policy = active_policy::<Encoded>(context.as_ref(), policy);
                 let read = Arc::clone(&read);
                 let known = known.clone();
                 let decode = Arc::clone(&decode);
@@ -911,7 +1002,7 @@ impl<
                             &mut object,
                             context.clone(),
                             policy,
-                            budget_for(&context, policy),
+                            budget_for(context.as_ref(), policy),
                         ),
                         map: {
                             let construct = Arc::clone(&construct);
@@ -921,7 +1012,7 @@ impl<
                 }
             },
             move |value, context| {
-                let policy = active_policy::<Encoded>(&context, policy);
+                let policy = active_policy::<Encoded>(context.as_ref(), policy);
                 let repr = Arc::clone(&repr);
                 effect! {
                     bind;
@@ -929,7 +1020,7 @@ impl<
                         destructor(value),
                         context.clone(),
                         policy,
-                        budget_for(&context, policy),
+                        budget_for(context.as_ref(), policy),
                     ),
                     body: move |fields| {
                         let repr = Arc::clone(&repr);
@@ -939,13 +1030,13 @@ impl<
             },
         )
         .with_context_validator(move |value, context| {
-            let policy = active_policy::<Encoded>(&context, policy);
+            let policy = active_policy::<Encoded>(context.as_ref(), policy);
             effect_map! {
                 program: validate.validate(
                     destruct(value),
                     context.clone(),
                     policy,
-                    budget_for(&context, policy),
+                    budget_for(context.as_ref(), policy),
                 ),
                 map: {
                     let construct = Arc::clone(&construct);
@@ -954,35 +1045,51 @@ impl<
             }
         });
         Ok(if writer_available {
-            codec.with_writer(move |value, mut writer| {
-                if let Err(issue) = writer.begin_object() {
-                    return crate::effect_from_result! { once; result: Err(issue), };
-                }
-                effect! {
-                    bind;
-                    program: writer_fields.write(writer_destruct(value), writer),
-                    body: |mut writer| crate::effect_from_result! {
-                        once;
-                        result: writer.end_object().map(|()| writer),
-                    },
-                }
-            })
+            record_writer(codec, writer_fields, writer_destruct)
         } else {
             codec
         })
     }
 }
 
-fn child_context(
-    context: &Option<ParseContext>,
-    segment: IssueSegment,
-) -> Result<Option<ParseContext>, SchemaIssue> {
-    context
-        .as_ref()
-        .map(|context| context.child(segment))
-        .transpose()
+/// Composes a direct object writer from checked typed field accessors and genuine child witnesses.
+fn record_writer<T, Encoded, D, E, Fields, F>(
+    codec: Codec<T, Encoded, D, E>,
+    writer_fields: Arc<Fields>,
+    writer_destruct: Arc<F>,
+) -> Codec<T, Encoded, D, E>
+where
+    T: Send + 'static,
+    Encoded: Send + 'static,
+    D: Send + Sync + 'static,
+    E: Send + Sync + 'static,
+    Fields: NativeFields<Encoded, D, E>,
+    F: Fn(T) -> Fields::Values + Send + Sync + 'static,
+{
+    codec.with_writer(move |value, mut writer| {
+        if let Err(issue) = writer.begin_object() {
+            return crate::effect_from_result! { once; result: Err(issue), };
+        }
+        effect! {
+            bind;
+            program: writer_fields.write(writer_destruct(value), writer),
+            body: |mut writer| crate::effect_from_result! {
+                once;
+                result: writer.end_object().map(|()| writer),
+            },
+        }
+    })
 }
 
+/// Descends the invocation context with the selected field/index path before invoking a child codec.
+fn child_context(
+    context: Option<&ParseContext>,
+    segment: IssueSegment,
+) -> Result<Option<ParseContext>, SchemaIssue> {
+    context.map(|context| context.child(segment)).transpose()
+}
+
+/// Constructs a logical resource-limit issue without disguising it as physical backing refusal.
 fn resource_issue(issue: &SchemaIssue) -> bool {
     matches!(
         issue.kind(),
@@ -992,11 +1099,12 @@ fn resource_issue(issue: &SchemaIssue) -> bool {
             | SchemaIssueKind::PatternBudget
     ) || issue.children().iter().any(resource_issue)
 }
+/// Selects the invocation's active parse policy when configured context is present.
 fn active_policy<Encoded: 'static>(
-    context: &Option<ParseContext>,
+    context: Option<&ParseContext>,
     fallback: ParsePolicy,
 ) -> ParsePolicy {
-    context.as_ref().map_or(fallback, |context| {
+    context.map_or(fallback, |context| {
         let mut policy = context.policy().parse;
         if std::any::TypeId::of::<Encoded>() == std::any::TypeId::of::<JsonValue>() {
             policy.limits.depth = context.policy().json_depth;
@@ -1004,8 +1112,9 @@ fn active_policy<Encoded: 'static>(
         policy
     })
 }
-fn budget_for(context: &Option<ParseContext>, policy: ParsePolicy) -> IssueBudget {
-    context.as_ref().map_or_else(
+/// Shares the active invocation issue counter or creates local bounded accounting for the composition.
+fn budget_for(context: Option<&ParseContext>, policy: ParsePolicy) -> IssueBudget {
+    context.map_or_else(
         || IssueBudget::new(policy.limits.issues),
         ParseContext::issue_budget,
     )
@@ -1035,12 +1144,12 @@ fn collect_pair<A: Send + 'static, B: Send + 'static, R: Send + Sync + 'static>(
             }
         }, on_error: std::convert::identity, };
         effect! {
-                let __dsl_program = __dsl_program.clone(); let budget = budget.clone(); let first = first.clone(); let second = second.clone(); let before = __dsl_program.clone()?; {
+                let __dsl_program = __dsl_program.clone(); let budget = budget.clone(); let first = first.clone(); let second = second.clone(); let before = __dsl_program?; {
             let second = second.clone();
             let budget = budget.clone();
             {
-                let __dsl_program = crate::effect! { either; program: first.clone(), }; effect! {
-                let __dsl_program = __dsl_program.clone(); let budget = budget.clone(); let second = second.clone(); let first = __dsl_program.clone()?; (move || {
+                let __dsl_program = crate::effect! { either; program: first, }; effect! {
+                let __dsl_program = __dsl_program.clone(); let budget = budget.clone(); let second = second.clone(); let first = __dsl_program?; (move || {
                 if let Err(issue) = &first {
                     if resource_issue(issue) {
                         return crate::effect_from_result! { once; result: Err(issue.clone()), };
@@ -1057,7 +1166,7 @@ fn collect_pair<A: Send + 'static, B: Send + 'static, R: Send + Sync + 'static>(
                 {
                     let __dsl_program = {
                     let __dsl_left_program = crate::effect! { either; program: second.clone(), }; let __dsl_right_program = crate::effect_from_result! { once; result: Ok(first), }; effect! { let __dsl_right_program = __dsl_right_program.clone(); let __dsl_left_program = __dsl_left_program.clone(); let __dsl_left = __dsl_left_program?; let __dsl_right = __dsl_right_program?; (__dsl_left, __dsl_right) } }; effect! {
-                        let __dsl_program = __dsl_program.clone(); let budget = budget.clone(); let (second , first) = __dsl_program.clone()?; (move || {
+                        let __dsl_program = __dsl_program.clone(); let budget = budget.clone(); let (second , first) = __dsl_program?; (move || {
                         if let Err(issue) = &second {
                             if resource_issue(issue) {
                                 return crate::effect_from_result! { once; result: Err(issue.clone()), };
@@ -1085,6 +1194,7 @@ fn collect_pair<A: Send + 'static, B: Send + 'static, R: Send + Sync + 'static>(
         }? }
     }
 }
+/// Checks that every required child supplies the selected genuine schema witness.
 fn all_schema<A: Send + 'static, R: Send + Sync + 'static>(
     effects: Vec<Effect<A, SchemaIssue, R>>,
     policy: ParsePolicy,
@@ -1093,14 +1203,15 @@ fn all_schema<A: Send + 'static, R: Send + Sync + 'static>(
     if policy.errors == super::SchemaErrorMode::First {
         return effect_all! { items: effects, };
     }
-    let mut collected = crate::effect_from_result! { once; result: Ok((Vec::new(), Vec::<SchemaIssue>::new())), };
+    let mut collected =
+        crate::effect_from_result! { once; result: Ok((Vec::new(), Vec::<SchemaIssue>::new())), };
     let beginning = budget.used();
     for effect in effects {
         let budget = budget.clone();
         collected = {
             let __dsl_program = collected;
             effect! {
-                let __dsl_program = __dsl_program.clone(); let budget = budget.clone(); let effect = effect.clone(); let state = __dsl_program.clone()?; (move || {
+                let __dsl_program = __dsl_program.clone(); let budget = budget.clone(); let effect = effect.clone(); let state = __dsl_program?; (move || {
                 if let Err(issue) = budget.available() {
                     return crate::effect_from_result! { once; result: Err(issue), };
                 }
@@ -1109,7 +1220,7 @@ fn all_schema<A: Send + 'static, R: Send + Sync + 'static>(
                 {
                     let __dsl_program = {
                     let __dsl_left_program = crate::effect! { either; program: effect.clone(), }; let __dsl_right_program = crate::effect_from_result! { once; result: Ok(state), }; effect! { let __dsl_right_program = __dsl_right_program.clone(); let __dsl_left_program = __dsl_left_program.clone(); let __dsl_left = __dsl_left_program?; let __dsl_right = __dsl_right_program?; (__dsl_left, __dsl_right) } }; effect! {
-                        let __dsl_program = __dsl_program.clone(); let budget = budget.clone(); let (result , (mut values , mut issues)) = __dsl_program.clone()?; (move || {
+                        let __dsl_program = __dsl_program.clone(); let budget = budget.clone(); let (result , (mut values , mut issues)) = __dsl_program?; (move || {
                         match result {
                             Ok(value) => values.push(value),
                             Err(issue) => {
@@ -1130,7 +1241,7 @@ fn all_schema<A: Send + 'static, R: Send + Sync + 'static>(
     {
         let __dsl_program = collected;
         effect! {
-            let __dsl_program = __dsl_program.clone(); let budget = budget.clone(); let (values , mut issues) = __dsl_program.clone()?; (move || {
+            let __dsl_program = __dsl_program.clone(); let budget = budget.clone(); let (values , mut issues) = __dsl_program?; (move || {
             let result = if issues.is_empty() {
                 Ok(values)
             } else if issues.len() == 1 {

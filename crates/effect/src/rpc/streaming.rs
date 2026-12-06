@@ -86,7 +86,7 @@ impl<Q: Send + 'static, C: Send + 'static, T: Send + 'static, E: Send + 'static>
     ///
     /// # Returns
     /// Type: `Self`.
-    pub fn new(
+    pub const fn new(
         id: OperationId,
         version: RpcVersion,
         request: PureCodec<Q, JsonValue>,
@@ -120,7 +120,7 @@ impl<Q: Send + 'static, C: Send + 'static, T: Send + 'static, E: Send + 'static>
     ///
     /// # Returns
     /// Type: `&RpcOperationSpec`.
-    pub fn spec(&self) -> &RpcOperationSpec {
+    pub const fn spec(&self) -> &RpcOperationSpec {
         &self.spec
     }
     #[must_use]
@@ -134,7 +134,7 @@ impl<Q: Send + 'static, C: Send + 'static, T: Send + 'static, E: Send + 'static>
     ///
     /// # Returns
     /// Type: `&PureCodec<Q, JsonValue>`.
-    pub fn request_codec(&self) -> &PureCodec<Q, JsonValue> {
+    pub const fn request_codec(&self) -> &PureCodec<Q, JsonValue> {
         &self.request
     }
     #[must_use]
@@ -148,7 +148,7 @@ impl<Q: Send + 'static, C: Send + 'static, T: Send + 'static, E: Send + 'static>
     ///
     /// # Returns
     /// Type: `&PureCodec<C, JsonValue>`.
-    pub fn chunk_codec(&self) -> &PureCodec<C, JsonValue> {
+    pub const fn chunk_codec(&self) -> &PureCodec<C, JsonValue> {
         &self.chunk
     }
     #[must_use]
@@ -162,7 +162,7 @@ impl<Q: Send + 'static, C: Send + 'static, T: Send + 'static, E: Send + 'static>
     ///
     /// # Returns
     /// Type: `&PureCodec<T, JsonValue>`.
-    pub fn terminal_codec(&self) -> &PureCodec<T, JsonValue> {
+    pub const fn terminal_codec(&self) -> &PureCodec<T, JsonValue> {
         &self.terminal
     }
     #[must_use]
@@ -176,7 +176,7 @@ impl<Q: Send + 'static, C: Send + 'static, T: Send + 'static, E: Send + 'static>
     ///
     /// # Returns
     /// Type: `&PureCodec<E, JsonValue>`.
-    pub fn error_codec(&self) -> &PureCodec<E, JsonValue> {
+    pub const fn error_codec(&self) -> &PureCodec<E, JsonValue> {
         &self.domain_error
     }
     #[must_use]
@@ -222,9 +222,11 @@ impl<Q: Send + 'static, C: Send + 'static, T: Send + 'static, E: Send + 'static>
     }
 }
 
-/// One ordered, single-consumer session. `receive_frame` returns one complete
-/// framed message; fragmented socket reads and actual I/O scheduling belong
-/// to the provider. Session methods must preserve send and receive order.
+/// One ordered, single-consumer session.
+///
+/// `receive_frame` returns one complete framed message; fragmented socket reads
+/// and actual I/O scheduling belong to the provider. Session methods must
+/// preserve send and receive order.
 pub trait RpcStreamSession: Send + Sync + 'static {
     /// Provider-specific failure type returned by this capability.
     type Error: Send + 'static;
@@ -274,20 +276,22 @@ pub trait HasRpcStreamConnector {
 /// - `E`: Domain-error type.
 /// - `Backend`: Backend-specific error or provider type.
 pub enum RpcStreamError<E, Backend> {
+    /// Prepared resource ownership could not be retained.
+    Memory(/** Refusal while admitting or retaining the prepared stream resources. */ crate::memory::MemoryError),
     /// The application’s expected domain operation failed. Retains the `E` detail.
-    Domain(E),
+    Domain(/** Expected application error supplied by the remote handler. */ E),
     /// The request failed its declared schema validation. Retains the `SchemaIssue` detail.
-    RequestSchema(SchemaIssue),
+    RequestSchema(/** Diagnostic produced while validating the request. */ SchemaIssue),
     /// A stream chunk failed its declared schema validation. Retains the `SchemaIssue` detail.
-    ChunkSchema(SchemaIssue),
+    ChunkSchema(/** Diagnostic produced while validating an ordered response chunk. */ SchemaIssue),
     /// The stream’s terminal value failed schema validation. Retains the `SchemaIssue` detail.
-    TerminalSchema(SchemaIssue),
+    TerminalSchema(/** Diagnostic produced while validating the terminal result. */ SchemaIssue),
     /// An expected-error payload failed schema validation. Retains the `SchemaIssue` detail.
-    ErrorSchema(SchemaIssue),
+    ErrorSchema(/** Diagnostic produced while validating an expected-error response. */ SchemaIssue),
     /// RPC framing or envelope validation failed. Retains the `RpcWireError` detail.
-    Wire(RpcWireError),
+    Wire(/** Envelope framing or encoding failure. */ RpcWireError),
     /// The selected transport provider failed. Retains the `Backend` detail.
-    Transport(Backend),
+    Transport(/** Failure supplied by the selected stream transport. */ Backend),
     /// The server may have accepted the request before the send failed.
     RequestUncertain {
         /// Identity of the RPC call. Type: `RpcCallId`.
@@ -307,7 +311,7 @@ pub enum RpcStreamError<E, Backend> {
     },
     /// The local reader stopped, but the server may or may not have received
     /// the cancellation frame. Its external work can still be running.
-    CancellationUncertain(Backend),
+    CancellationUncertain(/** Transport failure that prevents confirming remote cancellation. */ Backend),
     /// The remote connection ended before settlement.
     Disconnected,
     /// The required frame is missing.
@@ -319,7 +323,7 @@ pub enum RpcStreamError<E, Backend> {
     /// The operation differs from the required or recorded value.
     OperationMismatch,
     /// The received kind is invalid in the current protocol state. Retains the `RpcEnvelopeKind` detail.
-    UnexpectedKind(RpcEnvelopeKind),
+    UnexpectedKind(/** Envelope kind encountered outside the current protocol phase. */ RpcEnvelopeKind),
     /// The required sequence is missing.
     MissingSequence,
     /// The sequence differs from the required or recorded value.
@@ -332,7 +336,7 @@ pub enum RpcStreamError<E, Backend> {
     /// No further sequence can be allocated without exceeding its range.
     SequenceExhausted,
     /// The current stream item must be acknowledged before another pull. Retains the `NonZeroU64` detail.
-    AcknowledgementRequired(NonZeroU64),
+    AcknowledgementRequired(/** Sequence number of the chunk still awaiting acknowledgement. */ NonZeroU64),
     /// No acknowledgement pending is available.
     NoAcknowledgementPending,
     /// Another read is already in progress.
@@ -363,7 +367,7 @@ pub enum RpcStreamItem<C, T> {
         value: C,
     },
     /// The stream or operation has reached its terminal state. Contains `T`.
-    Terminal(T),
+    Terminal(/** Decoded terminal result returned by the remote handler. */ T),
 }
 
 /// A typed client that opens RPC streams through a supplied connector.
@@ -413,6 +417,7 @@ where
     }
 
     /// Lazily encode one owned request, open R's connector session, and register its closure with scope.
+    /// The supplied construction authority reserves typed session-access recipes.
     ///
     /// Call identity, envelope policy and operation codecs validate the stream. The
     /// request/metadata pair is single-use; no provider is chosen by the operation.
@@ -420,6 +425,7 @@ where
     /// reader construction, with close failures retained as cleanup outcomes.
     pub fn open<R>(
         &self,
+        storage: &crate::EffectConstruction<R, RpcStreamError<E, Backend>>,
         scope: &Scope<RpcStreamError<E, Backend>>,
         request: Q,
         call: RpcCallId,
@@ -429,10 +435,14 @@ where
         R: HasRpcStreamConnector + Send + Sync + 'static,
         R::Connector: RpcStreamConnector<Error = Backend>,
     {
+        let construction = crate::effect! { retain_construction; storage: &storage, };
         let operation = self.operation.clone();
         let reader_operation = self.operation.clone();
         let policy = self.policy;
-        let scope = scope.clone();
+        let scope = match scope.try_clone() {
+            Ok(scope) => scope,
+            Err(error) => return Effect::construction_refused(storage, error),
+        };
         let request = Mutex::new(Some((request, metadata)));
         let request_call = call.clone();
         {
@@ -443,28 +453,12 @@ where
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .take()
                     .ok_or(RpcStreamError::InputConsumed)?;
-                let payload = operation
-                    .request_codec()
-                    .encode_ref(&request)
-                    .map_err(RpcStreamError::RequestSchema)?;
-                crate::schema::internal::parser::check_limits(&payload, &operation.limits())
-                    .map_err(RpcStreamError::RequestSchema)?;
-                RpcEnvelope {
-                    operation: operation.spec().id.clone(),
-                    version: operation.spec().version,
-                    call: request_call.clone(),
-                    kind: RpcEnvelopeKind::Request,
-                    sequence: None,
-                    payload,
-                    metadata,
-                }
-                .encode(policy)
-                .map_err(RpcStreamError::Wire)
+                encode_stream_request(&operation, &request, &request_call, metadata, policy)
             }, on_error: std::convert::identity, };
             effect! {
-                            let __dsl_program = __dsl_program.clone(); let call = call.clone(); let reader_operation = reader_operation.clone(); let scope = scope.clone(); let frame = __dsl_program?; {
+                            let construction = construction.clone(); let __dsl_program = __dsl_program.clone(); let call = call.clone(); let reader_operation = reader_operation.clone(); let checked_scope = scope.try_clone().map_err(RpcStreamError::Memory); let scope = crate::effect_from_result! { once; result: checked_scope, }?; let storage = construction?; let frame = __dsl_program?; {
                         let frame = Arc::new(Mutex::new(Some(frame)));
-                        let scope = scope.clone();
+                        let checked_scope = scope.try_clone().map_err(RpcStreamError::Memory); let scope = crate::effect_from_result! { once; result: checked_scope, }?;
                         let operation = reader_operation.clone();
                         let call = call.clone();
                         let connector =
@@ -494,15 +488,15 @@ where
                                     }; effect! { __dsl_factory()? } }, map: RpcStreamError::Transport, }, project: |_: &R| (), }
                             },
             }; effect! {
-                let __dsl_program = __dsl_program.clone(); let call = call.clone(); let closed = closed.clone(); let frame = frame.clone(); let operation = operation.clone(); let session = __dsl_program?; {
-                                let source = session.clone();
+                let construction = crate::effect! { retain_construction; storage: &storage, }; let __dsl_program = __dsl_program.clone(); let call = call.clone(); let closed = closed.clone(); let frame = frame.clone(); let operation = operation.clone(); let storage = construction?; let session = __dsl_program?; {
+                                let source = session;
                                 let operation = operation.clone();
                                 let call = call.clone();
                                 let frame = Arc::clone(&frame);
                                 let closed = Arc::clone(&closed);
                                 {
-                                    let __dsl_program = session.access(Arc::clone); effect! {
-                                    let __dsl_program = __dsl_program.clone(); let call = call.clone(); let closed = closed.clone(); let frame = frame.clone(); let operation = operation.clone(); let source = source.clone(); let session = __dsl_program?; (move || {
+                                    let __dsl_program = source.access(&storage, Arc::clone); effect! {
+                                    let __dsl_program = __dsl_program.clone(); let call = call.clone(); let closed = closed.clone(); let frame = frame.clone(); let operation = operation.clone(); let source = source.try_clone(); let source = crate::effect_from_result! { once; result: source.map_err(RpcStreamError::Memory), }?; let session = __dsl_program?; (move || {
                                     let frame = frame
                                         .lock()
                                         .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -511,13 +505,15 @@ where
                                         return crate::effect_from_result! { once; result: Err(RpcStreamError::InputConsumed), };
                                     };
                                     let reader = RpcStreamReader::new(
-                                        source.clone(),
+                                        source,
                                         operation.clone(),
                                         call.clone(),
                                         policy,
                                         Arc::clone(&closed),
                                     );
-                                    effect_map! {
+                                    let reader_output = effect_sync! { once; body: move || reader, };
+                                    effect! {
+                                        bind;
                                         program: effect_provide_some! {
                                         program: effect_map_error! {
                                         program: session
@@ -527,12 +523,44 @@ where
                                                 call: uncertain_call.clone(),
                                                 source,
                                             }
-                                        }, }, project: |_: &R| (), }, map: move |_| reader.clone(), }
+                                        }, }, project: |_: &R| (), }, body: move |()| reader_output.clone(), }
                                 })()? } }
                             }? } }
                     }? }
         }
     }
+}
+
+fn encode_stream_request<Q, C, T, E, Backend>(
+    operation: &RpcStreamOperation<Q, C, T, E>,
+    request: &Q,
+    call: &RpcCallId,
+    metadata: BTreeMap<Arc<str>, Arc<str>>,
+    policy: RpcEnvelopePolicy,
+) -> Result<FrameParts, RpcStreamError<E, Backend>>
+where
+    Q: Send + 'static,
+    C: Send + 'static,
+    T: Send + 'static,
+    E: Send + 'static,
+{
+    let payload = operation
+        .request_codec()
+        .encode_ref(request)
+        .map_err(RpcStreamError::RequestSchema)?;
+    crate::schema::internal::parser::check_limits(&payload, &operation.limits())
+        .map_err(RpcStreamError::RequestSchema)?;
+    RpcEnvelope {
+        operation: operation.spec().id.clone(),
+        version: operation.spec().version,
+        call: call.clone(),
+        kind: RpcEnvelopeKind::Request,
+        sequence: None,
+        payload,
+        metadata,
+    }
+    .encode(policy)
+    .map_err(RpcStreamError::Wire)
 }
 
 /// Variants of stream phase used by rpc streaming.
@@ -581,7 +609,7 @@ where
     _backend: std::marker::PhantomData<fn() -> Backend>,
 }
 
-impl<C, T, E, Backend, Session> Clone for RpcStreamReader<C, T, E, Backend, Session>
+impl<C, T, E, Backend, Session> RpcStreamReader<C, T, E, Backend, Session>
 where
     C: Send + 'static,
     T: Send + 'static,
@@ -591,10 +619,14 @@ where
 {
     ///
     /// # Returns
-    /// Type: `Self`.
-    fn clone(&self) -> Self {
-        Self {
-            session: self.session.clone(),
+    /// Type: `Result<Self, MemoryError>`. Retaining the session is checked before
+    /// any other reader fields are copied; refusal leaves this reader unchanged.
+    ///
+    /// # Errors
+    /// Returns the actual ownership refusal if the existing regional controls cannot be retained.
+    pub fn try_clone(&self) -> Result<Self, crate::memory::MemoryError> {
+        Ok(Self {
+            session: self.session.try_clone()?,
             spec: self.spec.clone(),
             chunk: self.chunk.clone(),
             terminal: self.terminal.clone(),
@@ -605,7 +637,7 @@ where
             state: Arc::clone(&self.state),
             closed: Arc::clone(&self.closed),
             _backend: std::marker::PhantomData,
-        }
+        })
     }
 }
 
@@ -668,9 +700,17 @@ where
     /// the primary outcome. Terminal values use their own codec, never a special chunk.
     pub fn next<R: Send + Sync + 'static>(
         &self,
+        storage: &crate::EffectConstruction<R, RpcStreamError<E, Backend>>,
     ) -> Effect<RpcStreamItem<C, T>, RpcStreamError<E, Backend>, R> {
+        let session_access = self.session.access(storage, Arc::clone);
+        let close = self.close_once::<R>(storage);
         let state = Arc::clone(&self.state);
-        let reader = self.clone();
+        let reader = match self.try_clone() {
+            Ok(reader) => reader,
+            Err(error) => {
+                return crate::effect_from_result! { once; result: Err(RpcStreamError::Memory(error)), };
+            }
+        };
         {
             let __dsl_program = effect_try_sync! {
             body: move || {
@@ -690,27 +730,24 @@ where
                     return Err(RpcStreamError::ConcurrentRead);
                 }
                 state.reading = true;
+                drop(state);
                 Ok(())
             }, on_error: std::convert::identity, };
             effect! {
-                    let reader = reader.clone(); let _ = __dsl_program.clone()?; {
-                let reader = reader.clone();
+                    let __dsl_program = __dsl_program.clone(); let session_access = session_access.clone(); let close = close.clone(); let reader = reader.try_clone(); let reader = crate::effect_from_result! { once; result: reader.map_err(RpcStreamError::Memory), }?; let () = __dsl_program.clone()?; {
                 let state = Arc::clone(&reader.state);
-                let close = reader.close_once::<R>();
+                let close = close.clone();
                 {
                     let __dsl_program = {
                     let __dsl_program = {
-                    let __dsl_program = reader
-                    .session
-                    .access(Arc::clone); effect! {
-                        let reader = reader.clone(); let session = __dsl_program.clone()?; {
-                        let reader = reader.clone();
-                        {
+                    let __dsl_program = session_access.clone(); effect! {
+                        let __dsl_program = __dsl_program.clone(); let reader = reader.try_clone(); let reader = crate::effect_from_result! { once; result: reader.map_err(RpcStreamError::Memory), }?; let session = __dsl_program?; {
+                                {
                             let __dsl_program = effect_provide_some! {
                             program: effect_map_error! {
                             program: session
                             .receive_frame(), map: RpcStreamError::Transport, }, project: |_: &R| (), }; effect! {
-                                let reader = reader.clone(); let bytes = __dsl_program.clone()?; {
+                                let __dsl_program = __dsl_program.clone(); let reader = reader.try_clone(); let reader = crate::effect_from_result! { once; result: reader.map_err(RpcStreamError::Memory), }?; let bytes = __dsl_program?; {
                                 let result = bytes
                                     .ok_or(RpcStreamError::Disconnected)
                                     .and_then(|bytes| reader.decode_next(&bytes));
@@ -763,42 +800,7 @@ where
             return Err(RpcStreamError::OperationMismatch);
         }
         match envelope.kind {
-            RpcEnvelopeKind::StreamChunk => {
-                let sequence = envelope.sequence.ok_or_else(|| {
-                    self.fail_protocol();
-                    RpcStreamError::MissingSequence
-                })?;
-                crate::schema::internal::parser::check_limits(&envelope.payload, &self.limits)
-                    .map_err(|error| {
-                        self.fail_protocol();
-                        RpcStreamError::ChunkSchema(error)
-                    })?;
-                let value = self.chunk.decode_ref(&envelope.payload).map_err(|error| {
-                    self.fail_protocol();
-                    RpcStreamError::ChunkSchema(error)
-                })?;
-                let mut state = self
-                    .state
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                if !matches!(state.phase, StreamPhase::Open) {
-                    return Err(RpcStreamError::Cancelled);
-                }
-                let Some(expected) = state.expected else {
-                    state.phase = StreamPhase::Failed;
-                    return Err(RpcStreamError::SequenceExhausted);
-                };
-                if sequence != expected {
-                    state.phase = StreamPhase::Failed;
-                    return Err(RpcStreamError::SequenceMismatch {
-                        expected,
-                        actual: sequence,
-                    });
-                }
-                state.expected = sequence.get().checked_add(1).and_then(NonZeroU64::new);
-                state.awaiting_ack = Some(sequence);
-                Ok(RpcStreamItem::Chunk { sequence, value })
-            }
+            RpcEnvelopeKind::StreamChunk => self.decode_chunk(&envelope),
             RpcEnvelopeKind::StreamEnd => {
                 crate::schema::internal::parser::check_limits(&envelope.payload, &self.limits)
                     .map_err(|error| {
@@ -820,6 +822,7 @@ where
                     return Err(RpcStreamError::Cancelled);
                 }
                 state.phase = StreamPhase::Ended;
+                drop(state);
                 Ok(RpcStreamItem::Terminal(value))
             }
             RpcEnvelopeKind::DomainError => {
@@ -843,6 +846,7 @@ where
                     return Err(RpcStreamError::Cancelled);
                 }
                 state.phase = StreamPhase::Ended;
+                drop(state);
                 Err(RpcStreamError::Domain(error))
             }
             kind @ (RpcEnvelopeKind::Request
@@ -853,6 +857,48 @@ where
                 Err(RpcStreamError::UnexpectedKind(kind))
             }
         }
+    }
+
+    fn decode_chunk(
+        &self,
+        envelope: &RpcEnvelope,
+    ) -> Result<RpcStreamItem<C, T>, RpcStreamError<E, Backend>> {
+        let sequence = envelope.sequence.ok_or_else(|| {
+            self.fail_protocol();
+            RpcStreamError::MissingSequence
+        })?;
+        crate::schema::internal::parser::check_limits(&envelope.payload, &self.limits).map_err(
+            |error| {
+                self.fail_protocol();
+                RpcStreamError::ChunkSchema(error)
+            },
+        )?;
+        let value = self.chunk.decode_ref(&envelope.payload).map_err(|error| {
+            self.fail_protocol();
+            RpcStreamError::ChunkSchema(error)
+        })?;
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !matches!(state.phase, StreamPhase::Open) {
+            return Err(RpcStreamError::Cancelled);
+        }
+        let Some(expected) = state.expected else {
+            state.phase = StreamPhase::Failed;
+            return Err(RpcStreamError::SequenceExhausted);
+        };
+        if sequence != expected {
+            state.phase = StreamPhase::Failed;
+            return Err(RpcStreamError::SequenceMismatch {
+                expected,
+                actual: sequence,
+            });
+        }
+        state.expected = sequence.get().checked_add(1).and_then(NonZeroU64::new);
+        state.awaiting_ack = Some(sequence);
+        drop(state);
+        Ok(RpcStreamItem::Chunk { sequence, value })
     }
 
     ///
@@ -873,41 +919,25 @@ where
     pub fn acknowledge<R: Send + Sync + 'static>(
         &self,
         sequence: NonZeroU64,
+        storage: &crate::EffectConstruction<R, RpcStreamError<E, Backend>>,
     ) -> Effect<(), RpcStreamError<E, Backend>, R> {
-        let reader = self.clone();
+        let session_access = self.session.access(storage, Arc::clone);
+        let close = self.close_once::<R>(storage);
+        let reader = match self.try_clone() {
+            Ok(reader) => reader,
+            Err(error) => {
+                return crate::effect_from_result! { once; result: Err(RpcStreamError::Memory(error)), };
+            }
+        };
         let state = Arc::clone(&self.state);
         {
             let __dsl_program = effect_try_sync! {
             body: move || {
-                let mut state = state
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                match state.phase {
-                    StreamPhase::Ended => return Err(RpcStreamError::Ended),
-                    StreamPhase::Cancelled => return Err(RpcStreamError::Cancelled),
-                    StreamPhase::Failed => return Err(RpcStreamError::Failed),
-                    StreamPhase::Open => {}
-                }
-                if state.acknowledging {
-                    return Err(RpcStreamError::ConcurrentAcknowledgement);
-                }
-                match state.awaiting_ack {
-                    None => return Err(RpcStreamError::NoAcknowledgementPending),
-                    Some(expected) if expected != sequence => {
-                        return Err(RpcStreamError::SequenceMismatch {
-                            expected,
-                            actual: sequence,
-                        });
-                    }
-                    Some(_) => {}
-                }
-                state.acknowledging = true;
-                Ok(())
+                Self::claim_acknowledgement(&state, sequence)
             }, on_error: std::convert::identity, };
             effect! {
-                           let reader = reader.clone(); let _ = __dsl_program.clone()?; {
-                       let reader = reader.clone();
-                       let close = reader.close_once::<R>();
+                           let __dsl_program = __dsl_program.clone(); let session_access = session_access.clone(); let close = close.clone(); let reader = reader.try_clone(); let reader = crate::effect_from_result! { once; result: reader.map_err(RpcStreamError::Memory), }?; let () = __dsl_program.clone()?; {
+                              let close = close.clone();
                        let state = Arc::clone(&reader.state);
                        let envelope = RpcEnvelope {
                            operation: reader.spec.id.clone(),
@@ -918,55 +948,52 @@ where
                            payload: JsonValue::Null,
                            metadata: BTreeMap::new(),
                        };
-                       let session_handle = reader.session.clone();
+                       let session_access = session_access.clone();
                        let final_state = Arc::clone(&reader.state);
                        let uncertain_call = reader.call.clone();
                        {
                            let __dsl_program = {
                            let __dsl_program = {
                            let __dsl_program = crate::effect_from_result! { once; result: envelope.encode(reader.policy).map_err(RpcStreamError::Wire), }; effect! {
-                           let __dsl_program = __dsl_program.clone(); let session_handle = session_handle.clone(); let state = state.clone(); let uncertain_call = uncertain_call.clone(); let frame = __dsl_program?; {
+                           let __dsl_program = __dsl_program.clone(); let session_access = session_access.clone(); let state = state.clone(); let uncertain_call = uncertain_call.clone(); let frame = __dsl_program?; {
                                let frame = Mutex::new(Some(frame));
                                let state = Arc::clone(&state);
                                let uncertain_call = uncertain_call.clone();
                                effect! {
             bind;
-            program: session_handle.access(Arc::clone),
+            program: session_access.clone(),
             body: move |session| {
                                    let frame = frame
                                        .lock()
                                        .unwrap_or_else(std::sync::PoisonError::into_inner)
                                        .take();
-                                   match frame {
-                                       Some(frame) => effect_map! {
-                                           program: effect_provide_some! {
-                                           program: effect_map_error! {
-                                           program: session
-                                           .send(frame), map: {
-                                               let failed_state = Arc::clone(&state);
-                                               let uncertain_call = uncertain_call.clone();
-                                               move |source| {
-                                                   failed_state
-                                                       .lock()
-                                                       .unwrap_or_else(std::sync::PoisonError::into_inner)
-                                                       .phase = StreamPhase::Failed;
-                                                   RpcStreamError::AcknowledgementUncertain {
-                                                       call: uncertain_call.clone(),
-                                                       sequence,
-                                                       source,
-                                                   }
-                                               }
-                                           }, }, project: |_: &R| (), }, map: {
-                                               let state = Arc::clone(&state);
-                                               move |_| {
-                                                   state
-                                                       .lock()
-                                                       .unwrap_or_else(std::sync::PoisonError::into_inner)
-                                                       .awaiting_ack = None;
-                                               }
-                                           }, },
-                                       None => crate::effect_from_result! { once; result: Err(RpcStreamError::InputConsumed), },
-                                   }
+                                   frame.map_or_else(|| { crate::effect_from_result! { once; result: Err(RpcStreamError::InputConsumed), } }, |frame| { effect_map! {
+                                   program: effect_provide_some! {
+                                   program: effect_map_error! {
+                                   program: session
+                                   .send(frame), map: {
+                                       let failed_state = Arc::clone(&state);
+                                       let uncertain_call = uncertain_call.clone();
+                                       move |source| {
+                                           failed_state
+                                               .lock()
+                                               .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                               .phase = StreamPhase::Failed;
+                                           RpcStreamError::AcknowledgementUncertain {
+                                               call: uncertain_call.clone(),
+                                               sequence,
+                                               source,
+                                           }
+                                       }
+                                   }, }, project: |_: &R| (), }, map: {
+                                       let state = Arc::clone(&state);
+                                       move |()| {
+                                           state
+                                               .lock()
+                                               .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                               .awaiting_ack = None;
+                                       }
+                                   }, } })
                                },
             }
                            }? } }; let __dsl_cleanup = effect_sync! {
@@ -991,15 +1018,49 @@ where
         }
     }
 
+    fn claim_acknowledgement(
+        state: &Mutex<ReaderState>,
+        sequence: NonZeroU64,
+    ) -> Result<(), RpcStreamError<E, Backend>> {
+        let mut state = state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        match state.phase {
+            StreamPhase::Ended => return Err(RpcStreamError::Ended),
+            StreamPhase::Cancelled => return Err(RpcStreamError::Cancelled),
+            StreamPhase::Failed => return Err(RpcStreamError::Failed),
+            StreamPhase::Open => {}
+        }
+        if state.acknowledging {
+            return Err(RpcStreamError::ConcurrentAcknowledgement);
+        }
+        match state.awaiting_ack {
+            None => return Err(RpcStreamError::NoAcknowledgementPending),
+            Some(expected) if expected != sequence => {
+                return Err(RpcStreamError::SequenceMismatch {
+                    expected,
+                    actual: sequence,
+                });
+            }
+            Some(_) => {}
+        }
+        state.acknowledging = true;
+        drop(state);
+        Ok(())
+    }
+
     /// Claim this session's close flag before invoking the backend, with interruption
     /// masked. All reader/acknowledgement/scope paths share the flag; failed attempts
     /// retain their cleanup outcome rather than retrying an already claimed close.
-    fn close_once<R: Send + Sync + 'static>(&self) -> Effect<(), RpcStreamError<E, Backend>, R> {
+    fn close_once<R: Send + Sync + 'static>(
+        &self,
+        storage: &crate::EffectConstruction<R, RpcStreamError<E, Backend>>,
+    ) -> Effect<(), RpcStreamError<E, Backend>, R> {
         let closed = Arc::clone(&self.closed);
         effect_uninterruptible! {
         program: {
         let __dsl_program = self.session
-        .access(Arc::clone); effect! {
+        .access(storage, Arc::clone); effect! {
             let closed = closed.clone(); let session = __dsl_program.clone()?; {
             let closed = Arc::clone(&closed);
             {
@@ -1020,8 +1081,17 @@ where
     ///
     /// Shares close ownership with read, acknowledgement and scope cleanup, so a late
     /// close path does not close a replacement or repeat a previous close attempt.
-    pub fn cancel<R: Send + Sync + 'static>(&self) -> Effect<(), RpcStreamError<E, Backend>, R> {
-        let reader = self.clone();
+    pub fn cancel<R: Send + Sync + 'static>(
+        &self,
+        storage: &crate::EffectConstruction<R, RpcStreamError<E, Backend>>,
+    ) -> Effect<(), RpcStreamError<E, Backend>, R> {
+        let session_access = self.session.access(storage, Arc::clone);
+        let reader = match self.try_clone() {
+            Ok(reader) => reader,
+            Err(error) => {
+                return crate::effect_from_result! { once; result: Err(RpcStreamError::Memory(error)), };
+            }
+        };
         effect_uninterruptible! {
                    program: {
                    let __dsl_program = {
@@ -1037,6 +1107,7 @@ where
                            StreamPhase::Cancelled => return Err(RpcStreamError::Cancelled),
                            StreamPhase::Failed => return Err(RpcStreamError::Failed),
                        }
+                       drop(state);
                        let envelope = RpcEnvelope {
                            operation: reader.spec.id.clone(),
                            version: reader.spec.version,
@@ -1047,27 +1118,24 @@ where
                            metadata: BTreeMap::new(),
                        };
                        envelope.encode(reader.policy).map_err(RpcStreamError::Wire)
-                   }, on_error: std::convert::identity, }; let session = self.session.clone(); effect! {
-                       let __dsl_program = __dsl_program.clone(); let session = session.clone(); let frame = __dsl_program?; {
+                   }, on_error: std::convert::identity, }; let session_access = session_access; effect! {
+                       let __dsl_program = __dsl_program.clone(); let session_access = session_access.clone(); let frame = __dsl_program?; {
                        let frame = Mutex::new(Some(frame));
                        effect! {
         bind;
-        program: session.access(Arc::clone),
+        program: session_access,
         body: move |session| {
                            let frame = frame
                                .lock()
                                .unwrap_or_else(std::sync::PoisonError::into_inner)
                                .take();
-                           match frame {
-                               Some(frame) => effect_provide_some! {
-                                   program: effect_map_error! {
-                                   program: session
-                                   .send(frame), map: RpcStreamError::CancellationUncertain, }, project: |_: &R| (), },
-                               None => crate::effect_from_result! { once; result: Err(RpcStreamError::InputConsumed), },
-                           }
+                           frame.map_or_else(|| { crate::effect_from_result! { once; result: Err(RpcStreamError::InputConsumed), } }, |frame| { effect_provide_some! {
+                           program: effect_map_error! {
+                           program: session
+                           .send(frame), map: RpcStreamError::CancellationUncertain, }, project: |_: &R| (), } })
                        },
         }
-                   }? } }; let __dsl_cleanup = self.close_once::<R>(); effect_resource! { acquire: effect_sync! { body: || (), }, release: move |(), _| __dsl_cleanup.clone(), body: move |_| __dsl_program.clone(), } }, }
+                   }? } }; let __dsl_cleanup = self.close_once::<R>(storage); effect_resource! { acquire: effect_sync! { body: || (), }, release: move |(), _| __dsl_cleanup.clone(), body: move |_| __dsl_program.clone(), } }, }
     }
 }
 

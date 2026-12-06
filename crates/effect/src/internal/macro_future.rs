@@ -1,11 +1,11 @@
 //! Typed future binding used by procedural macro expansion.
 
-use super::runtime::{self, Context, Step};
+use super::runtime::{self, Context};
 use super::workflow::Workflow;
-use crate::{Defect, Effect, Exit, LibraryDefect, ResourceBinding, ResourceValue, Scope};
-use futures_util::FutureExt;
+use crate::{
+    Defect, Effect, Exit, LibraryDefect, NativeContext, ResourceBinding, ResourceValue, Scope,
+};
 use std::future::{Future, poll_fn};
-use std::panic::AssertUnwindSafe;
 use std::sync::{Arc, Mutex};
 use std::task::Poll;
 
@@ -16,10 +16,14 @@ use std::task::Poll;
 /// - `E`: Domain-error type. Bound or type: `Send + 'static`.
 /// - `R`: Environment type. Bound or type: `Send + Sync + 'static`.
 pub struct MacroContext<E: Send + 'static, R: Send + Sync + 'static> {
+    /// Environment made available to the operation.
     env: Arc<R>,
+    /// Execution context retained across this operation.
     context: Context,
+    /// Scope authority retained through this operation.
     scope: Scope<E>,
 }
+/// Sealing traits for the concrete descriptions accepted by this module.
 mod sealed {
     /// Seals asynchronous macro bindings to supported future operations.
     pub trait Sealed {}
@@ -29,6 +33,10 @@ mod sealed {
     }
     impl<T: Send + Sync + 'static, E: Send + 'static, R: Send + Sync + 'static> Sealed
         for crate::ResourceBinding<T, E, R>
+    {
+    }
+    impl<T: Send + Sync + 'static, E: Send + 'static, R: Send + Sync + 'static> Sealed
+        for crate::ResourceAdmission<T, E, R>
     {
     }
 }
@@ -84,10 +92,39 @@ impl<T: Send + Sync + 'static, E: Send + 'static, R: Send + Sync + 'static> Asyn
         self.acquire_scoped(scope)
     }
 }
+impl<T: Send + Sync + 'static, E: Send + 'static, R: Send + Sync + 'static> AsyncBindable<E, R>
+    for crate::ResourceAdmission<T, E, R>
+{
+    /// Success value produced by this description.
+    type Value = crate::AdmittedScopedAcquisition<T, E, R>;
+    /// Bind the admitted resource acquisition to the supplied scope.
+    fn into_scoped_effect(self, scope: Scope<E>) -> Effect<Self::Value, E, R> {
+        self.into_effect(scope)
+    }
+}
+/// Affine checkpoint over the same ordinary/prepared scope engine.
+#[doc(hidden)]
+pub enum MacroCheckpoint<E: Send + 'static> {
+    /// Ordinary system-allocated storage for this operation.
+    System(#[doc = "Entry index marking the checkpoint in the ordinary scope."] usize),
+    /// Representation backed by explicitly prepared storage.
+    Prepared(#[doc = "Exclusive frame retaining the admitted checkpoint controls."] crate::memory::PinnedValue<'static, StoredCheckpoint<E>>),
+}
+impl<E: Send + 'static> MacroCheckpoint<E> {
+    /// Required work-frame layout for the prepared checkpoint's exclusive owner.
+    /// Provision one additional live frame per active prepared macro checkpoint,
+    /// alongside its existing terminal, cleanup-control and protected-context storage.
+    /// The owner is reserved before checkpoint capture and nested body execution;
+    /// layout or capacity refusal follows the scope's admission error mapper.
+    #[must_use]
+    pub const fn prepared_layout() -> std::alloc::Layout {
+        std::alloc::Layout::new::<StoredCheckpoint<E>>()
+    }
+}
 impl<E: Send + 'static, R: Send + Sync + 'static> MacroContext<E, R> {
     /// Construct a bridge borrowing the existing execution authority and an externally owned scope.
     /// No cleanup is performed here: the caller owns closing that scope.
-    pub(crate) fn with_scope(env: Arc<R>, context: Context, scope: Scope<E>) -> Self {
+    pub(crate) const fn with_scope(env: Arc<R>, context: Context, scope: Scope<E>) -> Self {
         Self {
             env,
             context,
@@ -96,18 +133,26 @@ impl<E: Send + 'static, R: Send + Sync + 'static> MacroContext<E, R> {
     }
 
     /// Share the existing owner scope when a typed domain adapter registers a binding.
-    pub(crate) fn scope(&self) -> Scope<E> {
-        self.scope.clone()
+    pub(crate) fn scope(&self) -> Result<Scope<E>, crate::memory::MemoryError> {
+        self.scope.try_clone()
     }
 
-    /// Share existing execution and scope handles for an owned typed callback future.
-    /// This creates no new owner or runtime and copies no environment or error payload.
-    pub(crate) fn share(&self) -> Self {
-        Self {
+    /// Retain the environment, execution context, and current scope together.
+    pub(crate) fn try_share(&self) -> Result<Self, crate::memory::MemoryError> {
+        Ok(Self {
             env: Arc::clone(&self.env),
-            context: self.context.clone(),
-            scope: self.scope.clone(),
-        }
+            context: self.context.try_capture()?,
+            scope: self.scope.try_clone()?,
+        })
+    }
+    /// Borrow the scope retained by this macro context.
+    pub(crate) const fn scope_ref(&self) -> &Scope<E> {
+        &self.scope
+    }
+
+    /// Borrow the frame pool selected for this operation.
+    pub(crate) fn frames(&self) -> Option<&crate::memory::FramePool<'static>> {
+        self.context.frames()
     }
 
     /// Sequence the next macro-expanded step after a successful Effect result.
@@ -123,19 +168,47 @@ impl<E: Send + 'static, R: Send + Sync + 'static> MacroContext<E, R> {
     ///
     /// # Returns
     /// Type: `Result<P::Value, Exit<A, E>>`.
+    ///
+    /// # Errors
+    /// Returns the program's nonsuccess `Exit`, or the existing admission-policy failure if scope/context retention or required execution storage is refused.
     pub async fn bind<P: AsyncBindable<E, R>, A: Send + 'static>(
         &self,
         program: P,
     ) -> Result<P::Value, Exit<A, E>> {
+        if let Some((_, mapper)) = self.scope.authority() {
+            let prepare = (|| {
+                let pool = self
+                    .context
+                    .frames()
+                    .ok_or(crate::memory::MemoryError::MissingRuntimeStorage)?;
+                let terminal = runtime::PreparedNestedReservation::<P::Value, E>::reserve(pool)?;
+                let scope = self.scope.try_clone()?;
+                let context = self.context.try_capture()?;
+                Ok::<_, crate::memory::MemoryError>((terminal, scope, context))
+            })();
+            let (terminal, scope, context) = match prepare {
+                Ok(prepared) => prepared,
+                Err(error) => return Err(runtime::capacity_failure(mapper, error)),
+            };
+            let program = program.into_scoped_effect(scope);
+            return runtime::evaluate_composed_reserved(&self.context, terminal, |finish| {
+                program.execute(Arc::clone(&self.env), context, finish)
+            })
+            .await
+            .into_failure();
+        }
+        let scope = self
+            .scope
+            .try_clone()
+            .map_err(|error| runtime::frame_capacity_failure(None, error))?;
         runtime::evaluate_composed(
-            program.into_scoped_effect(self.scope.clone()),
+            program.into_scoped_effect(scope),
             Arc::clone(&self.env),
             &self.context,
         )
         .await
         .into_failure()
     }
-    #[must_use]
     /// Observe cancellation at a macro-generated execution boundary.
     ///
     /// # Type parameters
@@ -143,9 +216,37 @@ impl<E: Send + 'static, R: Send + Sync + 'static> MacroContext<E, R> {
     /// - `R`: Environment type. Bound: `Send + Sync + 'static`.
     ///
     /// # Returns
-    /// Type: `usize`.
-    pub fn checkpoint(&self) -> usize {
-        self.scope.checkpoint()
+    /// Type: `MacroCheckpoint<E>`.
+    /// Prepared checkpoints additionally retain one work frame with
+    /// [`MacroCheckpoint::prepared_layout`] until release or abandonment.
+    ///
+    /// # Errors
+    /// Returns an admission-policy failure if prepared checkpoint storage or protected-context capture is refused, or a defect if its interpreter authority is missing.
+    pub fn checkpoint<A: Send + 'static>(&self) -> Result<MacroCheckpoint<E>, Exit<A, E>> {
+        let Some(prepared) = self.scope.prepared_handle() else {
+            return Ok(MacroCheckpoint::System(self.scope.checkpoint()));
+        };
+        let Some((_, mapper)) = self.scope.authority() else {
+            return Err(Exit::Die(LibraryDefect::MissingInterpreterOutcome.into()));
+        };
+        let reserve = (|| {
+            let pool = self
+                .context
+                .frames()
+                .ok_or(crate::memory::MemoryError::MissingRuntimeStorage)?;
+            let owner = pool.reserve::<StoredCheckpoint<E>>()?;
+            let terminal = runtime::PreparedNestedReservation::<(), E>::reserve(pool)?;
+            let checkpoint = prepared.reserve_checkpoint(pool)?;
+            let context = self.context.try_protected()?;
+            Ok::<_, crate::memory::MemoryError>(MacroCheckpoint::Prepared(owner.initialize(
+                StoredCheckpoint {
+                    checkpoint,
+                    context,
+                    terminal,
+                },
+            )))
+        })();
+        reserve.map_err(|error| runtime::capacity_failure(mapper, error))
     }
     /// End this claim or lease and return its settlement status.
     ///
@@ -159,12 +260,29 @@ impl<E: Send + 'static, R: Send + Sync + 'static> MacroContext<E, R> {
     ///
     /// # Returns
     /// Type: `Result<(), Exit<A, E>>`.
-    pub async fn release<A: Send + 'static>(&self, checkpoint: usize) -> Result<(), Exit<A, E>> {
+    ///
+    /// # Errors
+    /// Returns a protected-context admission failure, a checkpoint extraction failure or the nonsuccess outcome from executing its releases.
+    pub async fn release<A: Send + 'static>(
+        &self,
+        checkpoint: MacroCheckpoint<E>,
+    ) -> Result<(), Exit<A, E>> {
+        let checkpoint = match checkpoint {
+            MacroCheckpoint::Prepared(checkpoint) => {
+                return checkpoint.into_inner().release().await;
+            }
+            MacroCheckpoint::System(checkpoint) => checkpoint,
+        };
+        // Retain protected cleanup before removing the pending finalizers.
+        let mapper = self.scope.authority().map(|(_, mapper)| mapper);
+        let context = self
+            .context
+            .try_protected_context()
+            .map_err(|error| runtime::frame_capacity_failure(mapper, error))?;
         let releases = self.scope.take_since(checkpoint)?;
         if releases.is_empty() {
             return Ok(());
         }
-        let context = self.context.protected();
         evaluate(
             release_work(releases, Exit::Success(())),
             Arc::clone(&self.env),
@@ -182,10 +300,15 @@ impl<E: Send + 'static, R: Send + Sync + 'static> MacroContext<E, R> {
     ///
     /// # Returns
     /// Type: `Result<(), Exit<A, E>>`.
+    ///
+    /// # Errors
+    /// Returns `Exit::Interrupted` if cooperative cancellation is requested at this execution boundary.
     pub async fn cooperate<A: Send + 'static>(&self) -> Result<(), Exit<A, E>> {
         /// Variants of turn used by internal macro future.
         enum Turn {
+            /// Suspend progression so that the next transition can be polled later.
             Yield,
+            /// Resume the operation with its retained controls.
             Resume,
         }
         let mut turn = Turn::Yield;
@@ -217,7 +340,7 @@ impl<E: Send + 'static, R: Send + Sync + 'static> MacroContext<E, R> {
 /// # Returns
 /// Type: `Workflow<(), E, R>`.
 /// Returns `Workflow<(), E, R>`.
-pub(crate) fn release_work<E: Send + 'static, R: Send + Sync + 'static>(
+pub fn release_work<E: Send + 'static, R: Send + Sync + 'static>(
     mut releases: crate::scope::FinalizerBatch<E>,
     cleanup: Exit<(), E>,
 ) -> Workflow<(), E, R> {
@@ -255,11 +378,11 @@ async fn evaluate<A: Send + 'static, E: Send + 'static, R: Send + Sync + 'static
 ) -> Exit<A, E> {
     let candidate = Mutex::new(Some(workflow));
     let program = Effect::new(move |env, context, finish| {
-        match candidate
+        let workflow = candidate
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .take()
-        {
+            .take();
+        match workflow {
             Some(workflow) => workflow.execute(env, context, finish),
             None => runtime::finish(
                 finish,
@@ -269,45 +392,350 @@ async fn evaluate<A: Send + 'static, E: Send + 'static, R: Send + Sync + 'static
     });
     runtime::evaluate_composed(program, env, context).await
 }
-#[doc(hidden)]
-/// Lower a Rust block into one lazy asynchronous Effect description.
-///
-/// # Type parameters
-/// - `A`: Application value type. Additional bound: `Send + 'static`.
-/// - `E`: Domain-error type. Additional bound: `Send + 'static`.
-/// - `R`: Environment type. Additional bound: `Send + Sync + 'static`.
-/// - `F`: Callback or field-definition type. Additional bound: `Future<Output = Exit<A, E>> + Send + 'static`.
-///
-/// # Parameters
-/// - `factory` (`impl FnOnce(MacroContext<E, R>) -> F + Send + 'static`): Factory invoked to create fresh data for an execution.
-///
-/// # Returns
-/// Type: `Workflow<A, E, R>`.
-pub fn async_workflow<A, E, R, F>(
+/// Native control flow with caller-selected construction and scope storage.
+pub fn async_workflow_with_storage<A, E, R, F>(
+    storage: &crate::EffectConstruction<R, E>,
+    scopes: &crate::PreparedScopePool<E>,
     factory: impl FnOnce(MacroContext<E, R>) -> F + Send + 'static,
-) -> Workflow<A, E, R>
+) -> Effect<A, E, R>
 where
     A: Send + 'static,
     E: Send + 'static,
     R: Send + Sync + 'static,
     F: Future<Output = Exit<A, E>> + Send + 'static,
 {
-    Workflow::new(move |env, context, finish| {
-        let scope = Scope::new();
-        let macro_context = MacroContext {
-            env: Arc::clone(&env),
-            context: context.clone(),
-            scope: scope.clone(),
-        };
-        let body = Workflow::new(move |_, _, finish| {
-            Step::composed(Box::pin(async move {
-                let result = AssertUnwindSafe(async { factory(macro_context).await })
-                    .catch_unwind()
-                    .await
-                    .unwrap_or_else(|panic| Exit::Die(Defect::from_panic(panic)));
-                runtime::finish(finish, result)
-            }))
-        });
-        scope.execute_workflow(body, env, context, finish)
+    let factory = crate::internal::destruction::MetadataLock::new(Some(factory));
+    reusable_macro_scoped_in(storage, scopes, move |context| {
+        let factory = factory.lock().take();
+        async move {
+            let Some(factory) = factory else {
+                return Exit::Die(LibraryDefect::WorkflowConsumed.into());
+            };
+            factory(context).await
+        }
     })
+}
+
+/// Adapt existing domain contexts to the same funded scoped lowering.
+pub fn reusable_macro_scoped_in<A, E, R, F, P>(
+    storage: &crate::EffectConstruction<R, E>,
+    scopes: &crate::PreparedScopePool<E>,
+    factory: F,
+) -> Effect<A, E, R>
+where
+    A: Send + 'static,
+    E: Send + 'static,
+    R: Send + Sync + 'static,
+    F: Fn(MacroContext<E, R>) -> P + Send + Sync + 'static,
+    P: Future<Output = Exit<A, E>> + Send + 'static,
+{
+    let selected = match storage.try_clone() {
+        Ok(selected) => selected,
+        Err(error) => return Effect::construction_refused(storage, error),
+    };
+    let on_capacity = storage.on_capacity;
+    reusable_scoped_in(storage, scopes, move |context| {
+        let prepared = context.into_macro(&selected).map(&factory);
+        async move {
+            match prepared {
+                Ok(pending) => pending.await,
+                Err(error) => runtime::capacity_failure(on_capacity, error),
+            }
+        }
+    })
+}
+
+/// Native-control bridge whose scope and interpreter handoffs are caller-owned.
+pub struct StoredMacroContext<E: Send + 'static, R: Send + Sync + 'static> {
+    /// Environment made available to the operation.
+    env: Arc<R>,
+    /// Execution context retained across this operation.
+    context: Context,
+    /// Scope authority retained through this operation.
+    scope: crate::PreparedScope<E>,
+    /// Application error mapper for refused capacity admission.
+    on_capacity: fn(crate::memory::MemoryError) -> E,
+}
+/// Checkpoint identifying the scoped cleanup boundary of a stored macro body.
+pub struct StoredCheckpoint<E: Send + 'static> {
+    /// Scope position or owned state retained for checkpoint release.
+    checkpoint: crate::scope::prepared::ReservedCheckpoint<E>,
+    /// Execution context retained across this operation.
+    context: Context,
+    /// Backing for terminal publication after the operation finishes.
+    terminal: runtime::PreparedNestedReservation<(), E>,
+}
+// Fields are owned values or handles to independently stable storage. No field
+// is structurally pinned or refers to this record's address, including when E
+// itself is !Unpin; extracting this record never moves a pinned E.
+impl<E: Send + 'static> Unpin for StoredCheckpoint<E> {}
+impl<E: Send + 'static> StoredCheckpoint<E> {
+    /// Release the retained ownership or start its cleanup.
+    async fn release<A: Send + 'static>(self) -> Result<(), Exit<A, E>> {
+        runtime::evaluate_composed_reserved(&self.context, self.terminal, |finish| {
+            self.checkpoint.execute(finish)
+        })
+        .await
+        .into_failure()
+    }
+}
+impl<E: Send + 'static, R: Send + Sync + 'static> StoredMacroContext<E, R> {
+    /// Reuse this admitted owner for existing domain bindings, with explicit
+    /// construction authority for their ordinary Scope interface.
+    fn into_macro(
+        self,
+        storage: &crate::EffectConstruction<R, E>,
+    ) -> Result<MacroContext<E, R>, crate::memory::MemoryError> {
+        let scope = crate::effect_scope! {from_prepared;scope:self.scope,storage:storage,}?;
+        Ok(MacroContext::with_scope(self.env, self.context, scope))
+    }
+
+    /// Attach the selected typed continuation while preserving the current ownership boundary.
+    pub async fn bind<P: StoredAsyncBindable<E, R>, A: Send + 'static>(
+        &self,
+        program: P,
+    ) -> Result<P::Value, Exit<A, E>> {
+        let scope = match self.scope.try_clone() {
+            Ok(scope) => scope,
+            Err(error) => return Err(runtime::capacity_failure(self.on_capacity, error)),
+        };
+        let context = self
+            .context
+            .try_capture()
+            .map_err(|error| runtime::capacity_failure(self.on_capacity, error))?;
+        program
+            .evaluate_stored(
+                Arc::clone(&self.env),
+                crate::NativeContext::from_context(context),
+                scope,
+                self.on_capacity,
+            )
+            .await
+            .into_failure()
+    }
+    /// Record the current scope position for later ordered cleanup.
+    pub fn checkpoint<A: Send + 'static>(&self) -> Result<StoredCheckpoint<E>, Exit<A, E>> {
+        let reserve = || {
+            let pool = self
+                .context
+                .frames()
+                .ok_or(crate::memory::MemoryError::MissingRuntimeStorage)?;
+            let terminal = runtime::PreparedNestedReservation::<(), E>::reserve(pool)?;
+            let checkpoint = self.scope.reserve_checkpoint(pool)?;
+            let context = self.context.try_protected()?;
+            Ok(StoredCheckpoint {
+                checkpoint,
+                context,
+                terminal,
+            })
+        };
+        reserve().map_err(|error| runtime::capacity_failure(self.on_capacity, error))
+    }
+    /// Release ownership back to the selected cleanup boundary.
+    pub async fn release<A: Send + 'static>(
+        &self,
+        checkpoint: StoredCheckpoint<E>,
+    ) -> Result<(), Exit<A, E>> {
+        checkpoint.release().await
+    }
+    /// Yield execution cooperatively through the selected runtime context.
+    pub async fn cooperate<A: Send + 'static>(&self) -> Result<(), Exit<A, E>> {
+        let mut yielded = false;
+        poll_fn(|cx| {
+            if self.context.cancelled() {
+                return Poll::Ready(Err(Exit::Interrupted));
+            }
+            if yielded {
+                Poll::Ready(Ok(()))
+            } else {
+                yielded = true;
+                cx.waker().wake_by_ref();
+                Poll::Pending
+            }
+        })
+        .await
+    }
+}
+/// Reusable scoped control flow. Scope admission precedes the user's factory.
+pub fn reusable_scoped_in<A, E, R, F, P>(
+    storage: &crate::EffectConstruction<R, E>,
+    scopes: &crate::PreparedScopePool<E>,
+    factory: F,
+) -> Effect<A, E, R>
+where
+    A: Send + 'static,
+    E: Send + 'static,
+    R: Send + Sync + 'static,
+    P: Future<Output = Exit<A, E>> + Send + 'static,
+    F: Fn(StoredMacroContext<E, R>) -> P + Send + Sync + 'static,
+{
+    let mapper = storage.on_capacity;
+    Effect::scoped_future_with_storage(storage, scopes, move |env, native, scope| {
+        let pending = native.into_admitted().map(|context| {
+            factory(StoredMacroContext {
+                env,
+                context,
+                scope,
+                on_capacity: mapper,
+            })
+        });
+        async move {
+            match pending {
+                Ok(pending) => pending.await,
+                Err(error) => runtime::capacity_failure(mapper, error),
+            }
+        }
+    })
+}
+
+/// Sealing traits for bindings evaluated with explicitly stored frames.
+mod stored_sealed {
+    /// Private implementation boundary preventing external implementations of this contract.
+    pub trait Sealed {}
+}
+/// Sealed bindings supported by regional asynchronous computation lowering.
+pub trait StoredAsyncBindable<E: Send + 'static, R: Send + Sync + 'static>:
+    stored_sealed::Sealed + Send
+{
+    /// Successful value produced by this computation.
+    type Value: Send + 'static;
+    /// Evaluate the selected computation with explicit construction storage and scope authority.
+    fn evaluate_stored(
+        self,
+        environment: Arc<R>,
+        native: crate::NativeContext,
+        scope: crate::PreparedScope<E>,
+        on_capacity: fn(crate::memory::MemoryError) -> E,
+    ) -> impl Future<Output = Exit<Self::Value, E>> + Send;
+}
+impl<T: Send + Sync + 'static, E: Send + 'static, R: Send + Sync + 'static> stored_sealed::Sealed
+    for ResourceBinding<T, E, R>
+{
+}
+impl<T: Send + Sync + 'static, E: Send + 'static, R: Send + Sync + 'static>
+    StoredAsyncBindable<E, R> for ResourceBinding<T, E, R>
+{
+    /// Success value produced by this description.
+    type Value = ResourceValue<T>;
+    /// Evaluate the operation using the selected stored context.
+    async fn evaluate_stored(
+        self,
+        environment: Arc<R>,
+        native: NativeContext,
+        scope: crate::PreparedScope<E>,
+        on_capacity: fn(crate::memory::MemoryError) -> E,
+    ) -> Exit<Self::Value, E> {
+        crate::scope::prepared::run_ordinary(self, scope, native, environment, on_capacity).await
+    }
+}
+impl<A: Send + 'static, E: Send + 'static, R: Send + Sync + 'static> stored_sealed::Sealed
+    for Effect<A, E, R>
+{
+}
+impl<A: Send + 'static, E: Send + 'static, R: Send + Sync + 'static> StoredAsyncBindable<E, R>
+    for Effect<A, E, R>
+{
+    /// Success value produced by this description.
+    type Value = A;
+    /// Evaluate the operation using the selected stored context.
+    async fn evaluate_stored(
+        self,
+        environment: Arc<R>,
+        native: crate::NativeContext,
+        _scope: crate::PreparedScope<E>,
+        on_capacity: fn(crate::memory::MemoryError) -> E,
+    ) -> Exit<A, E> {
+        let context = match native.into_admitted() {
+            Ok(context) => context,
+            Err(error) => return runtime::capacity_failure(on_capacity, error),
+        };
+        let Some(pool) = context.frames() else {
+            return runtime::capacity_failure(
+                on_capacity,
+                crate::memory::MemoryError::MissingRuntimeStorage,
+            );
+        };
+        let terminal = match runtime::PreparedNestedReservation::<A, E>::reserve(pool) {
+            Ok(terminal) => terminal,
+            Err(error) => return runtime::capacity_failure(on_capacity, error),
+        };
+        let execution = match context.try_capture() {
+            Ok(context) => context,
+            Err(error) => return runtime::capacity_failure(on_capacity, error),
+        };
+        runtime::evaluate_composed_reserved(&context, terminal, |finish| {
+            self.execute(environment, execution, finish)
+        })
+        .await
+    }
+}
+impl<T, E, R, F, M> stored_sealed::Sealed for crate::PreparedResourceBinding<T, E, R, F, M>
+where
+    T: Send + Sync + 'static,
+    E: Send + 'static,
+    R: Send + Sync + 'static,
+    F: Send + Sync + 'static,
+    M: Send + Sync + 'static,
+{
+}
+impl<T, E, R, F, M> StoredAsyncBindable<E, R> for crate::PreparedResourceBinding<T, E, R, F, M>
+where
+    T: Send + Sync + 'static,
+    E: Send + 'static,
+    R: Send + Sync + 'static,
+    F: for<'a> Fn(T, crate::PrimaryOutcomeRef<'a, E>) -> crate::Release<E, R>
+        + Send
+        + Sync
+        + 'static,
+    M: Fn(crate::memory::MemoryError) -> E + Send + Sync + 'static,
+{
+    /// Success value produced by this description.
+    type Value = crate::PreparedResourceValue<T>;
+    /// Evaluate the operation using the selected stored context.
+    async fn evaluate_stored(
+        self,
+        environment: Arc<R>,
+        native: crate::NativeContext,
+        scope: crate::PreparedScope<E>,
+        _: fn(crate::memory::MemoryError) -> E,
+    ) -> Exit<Self::Value, E> {
+        self.run_in_context(scope, native, environment).await
+    }
+}
+impl<T, E, R, F, P, M> stored_sealed::Sealed
+    for crate::PreparedFutureResourceBinding<T, E, R, F, P, M>
+where
+    T: Send + Sync + 'static,
+    E: Send + 'static,
+    R: Send + Sync + 'static,
+    F: Send + Sync + 'static,
+    P: Send + 'static,
+    M: Send + Sync + 'static,
+{
+}
+impl<T, E, R, F, P, M> StoredAsyncBindable<E, R>
+    for crate::PreparedFutureResourceBinding<T, E, R, F, P, M>
+where
+    T: Send + Sync + 'static,
+    E: Send + 'static,
+    R: Send + Sync + 'static,
+    F: for<'a> Fn(T, crate::PrimaryOutcomeRef<'a, E>, Arc<R>, crate::NativeContext) -> P
+        + Send
+        + Sync
+        + 'static,
+    P: Future<Output = Exit<(), E>> + Send + 'static,
+    M: Fn(crate::memory::MemoryError) -> E + Send + Sync + 'static,
+{
+    /// Success value produced by this description.
+    type Value = crate::PreparedResourceValue<T>;
+    /// Evaluate the operation using the selected stored context.
+    async fn evaluate_stored(
+        self,
+        environment: Arc<R>,
+        native: crate::NativeContext,
+        scope: crate::PreparedScope<E>,
+        _: fn(crate::memory::MemoryError) -> E,
+    ) -> Exit<Self::Value, E> {
+        self.run_in_context(scope, native, environment).await
+    }
 }

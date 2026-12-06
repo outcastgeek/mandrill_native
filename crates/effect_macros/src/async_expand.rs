@@ -1,26 +1,34 @@
 //! Lowering of asynchronous Effect control flow.
 
 use proc_macro2::{Ident, Span, TokenStream};
-use quote::{quote, quote_spanned};
+use quote::quote;
 use syn::fold::Fold;
 use syn::spanned::Spanned;
 use syn::{Expr, Stmt};
 use syn::{parse_quote, parse_quote_spanned};
 
-/// Typed target used by async expand.
+/// Cleanup target associating a Rust loop label with a scope checkpoint.
 struct Target {
+    /// Optional Rust loop label associated with this cleanup target.
     label: Option<syn::Lifetime>,
+    /// Generated checkpoint identifying the resources owned by this cleanup target.
     checkpoint: Ident,
+    /// Whether this target may be selected by a `continue` expression.
     continuing: bool,
 }
-/// Typed lower used by async expand.
+/// Async syntax rewriter tracking execution context and nested cleanup targets.
 struct Lower {
+    /// Resolved Effect facade path used by generated cleanup calls.
     path: TokenStream,
+    /// Generated identifier for the async execution context.
     context: Ident,
+    /// Active labeled and unlabeled cleanup targets, ordered by nesting.
     targets: Vec<Target>,
+    /// Counter used to generate distinct checkpoint identifiers.
     checkpoints: usize,
 }
 impl Lower {
+    /// Create a fresh hygienic checkpoint identifier for a nested scope.
     ///
     /// # Returns
     /// Type: `Ident`.
@@ -33,6 +41,7 @@ impl Lower {
             Span::mixed_site(),
         )
     }
+    /// Emit awaited cleanup back to the selected checkpoint.
     ///
     /// # Parameters
     /// - `checkpoint` (`&Ident`): The checkpoint supplied to this operation.
@@ -44,6 +53,7 @@ impl Lower {
         let context = &self.context;
         quote!(if let Err(__effect_failure) = #context.release(#checkpoint).await { return __effect_failure; })
     }
+    /// Lower a block with checkpoint cleanup at its normal and early exits.
     ///
     /// # Parameters
     /// - `block` (`syn::Block`): The block supplied to this operation.
@@ -75,37 +85,39 @@ impl Lower {
             .collect::<Vec<_>>();
         let context = &self.context;
         let yielding = cooperate.then(|| quote!(if let Err(__effect_failure) = #context.cooperate().await { return __effect_failure; }));
-        match checkpoint {
-            Some(checkpoint) => {
+        checkpoint.map_or_else(
+            || parse_quote!({ #yielding #(#statements)* }),
+            |checkpoint| {
                 let close = self.close(&checkpoint);
-                parse_quote!({ let #checkpoint = #context.checkpoint(); #yielding let __effect_value = { #(#statements)* }; #close __effect_value })
-            }
-            None => parse_quote!({ #yielding #(#statements)* }),
-        }
+                let acquire = quote!(match #context.checkpoint() { Ok(checkpoint) => checkpoint, Err(failure) => return failure });
+                parse_quote!({ let #checkpoint = #acquire; #yielding let __effect_value = { #(#statements)* }; #close __effect_value })
+            },
+        )
     }
+    /// Resolve the nearest compatible cleanup target for a break or continue label.
     ///
     /// # Parameters
-    /// - `label` (`&Option<syn::Lifetime>`): The label supplied to this operation.
+    /// - `label` (`Option<&syn::Lifetime>`): The label supplied to this operation.
     /// - `continuing` (`bool`): The continuing supplied to this operation.
     ///
     /// # Returns
     /// Type: `Option<&Ident>`.
     /// Returns the value when present, or `None`.
-    fn target(&self, label: &Option<syn::Lifetime>, continuing: bool) -> Option<&Ident> {
+    fn target(&self, label: Option<&syn::Lifetime>, continuing: bool) -> Option<&Ident> {
         self.targets
             .iter()
             .rev()
             .find(|target| {
                 (!continuing || target.continuing)
-                    && match label {
-                        Some(label) => target.label.as_ref() == Some(label),
-                        None => target.continuing,
-                    }
+                    && label.map_or(target.continuing, |label| {
+                        target.label.as_ref() == Some(label)
+                    })
             })
             .map(|target| &target.checkpoint)
     }
 }
 impl Fold for Lower {
+    /// Keep nested item declarations outside the enclosing async lowering boundary.
     ///
     /// # Parameters
     /// - `item` (`syn::Item`): The item supplied to this operation.
@@ -116,6 +128,7 @@ impl Fold for Lower {
     fn fold_item(&mut self, item: syn::Item) -> syn::Item {
         item
     }
+    /// Rewrite effect steps and control-flow exits while preserving their cleanup boundaries.
     ///
     /// # Parameters
     /// - `expr` (`Expr`): Rust syntax expression parsed or expanded by this macro.
@@ -133,27 +146,26 @@ impl Fold for Lower {
         } else if let Expr::Return(expr) = expr {
             let value = expr
                 .expr
-                .map(|expr| self.fold_expr(*expr))
-                .unwrap_or_else(|| parse_quote!(()));
+                .map_or_else(|| parse_quote!(()), |expr| self.fold_expr(*expr));
             let path = &self.path;
             parse_quote_spanned!(expr.return_token.span.resolved_at(proc_macro2::Span::mixed_site())=> return #path::Exit::Success(#value))
         } else if let Expr::Break(mut expr) = expr {
-            expr.expr = expr.expr.map(|value| Box::map(value, |value| self.fold_expr(value)));
-            match self.target(&expr.label, false) {
+            expr.expr = expr
+                .expr
+                .map(|value| Box::map(value, |value| self.fold_expr(value)));
+            match self.target(expr.label.as_ref(), false) {
                 Some(checkpoint) => {
                     let close = self.close(checkpoint);
                     let label = &expr.label;
-                    match expr.expr {
-                        Some(value) => {
-                            parse_quote!({ let __effect_break_value = #value; #close break #label __effect_break_value })
-                        }
-                        None => parse_quote!({ #close break #label }),
-                    }
+                    expr.expr.map_or_else(
+                        || parse_quote!({ #close break #label }),
+                        |value| parse_quote!({ let __effect_break_value = #value; #close break #label __effect_break_value }),
+                    )
                 }
                 None => Expr::Break(expr),
             }
         } else if let Expr::Continue(expr) = expr {
-            match self.target(&expr.label, true) {
+            match self.target(expr.label.as_ref(), true) {
                 Some(checkpoint) => {
                     let close = self.close(checkpoint);
                     parse_quote_spanned!(expr.span().resolved_at(proc_macro2::Span::mixed_site())=> { #close #expr })
@@ -210,6 +222,7 @@ impl Fold for Lower {
             syn::fold::fold_expr(self, expr)
         }
     }
+    /// Lower nested blocks through the async checkpoint machinery.
     ///
     /// # Parameters
     /// - `block` (`syn::Block`): The block supplied to this operation.
@@ -221,15 +234,22 @@ impl Fold for Lower {
         self.block(block, None, false)
     }
 }
-/// # Parameters
-/// - `statements` (`Vec<Stmt>`): Rust statements parsed and lowered by the procedural macro.
-/// - `path` (`&TokenStream`): Location of the field, file, or configuration value being processed.
-///
-/// # Returns
-/// Type: `TokenStream`.
-/// Returns the expanded Rust tokens.
-pub(crate) fn expand(statements: Vec<Stmt>, path: &TokenStream) -> TokenStream {
-    let context = Ident::new(stringify!(__effect_context), Span::mixed_site());
+/// Use the same break/continue/return and checkpoint lowering with admitted scope storage.
+pub fn expand_stored(
+    statements: Vec<Stmt>,
+    path: &TokenStream,
+    storage: &Expr,
+    scopes: &Expr,
+) -> TokenStream {
+    let context = Ident::new("__effect_context", Span::mixed_site());
+    let selected = Ident::new("__effect_scoped_storage", Span::mixed_site());
+    let owners = Ident::new("__effect_scoped_pool", Span::mixed_site());
+    let mut lower = Lower {
+        path: path.clone(),
+        context: context.clone(),
+        targets: Vec::new(),
+        checkpoints: 0,
+    };
     let prefix_length = statements
         .iter()
         .take_while(|statement| {
@@ -246,36 +266,18 @@ pub(crate) fn expand(statements: Vec<Stmt>, path: &TokenStream) -> TokenStream {
             }
         })
         .count();
-    let mut remaining = statements;
-    let body = remaining.split_off(prefix_length);
-    let prefix = remaining;
-    let mut lower = Lower {
-        path: path.clone(),
-        context: context.clone(),
-        targets: Vec::new(),
-        checkpoints: usize::default(),
-    };
-    let statements = body
+    let mut prefix = statements;
+    let statements = prefix.split_off(prefix_length);
+    let statements = statements
         .into_iter()
         .map(|statement| lower.fold_stmt(statement))
         .collect::<Vec<_>>();
-    quote_spanned!(Span::call_site()=> #path::reusable(move || { #(#prefix)* #path::async_workflow(move |#context| async move { #[allow(unreachable_code)] { #path::Exit::Success({ #(#statements)* }) } }) }))
-}
-
-/// Native control flow for one callback invocation whose captures may be non-Clone.
-pub(crate) fn expand_once(statements: Vec<Stmt>, path: &TokenStream) -> TokenStream {
-    let context = Ident::new("__effect_context", Span::mixed_site());
-    let mut lower = Lower {
-        path: path.clone(),
-        context: context.clone(),
-        targets: Vec::new(),
-        checkpoints: 0,
-    };
-    let body = statements
-        .into_iter()
-        .map(|stmt| lower.fold_stmt(stmt))
-        .collect::<Vec<_>>();
-    quote!(#path::once(move || #path::async_workflow(move |#context| async move {
-        #[allow(unreachable_code)] { #path::Exit::Success({ #(#body)* }) }
-    })))
+    quote!({
+        let #selected = #storage;
+        let #owners = #scopes;
+        #path::reusable_scoped_in(#selected, #owners, move |#context| {
+            #(#prefix)*
+            async move { #[allow(unreachable_code)] { #path::Exit::Success({ #(#statements)* }) } }
+        })
+    })
 }

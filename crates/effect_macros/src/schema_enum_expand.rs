@@ -7,13 +7,16 @@ use syn::punctuated::Punctuated;
 use syn::spanned::Spanned;
 use syn::{Expr, Path, Token, braced, parenthesized};
 
-/// Typed named field used by schema enum expand.
+/// Named variant-payload field paired with its explicitly selected codec.
 struct NamedField {
+    /// Rust identifier for the field or enum variant.
     name: Ident,
+    /// Explicit codec expression selected for the named payload field.
     codec: Expr,
 }
 
 impl Parse for NamedField {
+    /// Parse enum schema fields or variants with explicit tags and payload codecs.
     ///
     /// # Parameters
     /// - `input` (`ParseStream<'_>`): Owned input decoded or consumed by this operation.
@@ -32,19 +35,26 @@ impl Parse for NamedField {
 
 /// Variants of payload used by schema enum expand.
 enum Payload {
+    /// A payload-free enum variant.
     Unit,
-    Tuple(Box<Expr>),
-    Named(Vec<NamedField>),
+    /// A tuple payload using its explicitly selected codec.
+    Tuple(#[doc = "Explicit codec expression for the tuple payload."] Box<Expr>),
+    /// A record payload with ordered named field codecs.
+    Named(#[doc = "Named payload fields and their codecs in source order."] Vec<NamedField>),
 }
 
-/// Typed variant used by schema enum expand.
+/// Enum variant identity, payload shape and explicit wire tag.
 struct Variant {
+    /// Rust identifier for the field or enum variant.
     name: Ident,
+    /// Payload shape and selected codecs for this variant.
     payload: Payload,
+    /// Wire tag explicitly assigned to this enum variant.
     tag: Expr,
 }
 
 impl Parse for Variant {
+    /// Parse enum schema fields or variants with explicit tags and payload codecs.
     ///
     /// # Parameters
     /// - `input` (`ParseStream<'_>`): Owned input decoded or consumed by this operation.
@@ -78,17 +88,24 @@ impl Parse for Variant {
     }
 }
 
-/// Typed schema enum input used by schema enum expand.
-pub(crate) struct SchemaEnumInput {
+/// Tagged enum schema declaration with explicit codecs, parse policy and prepared options.
+pub struct SchemaEnumInput {
+    /// Rust enum path constructed by the generated codec.
     enum_path: Path,
+    /// Enum variant declarations in source order.
     variants: Vec<Variant>,
+    /// Wire-object property containing the selected variant tag.
     tag_field: Expr,
+    /// Wire-object property containing the variant payload.
     content_field: Expr,
+    /// Runtime parse-policy expression selected for the enum schema.
     policy: Expr,
+    /// Optional explicit memory options selecting prepared enum lowering.
     prepared_options: Option<Vec<(Ident, Expr)>>,
 }
 
 impl Parse for SchemaEnumInput {
+    /// Parse enum schema fields or variants with explicit tags and payload codecs.
     ///
     /// # Parameters
     /// - `input` (`ParseStream<'_>`): Owned input decoded or consumed by this operation.
@@ -118,6 +135,7 @@ impl Parse for SchemaEnumInput {
     }
 }
 impl SchemaEnumInput {
+    /// Parse an enum schema with explicitly selected prepared memory options.
     pub(crate) fn parse_prepared(input: ParseStream<'_>) -> syn::Result<Self> {
         input.parse::<Token![enum]>()?;
         let enum_path = input.parse()?;
@@ -176,6 +194,7 @@ impl SchemaEnumInput {
     }
 }
 
+/// Require a named field followed by its schema expression.
 ///
 /// # Parameters
 /// - `input` (`ParseStream<'_>`): Owned input decoded or consumed by this operation.
@@ -199,8 +218,8 @@ fn named_expr(input: ParseStream<'_>, expected: &str) -> syn::Result<Expr> {
     Ok(value)
 }
 
-/// Expand tagged variants, anchoring named encoders in JsonValue::Object before
-/// property insertion so consumers need no map type annotation or serde_json import.
+/// Expand tagged variants, anchoring named encoders in `JsonValue::Object` before
+/// property insertion so consumers need no map type annotation or `serde_json` import.
 /// Mixed-site encoder locals remain distinct from every user payload field.
 ///
 /// # Parameters
@@ -208,7 +227,7 @@ fn named_expr(input: ParseStream<'_>, expected: &str) -> syn::Result<Expr> {
 ///
 /// # Returns
 /// Type: `syn::Result<TokenStream>`.
-pub(crate) fn expand(input: SchemaEnumInput) -> syn::Result<TokenStream> {
+pub fn expand(input: &SchemaEnumInput) -> syn::Result<TokenStream> {
     if input.prepared_options.is_some() {
         return expand_prepared(input);
     }
@@ -248,122 +267,7 @@ pub(crate) fn expand(input: SchemaEnumInput) -> syn::Result<TokenStream> {
                 }),
                 quote!(|inner| #enum_path::#name(inner)),
             ),
-            Payload::Named(fields) => {
-                let encoded_value = Ident::new("__effect_variant_encoded", Span::mixed_site());
-                let object_map = Ident::new("__effect_variant_object", Span::mixed_site());
-                let mut seen = std::collections::BTreeSet::new();
-                for field in fields {
-                    if !seen.insert(field.name.to_string()) {
-                        return Err(syn::Error::new(field.name.span(), "duplicate enum field"));
-                    }
-                }
-                let field_names: Vec<_> = fields.iter().map(|field| &field.name).collect();
-                let codecs: Vec<_> = fields
-                    .iter()
-                    .enumerate()
-                    .map(|(index, _)| format_ident!("__effect_variant_codec_{index}"))
-                    .collect();
-                let decoders: Vec<_> = fields
-                    .iter()
-                    .enumerate()
-                    .map(|(index, _)| format_ident!("__effect_variant_decoder_{index}"))
-                    .collect();
-                let definitions = fields.iter().zip(&codecs).map(|(field, codec)| {
-                    let value = &field.codec;
-                    quote_spanned!(value.span().resolved_at(proc_macro2::Span::mixed_site())=> let #codec = #value;)
-                });
-                let decoder_definitions = codecs
-                    .iter()
-                    .zip(&decoders)
-                    .map(|(codec, decoder)| quote!(let #decoder = #codec.clone();));
-                let properties = field_names.iter().zip(&codecs).map(|(field, codec)| {
-                    quote!(#effect::SchemaProperty::new(
-                        stringify!(#field), #codec.ast().clone(), true, None,
-                    )?)
-                });
-                let decoded = field_names.iter().zip(&decoders).map(|(field, codec)| {
-                    quote!(let #field = #codec.decode_ref(
-                        object.get(stringify!(#field)).ok_or_else(||
-                            #effect::SchemaIssue::new(
-                                #effect::SchemaIssueKind::MissingField(
-                                    ::std::sync::Arc::from(stringify!(#field)),
-                                )
-                            )
-                        )?
-                    ).map_err(|issue| issue.at(#effect::IssueSegment::Field(
-                        ::std::sync::Arc::from(stringify!(#field)),
-                    )))?;)
-                });
-                let encoded = field_names.iter().zip(&codecs).map(|(field, codec)| {
-                    quote!(#object_map.insert(
-                        stringify!(#field).into(),
-                        #codec.encode_ref(#field).map_err(|issue|
-                            issue.at(#effect::IssueSegment::Field(
-                                ::std::sync::Arc::from(stringify!(#field)),
-                            ))
-                        )?,
-                    );)
-                });
-                let preparation = quote! {
-                    #(#definitions)*
-                    let __effect_variant_ast = #effect::SchemaAst::object(
-                        vec![#(#properties),*], __effect_schema_policy.unknown_fields,
-                    )?;
-                    #(#decoder_definitions)*
-                    let __effect_variant_payload = #effect::PureCodec::with_ast(
-                        __effect_variant_ast,
-                        move |encoded| {
-                            let #effect::JsonValue::Object(object) = encoded else {
-                                return Err(#effect::SchemaIssue::new(
-                                    #effect::SchemaIssueKind::TypeMismatch {
-                                        expected: #effect::ValueKind::Record,
-                                        actual: #effect::value_kind(encoded),
-                                    }
-                                ));
-                            };
-                            if __effect_schema_policy.unknown_fields
-                                == #effect::UnknownFields::Reject {
-                                for key in object.keys() {
-                                    if ![#(stringify!(#field_names)),*]
-                                        .contains(&key.as_str()) {
-                                        return Err(#effect::SchemaIssue::new(
-                                            #effect::SchemaIssueKind::UnknownField(
-                                                ::std::sync::Arc::from(key.as_str()),
-                                            )
-                                        ));
-                                    }
-                                }
-                            }
-                            #(#decoded)*
-                            Ok(#enum_path::#name { #(#field_names),* })
-                        },
-                        move |value: &#enum_path| {
-                            let #enum_path::#name { #(#field_names),* } = value else {
-                                return Err(#effect::SchemaIssue::new(
-                                    #effect::SchemaIssueKind::InvalidTag
-                                ));
-                            };
-                            let mut #encoded_value = #effect::JsonValue::Object(
-                                ::core::default::Default::default(),
-                            );
-                            if let #effect::JsonValue::Object(#object_map) = &mut #encoded_value {
-                                #(#encoded)*
-                            }
-                            Ok(#encoded_value)
-                        },
-                    );
-                };
-                (
-                    preparation,
-                    quote!(__effect_variant_payload),
-                    quote!(|value: &#enum_path| {
-                        if matches!(value, #enum_path::#name { .. }) {
-                            Some(value)
-                        } else { None }
-                    }),
-                    quote!(|value| value),
-                )
-            }
+            Payload::Named(fields) => ordinary_named_payload(fields, &effect, enum_path, name)?,
         };
         registrations.push(
             quote_spanned!(name.span().resolved_at(proc_macro2::Span::mixed_site())=> {
@@ -386,7 +290,237 @@ pub(crate) fn expand(input: SchemaEnumInput) -> syn::Result<TokenStream> {
     )
 }
 
-fn expand_prepared(input: SchemaEnumInput) -> syn::Result<TokenStream> {
+/// Generate an ordinary codec for a named enum-variant payload.
+fn ordinary_named_payload(
+    fields: &[NamedField],
+    effect: &TokenStream,
+    enum_path: &Path,
+    name: &Ident,
+) -> syn::Result<(TokenStream, TokenStream, TokenStream, TokenStream)> {
+    let encoded_value = Ident::new("__effect_variant_encoded", Span::mixed_site());
+    let object_map = Ident::new("__effect_variant_object", Span::mixed_site());
+    let mut seen = std::collections::BTreeSet::new();
+    for field in fields {
+        if !seen.insert(field.name.to_string()) {
+            return Err(syn::Error::new(field.name.span(), "duplicate enum field"));
+        }
+    }
+    let field_names: Vec<_> = fields.iter().map(|field| &field.name).collect();
+    let codecs: Vec<_> = fields
+        .iter()
+        .enumerate()
+        .map(|(index, _)| format_ident!("__effect_variant_codec_{index}"))
+        .collect();
+    let decoders: Vec<_> = fields
+        .iter()
+        .enumerate()
+        .map(|(index, _)| format_ident!("__effect_variant_decoder_{index}"))
+        .collect();
+    let definitions = fields.iter().zip(&codecs).map(|(field, codec)| {
+        let value = &field.codec;
+        quote_spanned!(value.span().resolved_at(proc_macro2::Span::mixed_site())=> let #codec = #value;)
+    });
+    let decoder_definitions = codecs
+        .iter()
+        .zip(&decoders)
+        .map(|(codec, decoder)| quote!(let #decoder = #codec.clone();));
+    let properties = field_names.iter().zip(&codecs).map(|(field, codec)| {
+        quote!(#effect::SchemaProperty::new(
+            stringify!(#field), #codec.ast().clone(), true, None,
+        )?)
+    });
+    let decoded = field_names.iter().zip(&decoders).map(|(field, codec)| {
+        quote!(let #field = #codec.decode_ref(
+            object.get(stringify!(#field)).ok_or_else(||
+                #effect::SchemaIssue::new(
+                    #effect::SchemaIssueKind::MissingField(
+                        ::std::sync::Arc::from(stringify!(#field)),
+                    )
+                )
+            )?
+        ).map_err(|issue| issue.at(#effect::IssueSegment::Field(
+            ::std::sync::Arc::from(stringify!(#field)),
+        )))?;)
+    });
+    let encoded = field_names.iter().zip(&codecs).map(|(field, codec)| {
+        quote!(#object_map.insert(
+            stringify!(#field).into(),
+            #codec.encode_ref(#field).map_err(|issue|
+                issue.at(#effect::IssueSegment::Field(
+                    ::std::sync::Arc::from(stringify!(#field)),
+                ))
+            )?,
+        );)
+    });
+    let decode = ordinary_named_decoder(effect, enum_path, name, &field_names, decoded);
+    let preparation = quote! {
+        #(#definitions)*
+        let __effect_variant_ast = #effect::SchemaAst::object(
+            vec![#(#properties),*], __effect_schema_policy.unknown_fields,
+        )?;
+        #(#decoder_definitions)*
+        let __effect_variant_payload = #effect::PureCodec::with_ast(
+            __effect_variant_ast,
+            #decode,
+            move |value: &#enum_path| {
+                let #enum_path::#name { #(#field_names),* } = value else {
+                    return Err(#effect::SchemaIssue::new(
+                        #effect::SchemaIssueKind::InvalidTag
+                    ));
+                };
+                let mut #encoded_value = #effect::JsonValue::Object(
+                    ::core::default::Default::default(),
+                );
+                if let #effect::JsonValue::Object(#object_map) = &mut #encoded_value {
+                    #(#encoded)*
+                }
+                Ok(#encoded_value)
+            },
+        );
+    };
+    Ok((
+        preparation,
+        quote!(__effect_variant_payload),
+        quote!(|value: &#enum_path| {
+            if matches!(value, #enum_path::#name { .. }) {
+                Some(value)
+            } else { None }
+        }),
+        quote!(|value| value),
+    ))
+}
+
+/// Emit named-payload decoding and reconstruction of the selected enum variant.
+fn ordinary_named_decoder(
+    effect: &TokenStream,
+    enum_path: &Path,
+    name: &Ident,
+    field_names: &[&Ident],
+    decoded: impl Iterator<Item = TokenStream>,
+) -> TokenStream {
+    quote! {
+        move |encoded| {
+            let #effect::JsonValue::Object(object) = encoded else {
+                return Err(#effect::SchemaIssue::new(
+                    #effect::SchemaIssueKind::TypeMismatch {
+                        expected: #effect::ValueKind::Record,
+                        actual: #effect::value_kind(encoded),
+                    }
+                ));
+            };
+            if __effect_schema_policy.unknown_fields
+                == #effect::UnknownFields::Reject {
+                for key in object.keys() {
+                    if ![#(stringify!(#field_names)),*]
+                        .contains(&key.as_str()) {
+                        return Err(#effect::SchemaIssue::new(
+                            #effect::SchemaIssueKind::UnknownField(
+                                ::std::sync::Arc::from(key.as_str()),
+                            )
+                        ));
+                    }
+                }
+            }
+            #(#decoded)*
+            Ok(#enum_path::#name { #(#field_names),* })
+        }
+    }
+}
+
+/// Emit the prepared named-variant payload codec at its original registration phase.
+fn prepared_named_payload(
+    fields: &[NamedField],
+    codecs: &[Ident],
+    effect: &TokenStream,
+    enum_path: &Path,
+    name: &Ident,
+    policy: &Ident,
+    output: &Ident,
+) -> (TokenStream, TokenStream, TokenStream, TokenStream) {
+    let names: Vec<_> = fields.iter().map(|field| &field.name).collect();
+    let dec: Vec<_> = codecs
+        .iter()
+        .enumerate()
+        .map(|(i, _)| format_ident!("__effect_enum_dec_{i}", span = Span::mixed_site()))
+        .collect();
+    let val: Vec<_> = codecs
+        .iter()
+        .enumerate()
+        .map(|(i, _)| format_ident!("__effect_enum_val_{i}", span = Span::mixed_site()))
+        .collect();
+    let wr: Vec<_> = codecs
+        .iter()
+        .enumerate()
+        .map(|(i, _)| format_ident!("__effect_enum_wr_{i}", span = Span::mixed_site()))
+        .collect();
+    let name_handles: Vec<_> = names
+        .iter()
+        .enumerate()
+        .map(|(i, _)| format_ident!("__effect_enum_name_{i}", span = Span::mixed_site()))
+        .collect();
+    let decode_names: Vec<_> = names
+        .iter()
+        .enumerate()
+        .map(|(i, _)| format_ident!("__effect_enum_decode_name_{i}", span = Span::mixed_site()))
+        .collect();
+    let encode_names: Vec<_> = names
+        .iter()
+        .enumerate()
+        .map(|(i, _)| format_ident!("__effect_enum_encode_name_{i}", span = Span::mixed_site()))
+        .collect();
+    let validate_names: Vec<_> = names
+        .iter()
+        .enumerate()
+        .map(|(i, _)| format_ident!("__effect_enum_validate_name_{i}", span = Span::mixed_site()))
+        .collect();
+    let write_names: Vec<_> = names
+        .iter()
+        .enumerate()
+        .map(|(i, _)| format_ident!("__effect_enum_write_name_{i}", span = Span::mixed_site()))
+        .collect();
+    let name_bindings = names.iter().zip(&name_handles).zip(&decode_names).zip(&encode_names).zip(&validate_names).zip(&write_names).map(|(((((name,base),decode),encode),validate),write)| quote!(let #base: ::std::sync::Arc<str> = ::std::sync::Arc::from(stringify!(#name)); let #decode=::std::sync::Arc::clone(&#base); let #encode=::std::sync::Arc::clone(&#base); let #validate=::std::sync::Arc::clone(&#base); let #write=::std::sync::Arc::clone(&#base);));
+    let properties=names.iter().zip(codecs).map(|(n,c)|quote_spanned!(Span::mixed_site()=>#effect::SchemaProperty::new(stringify!(#n),#c.ast().clone(),true,None)?));
+    let dec_clones = dec
+        .iter()
+        .zip(codecs)
+        .map(|(a, b)| quote!(let #a=#b.clone();));
+    let val_clones = val
+        .iter()
+        .zip(codecs)
+        .map(|(a, b)| quote!(let #a=#b.clone();));
+    let wr_clones = wr
+        .iter()
+        .zip(codecs)
+        .map(|(a, b)| quote!(let #a=#b.clone();));
+    let decode=names.iter().zip(&dec).zip(&decode_names).map(|((n,c),name)|quote_spanned!(Span::mixed_site()=>let #n = {let __child = __encoded.try_get(stringify!(#n)).map_err(|e|#effect::SchemaIssue::new(#effect::SchemaIssueKind::Memory(e)))?.ok_or_else(||#effect::SchemaIssue::new(#effect::SchemaIssueKind::MissingField(::std::sync::Arc::clone(&#name))))?;let __context = __context.map(|c|c.child(#effect::IssueSegment::Field(::std::sync::Arc::clone(&#name)))).transpose()?;#c.decode_in_ref(&__child,__context.as_ref()).map_err(|e|#effect::prepared_issue_at(__context.as_ref(), e, #effect::IssueSegment::Field(::std::sync::Arc::clone(&#name))))?};));
+    let encode=names.iter().zip(codecs).zip(&encode_names).map(|((n,c),name)|quote_spanned!(Span::mixed_site()=>__object.insert(stringify!(#n),||{let __context=__context.map(|c|c.child(#effect::IssueSegment::Field(::std::sync::Arc::clone(&#name)))).transpose()?;#c.encode_in_ref(#n,__context.as_ref()).map_err(|e|#effect::prepared_issue_at(__context.as_ref(), e, #effect::IssueSegment::Field(::std::sync::Arc::clone(&#name))))})?;));
+    let validate=names.iter().zip(&val).zip(&validate_names).map(|((n,c),name)|quote_spanned!(Span::mixed_site()=>{let __context=__context.map(|c|c.child(#effect::IssueSegment::Field(::std::sync::Arc::clone(&#name)))).transpose()?;#c.validate_in_ref(#n,__context.as_ref()).map_err(|e|#effect::prepared_issue_at(__context.as_ref(), e, #effect::IssueSegment::Field(::std::sync::Arc::clone(&#name))))?;}));
+    let write_fields=names.iter().zip(&wr).zip(&write_names).map(|((n,c),name)|quote_spanned!(Span::mixed_site()=>__writer.property(stringify!(#n))?;#c.write_into(#n,__writer).map_err(|e|__writer.issue_at(e, #effect::IssueSegment::Field(::std::sync::Arc::clone(&#name))))?;));
+    let prep = quote_spanned! {Span::mixed_site()=>
+        let __ast=#effect::SchemaAst::object(vec![#(#properties),*],#policy.unknown_fields)?;
+        let __has_validator=true #(&& #codecs.has_type_validator())*;
+        let __has_writer=true #(&& #codecs.has_writer())*;
+        #(#dec_clones)* #(#val_clones)* #(#wr_clones)* #(#name_bindings)*
+        let __output=#output.clone();
+        let __decode_output=#output.clone();
+        let __codec=#effect::PureCodec::with_context_ast(__ast,move|__encoded: &#effect::SharedPreparedJsonValue,__context|{
+            let __view=__encoded.view(); if !matches!(__view.kind(),Some(#effect::PreparedJsonKind::Object)){return Err(#effect::SchemaIssue::new(#effect::SchemaIssueKind::TypeMismatch{expected:#effect::ValueKind::Record,actual:#effect::prepared_view_kind(__view)?}));}
+            if #policy.unknown_fields==#effect::UnknownFields::Reject {let mut __child=__view.first_child();while let Some(__item)=__child{let __key=__item.property_name().ok_or_else(||#effect::SchemaIssue::new(#effect::SchemaIssueKind::InvalidDefinition))?;if ![#(stringify!(#names)),*].contains(&__key){return Err(#effect::prepared_unknown_field(__context,__decode_output.issue_memory(),__key));}__child=__item.next_sibling();}}
+            #(#decode)* Ok(#enum_path::#name{#(#names),*})
+        },move|__value: &#enum_path,__context|{let #enum_path::#name{#(#names),*}=__value else{return Err(#effect::SchemaIssue::new(#effect::SchemaIssueKind::InvalidTag));};let __active=__context.map_or(#policy,|c|c.policy().parse);let mut __object=__output.admit_object(__active)?;#(#encode)* __object.finish()});
+        let __codec=if __has_validator{__codec.with_context_type_validator(move|__value,__context|{let #enum_path::#name{#(#names),*}=__value else{return Err(#effect::SchemaIssue::new(#effect::SchemaIssueKind::InvalidTag));};#(#validate)* Ok(())})}else{__codec};
+        let __codec=if __has_writer{__codec.with_writer(move|__value,__writer|{let #enum_path::#name{#(#names),*}=__value else{return Err(#effect::SchemaIssue::new(#effect::SchemaIssueKind::InvalidTag));};__writer.begin_object()?;#(#write_fields)* __writer.end_object()})}else{__codec};
+    };
+    (
+        prep,
+        quote_spanned!(Span::mixed_site()=>__codec),
+        quote!(|value: &#enum_path|if matches!(value,#enum_path::#name{..}){Some(value)}else{None}),
+        quote!(|value| value),
+    )
+}
+
+/// Generate a tagged enum codec with its explicitly selected prepared options.
+fn expand_prepared(input: &SchemaEnumInput) -> syn::Result<TokenStream> {
     let effect = crate::expand::effect_crate_path()?;
     let enum_path = &input.enum_path;
     if input.variants.is_empty() {
@@ -464,96 +598,7 @@ fn expand_prepared(input: SchemaEnumInput) -> syn::Result<TokenStream> {
                 )
             }
             Payload::Named(fields) => {
-                let names: Vec<_> = fields.iter().map(|field| &field.name).collect();
-                let dec: Vec<_> = codecs
-                    .iter()
-                    .enumerate()
-                    .map(|(i, _)| format_ident!("__effect_enum_dec_{i}", span = Span::mixed_site()))
-                    .collect();
-                let val: Vec<_> = codecs
-                    .iter()
-                    .enumerate()
-                    .map(|(i, _)| format_ident!("__effect_enum_val_{i}", span = Span::mixed_site()))
-                    .collect();
-                let wr: Vec<_> = codecs
-                    .iter()
-                    .enumerate()
-                    .map(|(i, _)| format_ident!("__effect_enum_wr_{i}", span = Span::mixed_site()))
-                    .collect();
-                let name_handles: Vec<_> = names
-                    .iter()
-                    .enumerate()
-                    .map(|(i, _)| {
-                        format_ident!("__effect_enum_name_{i}", span = Span::mixed_site())
-                    })
-                    .collect();
-                let decode_names: Vec<_> = names
-                    .iter()
-                    .enumerate()
-                    .map(|(i, _)| {
-                        format_ident!("__effect_enum_decode_name_{i}", span = Span::mixed_site())
-                    })
-                    .collect();
-                let encode_names: Vec<_> = names
-                    .iter()
-                    .enumerate()
-                    .map(|(i, _)| {
-                        format_ident!("__effect_enum_encode_name_{i}", span = Span::mixed_site())
-                    })
-                    .collect();
-                let validate_names: Vec<_> = names
-                    .iter()
-                    .enumerate()
-                    .map(|(i, _)| {
-                        format_ident!("__effect_enum_validate_name_{i}", span = Span::mixed_site())
-                    })
-                    .collect();
-                let write_names: Vec<_> = names
-                    .iter()
-                    .enumerate()
-                    .map(|(i, _)| {
-                        format_ident!("__effect_enum_write_name_{i}", span = Span::mixed_site())
-                    })
-                    .collect();
-                let name_bindings = names.iter().zip(&name_handles).zip(&decode_names).zip(&encode_names).zip(&validate_names).zip(&write_names).map(|(((((name,base),decode),encode),validate),write)| quote!(let #base: ::std::sync::Arc<str> = ::std::sync::Arc::from(stringify!(#name)); let #decode=::std::sync::Arc::clone(&#base); let #encode=::std::sync::Arc::clone(&#base); let #validate=::std::sync::Arc::clone(&#base); let #write=::std::sync::Arc::clone(&#base);));
-                let properties=names.iter().zip(&codecs).map(|(n,c)|quote_spanned!(Span::mixed_site()=>#effect::SchemaProperty::new(stringify!(#n),#c.ast().clone(),true,None)?));
-                let dec_clones = dec
-                    .iter()
-                    .zip(&codecs)
-                    .map(|(a, b)| quote!(let #a=#b.clone();));
-                let val_clones = val
-                    .iter()
-                    .zip(&codecs)
-                    .map(|(a, b)| quote!(let #a=#b.clone();));
-                let wr_clones = wr
-                    .iter()
-                    .zip(&codecs)
-                    .map(|(a, b)| quote!(let #a=#b.clone();));
-                let decode=names.iter().zip(&dec).zip(&decode_names).map(|((n,c),name)|quote_spanned!(Span::mixed_site()=>let #n = {let __child = __encoded.try_get(stringify!(#n)).map_err(|e|#effect::SchemaIssue::new(#effect::SchemaIssueKind::Memory(e)))?.ok_or_else(||#effect::SchemaIssue::new(#effect::SchemaIssueKind::MissingField(::std::sync::Arc::clone(&#name))))?;let __context = __context.map(|c|c.child(#effect::IssueSegment::Field(::std::sync::Arc::clone(&#name)))).transpose()?;#c.decode_in_ref(&__child,__context.as_ref()).map_err(|e|#effect::prepared_issue_at(__context.as_ref(), e, #effect::IssueSegment::Field(::std::sync::Arc::clone(&#name))))?};));
-                let encode=names.iter().zip(&codecs).zip(&encode_names).map(|((n,c),name)|quote_spanned!(Span::mixed_site()=>__object.insert(stringify!(#n),||{let __context=__context.map(|c|c.child(#effect::IssueSegment::Field(::std::sync::Arc::clone(&#name)))).transpose()?;#c.encode_in_ref(#n,__context.as_ref()).map_err(|e|#effect::prepared_issue_at(__context.as_ref(), e, #effect::IssueSegment::Field(::std::sync::Arc::clone(&#name))))})?;));
-                let validate=names.iter().zip(&val).zip(&validate_names).map(|((n,c),name)|quote_spanned!(Span::mixed_site()=>{let __context=__context.map(|c|c.child(#effect::IssueSegment::Field(::std::sync::Arc::clone(&#name)))).transpose()?;#c.validate_in_ref(#n,__context.as_ref()).map_err(|e|#effect::prepared_issue_at(__context.as_ref(), e, #effect::IssueSegment::Field(::std::sync::Arc::clone(&#name))))?;}));
-                let write_fields=names.iter().zip(&wr).zip(&write_names).map(|((n,c),name)|quote_spanned!(Span::mixed_site()=>__writer.property(stringify!(#n))?;#c.write_into(#n,__writer).map_err(|e|__writer.issue_at(e, #effect::IssueSegment::Field(::std::sync::Arc::clone(&#name))))?;));
-                let prep = quote_spanned! {Span::mixed_site()=>
-                    let __ast=#effect::SchemaAst::object(vec![#(#properties),*],#policy.unknown_fields)?;
-                    let __has_validator=true #(&& #codecs.has_type_validator())*;
-                    let __has_writer=true #(&& #codecs.has_writer())*;
-                    #(#dec_clones)* #(#val_clones)* #(#wr_clones)* #(#name_bindings)*
-                    let __output=#output.clone();
-                    let __decode_output=#output.clone();
-                    let __codec=#effect::PureCodec::with_context_ast(__ast,move|__encoded: &#effect::SharedPreparedJsonValue,__context|{
-                        let __view=__encoded.view(); if !matches!(__view.kind(),Some(#effect::PreparedJsonKind::Object)){return Err(#effect::SchemaIssue::new(#effect::SchemaIssueKind::TypeMismatch{expected:#effect::ValueKind::Record,actual:#effect::prepared_view_kind(__view)?}));}
-                        if #policy.unknown_fields==#effect::UnknownFields::Reject {let mut __child=__view.first_child();while let Some(__item)=__child{let __key=__item.property_name().ok_or_else(||#effect::SchemaIssue::new(#effect::SchemaIssueKind::InvalidDefinition))?;if ![#(stringify!(#names)),*].contains(&__key){return Err(#effect::prepared_unknown_field(__context,__decode_output.issue_memory(),__key));}__child=__item.next_sibling();}}
-                        #(#decode)* Ok(#enum_path::#name{#(#names),*})
-                    },move|__value: &#enum_path,__context|{let #enum_path::#name{#(#names),*}=__value else{return Err(#effect::SchemaIssue::new(#effect::SchemaIssueKind::InvalidTag));};let __active=__context.map_or(#policy,|c|c.policy().parse);let mut __object=__output.admit_object(__active)?;#(#encode)* __object.finish()});
-                    let __codec=if __has_validator{__codec.with_context_type_validator(move|__value,__context|{let #enum_path::#name{#(#names),*}=__value else{return Err(#effect::SchemaIssue::new(#effect::SchemaIssueKind::InvalidTag));};#(#validate)* Ok(())})}else{__codec};
-                    let __codec=if __has_writer{__codec.with_writer(move|__value,__writer|{let #enum_path::#name{#(#names),*}=__value else{return Err(#effect::SchemaIssue::new(#effect::SchemaIssueKind::InvalidTag));};__writer.begin_object()?;#(#write_fields)* __writer.end_object()})}else{__codec};
-                };
-                (
-                    prep,
-                    quote_spanned!(Span::mixed_site()=>__codec),
-                    quote!(|value: &#enum_path|if matches!(value,#enum_path::#name{..}){Some(value)}else{None}),
-                    quote!(|value| value),
-                )
+                prepared_named_payload(fields, &codecs, &effect, enum_path, name, &policy, &output)
             }
         };
         registrations.push(

@@ -1,33 +1,54 @@
 //! Race selects at the child's business continuation, then drains BOTH real
 //! provider settlements. A driver lost before that continuation also selects.
-//! It reuses the same Fork, Join, Scope Closing and poll_drive machinery.
+//! It reuses the same Fork, Join, Scope Closing and `poll_drive` machinery.
 use super::super::resource::Closing;
 use super::super::scope_binding::{Construction, ScopeConstruction};
-use super::*;
+use super::{
+    AssertUnwindSafe, Budget, Bytes, Cancel, Consume, Context, Continuation, Defect, Demand,
+    Description, DriveContext, Environment, Exit, Finish, Fork, ForkAdmission, FramePool,
+    FrameReservation, Future, HasPreparedProvider, Join, JoinAdmission, Layout, MemoryError, Mutex,
+    Once, Pending, PhantomData, Pin, Poll, PollContext, PreparedCancellationWait, PreparedFiber,
+    PreparedMemory, PreparedRunContext, PreparedScope, Publication, RegionId, ResultStore,
+    ScopePermit, Slot, Spec, Step, Store, Task, TaskProvider, Transition, Waker, catch_unwind,
+    poll_drive,
+};
 use crate::{PreparedScopeLimits, PreparedScopePool};
 
+/// Identity of the branch associated with a result or wake.
 #[derive(Clone, Copy)]
 enum Side {
+    /// Operation or result corresponding to the left branch.
     Left,
+    /// Operation or result corresponding to the right branch.
     Right,
 }
+/// Concrete storage or execution authority selected for this operation.
 struct Selected {
+    /// Branch selected to publish the race result.
     winner: Option<Side>,
+    /// Observer state retained until readiness or abandonment.
     waiter: Option<Waker>,
 }
+/// Retains the chosen context and backing across dispatch.
 struct Selection {
+    /// Owned value or retained view used by this state.
     value: Environment<Mutex<Selected>>,
 }
+/// Retained marker identifying the current traversal or transition.
 pub(super) struct Mark {
+    /// Selected execution authority retained across this phase.
     selection: Selection,
+    /// Branch identity carried with the observed result.
     side: Side,
 }
 impl Mark {
+    /// Publish the completed operation and notify its consumer.
     pub(super) fn complete(self) {
         self.selection.choose(self.side);
     }
 }
 impl Selection {
+    /// Prepare the backing needed by this operation before it starts.
     fn prepare<V: Send + 'static, E: Send + 'static>(
         frames: &FramePool<'static>,
         context: &PreparedRunContext<V, E>,
@@ -39,6 +60,7 @@ impl Selection {
         }));
         Ok(Self { value })
     }
+    /// Record the observed state of the selected branch.
     fn mark(&self, side: Side) -> Result<Mark, MemoryError> {
         Ok(Mark {
             selection: Self {
@@ -47,6 +69,7 @@ impl Selection {
             side,
         })
     }
+    /// Select a race winner from the recorded branch state.
     fn choose(&self, side: Side) {
         let wake = self.value.with(|value| {
             let mut selected = value
@@ -63,7 +86,8 @@ impl Selection {
             wake.wake();
         }
     }
-    fn poll(&self, cx: &mut Context<'_>) -> Result<Option<Side>, Defect> {
+    /// Poll the active state, retaining unfinished work for the next wake.
+    fn poll(&self, cx: &Context<'_>) -> Result<Option<Side>, Defect> {
         let waiter = cx.waker().clone();
         let (winner, old) = self.value.with(|value| {
             let mut selected = value
@@ -78,11 +102,16 @@ impl Selection {
         Ok(winner)
     }
 }
+/// Description racing two prepared children and settling the losing child's cleanup.
 pub struct Race<L, R, KL = TaskProvider, KR = TaskProvider> {
+    /// Left-hand input, description, or admitted branch.
     left: L,
+    /// Right-hand input, description, or admitted branch.
     right: R,
+    /// Tracks type relationships without storing an additional value.
     marker: PhantomData<fn() -> (KL, KR)>,
 }
+/// Construct a race description using the selected child programs.
 #[must_use]
 pub fn race<L, R>(left: L, right: R) -> Race<L, R>
 where
@@ -96,6 +125,7 @@ where
         marker: PhantomData,
     }
 }
+/// Construct a race description with an explicitly selected prepared provider.
 #[must_use]
 pub fn race_on<L, R, KL, KR>(left: L, right: R) -> Race<L, R, KL, KR>
 where
@@ -112,11 +142,16 @@ where
         marker: PhantomData,
     }
 }
+/// Reusable provisioned backing for race execution.
 pub struct Storage<LS, RS, E: Send + 'static> {
+    /// Left-hand input, description, or admitted branch.
     left: LS,
+    /// Right-hand input, description, or admitted branch.
     right: RS,
+    /// Provisioned backing for scopes opened by this operation.
     scopes: PreparedScopePool<E>,
 }
+/// Admitted controls kept through registration and readiness.
 struct WaitControls<
     L: Description,
     R: Description<Value = L::Value, Error = L::Error, Env = L::Env>,
@@ -127,26 +162,46 @@ struct WaitControls<
     L::Env:
         HasPreparedProvider<L::Value, L::Error, KL> + HasPreparedProvider<L::Value, L::Error, KR>,
 {
+    /// Join state for the left branch.
     left_join: JoinAdmission<L::Value, L::Error, Budget<L, KL>, V>,
+    /// Join state for the right branch.
     right_join: JoinAdmission<R::Value, R::Error, Budget<R, KR>, V>,
+    /// Backing for the left branch outcome.
     left_store: Store<L::Value, L::Error>,
+    /// Backing for the right branch outcome.
     right_store: Store<L::Value, L::Error>,
+    /// Outcome recorded for the left branch.
     left_result: Slot<Exit<L::Value, L::Error>>,
+    /// Outcome recorded for the right branch.
     right_result: Slot<Exit<L::Value, L::Error>>,
+    /// Cancellation authority for the left branch.
     left_cancel: Cancel<L::Error>,
+    /// Cancellation authority for the right branch.
     right_cancel: Cancel<L::Error>,
+    /// Task owner for the left branch.
     left_task: Task<L::Value, L::Error, Budget<L, KL>>,
+    /// Task owner for the right branch.
     right_task: Task<L::Value, L::Error, Budget<R, KR>>,
+    /// Execution context retained for the left branch.
     left_context: PreparedRunContext<V, L::Error>,
+    /// Execution context retained for the right branch.
     right_context: PreparedRunContext<V, L::Error>,
+    /// Poll state for the left branch.
     left_poll: PollContext,
+    /// Poll state for the right branch.
     right_poll: PollContext,
+    /// Selected execution authority retained across this phase.
     selection: Selection,
+    /// Cancellation source or link selected for this operation.
     cancellation: PreparedCancellationWait<V, L::Error>,
+    /// Execution context retained across this operation.
     context: PreparedRunContext<V, L::Error>,
+    /// Admitted buffer for retaining cleanup failures.
     cleanup_buffer: crate::CleanupFailures<L::Error>,
+    /// Optional reservation for a panic diagnostic from this operation.
     panic: Option<crate::PreparedPanicReservation>,
 }
+/// Concrete per-invocation reservations for race execution.
 pub struct Admission<
     L: Description,
     R: Description<Value = L::Value, Error = L::Error, Env = L::Env>,
@@ -157,17 +212,28 @@ pub struct Admission<
     L::Env:
         HasPreparedProvider<L::Value, L::Error, KL> + HasPreparedProvider<L::Value, L::Error, KR>,
 {
+    /// Entry backing used when dispatch starts the operation.
     entry: FrameReservation<'static, Start<L, R, KL, KR, V>>,
+    /// Left-hand input, description, or admitted branch.
     left: ForkAdmission<L, KL, V>,
+    /// Right-hand input, description, or admitted branch.
     right: ForkAdmission<R, KR, V>,
+    /// Scope permission reserved for the left branch.
     left_permit: ScopePermit<L::Error>,
+    /// Scope permission reserved for the right branch.
     right_permit: ScopePermit<L::Error>,
+    /// Whether dispatch has started the left branch.
     started_left: FrameReservation<'static, StartedLeft<L, R, KL, KR, V>>,
+    /// Whether dispatch has started the right branch.
     started_right: FrameReservation<'static, StartedRight<L, R, KL, KR, V>>,
+    /// Future retained until the active step can make progress.
     pending: FrameReservation<'static, Wait<L, R, KL, KR, V>>,
+    /// Admitted controls carried into the next execution phase.
     controls: WaitControls<L, R, KL, KR, V>,
+    /// State and controls for driving scope closure.
     closing: Closing<Race<L, R, KL, KR>, V>,
 }
+/// Reservations needed to start the prepared invocation.
 struct StartAdmission<
     L: Description,
     R: Description<Value = L::Value, Error = L::Error, Env = L::Env>,
@@ -178,16 +244,26 @@ struct StartAdmission<
     L::Env:
         HasPreparedProvider<L::Value, L::Error, KL> + HasPreparedProvider<L::Value, L::Error, KR>,
 {
+    /// Left-hand input, description, or admitted branch.
     left: ForkAdmission<L, KL, V>,
+    /// Right-hand input, description, or admitted branch.
     right: ForkAdmission<R, KR, V>,
+    /// Scope permission reserved for the left branch.
     left_permit: ScopePermit<L::Error>,
+    /// Scope permission reserved for the right branch.
     right_permit: ScopePermit<L::Error>,
+    /// Whether dispatch has started the left branch.
     started_left: FrameReservation<'static, StartedLeft<L, R, KL, KR, V>>,
+    /// Whether dispatch has started the right branch.
     started_right: FrameReservation<'static, StartedRight<L, R, KL, KR, V>>,
+    /// Future retained until the active step can make progress.
     pending: FrameReservation<'static, Wait<L, R, KL, KR, V>>,
+    /// Admitted controls carried into the next execution phase.
     controls: WaitControls<L, R, KL, KR, V>,
+    /// State and controls for driving scope closure.
     closing: Closing<Race<L, R, KL, KR>, V>,
 }
+/// Backing retained until the operation begins execution.
 struct Start<
     L: Description,
     R: Description<Value = L::Value, Error = L::Error, Env = L::Env>,
@@ -198,10 +274,14 @@ struct Start<
     L::Env:
         HasPreparedProvider<L::Value, L::Error, KL> + HasPreparedProvider<L::Value, L::Error, KR>,
 {
+    /// Concrete executable description selected for this phase.
     description: Race<L, R, KL, KR>,
+    /// Concrete reservations retained until execution or abandonment.
     admission: StartAdmission<L, R, KL, KR, V>,
+    /// Continuation that receives the completed operation outcome.
     finish: Finish<L::Value, L::Error>,
 }
+/// Retains state after dispatch starts the left branch.
 struct StartedLeft<
     L: Description,
     R: Description<Value = L::Value, Error = L::Error, Env = L::Env>,
@@ -212,14 +292,22 @@ struct StartedLeft<
     L::Env:
         HasPreparedProvider<L::Value, L::Error, KL> + HasPreparedProvider<L::Value, L::Error, KR>,
 {
+    /// Right-hand input, description, or admitted branch.
     right: R,
+    /// Reservations retained for the right branch.
     right_admission: ForkAdmission<R, KR, V>,
+    /// Scope permission reserved for the right branch.
     right_permit: ScopePermit<L::Error>,
+    /// Whether dispatch has started the right branch.
     started_right: FrameReservation<'static, StartedRight<L, R, KL, KR, V>>,
+    /// Future retained until the active step can make progress.
     pending: FrameReservation<'static, Wait<L, R, KL, KR, V>>,
+    /// Admitted controls carried into the next execution phase.
     controls: WaitControls<L, R, KL, KR, V>,
+    /// Continuation that receives the completed operation outcome.
     finish: Finish<L::Value, L::Error>,
 }
+/// Retains state after dispatch starts the right branch.
 struct StartedRight<
     L: Description,
     R: Description<Value = L::Value, Error = L::Error, Env = L::Env>,
@@ -230,9 +318,13 @@ struct StartedRight<
     L::Env:
         HasPreparedProvider<L::Value, L::Error, KL> + HasPreparedProvider<L::Value, L::Error, KR>,
 {
+    /// Left-hand input, description, or admitted branch.
     left: PreparedFiber<L::Value, L::Error, Budget<L, KL>>,
+    /// Future retained until the active step can make progress.
     pending: FrameReservation<'static, Wait<L, R, KL, KR, V>>,
+    /// Admitted controls carried into the next execution phase.
     controls: WaitControls<L, R, KL, KR, V>,
+    /// Continuation that receives the completed operation outcome.
     finish: Finish<L::Value, L::Error>,
 }
 impl<L, R, KL, KR, V> Consume<(), Step> for Start<L, R, KL, KR, V>
@@ -245,6 +337,7 @@ where
     L::Env:
         HasPreparedProvider<L::Value, L::Error, KL> + HasPreparedProvider<L::Value, L::Error, KR>,
 {
+    /// Consume this retained state and perform its typed handoff.
     fn consume(self, (): ()) -> Step {
         let admission = self.admission;
         let finish = admission.closing.continuation(self.finish);
@@ -283,6 +376,7 @@ where
     L::Env:
         HasPreparedProvider<L::Value, L::Error, KL> + HasPreparedProvider<L::Value, L::Error, KR>,
 {
+    /// Consume this retained state and perform its typed handoff.
     fn consume(
         self,
         outcome: Exit<PreparedFiber<L::Value, L::Error, Budget<L, KL>>, L::Error>,
@@ -312,6 +406,7 @@ where
         }
     }
 }
+/// Owns the state needed to suspend until a notification arrives.
 struct Wait<
     L: Description,
     R: Description<Value = L::Value, Error = L::Error, Env = L::Env>,
@@ -322,26 +417,47 @@ struct Wait<
     L::Env:
         HasPreparedProvider<L::Value, L::Error, KL> + HasPreparedProvider<L::Value, L::Error, KR>,
 {
+    /// Left-hand input, description, or admitted branch.
     left: Step,
+    /// Right-hand input, description, or admitted branch.
     right: Step,
+    /// Outcome recorded for the left branch.
     left_result: Slot<Exit<L::Value, L::Error>>,
+    /// Outcome recorded for the right branch.
     right_result: Slot<Exit<L::Value, L::Error>>,
+    /// Cancellation authority for the left branch.
     left_cancel: Cancel<L::Error>,
+    /// Cancellation authority for the right branch.
     right_cancel: Cancel<L::Error>,
+    /// Task owner for the left branch.
     left_task: Task<L::Value, L::Error, Budget<L, KL>>,
+    /// Task owner for the right branch.
     right_task: Task<L::Value, L::Error, Budget<R, KR>>,
+    /// Execution context retained for the left branch.
     left_context: PreparedRunContext<V, L::Error>,
+    /// Execution context retained for the right branch.
     right_context: PreparedRunContext<V, L::Error>,
+    /// Poll state for the left branch.
     left_poll: PollContext,
+    /// Poll state for the right branch.
     right_poll: PollContext,
+    /// Selected execution authority retained across this phase.
     selection: Selection,
+    /// Cancellation source or link selected for this operation.
     cancellation: PreparedCancellationWait<V, L::Error>,
+    /// Execution context retained across this operation.
     context: PreparedRunContext<V, L::Error>,
+    /// Admitted buffer for retaining cleanup failures.
     cleanup_buffer: Option<crate::CleanupFailures<L::Error>>,
+    /// Optional reservation for a panic diagnostic from this operation.
     panic: Option<crate::PreparedPanicReservation>,
+    /// Continuation that receives the completed operation outcome.
     finish: Option<Finish<L::Value, L::Error>>,
+    /// Whether observation of the left branch is complete.
     left_done: bool,
+    /// Whether observation of the right branch is complete.
     right_done: bool,
+    /// Whether settlement has finished.
     settled: bool,
 }
 impl<L, R, KL, KR, V>
@@ -356,6 +472,7 @@ where
     L::Env:
         HasPreparedProvider<L::Value, L::Error, KL> + HasPreparedProvider<L::Value, L::Error, KR>,
 {
+    /// Consume this retained state and perform its typed handoff.
     fn consume(
         self,
         outcome: Exit<PreparedFiber<R::Value, R::Error, Budget<R, KR>>, L::Error>,
@@ -436,10 +553,65 @@ where
     L::Env:
         HasPreparedProvider<L::Value, L::Error, KL> + HasPreparedProvider<L::Value, L::Error, KR>,
 {
+    /// Retire any resources or registrations still held by this owner.
     fn drop(&mut self) {
         if !self.settled {
             self.left_cancel.request();
             self.right_cancel.request();
+        }
+    }
+}
+impl<L, R, KL, KR, V> Wait<L, R, KL, KR, V>
+where
+    L: Description,
+    R: Description<Value = L::Value, Error = L::Error, Env = L::Env>,
+    KL: Send + 'static,
+    KR: Send + 'static,
+    V: Send + 'static,
+    L::Env:
+        HasPreparedProvider<L::Value, L::Error, KL> + HasPreparedProvider<L::Value, L::Error, KR>,
+{
+    /// Poll both branches and record whichever outcomes have become ready.
+    fn poll_children(&mut self, cx: &mut Context<'_>) {
+        if !self.left_done {
+            match poll_drive(
+                &mut self.left,
+                &self.left_context,
+                &mut self.left_poll,
+                Publication::Publish,
+                &mut || (),
+                cx,
+            ) {
+                Poll::Pending => {}
+                Poll::Ready(result) => {
+                    if let Err(defect) = result {
+                        // Slot replacement retires an earlier successful value;
+                        // an invalidated slot is reported by the take below.
+                        drop(self.left_result.put(Exit::Die(defect)));
+                    }
+                    self.left_done = true;
+                    self.selection.choose(Side::Left);
+                }
+            }
+        }
+        if !self.right_done {
+            match poll_drive(
+                &mut self.right,
+                &self.right_context,
+                &mut self.right_poll,
+                Publication::Publish,
+                &mut || (),
+                cx,
+            ) {
+                Poll::Pending => {}
+                Poll::Ready(result) => {
+                    if let Err(defect) = result {
+                        drop(self.right_result.put(Exit::Die(defect)));
+                    }
+                    self.right_done = true;
+                    self.selection.choose(Side::Right);
+                }
+            }
         }
     }
 }
@@ -453,7 +625,9 @@ where
     L::Env:
         HasPreparedProvider<L::Value, L::Error, KL> + HasPreparedProvider<L::Value, L::Error, KR>,
 {
+    /// Value returned when the operation completes.
     type Output = Step;
+    /// Poll the active state, retaining unfinished work for the next wake.
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Step> {
         let this = self.get_mut();
         if Pin::new(&mut this.cancellation).poll(cx).is_ready() {
@@ -470,34 +644,7 @@ where
                 this.right_cancel.request();
             }
         }
-        if !this.left_done
-            && poll_drive(
-                &mut this.left,
-                &this.left_context,
-                &mut this.left_poll,
-                Publication::Publish,
-                &mut || (),
-                cx,
-            )
-            .is_ready()
-        {
-            this.left_done = true;
-            this.selection.choose(Side::Left);
-        }
-        if !this.right_done
-            && poll_drive(
-                &mut this.right,
-                &this.right_context,
-                &mut this.right_poll,
-                Publication::Publish,
-                &mut || (),
-                cx,
-            )
-            .is_ready()
-        {
-            this.right_done = true;
-            this.selection.choose(Side::Right);
-        }
+        this.poll_children(cx);
         if !this.left_done || !this.right_done {
             this.context.acknowledge_clock();
             return Poll::Pending;
@@ -530,7 +677,7 @@ where
                         let mut accumulator =
                             crate::PreparedCleanupAccumulator::from_reserved(winner, buffer);
                         let cleanup = catch_unwind(AssertUnwindSafe(|| {
-                            accumulator.append_loser(loser, lost.unwrap_or(true))
+                            accumulator.append_loser(loser, lost.unwrap_or(true));
                         }));
                         if let Err(payload) = cleanup {
                             accumulator.append_cleanup(Exit::Die(
@@ -579,12 +726,18 @@ where
     L::Env:
         HasPreparedProvider<L::Value, L::Error, KL> + HasPreparedProvider<L::Value, L::Error, KR>,
 {
+    /// Success value produced by this description.
     type Value = L::Value;
+    /// Expected failure type carried by this description.
     type Error = L::Error;
+    /// Environment required by this description.
     type Env = L::Env;
+    /// Reusable provisioned backing required by this description.
     type Storage =
         Storage<<Fork<L, KL> as Spec>::Storage, <Fork<R, KR> as Spec>::Storage, L::Error>;
+    /// Per-invocation ownership reserved before dispatch.
     type Admission<V: Send + 'static> = Admission<L, R, KL, KR, V>;
+    /// Provision reusable backing for the selected invocation capacity.
     fn provision<V: Send + 'static>(
         memory: &PreparedMemory<'static>,
         region: RegionId,
@@ -605,6 +758,7 @@ where
             scopes,
         })
     }
+    /// Compute the bytes needed for the selected backing capacity.
     fn storage_bytes<V: Send + 'static>(
         capacity: usize,
         layout: Layout,
@@ -620,9 +774,11 @@ where
                 .storage_payload,
             )
     }
+    /// Count the finalizer entries needed from the enclosing scope.
     fn scope_finalizers() -> Result<usize, MemoryError> {
         Ok(0)
     }
+    /// Compute the concrete per-invocation storage demand for this description.
     fn shape<V: Send + 'static>() -> Result<Demand, MemoryError> {
         Fork::<L, KL>::shape::<V>()?
             .add(Fork::<R, KR>::shape::<V>()?)?
@@ -641,6 +797,7 @@ where
             .add(Environment::<Mutex<Option<Exit<L::Value, L::Error>>>>::demand::<V, L::Error>())?
             .add(Environment::<Mutex<Selected>>::demand::<V, L::Error>())
     }
+    /// Admit the operation using the enclosing scope and its cleanup context.
     fn reserve_scoped<V: Send + 'static>(
         frames: &FramePool<'static>,
         storage: &Self::Storage,
@@ -651,6 +808,7 @@ where
     ) -> Result<Self::Admission<V>, MemoryError> {
         Self::reserve(frames, storage, environment, context)
     }
+    /// Reserve the concrete backing needed to admit this operation.
     fn reserve<V: Send + 'static>(
         frames: &FramePool<'static>,
         storage: &Self::Storage,
@@ -732,6 +890,7 @@ where
             closing: Closing::reserve(owner, frames, context, &protected)?,
         })
     }
+    /// Start the description with its matching admission and result continuation.
     fn dispatch<V: Send + 'static>(
         self,
         admission: Self::Admission<V>,

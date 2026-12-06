@@ -21,6 +21,7 @@ impl KeyDomain for CampaignDomain {
     const TAG: &'static str = "persistence-queue-campaign";
 }
 
+/// Advances the seeded xorshift generator used to select queue operations.
 fn next(state: &mut u64) -> u64 {
     *state ^= *state << 13;
     *state ^= *state >> 7;
@@ -28,6 +29,7 @@ fn next(state: &mut u64) -> u64 {
     *state
 }
 
+/// Drives a queue operation and reports any non-success outcome to the fixture.
 fn success<A: Send + 'static, E: std::fmt::Debug + Send + 'static>(
     effect: Effect<A, E>,
 ) -> Result<A, String> {
@@ -72,6 +74,7 @@ struct Model {
     phase: Phase,
 }
 
+/// Compares the stored message and claim state against the expected queue record.
 fn inspect(
     store: &MemoryPersistedQueueStore,
     queue: &PersistedQueueName,
@@ -115,6 +118,7 @@ fn inspect(
 }
 
 #[test]
+/// Verify configured queue histories agree with an independent queue state model.
 fn configured_queue_histories_match_independent_state_model()
 -> Result<(), Box<dyn std::error::Error>> {
     let configured = std::env::var_os("EFFECT_CAMPAIGN_CONFIG")

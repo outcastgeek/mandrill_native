@@ -1,9 +1,12 @@
+//! Tooltip markup, configuration, and rendering helpers.
+
 #![allow(non_snake_case)]
 
 use crate::components::{ComponentInfo, shared};
 use maud::{Markup, html};
 use std::collections::BTreeMap;
 
+/// Registry entries identifying the renderers exported by this module.
 pub const COMPONENTS: &[ComponentInfo] = &[
     ComponentInfo {
         family: "unstyled",
@@ -53,37 +56,46 @@ pub const COMPONENTS: &[ComponentInfo] = &[
 ];
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
+/// Configuration for rendering tooltip markup.
 pub struct TooltipProps {
+    /// DOM identifier used to associate this element with labels and controls.
     pub id: String,
+    /// Additional CSS classes merged into the rendered element's class list.
     pub class: String,
+    /// Additional named HTML attributes available to the renderer.
     pub attributes: BTreeMap<String, String>,
 }
 
 impl TooltipProps {
     #[must_use]
+    /// Sets `id` and returns the updated properties. DOM identifier used to associate this element with labels and controls.
     pub fn with_id(mut self, value: impl Into<String>) -> Self {
         self.id = value.into();
         self
     }
 
     #[must_use]
+    /// Sets `class` and returns the updated properties. Additional CSS classes merged into the rendered element's class list.
     pub fn with_class(mut self, value: impl Into<String>) -> Self {
         self.class = value.into();
         self
     }
 
     #[must_use]
+    /// Adds or replaces one named attribute and returns the updated properties.
     pub fn with_attribute(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
         self.attributes.insert(name.into(), value.into());
         self
     }
 
     #[must_use]
+    /// Computes classes from `class`.
     pub fn build_classes(&self) -> String {
         shared::build_classes(&["relative inline-flex", self.class.as_str()])
     }
 
     #[must_use]
+    /// Builds attributes from component configuration and supplied attribute values.
     pub fn build_attributes(&self) -> BTreeMap<String, String> {
         let mut attrs = self.attributes.clone();
         if !self.id.is_empty() {
@@ -94,51 +106,64 @@ impl TooltipProps {
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
+/// Configuration for rendering tooltip trigger markup.
 pub struct TooltipTriggerProps {
+    /// DOM identifier for the tooltip element or controlled region.
     pub tooltip_id: String,
+    /// Additional CSS classes merged into the rendered element's class list.
     pub class: String,
+    /// Additional named HTML attributes available to the renderer.
     pub attributes: BTreeMap<String, String>,
+    /// Accessible name supplied to assistive technology.
     pub aria_label: String,
+    /// IDs of elements that provide an accessible description.
     pub aria_described_by: String,
 }
 
 impl TooltipTriggerProps {
     #[must_use]
+    /// Sets `tooltip_id` and returns the updated properties.
     pub fn with_tooltip_id(mut self, value: impl Into<String>) -> Self {
         self.tooltip_id = value.into();
         self
     }
 
     #[must_use]
+    /// Sets `class` and returns the updated properties. Additional CSS classes merged into the rendered element's class list.
     pub fn with_class(mut self, value: impl Into<String>) -> Self {
         self.class = value.into();
         self
     }
 
     #[must_use]
+    /// Adds or replaces one named attribute and returns the updated properties.
     pub fn with_attribute(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
         self.attributes.insert(name.into(), value.into());
         self
     }
 
     #[must_use]
+    /// Sets `aria_label` and returns the updated properties. Accessible name supplied to assistive technology.
     pub fn with_aria_label(mut self, value: impl Into<String>) -> Self {
         self.aria_label = value.into();
         self
     }
 
     #[must_use]
+    /// Sets `aria_described_by` and returns the updated properties. IDs of elements that provide an accessible description.
     pub fn with_aria_described_by(mut self, value: impl Into<String>) -> Self {
         self.aria_described_by = value.into();
         self
     }
 
     #[must_use]
+    /// Computes classes from `class`.
     pub fn build_classes(&self) -> String {
         shared::build_classes(&["cursor-help", self.class.as_str()])
     }
 
     #[must_use]
+    /// Builds trigger attributes from component configuration and supplied attribute values.
     pub fn build_trigger_attributes(&self) -> BTreeMap<String, String> {
         let mut attrs = self.attributes.clone();
         if !self.aria_label.is_empty() {
@@ -159,17 +184,26 @@ impl TooltipTriggerProps {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
+/// Configuration for rendering tooltip content markup.
 pub struct TooltipContentProps {
+    /// DOM identifier for the tooltip element or controlled region.
     pub tooltip_id: String,
+    /// Content displayed inside the component.
     pub content: String,
+    /// Placement token used to position the component.
     pub position: &'static str,
+    /// Delay used when rendering this component.
     pub delay: i32,
+    /// Additional CSS classes merged into the rendered element's class list.
     pub class: String,
+    /// Additional named HTML attributes available to the renderer.
     pub attributes: BTreeMap<String, String>,
+    /// Semantic role used by the component.
     pub role: String,
 }
 
 impl Default for TooltipContentProps {
+    /// Creates the initial property values with `position = shared::POSITION_TOP`.
     fn default() -> Self {
         Self {
             tooltip_id: String::new(),
@@ -185,48 +219,56 @@ impl Default for TooltipContentProps {
 
 impl TooltipContentProps {
     #[must_use]
+    /// Sets `tooltip_id` and returns the updated properties.
     pub fn with_tooltip_id(mut self, value: impl Into<String>) -> Self {
         self.tooltip_id = value.into();
         self
     }
 
     #[must_use]
+    /// Sets `content` and returns the updated properties. Content displayed inside the component.
     pub fn with_content(mut self, value: impl Into<String>) -> Self {
         self.content = value.into();
         self
     }
 
     #[must_use]
+    /// Sets `position` and returns the updated properties. Placement token used to position the component.
     pub const fn with_position(mut self, value: &'static str) -> Self {
         self.position = value;
         self
     }
 
     #[must_use]
+    /// Sets `delay` and returns the updated properties.
     pub const fn with_delay(mut self, value: i32) -> Self {
         self.delay = value;
         self
     }
 
     #[must_use]
+    /// Sets `class` and returns the updated properties. Additional CSS classes merged into the rendered element's class list.
     pub fn with_class(mut self, value: impl Into<String>) -> Self {
         self.class = value.into();
         self
     }
 
     #[must_use]
+    /// Adds or replaces one named attribute and returns the updated properties.
     pub fn with_attribute(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
         self.attributes.insert(name.into(), value.into());
         self
     }
 
     #[must_use]
+    /// Sets `role` and returns the updated properties. Semantic role used by the component.
     pub fn with_role(mut self, value: impl Into<String>) -> Self {
         self.role = value.into();
         self
     }
 
     #[must_use]
+    /// Computes classes from `position`, `class`.
     pub fn build_classes(&self) -> String {
         shared::build_classes(&[
             "absolute z-50 hidden px-3 py-2 text-sm text-popover-foreground bg-popover rounded-md shadow-sm whitespace-nowrap pointer-events-none",
@@ -237,6 +279,7 @@ impl TooltipContentProps {
     }
 
     #[must_use]
+    /// Builds content attributes from component configuration and supplied attribute values.
     pub fn build_content_attributes(&self) -> BTreeMap<String, String> {
         let mut attrs = self.attributes.clone();
         if !self.tooltip_id.is_empty() {
@@ -260,7 +303,9 @@ impl TooltipContentProps {
 }
 
 #[must_use]
-pub fn Tooltip(props: &TooltipProps, children: Markup) -> Markup {
+/// Renders tooltip markup.
+pub fn Tooltip(props: &TooltipProps, children: impl std::borrow::Borrow<Markup>) -> Markup {
+    let children: &Markup = children.borrow();
     let attrs = props.build_attributes();
     html! {
         div
@@ -274,7 +319,12 @@ pub fn Tooltip(props: &TooltipProps, children: Markup) -> Markup {
 }
 
 #[must_use]
-pub fn TooltipTrigger(props: &TooltipTriggerProps, children: Markup) -> Markup {
+/// Renders tooltip trigger markup.
+pub fn TooltipTrigger(
+    props: &TooltipTriggerProps,
+    children: impl std::borrow::Borrow<Markup>,
+) -> Markup {
+    let children: &Markup = children.borrow();
     let attrs = props.build_trigger_attributes();
     html! {
         div
@@ -291,7 +341,12 @@ pub fn TooltipTrigger(props: &TooltipTriggerProps, children: Markup) -> Markup {
 }
 
 #[must_use]
-pub fn TooltipContent(props: &TooltipContentProps, children: Markup) -> Markup {
+/// Renders tooltip content markup.
+pub fn TooltipContent(
+    props: &TooltipContentProps,
+    children: impl std::borrow::Borrow<Markup>,
+) -> Markup {
+    let children: &Markup = children.borrow();
     let attrs = props.build_content_attributes();
     html! {
         div
@@ -313,13 +368,15 @@ pub fn TooltipContent(props: &TooltipContentProps, children: Markup) -> Markup {
 }
 
 #[must_use]
+/// Renders simple tooltip markup.
 pub fn SimpleTooltip(
     tooltip_id: &str,
     content: &str,
     position: &'static str,
     delay: i32,
-    children: Markup,
+    children: impl std::borrow::Borrow<Markup>,
 ) -> Markup {
+    let children: &Markup = children.borrow();
     Tooltip(
         &TooltipProps::default().with_id(tooltip_id),
         html! {
@@ -338,6 +395,7 @@ pub fn SimpleTooltip(
 }
 
 #[must_use]
+/// Renders tooltip with trigger markup.
 pub fn TooltipWithTrigger(
     tooltip_id: &str,
     content: &str,
@@ -368,30 +426,36 @@ pub fn TooltipWithTrigger(
 }
 
 #[must_use]
+/// Renders top tooltip markup.
 pub fn TopTooltip(tooltip_id: &str, content: &str, children: Markup) -> Markup {
     SimpleTooltip(tooltip_id, content, shared::POSITION_TOP, 200, children)
 }
 
 #[must_use]
+/// Renders right tooltip markup.
 pub fn RightTooltip(tooltip_id: &str, content: &str, children: Markup) -> Markup {
     SimpleTooltip(tooltip_id, content, shared::POSITION_RIGHT, 200, children)
 }
 
 #[must_use]
+/// Renders bottom tooltip markup.
 pub fn BottomTooltip(tooltip_id: &str, content: &str, children: Markup) -> Markup {
     SimpleTooltip(tooltip_id, content, shared::POSITION_BOTTOM, 200, children)
 }
 
 #[must_use]
+/// Renders left tooltip markup.
 pub fn LeftTooltip(tooltip_id: &str, content: &str, children: Markup) -> Markup {
     SimpleTooltip(tooltip_id, content, shared::POSITION_LEFT, 200, children)
 }
 
 #[cfg(test)]
+/// Rendering and property contract checks for this module.
 mod tests {
     use super::*;
 
     #[test]
+    /// Verifies helpers build classes and attributes for all parts.
     fn helpers_build_classes_and_attributes_for_all_parts() {
         assert_eq!(
             TooltipProps::default().build_classes(),
@@ -439,6 +503,7 @@ mod tests {
     }
 
     #[test]
+    /// Verifies content helpers cover defaults positions delay and role.
     fn content_helpers_cover_defaults_positions_delay_and_role() {
         let props = TooltipContentProps::default();
         assert_eq!(props.position, shared::POSITION_TOP);
@@ -491,6 +556,7 @@ mod tests {
     }
 
     #[test]
+    /// Verifies tooltip parts render attributes content children and escaping.
     fn tooltip_parts_render_attributes_content_children_and_escaping() {
         let wrapper = Tooltip(
             &TooltipProps::default()
@@ -545,6 +611,7 @@ mod tests {
     }
 
     #[test]
+    /// Verifies convenience tooltips render expected variations.
     fn convenience_tooltips_render_expected_variations() {
         let simple = SimpleTooltip(
             "tip",

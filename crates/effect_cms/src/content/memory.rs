@@ -53,6 +53,9 @@ pub struct PreparedCmsContent {
 
 impl PreparedCmsContent {
     /// Calculate the regional payload before preparing the shared backing.
+    ///
+    /// # Errors
+    /// Returns a memory error if a component layout or the combined content workspace demand overflows.
     pub fn storage_bytes(capacity: PreparedCmsContentCapacity) -> Result<Bytes, MemoryError> {
         let calls = capacity.attachments.snapshots;
         let rows = capacity.attachments.rows;
@@ -87,6 +90,9 @@ impl PreparedCmsContent {
     }
 
     /// Provision all selected owners in one caller-supplied region.
+    ///
+    /// # Errors
+    /// Returns a memory error if the selected region cannot prepare every content workspace and retained owner.
     pub fn prepare(
         memory: &PreparedMemory<'static>,
         region: RegionId,
@@ -140,23 +146,26 @@ impl PreparedCmsContent {
 
     /// Use the existing sanitizer with the selected region owners.
     #[must_use]
-    pub fn sanitizer(&self) -> &PreparedHtmlSanitizer {
+    pub const fn sanitizer(&self) -> &PreparedHtmlSanitizer {
         &self.sanitizer
     }
 
     /// Invoke an existing shortcode resolver using the selected workspaces.
     #[must_use]
-    pub fn shortcodes(&self) -> &Arc<PreparedShortcodeRenderer> {
+    pub const fn shortcodes(&self) -> &Arc<PreparedShortcodeRenderer> {
         &self.shortcodes
     }
 
     /// Decode stored media using the selected workspace.
     #[must_use]
-    pub fn media(&self) -> &PreparedMediaDecoder {
+    pub const fn media(&self) -> &PreparedMediaDecoder {
         &self.media
     }
 
     /// Select the prepared workspace for the caller's existing Gemini translator.
+    ///
+    /// # Errors
+    /// Returns `MissingRuntimeStorage` if this content root has no prepared Gemini workspace.
     pub fn gemini_translator(
         &self,
         translator: GeminiTranslator,

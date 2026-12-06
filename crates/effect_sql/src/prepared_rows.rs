@@ -6,7 +6,11 @@ use effect::memory::{
 use std::{
     alloc::Layout,
     ops::{Deref, DerefMut},
-    sync::{Arc, atomic::{AtomicBool, Ordering}},
+    ptr::NonNull,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 
 /// Explicit concurrent outputs and inline rows per output.
@@ -19,7 +23,10 @@ pub struct PreparedSqlRowsCapacity {
 }
 impl PreparedSqlRowsCapacity {
     /// Actual region slot and vector element bytes; excludes allocator overhead,
-    /// alignment rounding, any caller-owned Arc and allocations owned by A.
+    /// alignment rounding, any caller-owned `Arc` and allocations owned by A.
+    ///
+    /// # Errors
+    /// Returns a memory error if the row layout or combined storage byte count overflows.
     pub fn demand<A: Send + 'static>(self) -> Result<Bytes, MemoryError> {
         let layout = std::alloc::Layout::array::<A>(self.rows_per_output)
             .map_err(|_| MemoryError::InvalidLayout)?;
@@ -30,22 +37,36 @@ impl PreparedSqlRowsCapacity {
 
 /// Startup-prepared fixed vectors for owned SQL results.
 pub struct PreparedSqlRowsPool<A: Send + 'static> {
+    /// Prepared reusable output vector registry.
     vectors: SlotPool<'static, FixedVector<'static, A>>,
+    /// Optional slot admission coupled to each checked-out output.
     admission: Option<Admission<'static, 1>>,
 }
 /// Exclusive construction owner. It preserves each rejected row on refusal.
 pub struct PreparedSqlRowsBuilder<A: Send + 'static> {
+    /// Exclusive fixed row vector retained by this builder or output.
     rows: PreparedSqlRows<A>,
 }
 /// Immutable owned rows retaining the actual prepared vector lease.
 pub struct PreparedSqlRows<A: Send + 'static> {
+    /// Actual fixed vector lease, optionally coupled to backing admission.
     vector: SqlPreparedSlot<FixedVector<'static, A>>,
 }
-pub(crate) enum SqlPreparedSlot<T: Send + 'static> {
-    Standalone(SlotLease<'static, T>),
-    Backed(BackedAdmission<'static, 1, SlotLease<'static, T>>),
+/// A fixed backing lease, optionally coupled to slot admission for its entire lifetime.
+pub enum SqlPreparedSlot<T: Send + 'static> {
+    /// A checked-out backing slot without a separate work admission charge.
+    Standalone(
+        /// Lease on the reserved backing slot.
+        SlotLease<'static, T>,
+    ),
+    /// Backing and its work charge return together when the owner is dropped.
+    Backed(
+        /// Coupled lease and work-admission permit.
+        BackedAdmission<'static, 1, SlotLease<'static, T>>,
+    ),
 }
 impl<T: Send + 'static> SqlPreparedSlot<T> {
+    /// Reserve actual backing and optional admission together, rolling back on refusal.
     pub(crate) fn checkout(
         pool: &SlotPool<'static, T>,
         admission: Option<&Admission<'static, 1>>,
@@ -58,9 +79,11 @@ impl<T: Send + 'static> SqlPreparedSlot<T> {
         }
     }
 }
-pub(crate) fn validate_slot_admission(
-    admission: &Admission<'static, 1>,
-) -> Result<(), MemoryError> {
+/// Require slot-denominated admission before coupling it to a physical output.
+///
+/// # Errors
+/// Returns `UnsupportedRunContract` when the selected resource uses another capacity unit.
+pub fn validate_slot_admission(admission: &Admission<'static, 1>) -> Result<(), MemoryError> {
     if admission.capacities().first().map(|capacity| capacity.unit) != Some(CapacityUnit::Slots) {
         return Err(MemoryError::UnsupportedRunContract);
     }
@@ -85,6 +108,9 @@ impl<T: Send + 'static> DerefMut for SqlPreparedSlot<T> {
 }
 impl<A: Send + 'static> PreparedSqlRowsPool<A> {
     /// Prepare every vector in the selected region before operations begin.
+    ///
+    /// # Errors
+    /// Returns a memory error if the requested layout is invalid or the selected region cannot prepare every vector.
     pub fn prepare(
         memory: &PreparedMemory<'static>,
         region: RegionId,
@@ -99,15 +125,36 @@ impl<A: Send + 'static> PreparedSqlRowsPool<A> {
             admission: None,
         })
     }
+    /// Retain the same prepared output authority without allocating a caller `Arc`
+    /// or copying any live row. Both registry and optional admission are checked.
+    ///
+    /// # Errors
+    /// Returns a retention error if the vector registry or selected admission owner cannot be retained.
+    pub fn try_clone(&self) -> Result<Self, MemoryError> {
+        Ok(Self {
+            vectors: self.vectors.try_clone()?,
+            admission: self
+                .admission
+                .as_ref()
+                .map(Admission::try_clone)
+                .transpose()?,
+        })
+    }
     /// Couple each checked-out output slot to one unit of work admission.
     /// The selected coordinator must describe one slot resource; this does not
     /// account for memory owned by a row value or its pointees.
+    ///
+    /// # Errors
+    /// Returns `MemoryError::UnsupportedRunContract` unless the admission resource uses slot units.
     pub fn with_admission(mut self, admission: Admission<'static, 1>) -> Result<Self, MemoryError> {
         validate_slot_admission(&admission)?;
         self.admission = Some(admission);
         Ok(self)
     }
     /// Claim one actual empty output vector.
+    ///
+    /// # Errors
+    /// Returns a memory error if no output slot or selected work admission is available.
     pub fn reserve(&self) -> Result<PreparedSqlRowsBuilder<A>, MemoryError> {
         let vector = SqlPreparedSlot::checkout(&self.vectors, self.admission.as_ref())?;
         Ok(PreparedSqlRowsBuilder {
@@ -115,21 +162,24 @@ impl<A: Send + 'static> PreparedSqlRowsPool<A> {
         })
     }
 }
+/// Retire every initialized element before propagating collected drop panics.
 fn drain<A>(vector: &mut FixedVector<'_, A>) {
-    let mut continuation = std::mem::DropGuard::new(vector, |vector| {
-        while let Some(value) = vector.pop() {
-            drop(value);
-        }
-    });
-    while let Some(value) = continuation.pop() {
-        drop(value);
+    let mut failures = effect::__private::CleanupUnwinds::new();
+    while let Some(value) = vector.pop() {
+        failures.capture(move || drop(value));
     }
-    let _ = std::mem::DropGuard::dismiss(continuation);
+    failures.finish();
 }
 impl<A: Send + 'static> PreparedSqlRowsBuilder<A> {
+    /// Reverse initialized rows in place without replacing the retained backing.
+    pub(crate) fn reverse(&mut self) {
+        self.rows.reverse();
+    }
+    /// Borrow an initialized row exclusively while retaining this output lease.
     pub(crate) fn get_mut(&mut self, index: usize) -> Option<&mut A> {
         self.rows.vector.as_mut_slice().get_mut(index)
     }
+    /// Move out the final initialized row, keeping the underlying vector lease.
     pub(crate) fn pop(&mut self) -> Option<A> {
         self.rows.vector.pop()
     }
@@ -154,8 +204,19 @@ impl<A: Send + 'static> PreparedSqlRowsBuilder<A> {
         self.capacity() - self.len()
     }
     /// Push one row or return the unchanged value when full.
+    ///
+    /// # Errors
+    /// Returns the unchanged row when the fixed vector is full.
     pub fn try_push(&mut self, value: A) -> Result<(), A> {
         self.rows.vector.push(value)
+    }
+    /// Check physical capacity before consuming the source through its conversion callback.
+    pub(crate) fn try_push_mapped<U>(
+        &mut self,
+        value: U,
+        convert: impl FnOnce(U) -> A,
+    ) -> Result<(), U> {
+        self.rows.vector.push_mapped(value, convert)
     }
     /// Transfer the same actual vector lease into an immutable result.
     #[must_use]
@@ -164,9 +225,23 @@ impl<A: Send + 'static> PreparedSqlRowsBuilder<A> {
     }
 }
 impl<A: Send + 'static> PreparedSqlRows<A> {
+    /// Reverse initialized rows in place without replacing the retained backing.
+    pub(crate) fn reverse(&mut self) {
+        self.vector.as_mut_slice().reverse();
+    }
+    /// Move out the final initialized row, keeping the underlying vector lease.
+    pub(crate) fn pop(&mut self) -> Option<A> {
+        self.vector.pop()
+    }
+    /// Append within fixed capacity or return the untouched rejected value.
+    pub(crate) fn try_push(&mut self, value: A) -> Result<(), A> {
+        self.vector.push(value)
+    }
+    /// Borrow an initialized row exclusively while retaining this output lease.
     pub(crate) fn get_mut(&mut self, index: usize) -> Option<&mut A> {
         self.vector.as_mut_slice().get_mut(index)
     }
+    /// Remove the earliest retained item while preserving the order of the remainder.
     pub(crate) fn take_first(&mut self) -> Option<A> {
         self.vector.remove_first()
     }
@@ -190,6 +265,14 @@ impl<A: Send + 'static> PreparedSqlRows<A> {
         self.as_slice().iter()
     }
 }
+impl<'a, A: Send + 'static> IntoIterator for &'a PreparedSqlRows<A> {
+    type Item = &'a A;
+    type IntoIter = std::slice::Iter<'a, A>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.iter()
+    }
+}
 impl<A: Send + 'static> Drop for PreparedSqlRows<A> {
     fn drop(&mut self) {
         drain(&mut self.vector);
@@ -200,9 +283,15 @@ impl<A: Send + 'static> Drop for PreparedSqlRows<A> {
 #[derive(Debug)]
 pub enum PreparedNativeRowsError {
     /// The selected memory region could not be opened.
-    Region(effect::memory::MemoryError),
+    Region(
+        /// Reason the selected region could not be opened.
+        effect::memory::MemoryError,
+    ),
     /// The row pool's requested backing could not be prepared.
-    Rows(sqlx::PreparedTursoRowMemoryError),
+    Rows(
+        /// Reason the native row pool could not be prepared.
+        sqlx::PreparedTursoRowMemoryError,
+    ),
 }
 impl std::fmt::Display for PreparedNativeRowsError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -221,6 +310,9 @@ impl std::error::Error for PreparedNativeRowsError {
     }
 }
 /// Prepare actual retained native row backing from the selected memory region.
+///
+/// # Errors
+/// Returns a region error when allocator selection fails, or a driver row error if native backing cannot be prepared.
 pub fn prepare_native_rows(
     memory: &effect::memory::PreparedMemory<'static>,
     region: effect::memory::RegionId,
@@ -232,14 +324,19 @@ pub fn prepare_native_rows(
     sqlx::PreparedTursoRowsPool::prepare(allocator, capacity).map_err(PreparedNativeRowsError::Rows)
 }
 
+/// Shared ownership of prepared driver row backing selected by the kernel.
 type DriverRows = Arc<sqlx::PreparedTursoRowsPool>;
+/// One independently admitted driver row pool and its exclusive checkout flag.
 struct RowLane {
+    /// Atomic lane checkout flag released only after cursor backing retirement.
     in_use: AtomicBool,
-    driver: DriverRows,
+    /// Private prepared driver row registry serving this cursor lane.
+    driver: sqlx::PreparedTursoRowsPool,
 }
 
 /// Fixed cursor lanes with one private driver row registry per lane.
 pub struct PreparedSqlRowLanes {
+    /// Immutable fixed lane registry retained by all checked-out lane leases.
     lanes: FixedVector<'static, RowLane>,
 }
 
@@ -248,21 +345,25 @@ pub struct PreparedSqlRowLanes {
 pub struct PreparedSqlRowLanesDemand {
     /// Requested lane control and driver vector bytes.
     pub region_bytes: Bytes,
-    /// One native pool Arc per lane, in addition to the driver's controls.
+    /// Additional native pool Arcs per lane; zero because descriptors are inline.
     pub lane_pool_controls: usize,
-    /// Payload layout of each native pool Arc.
+    /// Payload layout of each native pool `Arc`.
     pub lane_pool_payload: Layout,
     /// Driver layouts and startup control count for one lane.
     pub driver_per_lane: sqlx::PreparedTursoRowsDemand,
 }
 
 impl PreparedSqlRowLanes {
-    /// Calculate requested storage. Arc headers and allocator rounding are separate.
+    /// Calculate requested storage. `Arc` headers and allocator rounding are separate.
+    ///
+    /// # Errors
+    /// Returns a region or driver layout error if the requested lane demand cannot be represented.
     pub fn demand(
         lanes: usize,
         per_lane: sqlx::PreparedTursoRowsCapacity,
     ) -> Result<PreparedSqlRowLanesDemand, PreparedNativeRowsError> {
-        let driver_per_lane = per_lane.demand::<effect::memory::RegionAllocator<'static>>()
+        let driver_per_lane = per_lane
+            .demand::<effect::memory::RegionAllocator<'static>>()
             .map_err(PreparedNativeRowsError::Rows)?;
         let region_bytes = (|| {
             let index = Layout::array::<RowLane>(lanes).map_err(|_| MemoryError::InvalidLayout)?;
@@ -272,13 +373,16 @@ impl PreparedSqlRowLanes {
         .map_err(PreparedNativeRowsError::Region)?;
         Ok(PreparedSqlRowLanesDemand {
             region_bytes,
-            lane_pool_controls: lanes,
+            lane_pool_controls: 0,
             lane_pool_payload: Layout::new::<sqlx::PreparedTursoRowsPool>(),
             driver_per_lane,
         })
     }
 
     /// Build independent driver row registries before the memory region is sealed.
+    ///
+    /// # Errors
+    /// Returns a region or driver row error if the lane descriptors or native backing cannot be prepared.
     pub fn prepare(
         memory: &PreparedMemory<'static>,
         region: RegionId,
@@ -292,17 +396,23 @@ impl PreparedSqlRowLanes {
         for _ in 0..lanes {
             let lane = RowLane {
                 in_use: AtomicBool::new(false),
-                driver: Arc::new(prepare_native_rows(memory, region, per_lane)?),
+                driver: prepare_native_rows(memory, region, per_lane)?,
             };
-            prepared.push(lane).map_err(|_| region_error(MemoryError::NoSlot))?;
+            prepared
+                .push(lane)
+                .map_err(|_| region_error(MemoryError::NoSlot))?;
         }
         Ok(Self { lanes: prepared })
     }
 
-    #[expect(clippy::result_large_err, reason = "preserves the owned SQL error representation")]
+    #[expect(
+        clippy::result_large_err,
+        reason = "preserves the owned SQL error representation"
+    )]
+    /// Claim an idle lane and reserve its driver cursor, preserving typed admission failures.
     fn reserve(self: &Arc<Self>) -> Result<ReservedNativeRows, crate::SqlError> {
         let mut backing_exhausted = false;
-        for (index, lane) in self.lanes.as_slice().iter().enumerate() {
+        for lane in self.lanes.as_slice() {
             if lane
                 .in_use
                 .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
@@ -310,15 +420,25 @@ impl PreparedSqlRowLanes {
             {
                 continue;
             }
-            let lease = RowLaneLease { owner: self.clone(), index };
+            let lease = RowLaneLease {
+                _owner: self.clone(),
+                in_use: NonNull::from(&lane.in_use),
+            };
             match lane.driver.reserve_cursor() {
-                Ok(permit) => return Ok(ReservedNativeRows { permit, lane: Some(lease) }),
+                Ok(permit) => {
+                    return Ok(ReservedNativeRows {
+                        permit,
+                        lane: Some(lease),
+                    });
+                }
                 Err(sqlx::PreparedTursoRowMemoryError::NoSlot) => backing_exhausted = true,
                 Err(error) => return Err(crate::SqlError::PreparedRow(error)),
             }
         }
         if backing_exhausted {
-            Err(crate::SqlError::PreparedRow(sqlx::PreparedTursoRowMemoryError::NoSlot))
+            Err(crate::SqlError::PreparedRow(
+                sqlx::PreparedTursoRowMemoryError::NoSlot,
+            ))
         } else {
             Err(crate::SqlError::Memory(MemoryError::NoSlot))
         }
@@ -326,16 +446,31 @@ impl PreparedSqlRowLanes {
 }
 
 #[derive(Clone)]
-pub(crate) enum NativeRows {
-    Shared(DriverRows),
-    Lanes(Arc<PreparedSqlRowLanes>),
+/// Select shared driver backing or independently admitted prepared row lanes.
+pub enum NativeRows {
+    /// All cursors reserve from the same prepared driver registry.
+    Shared(
+        /// Backing shared by cursors through the driver registry.
+        DriverRows,
+    ),
+    /// Each admitted cursor holds an exclusive lane and that lane's backing.
+    Lanes(
+        /// Owner of the independently admitted row lanes.
+        Arc<PreparedSqlRowLanes>,
+    ),
 }
 impl NativeRows {
-    #[expect(clippy::result_large_err, reason = "preserves the owned SQL error representation")]
+    #[expect(
+        clippy::result_large_err,
+        reason = "preserves the owned SQL error representation"
+    )]
+    /// Reserve a cursor's unopened backing and retain any lane until cursor retirement.
     pub(crate) fn reserve(&self) -> Result<ReservedNativeRows, crate::SqlError> {
         match self {
             Self::Shared(pool) => {
-                let permit = pool.reserve_cursor().map_err(crate::SqlError::PreparedRow)?;
+                let permit = pool
+                    .reserve_cursor()
+                    .map_err(crate::SqlError::PreparedRow)?;
                 Ok(ReservedNativeRows { permit, lane: None })
             }
             Self::Lanes(lanes) => lanes.reserve(),
@@ -343,20 +478,38 @@ impl NativeRows {
     }
 }
 
-pub(crate) struct RowLaneLease {
-    owner: Arc<PreparedSqlRowLanes>,
-    index: usize,
+/// Exclusive lane ownership retaining the immutable lane registry through release.
+/// The drop path makes the lane available only after its cursor backing has retired.
+pub struct RowLaneLease {
+    /// Retained lane registry keeping the projected checkout flag alive.
+    _owner: Arc<PreparedSqlRowLanes>,
+    /// Atomic lane checkout flag released only after cursor backing retirement.
+    in_use: NonNull<AtomicBool>,
 }
+// SAFETY: reserve projects the acquired lane's atomic flag from the same fixed
+// vector retained by _owner. The vector is immutable after preparation, so its
+// entries cannot move or be destroyed while this owner survives. Transferring
+// the lease only transfers its release operation on that thread-safe atomic;
+// the retained Arc must itself remain Send + Sync.
+unsafe impl Send for RowLaneLease where Arc<PreparedSqlRowLanes>: Send + Sync {}
+// SAFETY: sharing the lease exposes no flag mutation except the atomic store
+// on unique drop. The same retained owner and stable projection remain live,
+// and the Arc's own thread-safety bounds are preserved.
+unsafe impl Sync for RowLaneLease where Arc<PreparedSqlRowLanes>: Send + Sync {}
 impl Drop for RowLaneLease {
-    #[expect(clippy::expect_used, reason = "the lane index comes from the immutable lane vector")]
     fn drop(&mut self) {
-        self.owner.lanes.as_slice().get(self.index).expect("live row lane")
-            .in_use.store(false, Ordering::Release);
+        // SAFETY: this pointer is the flag of the successfully acquired lane;
+        // _owner retains its immutable fixed backing until after this release.
+        unsafe { self.in_use.as_ref() }.store(false, Ordering::Release);
     }
 }
 
-pub(crate) struct ReservedNativeRows {
+/// Unopened cursor backing together with optional lane ownership.
+/// Field drop order returns the native reservation before publishing the lane as free.
+pub struct ReservedNativeRows {
     // Unopened backing returns to its registry before the lane becomes available.
+    /// Reserved unopened cursor backing returned before lane release.
     pub(crate) permit: sqlx::PreparedTursoCursorReservation,
+    /// Optional exclusive lane retained for the cursor backing lifetime.
     pub(crate) lane: Option<RowLaneLease>,
 }

@@ -9,7 +9,9 @@ use std::{
 /// Finite physical storage for private record wire bytes shared by selected adapters.
 /// Each live write or read (including a page) holds one buffer.
 pub struct PreparedRecordMemory {
+    /// Reusable bounded private record byte buffers.
     buffers: SlotPool<'static, Buffer<'static>>,
+    /// Physical payload ceiling used to validate selected record policies.
     bytes_per_record: NonZeroUsize,
 }
 
@@ -43,6 +45,7 @@ impl PreparedRecordMemory {
         })
     }
 
+    /// Reject a record policy whose payload ceiling exceeds the selected physical buffer.
     fn check_policy(&self, policy: RecordPolicy) -> Result<(), MemoryError> {
         if policy.max_bytes > self.bytes_per_record {
             return Err(MemoryError::ValueTooLarge {
@@ -53,6 +56,7 @@ impl PreparedRecordMemory {
         Ok(())
     }
 
+    /// Reserve one reusable record buffer, returning the pool's typed capacity refusal.
     fn reserve(&self) -> Result<RecordBuffer, MemoryError> {
         Ok(RecordBuffer(self.buffers.try_checkout()?))
     }
@@ -79,8 +83,11 @@ pub trait PreparedRecordCodec<A>: RecordCodec<A> {
 
 /// Append-only view of the preadmitted record backing.
 pub struct RecordWriter<'a> {
+    /// Exclusive destination for this prepared record encoding.
     buffer: &'a mut Buffer<'static>,
+    /// Selected logical maximum encoded record length.
     limit: NonZeroUsize,
+    /// Sticky refusal flag preventing a codec from ignoring a failed bounded append.
     overflow: bool,
 }
 
@@ -108,9 +115,12 @@ impl RecordWriter<'_> {
     }
 }
 
-pub(in crate::store) struct RecordBuffer(SlotLease<'static, Buffer<'static>>);
+/// Exclusive private record bytes, zeroed when their lease is returned to the pool.
+pub(in crate::store) struct RecordBuffer(#[doc = "Exclusive private byte lease erased before pool return."] SlotLease<'static, Buffer<'static>>);
 
 impl RecordBuffer {
+    /// Replace the logical contents with one bounded row payload before decoding.
+    /// Stale bytes remain private and are zeroed when the lease retires.
     fn stage(&mut self, bytes: &[u8]) -> Result<&[u8], MemoryError> {
         // Stale bytes from the previous row stay private until this lease is erased.
         self.0.clear();
@@ -120,17 +130,23 @@ impl RecordBuffer {
 }
 
 impl Drop for RecordBuffer {
+    /// Erase retained private record bytes before returning this slot.
     fn drop(&mut self) {
         self.0.clear_zeroed();
     }
 }
 
+/// Encoded record owning ordinary bytes or the exact admitted prepared buffer.
 pub(super) enum EncodedPayload {
-    Ordinary(Vec<u8>),
-    Prepared(RecordBuffer),
+    /// Ordinary encoded bytes moved into the SQL binding.
+    Ordinary(#[doc = "Owned private encoded record bytes."] Vec<u8>),
+    /// Prepared encoded bytes retained until SQL binding has settled.
+    Prepared(#[doc = "Admitted private record buffer."] RecordBuffer),
 }
 
 impl EncodedPayload {
+    /// Move ordinary bytes or borrow prepared bytes for a SQL argument binding.
+    /// Prepared backing remains retained by this payload for the binding lifetime.
     pub(super) fn binding(&mut self) -> PayloadBinding<'_> {
         match self {
             Self::Ordinary(bytes) => PayloadBinding::Ordinary(std::mem::take(bytes)),
@@ -139,12 +155,16 @@ impl EncodedPayload {
     }
 }
 
+/// SQL binding that either owns its bytes or borrows a retained prepared record.
 pub(super) enum PayloadBinding<'a> {
-    Ordinary(Vec<u8>),
-    Prepared(&'a [u8]),
+    /// Ordinary encoded bytes moved into the SQL binding.
+    Ordinary(#[doc = "Owned private encoded record bytes."] Vec<u8>),
+    /// Borrowed prepared bytes tied to the retained payload lifetime.
+    Prepared(#[doc = "Private encoded bytes borrowed for the query lifetime."] &'a [u8]),
 }
 
 impl<'a> PayloadBinding<'a> {
+    /// Bind the selected byte representation with a lifetime covering query execution.
     pub(super) fn bind<'q>(
         self,
         query: sqlx::query::Query<'q, sqlx::Turso, sqlx::TursoArguments>,
@@ -159,13 +179,29 @@ impl<'a> PayloadBinding<'a> {
     }
 }
 
+/// Prepared record memory plus the selected codec's concrete encode/decode callbacks.
 pub(super) struct PreparedCodec<A, C> {
+    /// Shared physical record working set selected for this codec.
     memory: Arc<PreparedRecordMemory>,
+    /// Concrete prepared encoder receiving the admitted writer.
     encode: fn(&C, &A, &mut RecordWriter<'_>) -> Result<(), RecordError>,
+    /// Concrete prepared decoder borrowing bounded private bytes.
     decode: fn(&C, NonZeroU16, &[u8]) -> Result<A, RecordError>,
 }
 
+impl<A, C> Clone for PreparedCodec<A, C> {
+    /// Share the same record pool and copy callback pointers without cloning payloads.
+    fn clone(&self) -> Self {
+        Self {
+            memory: self.memory.clone(),
+            encode: self.encode,
+            decode: self.decode,
+        }
+    }
+}
+
 impl<A, C: PreparedRecordCodec<A>> PreparedCodec<A, C> {
+    /// Validate the policy against the pool and retain this codec's prepared callbacks.
     pub(super) fn new(
         memory: Arc<PreparedRecordMemory>,
         policy: RecordPolicy,
@@ -179,6 +215,7 @@ impl<A, C: PreparedRecordCodec<A>> PreparedCodec<A, C> {
     }
 }
 
+/// Reserve a record buffer only when prepared codec storage was selected.
 pub(super) fn reserve(
     prepared: Option<&PreparedCodec<impl Sized, impl Sized>>,
 ) -> Result<Option<RecordBuffer>, MemoryError> {
@@ -189,6 +226,8 @@ pub(super) fn reserve(
     clippy::result_large_err,
     reason = "preserves the established typed codec ABI"
 )]
+/// Encode through the selected storage path and enforce the payload byte ceiling.
+/// Prepared selection requires a matching reserved buffer; mismatches fail closed.
 pub(super) fn encode<A, C: RecordCodec<A>>(
     codec: &C,
     prepared: Option<&PreparedCodec<A, C>>,
@@ -225,6 +264,8 @@ pub(super) fn encode<A, C: RecordCodec<A>>(
     clippy::result_large_err,
     reason = "preserves the established typed codec ABI"
 )]
+/// Reject oversized persisted bytes, then decode using the selected codec path.
+/// Prepared decoding requires a matching mutable staging buffer.
 pub(super) fn decode<A, C: RecordCodec<A>>(
     codec: &C,
     prepared: Option<&PreparedCodec<A, C>>,

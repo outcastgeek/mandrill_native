@@ -4,7 +4,7 @@ This is the checked prepared alternative to importing an arbitrary already-erase
 ordinary Effect recipe. Ordinary Effect APIs remain unchanged. Their Arc/Box and
 native dependency allocations are not retroactively certified by a byte count or
 by wrapping their interpreter in a prepared Future. Here dynamic selection erases
-an **actually admitted PreparedInvocation<A,E>**, whose Step/Once/Pending, context,
+an **actually admitted `PreparedInvocation`<A,E>**, whose Step/Once/Pending, context,
 recipe, scope, output and native working-set owners already exist. Both concrete
 native-root plans and generated-graph plans produce this same invocation type.
 The dynamic source's concrete graph/callback layouts need not be known by its
@@ -15,8 +15,8 @@ importing continuation. No ordinary-erased/System kernel fallback is used.
 `construction_site::<T, KEY>()` declares one typed site; unit and nested tuples
 form finite shapes. Keys are explicit per-invocation configuration, not global
 provider IDs. `effect_prepare! { graph; ... construction: shape, reserve: ... }`
-produces a ConstructedGraphPlan. The native reserve callback receives the original
-available Arc<R> and matching typed vacancies. It returns Result<(), MemoryError>
+produces a `ConstructedGraphPlan`. The native reserve callback receives the original
+available Arc<R> and matching typed vacancies. It returns Result<(), `MemoryError`>
 before business E exists, including E = !. Ordinary plans without construction
 retain their original interface and behavior.
 
@@ -25,7 +25,7 @@ site capacity in the managed region. Demand includes lane/array/callback storage
 each compiler-layout typed site record and the callback's actual retained recipe
 owner, with checked arithmetic. Region allocator headers/padding remain visible
 in memory usage rather than being inferred from these payload formulas. Execution
-never grows the vector or allocates a HashMap, Box, Arc control block or fallback
+never grows the vector or allocates a `HashMap`, Box, Arc control block or fallback
 registry. Direct provider preparations also use a real typed prepared frame,
 not a large inline enum or a heap Box introduced to satisfy a lint.
 
@@ -40,7 +40,7 @@ Admission order is:
    by its actual typed counted record, even though T is not installed yet.
 3. Run the explicit native pre-business callback. It constructs/checks out real
    foreign targets into the already-owned vacancies: for example a complete
-   source PreparedInvocation, or actual PreparedProviderConstruction containing
+   source `PreparedInvocation`, or actual `PreparedProviderConstruction` containing
    provider queue/result/cancellation preparation, D and diagnostic leases.
 4. Verify that every declared vacancy is installed before invoking any outer
    description/projector/Layer-build/native-business factory.
@@ -49,12 +49,12 @@ No projector runs early to discover capabilities. There is no late provider
 checkout hidden after a business prefix and no per-type global provider. Missing,
 duplicate, already-claimed, type-mismatched or unbound sites refuse explicitly
 before business callbacks. A registry key alone grants no authority: the entry
-holds the actual shared typed region frame and originating node; TypeId protects
+holds the actual shared typed region frame and originating node; `TypeId` protects
 the private pointer/accessor pairing, and an affine claim prevents alias use.
 The owning root/lane/slot generation stays live through all references, so a
 stale numeric key cannot upgrade into another run's resource.
 
-ConstructionVacancy::install consumes the vacancy and moves T once. It never
+`ConstructionVacancy::install` consumes the vacancy and moves T once. It never
 drops/replaces an old T under a metadata gate. The native callback is synchronous;
 its ordinary unwind behavior is preserved (W05-19 is not silently completed).
 The callback's real captured owner is retained through output consumption; the
@@ -76,7 +76,7 @@ share a real checked dynamic boundary, not a refusal-only opaque-expression API.
 
 The importer claims the actual source record during preflight and moves its
 invocation only when that operation executes. Its driver invokes the SAME common
-poll_drive routine used by ordinary and prepared roots; it does not duplicate the
+`poll_drive` routine used by ordinary and prepared roots; it does not duplicate the
 Step interpreter. The foreign run retains its explicitly admitted context/R/scope
 boundary and clock state. A pre-reserved parent cancellation observer requests
 source cancellation, and the importer continues driving the source through its
@@ -86,7 +86,7 @@ its own output owner, with the existing prepared destruction mechanism retaining
 accepted native work independently until actual settlement.
 
 On Ready, the source's original Exit<A,E> is transferred only through a private
-engine continuation. The actual foreign PreparedOutput (with recipe, nodes,
+engine continuation. The actual foreign `PreparedOutput` (with recipe, nodes,
 environment/resource/provider origins and output consumer) is installed into a
 pre-reserved outer origin cell BEFORE moving the source Exit. The importing live
 invocation holds its output through drive/publication; the temporary transfer
@@ -95,7 +95,7 @@ families remain unchanged, without Clone or a wrapper business type. External
 public output observers retain their existing borrowed/ownership-coupled rules.
 Imported source scope cleanup remains the source's canonical Scope close engine.
 This explicit foreign-run boundary is not claimed to be a transparent rewrite
-of ordinary Effect::run or arbitrary NativeContext allocations.
+of ordinary `Effect::run` or arbitrary `NativeContext` allocations.
 
 ## Foreign provider authority for an unpublished projected R
 
@@ -119,7 +119,7 @@ it does not pretend an unpublished projected value can supply authority.
 
 The native callback selects the real target through available outer R services
 and passes its actual owner into the typed vacancy; no provider is selected by a
-bare TypeId or static type-global pointer. A construction-selected provider is an
+bare `TypeId` or static type-global pointer. A construction-selected provider is an
 explicit foreign authority, not an implicit assertion that a later R getter
 selected the same instance. Thread/native allocation/diagnostic obligations remain
 those of the actual provider and D. Counts/pointer layouts do not prove arbitrary
@@ -142,13 +142,13 @@ construction vector before business construction. Unused or abandoned site value
 own their real target and use existing prepared payload/descendant/footer
 retirement; they are not naked IDs returned to a pool early. Last output release
 takes the lane out of its root gate and explicitly clears every site BEFORE
-returning the reusable lane (SlotPool return alone would preserve old values).
+returning the reusable lane (`SlotPool` return alone would preserve old values).
 This breaks root -> registry -> record -> originating-node -> root links outside
 metadata locks. Actual imported/provider backing survives transfer through the
 outer output's last mapped/shared/Future consumer via the accepted G29 mechanism.
 Forgotten native ownership can retain capacity, never authorize unsafe recycling.
 
-PreparedReuse uses startup-prepared cells; BoundedAllocation may additionally use
+`PreparedReuse` uses startup-prepared cells; `BoundedAllocation` may additionally use
 its declared fallible native/region working set. Neither silently grows managed
 backing. Native constructors/captures/opaque payloads still require actual named
 allocation contracts, including diagnostic and waker storage. No all-family,

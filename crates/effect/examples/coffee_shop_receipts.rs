@@ -8,6 +8,9 @@
 //! event codecs, journal commits, grouping, and atomic projection checkpoints.
 //! The journal/store are local to this process; no payment is collected.
 
+#[path = "support/program_memory.rs"]
+mod program_memory;
+
 use effect::{effect_die, effect_map_error};
 pub mod cafe_support;
 use cafe_support::{Cafe, binary, binary_limits, key, parse_policy};
@@ -84,6 +87,8 @@ pub enum BookProblem {
 /// Event and both projection forms preserve their concrete failure channels.
 #[derive(Debug)]
 pub enum SalesProblem {
+    /// Caller-owned execution storage could not admit a frame.
+    Memory(effect::memory::MemoryError),
     /// Committing a customer receipt failed.
     Receipt(EventRunError<MemoryJournalError, Infallible>),
     /// Reconstructing the raw receipt book failed.
@@ -180,8 +185,13 @@ fn show_receipt(receipt: &Receipt) -> Result<(), effect::Defect> {
     Ok(())
 }
 /// Commit two customer receipts and build independently checkpointed staff views.
-fn receipt_book(detailed: bool) -> Effect<(), SalesProblem, CoffeeShop> {
+fn receipt_book(
+    detailed: bool,
+    control: Arc<program_memory::ScopedExecution<CoffeeShop, SalesProblem>>,
+) -> Effect<(), SalesProblem, CoffeeShop> {
     effect! {
+        storage: &control.storage;
+        scopes: &control.scopes;
         let day = match sales_day() { Ok(day) => day, Err(error) => effect_die! { defect: error, }?, };
         let mobile_day = day.clone(); let counter_day = day.clone();
         let group = match EventGroupId::new("coffee-shop-receipts") { Ok(value) => value, Err(error) => effect_die! { defect: effect::Defect::new(format!("receipt group: {error:?}")), }?, };
@@ -198,7 +208,9 @@ fn receipt_book(detailed: bool) -> Effect<(), SalesProblem, CoffeeShop> {
             success_identity: mobile_success_identity, error_identity: mobile_error_identity, limits: binary_limits() };
         let mobile_receipt = handled_event! {
             definition: mobile.clone(), aggregate: move |_: &CoffeeOrder| mobile_day.clone(), commit: EventCommitPolicy::SuccessOnly,
-            handler |order: Arc<CoffeeOrder>| { issue_receipt(&order) }
+            handler: |order: Arc<CoffeeOrder>| -> Effect<Result<Receipt, ReceiptProblem>, Infallible, CoffeeShop> {
+                effect::effect_sync! { once; body: move || issue_receipt(&order), }
+            }
         };
         let counter_tag = match EventTag::new("counter-receipt") { Ok(value) => value, Err(error) => effect_die! { defect: effect::Defect::new(format!("event tag: {error:?}")), }?, };
         let counter_order_codec = match order_schema() { Ok(value) => value, Err(error) => effect_die! { defect: error, }?, };
@@ -213,31 +225,35 @@ fn receipt_book(detailed: bool) -> Effect<(), SalesProblem, CoffeeShop> {
             success_identity: counter_success_identity, error_identity: counter_error_identity, limits: binary_limits(), aggregate: move |_: &CoffeeOrder| counter_day.clone() };
         let counter_receipt = handled_event! {
             definition: counter, commit: EventCommitPolicy::SuccessOnly,
-            handler |context: EventHandlerContext, order: Arc<CoffeeOrder>| {
-                let result = issue_receipt(&order);
-                { use std::io::Write; let written = writeln!(std::io::stdout().lock(), "Sam files counter ticket {} after {} earlier sale(s).", order.number, context.expected.value()); match written { Ok(()) => (), Err(error) => effect_die! { defect: effect::Defect::from_io(error), }?, } };
-                result
+            handler: |context: EventHandlerContext, order: Arc<CoffeeOrder>| -> Effect<Result<Receipt, ReceiptProblem>, Infallible, CoffeeShop> {
+                let output = effect::effect_sync! {
+                    once; body: move || {
+                    use std::io::Write;
+                    match writeln!(std::io::stdout().lock(), "Sam files counter ticket {} after {} earlier sale(s).", order.number, context.expected.value()) {
+                        Ok(()) => Exit::Success(issue_receipt(&order)),
+                        Err(error) => Exit::Die(effect::Defect::from_io(error)),
+                    }
+                }, };
+                effect! { bind; program: output, body: |outcome| effect! { from_exit_once; exit: outcome, }, }
             }
         };
         let channels = match event_group! { group: group.clone(), events: [&mobile, &counter_receipt] } { Ok(value) => value, Err(error) => effect_die! { defect: effect::Defect::new(format!("receipt channels: {error:?}")), }?, };
         { use std::io::Write; let written = writeln!(std::io::stdout().lock(), "The café accepts mobile and counter receipts in {}.", channels.id().as_str()); match written { Ok(()) => (), Err(error) => effect_die! { defect: effect::Defect::from_io(error), }?, } };
-        let journal = EventJournalId::from_stable(match key("coffee-register") { Ok(value) => value, Err(error) => effect_die! { defect: error, }?, });
-        for outcome in [
-            {
-                let receipt_journal = journal.clone();
-                let mobile_event = EventId::from_stable(match key("receipt-104") { Ok(value) => value, Err(error) => effect_die! { defect: error, }?, });
-                effect_map_error! {
-                program: mobile_receipt.execute(receipt_journal, mobile_event, JournalCursor::new(0), UtcMillis::new(0),
-                Arc::new(CoffeeOrder { number: "104".into(), customer: "Maya".into(), drink: "oat latte".into(), quantity: 2, unit_cents: 475 })), map: SalesProblem::Receipt, }?
-            },
-            {
-                let receipt_journal = journal.clone();
-                let counter_event = EventId::from_stable(match key("receipt-105") { Ok(value) => value, Err(error) => effect_die! { defect: error, }?, });
-                effect_map_error! {
-                program: counter_receipt.execute(receipt_journal, counter_event, JournalCursor::new(1), UtcMillis::new(1),
-                Arc::new(CoffeeOrder { number: "105".into(), customer: "Lee".into(), drink: "americano".into(), quantity: 1, unit_cents: 325 })), map: SalesProblem::Receipt, }?
-            },
-        ] {
+        let resolved_journal_key = match key("coffee-register") { Ok(value) => value, Err(error) => effect_die! { defect: error, }?, };
+        let journal = EventJournalId::from_stable(resolved_journal_key);
+        let mobile_event_key = match key("receipt-104") { Ok(value) => value, Err(error) => effect_die! { defect: error, }?, };
+        let mobile_outcome = effect_map_error! {
+            program: mobile_receipt.execute(journal.clone(), EventId::from_stable(mobile_event_key), JournalCursor::new(0), UtcMillis::new(0),
+                Arc::new(CoffeeOrder { number: "104".into(), customer: "Maya".into(), drink: "oat latte".into(), quantity: 2, unit_cents: 475 })),
+            map: SalesProblem::Receipt,
+        }?;
+        let counter_event_key = match key("receipt-105") { Ok(value) => value, Err(error) => effect_die! { defect: error, }?, };
+        let counter_outcome = effect_map_error! {
+            program: counter_receipt.execute(journal.clone(), EventId::from_stable(counter_event_key), JournalCursor::new(1), UtcMillis::new(1),
+                Arc::new(CoffeeOrder { number: "105".into(), customer: "Lee".into(), drink: "americano".into(), quantity: 1, unit_cents: 325 })),
+            map: SalesProblem::Receipt,
+        }?;
+        for outcome in [mobile_outcome, counter_outcome] {
             match outcome {
                 EventRunOutcome::Committed { result: Ok(receipt), .. } => match show_receipt(&receipt) { Ok(()) => (), Err(error) => effect_die! { defect: error, }?, },
                 _ => { use std::io::Write; let written = writeln!(std::io::stdout().lock(), "The café could not issue this receipt."); match written { Ok(()) => (), Err(error) => effect_die! { defect: effect::Defect::from_io(error), }?, } },
@@ -245,9 +261,11 @@ fn receipt_book(detailed: bool) -> Effect<(), SalesProblem, CoffeeShop> {
         }
         let counter_definition = counter_receipt.definition().clone();
         let raw_mobile = mobile.clone(); let raw_counter = counter_definition.clone();
+        let mobile_tag = match EventTag::new("mobile-receipt") { Ok(value) => value, Err(error) => effect_die! { defect: effect::Defect::new(format!("tag: {error:?}")), }?, };
+        let counter_tag = match EventTag::new("counter-receipt") { Ok(value) => value, Err(error) => effect_die! { defect: effect::Defect::new(format!("tag: {error:?}")), }?, };
         let accepted = BTreeMap::from([
-            ((group.clone(), match EventTag::new("mobile-receipt") { Ok(value) => value, Err(error) => effect_die! { defect: effect::Defect::new(format!("tag: {error:?}")), }?, }), EventVersion::new(NonZeroU32::MIN)),
-            ((group, match EventTag::new("counter-receipt") { Ok(value) => value, Err(error) => effect_die! { defect: effect::Defect::new(format!("tag: {error:?}")), }?, }), EventVersion::new(NonZeroU32::MIN)),
+            ((group.clone(), mobile_tag), EventVersion::new(NonZeroU32::MIN)),
+            ((group, counter_tag), EventVersion::new(NonZeroU32::MIN)),
         ]);
         let stream = JournalStream { journal, aggregate: day };
         let receipt_book_key = match key("register-receipt-book") { Ok(value) => value, Err(error) => effect_die! { defect: error, }?, };
@@ -281,17 +299,44 @@ fn receipt_book(detailed: bool) -> Effect<(), SalesProblem, CoffeeShop> {
 }
 /// Execute the complete receipt story using local journal/projection capabilities.
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let backing = program_memory::initialize(64 * 1024 * 1024)?;
+    let activation_region = effect::memory::RegionId::named("cafe-activation");
+    let activation_bytes = cafe_support::activation_capacity()
+        .storage_bytes()?
+        .checked_add(effect::memory::Bytes::new(32 * 1024))?;
+    let activation_memory = effect::memory::MemoryPlan::new(
+        activation_bytes,
+        &[effect::memory::Partition {
+            id: activation_region,
+            capacity: activation_bytes,
+        }],
+    )?
+    .metadata(activation_region)?
+    .alignment(64)?
+    .prepare_in(backing)?;
+    let activation = std::sync::Arc::new(effect::cluster! {
+        memory: &activation_memory,
+        region: activation_region,
+        store_capacity: cafe_support::activation_capacity(),
+    }?);
+    let _activation_memory = activation_memory.seal();
     let cafe: Arc<CoffeeShop> = Cafe::open(
         (),
         NonZeroUsize::MIN.saturating_add(15),
         NonZeroUsize::MIN.saturating_add(3),
+        activation,
+    )?;
+    let control = Arc::new(program_memory::scoped(
+        backing,
+        "receipt-book",
+        SalesProblem::Memory,
+    )?);
+    let program = receipt_book(
+        std::env::args().skip(1).any(|arg| arg == "--book"),
+        control.clone(),
     );
     match futures_executor::block_on(
-        effect! {
-            run;
-            program: receipt_book(std::env::args().skip(1).any(|arg| arg == "--book")),
-            environment: cafe.clone(),
-        },
+        program.run_with_frames(cafe.clone(), control.frames.try_clone()?),
     ) {
         Exit::Success(()) => (),
         exit @ (Exit::Fail(_) | Exit::Die(_) | Exit::Interrupted | Exit::FinalizationFailed(_)) => {

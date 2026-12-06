@@ -1,9 +1,12 @@
+//! Gradienttext markup, configuration, and rendering helpers.
+
 #![allow(non_snake_case)]
 
 use crate::components::{ComponentInfo, shared};
 use maud::{Markup, html};
 use std::collections::BTreeMap;
 
+/// Registry entries identifying the renderers exported by this module.
 pub const COMPONENTS: &[ComponentInfo] = &[
     ComponentInfo {
         family: "unstyled",
@@ -23,18 +26,28 @@ pub const COMPONENTS: &[ComponentInfo] = &[
 ];
 
 #[derive(Clone, Debug, Eq, PartialEq)]
+/// Configuration for rendering gradient text markup.
 pub struct GradientTextProps {
+    /// Text used when rendering this component.
     pub text: String,
+    /// Level used when rendering this component.
     pub level: &'static str,
+    /// From used when rendering this component.
     pub from: String,
+    /// To used when rendering this component.
     pub to: String,
+    /// Via used when rendering this component.
     pub via: String,
+    /// Direction used when rendering this component.
     pub direction: String,
+    /// Additional CSS classes merged into the rendered element's class list.
     pub class: String,
+    /// Additional named HTML attributes available to the renderer.
     pub attributes: BTreeMap<String, String>,
 }
 
 impl Default for GradientTextProps {
+    /// Creates the initial property values used by this component.
     fn default() -> Self {
         Self {
             text: String::new(),
@@ -51,18 +64,21 @@ impl Default for GradientTextProps {
 
 impl GradientTextProps {
     #[must_use]
+    /// Sets `text` and returns the updated properties.
     pub fn with_text(mut self, text: impl Into<String>) -> Self {
         self.text = text.into();
         self
     }
 
     #[must_use]
+    /// Computes as heading for the component's markup or client-side bindings.
     pub const fn as_heading(mut self, level: &'static str) -> Self {
         self.level = level;
         self
     }
 
     #[must_use]
+    /// Sets `from`, `to` and returns the updated properties.
     pub fn with_colors(mut self, from: impl Into<String>, to: impl Into<String>) -> Self {
         self.from = from.into();
         self.to = to.into();
@@ -70,30 +86,35 @@ impl GradientTextProps {
     }
 
     #[must_use]
+    /// Sets `via` and returns the updated properties.
     pub fn with_via(mut self, via: impl Into<String>) -> Self {
         self.via = via.into();
         self
     }
 
     #[must_use]
+    /// Sets `direction` and returns the updated properties.
     pub fn with_direction(mut self, direction: impl Into<String>) -> Self {
         self.direction = direction.into();
         self
     }
 
     #[must_use]
+    /// Sets `class` and returns the updated properties. Additional CSS classes merged into the rendered element's class list.
     pub fn with_class(mut self, class: impl Into<String>) -> Self {
         self.class = class.into();
         self
     }
 
     #[must_use]
+    /// Adds or replaces one named attribute and returns the updated properties.
     pub fn with_attribute(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
         self.attributes.insert(name.into(), value.into());
         self
     }
 
     #[must_use]
+    /// Computes classes from `direction`, `from`, `to`, `via`, `class`.
     pub fn build_classes(&self) -> String {
         let mut gradient_class = format!(
             "bg-gradient-{} from-{} to-{}",
@@ -112,12 +133,15 @@ impl GradientTextProps {
     }
 
     #[must_use]
+    /// Builds attributes from component configuration and supplied attribute values.
     pub fn build_attributes(&self) -> BTreeMap<String, String> {
         self.attributes.clone()
     }
 }
 
-fn body(props: &GradientTextProps, children: Markup) -> Markup {
+/// Computes body for the component's markup or client-side bindings.
+fn body(props: &GradientTextProps, children: impl std::borrow::Borrow<Markup>) -> Markup {
+    let children = children.borrow();
     html! {
         @if !props.text.is_empty() {
             (&props.text)
@@ -128,6 +152,7 @@ fn body(props: &GradientTextProps, children: Markup) -> Markup {
 }
 
 #[must_use]
+/// Renders gradient text markup.
 pub fn GradientText(props: &GradientTextProps, children: Markup) -> Markup {
     let attrs = props.build_attributes();
     let class = props.build_classes();
@@ -160,6 +185,7 @@ pub fn GradientText(props: &GradientTextProps, children: Markup) -> Markup {
 }
 
 #[must_use]
+/// Renders gradient heading markup.
 pub fn GradientHeading(
     level: &'static str,
     text: impl Into<String>,
@@ -177,6 +203,7 @@ pub fn GradientHeading(
 }
 
 #[must_use]
+/// Renders gradient span markup.
 pub fn GradientSpan(
     text: impl Into<String>,
     from: impl Into<String>,
@@ -193,10 +220,12 @@ pub fn GradientSpan(
 }
 
 #[cfg(test)]
+/// Rendering and property contract checks for this module.
 mod tests {
     use super::*;
 
     #[test]
+    /// Verifies default props match go defaults.
     fn default_props_match_go_defaults() {
         let props = GradientTextProps::default();
         assert_eq!(props.level, "span");
@@ -206,6 +235,7 @@ mod tests {
     }
 
     #[test]
+    /// Verifies helper methods build gradient classes and attrs.
     fn helper_methods_build_gradient_classes_and_attrs() {
         let props = GradientTextProps::default()
             .with_colors("red-500", "green-500")
@@ -225,6 +255,7 @@ mod tests {
     }
 
     #[test]
+    /// Verifies gradient text renders all supported tags and escapes text or children.
     fn gradient_text_renders_all_supported_tags_and_escapes_text_or_children() {
         for level in ["h1", "h2", "h3", "h4", "h5", "h6", "p", "span", "bad"] {
             let html = GradientText(
@@ -251,6 +282,7 @@ mod tests {
     }
 
     #[test]
+    /// Verifies convenience components render expected levels and colors.
     fn convenience_components_render_expected_levels_and_colors() {
         let heading = GradientHeading("h2", "Title", "cyan-500", "emerald-500").into_string();
         assert!(heading.starts_with("<h2 "));

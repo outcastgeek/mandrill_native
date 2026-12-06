@@ -107,7 +107,9 @@ pub enum DeadlineClear {
     Unchanged(WorkflowSnapshot),
 }
 
-/// A runtime-neutral authority for execution records. All operations return
+/// A runtime-neutral authority for execution records.
+///
+/// All operations return
 /// Effects, so the concrete engine and its runtime services live only in R.
 /// The memory implementation is useful without Cluster or a database.
 pub trait WorkflowEngine: Send + Sync + 'static {
@@ -455,5 +457,6 @@ pub trait HasWorkflowEngine {
 
 /// A provider warrants that acknowledged workflow records survive its
 /// documented restart boundary and can be recovered by a new engine instance.
+///
 /// The process-local memory engine does not implement this capability.
 pub trait DurableWorkflowEngine: WorkflowEngine {}

@@ -4,6 +4,7 @@ use proc_macro2::TokenStream;
 use quote::quote;
 use syn::{Attribute, Data, DeriveInput, Expr, Fields, Type};
 
+/// Require exactly one row-selection attribute and parse its arguments as the requested syntax.
 fn attribute<T: syn::parse::Parse>(
     attrs: &[Attribute],
     item: &impl quote::ToTokens,
@@ -23,7 +24,8 @@ fn attribute<T: syn::parse::Parse>(
     selected.parse_args()
 }
 
-pub(crate) fn expand(input: DeriveInput) -> syn::Result<TokenStream> {
+/// Generate a record's row decoder from explicit environment and per-field row expressions.
+pub fn expand(input: &DeriveInput) -> syn::Result<TokenStream> {
     let path = crate::extension_support::crate_path("effect-sql")?;
     let name = &input.ident;
     let environment: Type = attribute(&input.attrs, name)?;
@@ -57,8 +59,14 @@ pub(crate) fn expand(input: DeriveInput) -> syn::Result<TokenStream> {
     let visibility = &input.vis;
     Ok(quote! {
         impl #parameters #name #arguments #where_clause {
-            #visibility fn row_decoder() -> #path::RowDecoder<Self, #environment> {
+            #visibility fn row_decoder(
+                memory: &#path::__private::effect::memory::PreparedMemory<'static>,
+                region: #path::__private::effect::memory::RegionId,
+                runs: usize,
+                execution: &#path::__private::effect::PreparedScopedExecution<#path::RowError>,
+            ) -> ::core::result::Result<#path::RowDecoder<Self, #environment>, #path::__private::effect::memory::MemoryError> {
                 #path::row! {
+                    capacity(memory, region, runs, execution);
                     #(let #names = #decoders;)*
                     Self { #(#names),* }
                 }

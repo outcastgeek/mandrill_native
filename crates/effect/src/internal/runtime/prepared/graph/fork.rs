@@ -3,7 +3,13 @@
 use super::resource::Slot;
 use super::scope_binding::ScopePermit;
 use super::scoped::{ScopedProgram, scope_program};
-use super::*;
+use super::{
+    AssertUnwindSafe, Bytes, Consume, Continuation, Defect, Demand, Description, Environment, Exit,
+    Finish, FramePool, FrameReservation, Layout, MemoryError, Mutex, Once, PhantomData,
+    PreparedMemory, PreparedOutputOwnerReservation, PreparedRunContext, RegionId, SlotPool, Spec,
+    Step, Transition, catch_unwind, native_origins_shape, output_origin_reserve,
+    output_origin_shape, output_owner_shape, ready,
+};
 use crate::internal::runtime::{DriveContext, PollContext, Publication, poll_drive};
 use crate::internal::runtime_storage::{Pending, Settlement};
 use crate::prepared_provider::{
@@ -16,55 +22,83 @@ use std::future::Future;
 use std::pin::Pin;
 use std::task::{Context, Poll, Waker};
 
+/// Concrete prepared future submitted to the selected provider.
 type Job<A, E> = PreparedTaskFuture<A, E>;
+/// Provider receipt specialized for the admitted job and its outcome.
 type Receipt<A, E, D> = PreparedReceipt<Job<A, E>, Exit<A, E>, D>;
+/// Provider entry owner retaining the submitted operation until retirement.
 type Lease<A, E, D> = PreparedProviderOutputLease<Job<A, E>, Exit<A, E>, D>;
+/// Provider working set selected by the description and provider key.
 type Budget<N, K> = <<N as Spec>::Env as HasPreparedProvider<
     <N as Spec>::Value,
     <N as Spec>::Error,
     K,
 >>::WorkingSet;
+/// Provider construction backing specialized for this operation.
 type Preparation<N, K> =
     PreparedProviderConstruction<<N as Spec>::Value, <N as Spec>::Error, Budget<N, K>>;
+/// Owned provider-construction value checked out from its lane.
 type PreparationValue<N, K> = super::super::construction::ConstructionValue<Preparation<N, K>>;
+/// Uninitialized backing paired with the result store to be installed in it.
 type Store<A, E> = (
     FrameReservation<'static, ResultStore<A, E>>,
     ResultStore<A, E>,
 );
+/// Fiber observation handle specialized for the selected description and provider.
 type ChildFiber<N, K> = PreparedFiber<<N as Spec>::Value, <N as Spec>::Error, Budget<N, K>>;
+/// Lifecycle phase governing valid transitions for this owner.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Phase {
+    /// Use admitted backing for this operation.
     Prepared,
+    /// The provider submission handoff is in progress.
     Submitting,
+    /// The operation is active.
     Running,
+    /// A consumer is currently taking or awaiting the child outcome.
     Joining,
+    /// Cleanup is running and the result is not yet transferable.
     Cleaning,
+    /// Ownership has already been transferred out of this state.
     Consumed,
 }
+/// Current operation state protected by this owner.
 struct State<A: Send + 'static, E: Send + 'static, D: ProviderWorkingSet> {
+    /// Current phase of the ownership transition.
     phase: Phase,
+    /// Whether the provider driver was lost before observation settled.
     driver_lost: bool,
+    /// Registered observers waiting for a state transition.
     waiters: waiter::Waiters,
     // Waker/descendant destruction precedes the provider entry/D if this state
     // is abandoned. Normal transitions take it and wake outside metadata gates.
+    /// Waker for the owner responsible for cleanup.
     cleanup_waiter: Option<Waker>,
+    /// Provider receipt retaining the submitted operation.
     receipt: Option<Receipt<A, E, D>>,
     // Private, non-observing actual entry owner; last, after all native waiter
     // descendants. A concurrent join/close cannot retire D during our wake.
+    /// Owner that keeps the underlying entry alive through observation.
     retention: Option<Lease<A, E, D>>,
 }
+/// Shared record containing submission, observation, and settlement state.
 struct Task<A: Send + 'static, E: Send + 'static, D: ProviderWorkingSet> {
+    /// Owned value or retained view used by this state.
     value: Environment<Mutex<State<A, E, D>>>,
 }
+/// Notifies task observers when the scope of this owner ends.
 struct NotifyOnDrop<'a, A: Send + 'static, E: Send + 'static, D: ProviderWorkingSet>(
+    /// Task whose observers must be notified when this guard is dropped.
     &'a Task<A, E, D>,
 );
 impl<A: Send, E: Send, D: ProviderWorkingSet> Drop for NotifyOnDrop<'_, A, E, D> {
+    /// Retire any resources or registrations still held by this owner.
     fn drop(&mut self) {
         self.0.notify();
     }
 }
 impl<A: Send, E: Send, D: ProviderWorkingSet> Task<A, E, D> {
+    /// Notify observers after the corresponding state changes.
     fn notify(&self) {
         // The task record is privately published once before any view escapes;
         // this held view excludes an unpublished/retired value during notify.
@@ -72,11 +106,13 @@ impl<A: Send, E: Send, D: ProviderWorkingSet> Task<A, E, D> {
             notifications.run();
         }
     }
+    /// Retain ownership before committing the transition.
     fn clone_preflight(&self) -> Result<Self, MemoryError> {
         Ok(Self {
             value: self.value.try_clone()?,
         })
     }
+    /// Apply a change to the task state under the owning gate.
     fn update<T>(&self, body: impl FnOnce(&mut State<A, E, D>) -> T) -> Result<T, Defect> {
         self.value.with(|value| {
             body(
@@ -86,6 +122,7 @@ impl<A: Send, E: Send, D: ProviderWorkingSet> Task<A, E, D> {
             )
         })
     }
+    /// Prepare the backing needed by this operation before it starts.
     fn prepare<V: Send + 'static>(
         frames: &FramePool<'static>,
         context: &PreparedRunContext<V, E>,
@@ -102,18 +139,25 @@ impl<A: Send, E: Send, D: ProviderWorkingSet> Task<A, E, D> {
         Ok(Self { value })
     }
 }
+/// Type-erased access to a retained context's cancellation state.
 struct Cancel<E: Send + 'static> {
+    /// Ownership handle keeping the referenced backing alive.
     owner: crate::memory::SharedRuntimeFrame,
+    /// Callback or flag used to register a request on the retained state.
     request: fn(&crate::memory::SharedRuntimeFrame) -> bool,
+    /// Protection state used when handling cancellation.
     protected: fn(&crate::memory::SharedRuntimeFrame) -> bool,
+    /// Tracks type relationships without storing an additional value.
     marker: PhantomData<fn() -> E>,
 }
+/// Publish a cancellation request through the selected authority.
 fn request<V: Send + 'static, E: Send + 'static>(
     owner: &crate::memory::SharedRuntimeFrame,
 ) -> bool {
     // SAFETY: prepare pairs this exact context type and retained shared frame.
     unsafe { owner.pointer().cast::<PreparedRunContext<V, E>>().as_ref() }.request_cancellation()
 }
+/// Check whether the retained child is currently protected from cancellation.
 fn protected<V: Send + 'static, E: Send + 'static>(
     owner: &crate::memory::SharedRuntimeFrame,
 ) -> bool {
@@ -122,6 +166,7 @@ fn protected<V: Send + 'static, E: Send + 'static>(
     context.root.contexts.flags(context.id).1
 }
 impl<E: Send> Cancel<E> {
+    /// Prepare the backing needed by this operation before it starts.
     fn prepare<V: Send + 'static>(
         frames: &FramePool<'static>,
         context: &PreparedRunContext<V, E>,
@@ -140,6 +185,7 @@ impl<E: Send> Cancel<E> {
             marker: PhantomData,
         })
     }
+    /// Retain ownership before committing the transition.
     fn clone_preflight(&self) -> Result<Self, MemoryError> {
         Ok(Self {
             owner: self.owner.try_clone()?,
@@ -148,9 +194,11 @@ impl<E: Send> Cancel<E> {
             marker: PhantomData,
         })
     }
+    /// Register a request against the retained state.
     fn request(&self) {
         let _ = (self.request)(&self.owner);
     }
+    /// Check or acquire cancellation protection for this state.
     fn protected(&self) -> bool {
         (self.protected)(&self.owner)
     }
@@ -158,19 +206,24 @@ impl<E: Send> Cancel<E> {
 /// Counted child observer. Native cancel is synchronous; consuming join is lazy
 /// and transfers the original non-Clone outcome only once through the engine.
 pub struct PreparedFiber<A: Send + 'static, E: Send + 'static, D: ProviderWorkingSet> {
+    /// Retained task record for submission, observation, or completion.
     task: Task<A, E, D>,
+    /// Authority retained to request or observe cancellation.
     cancel: Cancel<E>,
 }
 impl<A: Send, E: Send, D: ProviderWorkingSet> PreparedFiber<A, E, D> {
+    /// Acquire another checked ownership reference, returning a memory error if retention fails.
     pub fn try_clone(&self) -> Result<Self, MemoryError> {
         Ok(Self {
             task: self.task.clone_preflight()?,
             cancel: self.cancel.clone_preflight()?,
         })
     }
+    /// Request cancellation of the retained prepared child.
     pub fn cancel(&self) {
         self.cancel.request();
     }
+    /// Construct a prepared join description retaining this child's observation ownership.
     #[must_use]
     pub fn join<R: Send + Sync + 'static>(self) -> Join<A, E, D, R> {
         Join {
@@ -179,12 +232,17 @@ impl<A: Send, E: Send, D: ProviderWorkingSet> PreparedFiber<A, E, D> {
         }
     }
 }
+/// Description scheduling a child program with its prepared ownership and provider selection.
 pub struct Fork<N: Description, K> {
+    /// Concrete program to execute when this state is dispatched.
     program: N,
+    /// Permission retained until the protected work finishes or retires.
     permit: ScopePermit<N::Error>,
+    /// Tracks type relationships without storing an additional value.
     marker: PhantomData<fn() -> K>,
 }
 impl<E: Send + 'static> ScopePermit<E> {
+    /// Construct a child-fork description using the selected prepared provider.
     #[must_use]
     pub fn fork<N: Description<Error = E>>(self, program: N) -> Fork<N, TaskProvider> {
         Fork {
@@ -193,6 +251,7 @@ impl<E: Send + 'static> ScopePermit<E> {
             marker: PhantomData,
         }
     }
+    /// Construct a child-fork description with the explicitly selected provider.
     #[must_use]
     pub fn fork_on<N: Description<Error = E>, K>(self, program: N) -> Fork<N, K> {
         Fork {
@@ -202,14 +261,26 @@ impl<E: Send + 'static> ScopePermit<E> {
         }
     }
 }
+/// Two-branch prepared dispatch and winner selection.
+///
 mod race;
+/// Bounded traversal admission and result settlement.
+///
+mod traverse;
+/// Intrusive observation records and out-of-lock notification.
+///
 mod waiter;
 pub use race::{Race, race, race_on};
+pub use traverse::{PreparedTraversalPool, Traverse, traverse_on};
+/// Retains the child outcome until a consumer takes it.
 struct ResultStore<A: Send + 'static, E: Send + 'static> {
+    /// Operation result retained for its next consumer.
     result: Slot<Exit<A, E>>,
+    /// Context or storage selection retained by this state.
     selected: Option<race::Mark>,
 }
 impl<A: Send, E: Send> Consume<Exit<A, E>, Step> for ResultStore<A, E> {
+    /// Consume this retained state and perform its typed handoff.
     fn consume(self, exit: Exit<A, E>) -> Step {
         drop(self.result.put(exit));
         if let Some(mark) = self.selected {
@@ -218,19 +289,31 @@ impl<A: Send, E: Send> Consume<Exit<A, E>, Step> for ResultStore<A, E> {
         Step::Done
     }
 }
+/// Retained child state used through scheduling and observation.
 struct Child<N: Description, V: Send + 'static> {
+    /// Concrete executable description selected for this phase.
     description: Option<ScopedProgram<N>>,
+    /// Concrete reservations retained until execution or abandonment.
     admission: Option<<ScopedProgram<N> as Spec>::Admission<V>>,
+    /// Operation result retained for its next consumer.
     result: Slot<Exit<N::Value, N::Error>>,
+    /// Backing that retains a result until its consumer takes it.
     store: Option<Store<N::Value, N::Error>>,
+    /// Transition held for the runtime to drive next.
     step: Step,
+    /// Trace and instrumentation selected while polling this operation.
     poll_context: PollContext,
+    /// State held while waiting for readiness or settlement.
     wait: PreparedCancellationWait<V, N::Error>,
+    /// Provider-side authority to request cancellation.
     provider_cancel: PreparedCancellation,
+    /// Execution context retained across this operation.
     context: PreparedRunContext<V, N::Error>,
 }
 impl<N: Description, V: Send> Future for Child<N, V> {
+    /// Value returned when the operation completes.
     type Output = Exit<N::Value, N::Error>;
+    /// Poll the active state, retaining unfinished work for the next wake.
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         // SAFETY: no inline future is projected. Step owns separately pinned
         // frames; description/control Options are consumed before dispatch.
@@ -249,17 +332,22 @@ impl<N: Description, V: Send> Future for Child<N, V> {
                 .dispatch(admission, Continuation(Once::prepared(store.0, store.1)))
                 .0;
         }
-        if poll_drive(
+        match poll_drive(
             &mut this.step,
             &this.context,
             &mut this.poll_context,
             Publication::Publish,
             &mut || (),
             cx,
-        )
-        .is_pending()
-        {
-            return Poll::Pending;
+        ) {
+            Poll::Pending => return Poll::Pending,
+            Poll::Ready(Ok(())) => {}
+            Poll::Ready(Err(defect)) => {
+                // A valid first callback may already have produced a value.
+                // Retire it before returning the hook's typed failure.
+                drop(this.result.take());
+                return Poll::Ready(this.context.publish(Exit::Die(defect)));
+            }
         }
         Poll::Ready(match this.result.take() {
             Ok(Some(exit)) => this.context.publish(exit),
@@ -269,30 +357,47 @@ impl<N: Description, V: Send> Future for Child<N, V> {
         })
     }
 }
+/// Owns the publication authority needed to retire an abandoned value.
 struct Abandon<E: Send + 'static> {
+    /// Authority retained to request or observe cancellation.
     cancel: Cancel<E>,
 }
 impl<E: Send> Consume<(), ()> for Abandon<E> {
+    /// Consume this retained state and perform its typed handoff.
     fn consume(self, (): ()) {
         self.cancel.request();
     }
 }
+/// Owns the state required to drive cleanup to completion.
 struct Cleanup<A: Send + 'static, E: Send + 'static, D: ProviderWorkingSet, V: Send + 'static> {
+    /// Retained task record for submission, observation, or completion.
     task: Task<A, E, D>,
+    /// Authority retained to request or observe cancellation.
     cancel: Cancel<E>,
+    /// Future retained until the active step can make progress.
     pending: FrameReservation<'static, CleanupWait<A, E, D, V>>,
+    /// Retained ownership that outlives the active execution phase.
     ownership: PreparedOutputOwnerReservation<Lease<A, E, D>, V, E>,
+    /// Control for handing the result to its enclosing consumer.
     forward: FrameReservation<'static, CleanupForward<A, E>>,
+    /// Optional reservation for a panic diagnostic from this operation.
     panic: Option<crate::PreparedPanicReservation>,
+    /// Reserved diagnostic backing for provider panics.
     provider_panic: Option<crate::PreparedPanicReservation>,
+    /// Execution context retained across this operation.
     context: PreparedRunContext<V, E>,
 }
+/// Forwards the completed cleanup result to its enclosing continuation.
 struct CleanupForward<A: Send + 'static, E: Send + 'static> {
+    /// Optional reservation for a panic diagnostic from this operation.
     panic: Option<crate::PreparedPanicReservation>,
+    /// Continuation that receives the completed operation outcome.
     finish: Finish<(), E>,
+    /// Tracks type relationships without storing an additional value.
     marker: PhantomData<fn() -> A>,
 }
 impl<A: Send, E: Send> Consume<Exit<A, E>, Step> for CleanupForward<A, E> {
+    /// Consume this retained state and perform its typed handoff.
     fn consume(self, exit: Exit<A, E>) -> Step {
         let outcome = match exit {
             Exit::Success(value) => match catch_unwind(AssertUnwindSafe(|| drop(value))) {
@@ -310,6 +415,7 @@ impl<A: Send, E: Send> Consume<Exit<A, E>, Step> for CleanupForward<A, E> {
 impl<A: Send, E: Send, D: ProviderWorkingSet, V: Send> Consume<Finish<(), E>, Step>
     for Cleanup<A, E, D, V>
 {
+    /// Consume this retained state and perform its typed handoff.
     fn consume(self, finish: Finish<(), E>) -> Step {
         self.cancel.request();
         Step::Suspended(Pending::prepared(
@@ -327,15 +433,24 @@ impl<A: Send, E: Send, D: ProviderWorkingSet, V: Send> Consume<Finish<(), E>, St
         ))
     }
 }
+/// Retains cleanup ownership while waiting for the task to settle.
 struct CleanupWait<A: Send + 'static, E: Send + 'static, D: ProviderWorkingSet, V: Send + 'static> {
+    /// Control for handing the result to its enclosing consumer.
     forward: Option<FrameReservation<'static, CleanupForward<A, E>>>,
+    /// Optional reservation for a panic diagnostic from this operation.
     panic: Option<crate::PreparedPanicReservation>,
+    /// Reserved diagnostic backing for provider panics.
     provider_panic: Option<crate::PreparedPanicReservation>,
+    /// Continuation that receives the completed operation outcome.
     finish: Option<Finish<(), E>>,
+    /// Retained ownership that outlives the active execution phase.
     ownership: Option<PreparedOutputOwnerReservation<Lease<A, E, D>, V, E>>,
+    /// Execution context retained across this operation.
     context: PreparedRunContext<V, E>,
+    /// Provider receipt retaining the submitted operation.
     receipt: Option<Receipt<A, E, D>>,
     // Last private entry guard: waiter/capture descendants precede D retirement.
+    /// Retained task record for submission, observation, or completion.
     task: Task<A, E, D>,
 }
 /// Restore only an unobserved, privately owned receipt. Its actor already took
@@ -344,23 +459,25 @@ fn restore_receipt<A: Send, E: Send, D: ProviderWorkingSet>(
     task: &Task<A, E, D>,
     receipt: &mut Option<Receipt<A, E, D>>,
 ) -> bool {
-    if let Some(receipt) = receipt.take() {
+    receipt.take().is_some_and(|receipt| {
         drop(task.update(|state| {
             state.receipt = Some(receipt);
             state.phase = Phase::Running;
         }));
         true
-    } else {
-        false
-    }
+    })
 }
 /// Stack-only unwind rollback while native observer unlink/destruction runs.
 struct ReceiptRollback<'a, A: Send + 'static, E: Send + 'static, D: ProviderWorkingSet> {
+    /// Retained task record for submission, observation, or completion.
     task: &'a Task<A, E, D>,
+    /// Provider receipt retaining the submitted operation.
     receipt: &'a mut Option<Receipt<A, E, D>>,
+    /// Whether this owner must perform cleanup on drop.
     armed: bool,
 }
 impl<A: Send, E: Send, D: ProviderWorkingSet> Drop for ReceiptRollback<'_, A, E, D> {
+    /// Retire any resources or registrations still held by this owner.
     fn drop(&mut self) {
         if self.armed && restore_receipt(self.task, self.receipt) {
             self.task.notify();
@@ -368,6 +485,7 @@ impl<A: Send, E: Send, D: ProviderWorkingSet> Drop for ReceiptRollback<'_, A, E,
     }
 }
 impl<A: Send, E: Send, D: ProviderWorkingSet, V: Send> Drop for CleanupWait<A, E, D, V> {
+    /// Retire any resources or registrations still held by this owner.
     fn drop(&mut self) {
         // A cancelled close driver is not observation or settlement. Keep the
         // actual receipt/entry/D available to escaped observers or another owner.
@@ -378,7 +496,9 @@ impl<A: Send, E: Send, D: ProviderWorkingSet, V: Send> Drop for CleanupWait<A, E
 }
 impl<A: Send, E: Send, D: ProviderWorkingSet, V: Send> Unpin for CleanupWait<A, E, D, V> {}
 impl<A: Send, E: Send, D: ProviderWorkingSet, V: Send> Future for CleanupWait<A, E, D, V> {
+    /// Value returned when the operation completes.
     type Output = Step;
+    /// Poll the active state, retaining unfinished work for the next wake.
     fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Step> {
         if self.receipt.is_none() {
             let ready = self.task.update(|state| match state.phase {
@@ -481,41 +601,64 @@ impl<A: Send, E: Send, D: ProviderWorkingSet, V: Send> Future for CleanupWait<A,
     }
 }
 
+/// Concrete child, cleanup and continuation reservations needed before fork dispatch.
 pub struct ForkAdmission<N: Description, K: Send + 'static, V: Send + 'static>
 where
     N::Env: HasPreparedProvider<N::Value, N::Error, K>,
 {
+    /// Entry backing used when dispatch starts the operation.
     entry: FrameReservation<'static, ForkEntry<N, K, V>>,
+    /// Admitted controls carried into the next execution phase.
     controls: ForkControls<N, K, V>,
 }
+/// Admitted scope, provider, and child controls retained for a fork.
 struct ForkControls<N: Description, K: Send + 'static, V: Send + 'static>
 where
     N::Env: HasPreparedProvider<N::Value, N::Error, K>,
 {
+    /// Driver retained until the operation is complete.
     driver: FrameReservation<'static, Child<N, V>>,
+    /// Child operation or its retained execution state.
     child: <ScopedProgram<N> as Spec>::Admission<V>,
+    /// Operation result retained for its next consumer.
     result: Slot<Exit<N::Value, N::Error>>,
+    /// Backing that retains a result until its consumer takes it.
     store: Store<N::Value, N::Error>,
+    /// State held while waiting for readiness or settlement.
     wait: PreparedCancellationWait<V, N::Error>,
+    /// Trace and instrumentation selected while polling this operation.
     poll_context: PollContext,
+    /// Retained worker state for the scheduled operation.
     worker: PreparedRunContext<V, N::Error>,
+    /// Provider admission state retained before submission.
     preparation: PreparationValue<N, K>,
+    /// Captured state used when executing or restoring this context.
     snapshot: super::super::OriginSnapshotReservation<V, N::Error>,
+    /// Retained failure-origin owners needed for this operation.
     origins: super::super::NativeGraphOrigins<Budget<N, K>>,
+    /// Retained task record for submission, observation, or completion.
     task: Task<N::Value, N::Error, Budget<N, K>>,
+    /// Child fiber handle retained by the observer.
     fiber: PreparedFiber<N::Value, N::Error, Budget<N, K>>,
+    /// Registered finalizer retained for scope cleanup.
     finalizer: Registered<N::Error>,
+    /// Execution context retained across this operation.
     context: PreparedRunContext<V, N::Error>,
 }
+/// Owns a fork description and its admission before submission.
 struct ForkEntry<N: Description, K: Send + 'static, V: Send + 'static>
 where
     N::Env: HasPreparedProvider<N::Value, N::Error, K>,
 {
+    /// Concrete executable description selected for this phase.
     description: Fork<N, K>,
+    /// Admitted controls carried into the next execution phase.
     controls: ForkControls<N, K, V>,
+    /// Continuation that receives the completed operation outcome.
     finish: Finish<ChildFiber<N, K>, N::Error>,
 }
-fn refusal(error: ProviderRefusal) -> MemoryError {
+/// Map a provider refusal to the prepared operation's exit.
+const fn refusal(error: ProviderRefusal) -> MemoryError {
     match error {
         ProviderRefusal::Memory(error) => error,
         ProviderRefusal::Closed => MemoryError::Closed,
@@ -531,6 +674,7 @@ where
     V: Send + 'static,
     N::Env: HasPreparedProvider<N::Value, N::Error, K>,
 {
+    /// Consume this retained state and perform its typed handoff.
     fn consume(self, (): ()) -> Step {
         let ForkControls {
             driver,
@@ -553,20 +697,18 @@ where
         let Fork {
             program, permit, ..
         } = self.description;
-        let PreparedProviderConstruction {
+        let Ok(PreparedProviderConstruction {
             submission,
             diagnostics,
             retention,
-        } = match preparation.take() {
-            Ok(value) => value,
-            Err(_) => {
-                return self
-                    .finish
-                    .call(Exit::Die(Defect::from(
-                        crate::LibraryDefect::PreparedConstructionUnbound,
-                    )))
-                    .unwrap_or(Step::Done);
-            }
+        }) = preparation.take()
+        else {
+            return self
+                .finish
+                .call(Exit::Die(Defect::from(
+                    crate::LibraryDefect::PreparedConstructionUnbound,
+                )))
+                .unwrap_or(Step::Done);
         };
         snapshot.bind();
         submission.install_graph_origins(origins);
@@ -609,24 +751,29 @@ where
                 },
             )
         });
-        let (outcome, receipt) = match receipt {
-            Ok(receipt) => (Exit::Success(fiber), Some(receipt)),
-            Err(_) => (
-                Exit::Die(Defect::from(
-                    crate::LibraryDefect::PreparedProviderHandoffRefused,
-                )),
-                None,
-            ),
+        let (outcome, receipt) = 'handoff: {
+            let Ok(receipt) = receipt else {
+                break 'handoff (
+                    Exit::Die(Defect::from(
+                        crate::LibraryDefect::PreparedProviderHandoffRefused,
+                    )),
+                    None,
+                );
+            };
+            (Exit::Success(fiber), Some(receipt))
         };
-        drop(task.update(|state| {
+        let update = task.update(|state| {
             state.phase = if receipt.is_some() {
                 Phase::Running
             } else {
                 Phase::Consumed
             };
-            state.receipt = receipt;
-        }));
-        task.notify();
+            std::mem::replace(&mut state.receipt, receipt)
+        });
+        let mut failures = crate::defect::CleanupUnwinds::new();
+        failures.capture(|| drop(update));
+        failures.capture(|| task.notify());
+        failures.finish();
         self.finish.call(outcome).unwrap_or(Step::Done)
     }
 }
@@ -643,11 +790,17 @@ where
     K: Send + 'static,
     N::Env: HasPreparedProvider<N::Value, N::Error, K>,
 {
+    /// Success value produced by this description.
     type Value = PreparedFiber<N::Value, N::Error, Budget<N, K>>;
+    /// Expected failure type carried by this description.
     type Error = N::Error;
+    /// Environment required by this description.
     type Env = N::Env;
+    /// Reusable provisioned backing required by this description.
     type Storage = <ScopedProgram<N> as Spec>::Storage;
+    /// Per-invocation ownership reserved before dispatch.
     type Admission<V: Send + 'static> = ForkAdmission<N, K, V>;
+    /// Provision reusable backing for the selected invocation capacity.
     fn provision<V: Send + 'static>(
         memory: &PreparedMemory<'static>,
         region: RegionId,
@@ -658,15 +811,18 @@ where
         let _ = cleanup;
         ScopedProgram::<N>::provision::<V>(memory, region, capacity, frames, cleanup)
     }
+    /// Compute the bytes needed for the selected backing capacity.
     fn storage_bytes<V: Send + 'static>(
         capacity: usize,
         layout: Layout,
     ) -> Result<Bytes, MemoryError> {
         ScopedProgram::<N>::storage_bytes::<V>(capacity, layout)
     }
+    /// Count the finalizer entries needed from the enclosing scope.
     fn scope_finalizers() -> Result<usize, MemoryError> {
         Ok(0)
     }
+    /// Compute the concrete per-invocation storage demand for this description.
     fn shape<V: Send + 'static>() -> Result<Demand, MemoryError> {
         let demand =
             ScopedProgram::<N>::shape::<V>()?
@@ -719,6 +875,7 @@ where
             Ok(demand)
         }
     }
+    /// Admit the operation using the enclosing scope and its cleanup context.
     fn reserve_scoped<V: Send + 'static>(
         frames: &FramePool<'static>,
         storage: &Self::Storage,
@@ -729,6 +886,7 @@ where
     ) -> Result<Self::Admission<V>, MemoryError> {
         Self::reserve(frames, storage, environment, context)
     }
+    /// Reserve the concrete backing needed to admit this operation.
     fn reserve<V: Send + 'static>(
         frames: &FramePool<'static>,
         storage: &Self::Storage,
@@ -819,6 +977,7 @@ where
             .map_err(|(error, _)| error)?;
         Ok(admission)
     }
+    /// Start the description with its matching admission and result continuation.
     fn dispatch<V: Send + 'static>(
         self,
         admission: Self::Admission<V>,
@@ -835,51 +994,85 @@ where
     }
 }
 
+/// Description observing a previously started prepared child fiber.
 pub struct Join<A: Send + 'static, E: Send + 'static, D: ProviderWorkingSet, R> {
+    /// Child fiber handle retained by the observer.
     fiber: PreparedFiber<A, E, D>,
+    /// Tracks type relationships without storing an additional value.
     marker: PhantomData<fn() -> R>,
 }
+/// Reserved observation and continuation state for joining a prepared child.
 pub struct JoinAdmission<
     A: Send + 'static,
     E: Send + 'static,
     D: ProviderWorkingSet,
     V: Send + 'static,
 > {
+    /// Entry backing used when dispatch starts the operation.
     entry: FrameReservation<'static, JoinEntry<A, E, D, V>>,
+    /// Future retained until the active step can make progress.
     pending: FrameReservation<'static, JoinWait<A, E, D, V>>,
+    /// Cancellation source or link selected for this operation.
     cancellation: PreparedCancellationWait<V, E>,
+    /// Observer state retained until readiness or abandonment.
     waiter: waiter::Waiter,
+    /// Retained ownership that outlives the active execution phase.
     ownership: PreparedOutputOwnerReservation<Lease<A, E, D>, V, E>,
+    /// Metadata retained for generation and ownership checks.
     metadata: PreparedOutputOwnerReservation<Task<A, E, D>, V, E>,
+    /// Execution context retained across this operation.
     context: PreparedRunContext<V, E>,
+    /// Optional reservation for a panic diagnostic from this operation.
     panic: Option<crate::PreparedPanicReservation>,
 }
+/// Owns the child handle and continuation at the start of a join.
 struct JoinEntry<A: Send + 'static, E: Send + 'static, D: ProviderWorkingSet, V: Send + 'static> {
+    /// Child fiber handle retained by the observer.
     fiber: PreparedFiber<A, E, D>,
+    /// Future retained until the active step can make progress.
     pending: FrameReservation<'static, JoinWait<A, E, D, V>>,
+    /// Cancellation source or link selected for this operation.
     cancellation: PreparedCancellationWait<V, E>,
+    /// Observer state retained until readiness or abandonment.
     waiter: waiter::Waiter,
+    /// Retained ownership that outlives the active execution phase.
     ownership: PreparedOutputOwnerReservation<Lease<A, E, D>, V, E>,
+    /// Metadata retained for generation and ownership checks.
     metadata: PreparedOutputOwnerReservation<Task<A, E, D>, V, E>,
+    /// Execution context retained across this operation.
     context: PreparedRunContext<V, E>,
+    /// Optional reservation for a panic diagnostic from this operation.
     panic: Option<crate::PreparedPanicReservation>,
+    /// Continuation that receives the completed operation outcome.
     finish: Finish<A, E>,
 }
+/// Retains the child and observer until its join can complete.
 struct JoinWait<A: Send + 'static, E: Send + 'static, D: ProviderWorkingSet, V: Send + 'static> {
+    /// Observer state retained until readiness or abandonment.
     waiter: waiter::Waiter,
+    /// Cancellation source or link selected for this operation.
     cancellation: PreparedCancellationWait<V, E>,
+    /// Continuation that receives the completed operation outcome.
     finish: Option<Finish<A, E>>,
+    /// Authority retained to request or observe cancellation.
     cancel: Cancel<E>,
+    /// Retained ownership that outlives the active execution phase.
     ownership: Option<PreparedOutputOwnerReservation<Lease<A, E, D>, V, E>>,
+    /// Metadata retained for generation and ownership checks.
     metadata: Option<PreparedOutputOwnerReservation<Task<A, E, D>, V, E>>,
+    /// Execution context retained across this operation.
     context: PreparedRunContext<V, E>,
+    /// Optional reservation for a panic diagnostic from this operation.
     panic: Option<crate::PreparedPanicReservation>,
+    /// Provider receipt retaining the submitted operation.
     receipt: Option<Receipt<A, E, D>>,
     // Drop puts an unobserved receipt back before waking cleanup; this last
     // guard then protects D through every preceding native waiter/capture Drop.
+    /// Retained task record for submission, observation, or completion.
     task: Option<Task<A, E, D>>,
 }
 impl<A: Send, E: Send, D: ProviderWorkingSet, V: Send> Consume<(), Step> for JoinEntry<A, E, D, V> {
+    /// Consume this retained state and perform its typed handoff.
     fn consume(self, (): ()) -> Step {
         Step::Suspended(Pending::prepared(
             self.pending,
@@ -900,6 +1093,30 @@ impl<A: Send, E: Send, D: ProviderWorkingSet, V: Send> Consume<(), Step> for Joi
 }
 impl<A: Send, E: Send, D: ProviderWorkingSet, V: Send> Unpin for JoinWait<A, E, D, V> {}
 impl<A: Send, E: Send, D: ProviderWorkingSet, V: Send> JoinWait<A, E, D, V> {
+    /// Poll task observation using a retained waiter registration.
+    fn poll_waiter(&mut self, cx: &Context<'_>) -> Poll<Step> {
+        let this = self;
+        let waiting = match &this.task {
+            Some(task) => this.waiter.listen(task, cx),
+            None => return Poll::Pending,
+        };
+        match waiting {
+            Ok(ready) => {
+                if ready {
+                    cx.waker().wake_by_ref();
+                }
+                this.context.acknowledge_clock();
+                Poll::Pending
+            }
+            Err(defect) => Poll::Ready(
+                this.finish
+                    .take()
+                    .and_then(|finish| finish.call(Exit::Die(defect)))
+                    .unwrap_or(Step::Done),
+            ),
+        }
+    }
+    /// Detach this waiter from the retained child task.
     fn unlink_waiter(&mut self) {
         if let Some(task) = &self.task {
             // Successful observation keeps its receipt. If native waker Drop
@@ -913,6 +1130,7 @@ impl<A: Send, E: Send, D: ProviderWorkingSet, V: Send> JoinWait<A, E, D, V> {
             rollback.armed = false;
         }
     }
+    /// Release this observer without taking the child outcome.
     fn abandon_observation(&mut self) {
         if let Some(task) = &self.task {
             // Publish BEFORE unlink can destroy a native waker. Notification is
@@ -928,12 +1146,15 @@ impl<A: Send, E: Send, D: ProviderWorkingSet, V: Send> JoinWait<A, E, D, V> {
     }
 }
 impl<A: Send, E: Send, D: ProviderWorkingSet, V: Send> Drop for JoinWait<A, E, D, V> {
+    /// Retire any resources or registrations still held by this owner.
     fn drop(&mut self) {
         self.abandon_observation();
     }
 }
 impl<A: Send, E: Send, D: ProviderWorkingSet, V: Send> Future for JoinWait<A, E, D, V> {
+    /// Value returned when the operation completes.
     type Output = Step;
+    /// Poll the active state, retaining unfinished work for the next wake.
     fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Step> {
         if Pin::new(&mut self.cancellation).poll(cx).is_ready() {
             self.abandon_observation();
@@ -978,28 +1199,7 @@ impl<A: Send, E: Send, D: ProviderWorkingSet, V: Send> Future for JoinWait<A, E,
                     | Phase::Cleaning,
                     None,
                 )) => {
-                    let this = self.as_mut().get_mut();
-                    let waiting = match &this.task {
-                        Some(task) => this.waiter.listen(task, cx),
-                        None => return Poll::Pending,
-                    };
-                    match waiting {
-                        Ok(ready) => {
-                            if ready {
-                                cx.waker().wake_by_ref();
-                            }
-                            this.context.acknowledge_clock();
-                            return Poll::Pending;
-                        }
-                        Err(defect) => {
-                            return Poll::Ready(
-                                this.finish
-                                    .take()
-                                    .and_then(|finish| finish.call(Exit::Die(defect)))
-                                    .unwrap_or(Step::Done),
-                            );
-                        }
-                    }
+                    return self.as_mut().get_mut().poll_waiter(cx);
                 }
                 Err(defect) => {
                     return Poll::Ready(
@@ -1066,11 +1266,17 @@ impl<A: Send, E: Send, D: ProviderWorkingSet, R: Send + Sync + 'static> Descript
 {
 }
 impl<A: Send, E: Send, D: ProviderWorkingSet, R: Send + Sync + 'static> Spec for Join<A, E, D, R> {
+    /// Success value produced by this description.
     type Value = A;
+    /// Expected failure type carried by this description.
     type Error = E;
+    /// Environment required by this description.
     type Env = R;
+    /// Reusable provisioned backing required by this description.
     type Storage = ();
+    /// Per-invocation ownership reserved before dispatch.
     type Admission<V: Send + 'static> = JoinAdmission<A, E, D, V>;
+    /// Provision reusable backing for the selected invocation capacity.
     fn provision<V: Send + 'static>(
         _memory: &PreparedMemory<'static>,
         _region: RegionId,
@@ -1081,9 +1287,11 @@ impl<A: Send, E: Send, D: ProviderWorkingSet, R: Send + Sync + 'static> Spec for
         let _ = cleanup;
         Ok(())
     }
+    /// Count the finalizer entries needed from the enclosing scope.
     fn scope_finalizers() -> Result<usize, MemoryError> {
         Ok(0)
     }
+    /// Compute the concrete per-invocation storage demand for this description.
     fn shape<V: Send + 'static>() -> Result<Demand, MemoryError> {
         Demand::cell::<JoinEntry<A, E, D, V>>(false)
             .add(Demand::panic_sites(1))?
@@ -1102,6 +1310,7 @@ impl<A: Send, E: Send, D: ProviderWorkingSet, R: Send + Sync + 'static> Spec for
                 panic_sites: 0,
             })
     }
+    /// Admit the operation using the enclosing scope and its cleanup context.
     fn reserve_scoped<V: Send + 'static>(
         frames: &FramePool<'static>,
         storage: &(),
@@ -1112,6 +1321,7 @@ impl<A: Send, E: Send, D: ProviderWorkingSet, R: Send + Sync + 'static> Spec for
     ) -> Result<Self::Admission<V>, MemoryError> {
         Self::reserve(frames, storage, environment, context)
     }
+    /// Reserve the concrete backing needed to admit this operation.
     fn reserve<V: Send + 'static>(
         frames: &FramePool<'static>,
         _storage: &(),
@@ -1129,6 +1339,7 @@ impl<A: Send, E: Send, D: ProviderWorkingSet, R: Send + Sync + 'static> Spec for
             panic: context.reserve_panic()?,
         })
     }
+    /// Start the description with its matching admission and result continuation.
     fn dispatch<V: Send + 'static>(
         self,
         admission: Self::Admission<V>,

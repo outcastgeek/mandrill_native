@@ -18,21 +18,27 @@ pub struct PreparedRpcCapacity {
     pub response: Bytes,
 }
 
+/// Request and response byte buffers reused together for one admitted exchange.
 struct ExchangeSlot {
-    call: Option<RpcCallId>,
+    /// Contiguous encoded request frame backing.
     request: Buffer<'static>,
+    /// Contiguous encoded response frame backing.
     response: Buffer<'static>,
 }
 
 /// Startup storage for pending calls and their request and response frames.
 /// Wire codec and transport reservations form separate parts of call admission.
 pub struct PreparedRpcMemory {
+    /// Pool admitting request and response ownership atomically.
     slots: SlotPool<'static, ExchangeSlot>,
 }
 
 impl PreparedRpcMemory {
     /// Slot records and actual frame payload bytes. Allocator metadata and
     /// alignment are additional. The caller supplies the call ID's text owner.
+    ///
+    /// # Errors
+    /// Returns an invalid-layout or arithmetic-overflow error if the requested backing cannot be represented.
     pub fn storage_bytes(capacity: PreparedRpcCapacity) -> Result<Bytes, MemoryError> {
         let exchanges = capacity.exchanges.get();
         let request =
@@ -46,6 +52,9 @@ impl PreparedRpcMemory {
     }
 
     /// Provision every pending record and its byte backing before execution.
+    ///
+    /// # Errors
+    /// Returns the actual layout, arithmetic, region-selection, or allocation refusal while preparing the selected backing.
     pub fn prepare(
         memory: &PreparedMemory<'static>,
         region: RegionId,
@@ -55,7 +64,6 @@ impl PreparedRpcMemory {
         Ok(Self {
             slots: memory.slots(region, capacity.exchanges.get(), |_| {
                 Ok(ExchangeSlot {
-                    call: None,
                     request: memory.buffer(region, capacity.request)?,
                     response: memory.buffer(region, capacity.response)?,
                 })
@@ -64,6 +72,9 @@ impl PreparedRpcMemory {
     }
 
     /// Share the same physical exchange budget.
+    ///
+    /// # Errors
+    /// Returns the actual ownership refusal if the existing regional controls cannot be retained.
     pub fn try_clone(&self) -> Result<Self, MemoryError> {
         Ok(Self {
             slots: self.slots.try_clone()?,
@@ -72,12 +83,15 @@ impl PreparedRpcMemory {
 
     /// Claim the pending record and both complete frame buffers together.
     /// Refusal creates no waiter and invokes no producer or transport.
+    ///
+    /// # Errors
+    /// Returns actual closed, busy, exhausted exchange capacity, or ownership refusal before dispatch.
     pub fn try_admit(&self, call: RpcCallId) -> Result<PreparedRpcExchange, MemoryError> {
-        let mut slot = self.slots.try_checkout()?;
-        slot.call = Some(call);
-        Ok(PreparedRpcExchange { slot })
+        let slot = self.slots.try_checkout()?;
+        Ok(PreparedRpcExchange { call, slot })
     }
 
+    /// Check pool provenance and the generation-aware identity of a returned exchange.
     pub(crate) fn matches_exchange(&self, id: SlotId, exchange: &PreparedRpcExchange) -> bool {
         exchange.slot.belongs_to(&self.slots) && exchange.id() == id
     }
@@ -86,28 +100,24 @@ impl PreparedRpcMemory {
 /// The affine pending call and its two actual frame buffers. A channel can
 /// move this owner into its admitted work and return it after settlement.
 pub struct PreparedRpcExchange {
+    call: RpcCallId,
     slot: SlotLease<'static, ExchangeSlot>,
 }
 
 impl PreparedRpcExchange {
-    pub(crate) fn id(&self) -> SlotId {
+    /// Read the generation-aware slot identity used for transport ownership checks.
+    pub(crate) const fn id(&self) -> SlotId {
         self.slot.id()
     }
 
     /// Borrow the correlation identity retained with this exchange.
     #[must_use]
-    #[expect(
-        clippy::expect_used,
-        reason = "an admitted exchange always retains its call ID"
-    )]
-    pub fn call(&self) -> &RpcCallId {
-        self.slot
-            .call
-            .as_ref()
-            .expect("live RPC exchange has a call ID")
+    pub const fn call(&self) -> &RpcCallId {
+        &self.call
     }
 
     #[must_use]
+    /// Borrow the encoded request bytes currently initialized in the exchange.
     pub fn request(&self) -> &[u8] {
         self.slot.request.as_slice()
     }
@@ -118,20 +128,26 @@ impl PreparedRpcExchange {
         self.slot.request.capacity()
     }
 
+    /// Borrow request backing for the admitted request encoder.
     pub(super) fn request_mut(&mut self) -> &mut Buffer<'static> {
         &mut self.slot.request
     }
 
     #[must_use]
+    /// Borrow the response bytes initialized by the transport.
     pub fn response(&self) -> &[u8] {
         self.slot.response.as_slice()
     }
 
+    /// Borrow response backing for transport or server encoding.
     pub(super) fn response_mut(&mut self) -> &mut Buffer<'static> {
         &mut self.slot.response
     }
 
     /// Append received bytes to the admitted response without moving its backing.
+    ///
+    /// # Errors
+    /// Returns actual response byte-capacity or arithmetic refusal without partially appending input.
     pub fn append_response(&mut self, bytes: &[u8]) -> Result<(), MemoryError> {
         self.slot.response.extend_from_slice(bytes)
     }
@@ -145,9 +161,8 @@ impl PreparedRpcExchange {
 
 impl Drop for PreparedRpcExchange {
     fn drop(&mut self) {
-        // Retire the call owner and visible bytes before returning the record.
+        // Clear visible bytes before fields retire the call, then return the slot.
         self.slot.request.clear();
         self.slot.response.clear();
-        drop(self.slot.call.take());
     }
 }

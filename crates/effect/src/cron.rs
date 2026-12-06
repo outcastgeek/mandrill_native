@@ -76,6 +76,10 @@ impl CivilDateTime {
     ///
     /// # Returns
     /// Type: `Result<Self, CalendarTimeError>`.
+    ///
+    /// # Errors
+    /// Returns `InvalidLocalDateTime` if the date or time components cannot
+    /// form a supported local date and time.
     pub fn new(
         year: i32,
         month: u32,
@@ -147,7 +151,9 @@ pub enum LocalResolution {
     },
 }
 
-/// A pure, externally implementable zone resolver. Every resolved offset must
+/// A pure, externally implementable zone resolver.
+///
+/// Every resolved offset must
 /// be strictly less than one day in magnitude. The same logical zone/version
 /// must be supplied during replay; no process-local timezone is consulted.
 pub trait CalendarZone: Send + Sync {
@@ -159,6 +165,10 @@ pub trait CalendarZone: Send + Sync {
     ///
     /// # Returns
     /// Type: `Result<LocalResolution, Self::Error>`.
+    ///
+    /// # Errors
+    /// Returns a provider-specific error if the zone cannot resolve the supplied
+    /// local time. Gaps and overlaps may instead be represented by `LocalResolution`.
     fn resolve(&self, local: CivilDateTime) -> Result<LocalResolution, Self::Error>;
 }
 
@@ -174,6 +184,10 @@ impl FixedOffsetZone {
     ///
     /// # Returns
     /// Type: `Result<Self, CalendarTimeError>`.
+    ///
+    /// # Errors
+    /// Returns `InvalidOffset` unless the offset is strictly between minus
+    /// one day and plus one day.
     pub fn east_seconds(seconds: i32) -> Result<Self, CalendarTimeError> {
         FixedOffset::east_opt(seconds)
             .map(Self)
@@ -559,7 +573,9 @@ impl FieldSet {
     }
 }
 
-/// Six-field cron grammar: second, minute, hour, day, month, weekday. Five
+/// Six-field cron grammar: second, minute, hour, day, month, weekday.
+///
+/// Five
 /// fields use the standard zero-second interpretation. Day/weekday conjunction
 /// and disjunction are selected explicitly, never inferred from a host locale.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -582,6 +598,10 @@ impl Cron {
     ///
     /// # Returns
     /// Type: `Result<Self, CronParseError>`.
+    ///
+    /// # Errors
+    /// Returns a field-count error unless there are five or six fields, or
+    /// a field-specific error for an empty or invalid number, range, or step.
     pub fn parse(expression: &str, day_match: DayMatch) -> Result<Self, CronParseError> {
         let mut fields = expression.split_whitespace();
         let fields: [_; 7] = std::array::from_fn(|_| fields.next());
@@ -667,6 +687,11 @@ impl Cron {
     ///
     /// # Returns
     /// Type: `Result<Vec<CalendarOccurrence>, CronEvalError<Zone::Error>>`.
+    ///
+    /// # Errors
+    /// Returns an error for a reversed or unsupported time window, an exhausted
+    /// search budget, a zone-provider failure, an invalid zone resolution, or
+    /// a gap or overlap rejected by the selected transition policy.
     pub fn occurrences_between<Zone: CalendarZone>(
         &self,
         after: UtcMillis,
@@ -687,6 +712,12 @@ impl Cron {
     /// Resolve the same UTC-ordered occurrences directly into one regional page.
     /// The page is reserved before consulting the zone provider and remains
     /// checked out while the caller owns it. Exhaustion returns no partial page.
+    ///
+    /// # Errors
+    /// Returns calendar errors for invalid windows, exhausted search budgets,
+    /// zone-provider failures, invalid resolutions, or rejected transitions.
+    /// Returns a memory error if a regional page cannot be reserved or cannot
+    /// hold the complete search result; no partial page is returned.
     pub fn occurrences_between_prepared<Zone: CalendarZone>(
         &self,
         after: UtcMillis,
@@ -816,6 +847,10 @@ impl Cron {
     ///
     /// # Returns
     /// Type: `Result<Vec<CalendarOccurrence>, CronEvalError<Zone::Error>>`.
+    ///
+    /// # Errors
+    /// Returns the occurrence search's window, range, budget, provider, resolution,
+    /// or transition-policy error before applying the missed-occurrence policy.
     pub fn due<Zone: CalendarZone>(
         &self,
         after: UtcMillis,
@@ -839,6 +874,11 @@ impl Cron {
     /// Select missed occurrences from the same prepared page used for duplicate
     /// resolution checks and ordering. The page must fit the complete search
     /// result even when the selected policy returns only its latest occurrence.
+    ///
+    /// # Errors
+    /// Returns the prepared occurrence search's calendar or memory error.
+    /// The page must hold the complete search result even when the missed-run
+    /// policy would retain fewer occurrences.
     pub fn due_prepared<Zone: CalendarZone>(
         &self,
         window: std::ops::RangeInclusive<UtcMillis>,

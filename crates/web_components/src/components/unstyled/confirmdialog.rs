@@ -1,9 +1,12 @@
+//! Confirmdialog markup, configuration, and rendering helpers.
+
 #![allow(non_snake_case)]
 
 use crate::components::{ComponentInfo, shared};
 use maud::{Markup, html};
 use std::collections::BTreeMap;
 
+/// Registry entries identifying the renderers exported by this module.
 pub const COMPONENTS: &[ComponentInfo] = &[
     ComponentInfo {
         family: "unstyled",
@@ -28,22 +31,36 @@ pub const COMPONENTS: &[ComponentInfo] = &[
 ];
 
 #[derive(Clone, Debug, Eq, PartialEq)]
+/// Configuration for rendering confirm dialog markup.
 pub struct ConfirmDialogProps {
+    /// DOM identifier used to associate this element with labels and controls.
     pub id: String,
+    /// Title used when rendering this component.
     pub title: String,
+    /// Message used when rendering this component.
     pub message: String,
+    /// Displayed confirm text.
     pub confirm_text: String,
+    /// Displayed cancel text.
     pub cancel_text: String,
+    /// Confirm variant used when rendering this component.
     pub confirm_variant: &'static str,
+    /// Additional CSS classes merged into the rendered element's class list.
     pub class: String,
+    /// Additional named HTML attributes available to the renderer.
     pub attributes: BTreeMap<String, String>,
+    /// Accessible name supplied to assistive technology.
     pub aria_label: String,
+    /// IDs of elements that provide an accessible description.
     pub aria_described_by: String,
+    /// IDs of elements that provide the accessible name.
     pub aria_labelled_by: String,
+    /// Semantic role used by the component.
     pub role: String,
 }
 
 impl Default for ConfirmDialogProps {
+    /// Creates the initial property values with `confirm_variant = shared::VARIANT_DESTRUCTIVE`.
     fn default() -> Self {
         Self {
             id: String::new(),
@@ -64,67 +81,80 @@ impl Default for ConfirmDialogProps {
 
 impl ConfirmDialogProps {
     #[must_use]
+    /// Sets `id` and returns the updated properties. DOM identifier used to associate this element with labels and controls.
     pub fn with_id(mut self, value: impl Into<String>) -> Self {
         self.id = value.into();
         self
     }
     #[must_use]
+    /// Sets `title` and returns the updated properties.
     pub fn with_title(mut self, value: impl Into<String>) -> Self {
         self.title = value.into();
         self
     }
     #[must_use]
+    /// Sets `message` and returns the updated properties.
     pub fn with_message(mut self, value: impl Into<String>) -> Self {
         self.message = value.into();
         self
     }
     #[must_use]
+    /// Sets `confirm_text` and returns the updated properties.
     pub fn with_confirm_text(mut self, value: impl Into<String>) -> Self {
         self.confirm_text = value.into();
         self
     }
     #[must_use]
+    /// Sets `cancel_text` and returns the updated properties.
     pub fn with_cancel_text(mut self, value: impl Into<String>) -> Self {
         self.cancel_text = value.into();
         self
     }
     #[must_use]
+    /// Sets `confirm_variant` and returns the updated properties.
     pub const fn with_confirm_variant(mut self, value: &'static str) -> Self {
         self.confirm_variant = value;
         self
     }
     #[must_use]
+    /// Sets `class` and returns the updated properties. Additional CSS classes merged into the rendered element's class list.
     pub fn with_class(mut self, value: impl Into<String>) -> Self {
         self.class = value.into();
         self
     }
     #[must_use]
+    /// Adds or replaces one named attribute and returns the updated properties.
     pub fn with_attribute(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
         self.attributes.insert(name.into(), value.into());
         self
     }
     #[must_use]
+    /// Sets `aria_label` and returns the updated properties. Accessible name supplied to assistive technology.
     pub fn with_aria_label(mut self, value: impl Into<String>) -> Self {
         self.aria_label = value.into();
         self
     }
     #[must_use]
+    /// Sets `aria_described_by` and returns the updated properties. IDs of elements that provide an accessible description.
     pub fn with_aria_described_by(mut self, value: impl Into<String>) -> Self {
         self.aria_described_by = value.into();
         self
     }
     #[must_use]
+    /// Sets `aria_labelled_by` and returns the updated properties. IDs of elements that provide the accessible name.
     pub fn with_aria_labelled_by(mut self, value: impl Into<String>) -> Self {
         self.aria_labelled_by = value.into();
         self
     }
     #[must_use]
+    /// Sets `role` and returns the updated properties. Semantic role used by the component.
     pub fn with_role(mut self, value: impl Into<String>) -> Self {
         self.role = value.into();
         self
     }
 
     #[must_use]
+    /// Returns signal name used to connect this instance's client-side bindings.
     pub fn get_signal_name(&self) -> String {
         if self.id.is_empty() {
             "confirmDialogOpen".to_string()
@@ -133,6 +163,7 @@ impl ConfirmDialogProps {
         }
     }
     #[must_use]
+    /// Returns action signal name used to connect this instance's client-side bindings.
     pub fn get_action_signal_name(&self) -> String {
         if self.id.is_empty() {
             "confirmDialogAction".to_string()
@@ -141,6 +172,7 @@ impl ConfirmDialogProps {
         }
     }
     #[must_use]
+    /// Returns data signals used to connect this instance's client-side bindings.
     pub fn get_data_signals(&self) -> String {
         format!(
             "{{ {}: false, {}: '' }}",
@@ -149,6 +181,7 @@ impl ConfirmDialogProps {
         )
     }
     #[must_use]
+    /// Computes classes from `class`.
     pub fn build_classes(&self) -> String {
         shared::build_classes(&[
             "relative bg-background rounded-lg shadow-lg p-6 max-w-md w-full mx-4 z-10",
@@ -156,14 +189,17 @@ impl ConfirmDialogProps {
         ])
     }
     #[must_use]
+    /// Computes overlay classes for the selected configuration.
     pub const fn build_overlay_classes(&self) -> &'static str {
         "fixed inset-0 bg-overlay-bg transition-opacity"
     }
     #[must_use]
+    /// Computes container classes for the selected configuration.
     pub const fn build_container_classes(&self) -> &'static str {
         "fixed inset-0 z-50 flex items-center justify-center"
     }
     #[must_use]
+    /// Builds attributes from component configuration and supplied attribute values.
     pub fn build_attributes(&self) -> BTreeMap<String, String> {
         let mut attrs = self.attributes.clone();
         let role = if self.role.is_empty() {
@@ -192,6 +228,7 @@ impl ConfirmDialogProps {
         attrs
     }
     #[must_use]
+    /// Computes confirm button classes from `confirm_variant`.
     pub fn get_confirm_button_classes(&self) -> String {
         let variant = if self.confirm_variant.is_empty() {
             shared::VARIANT_DESTRUCTIVE
@@ -204,18 +241,22 @@ impl ConfirmDialogProps {
         ])
     }
     #[must_use]
+    /// Computes cancel button classes for the selected configuration.
     pub const fn get_cancel_button_classes(&self) -> &'static str {
         "px-4 py-2 rounded-md border border-input bg-background hover:bg-accent hover:text-accent-foreground transition-colors duration-150"
     }
     #[must_use]
+    /// Returns confirm text for the current component configuration.
     pub fn get_confirm_text(&self) -> String {
         self.confirm_text.clone()
     }
     #[must_use]
+    /// Returns cancel text for the current component configuration.
     pub fn get_cancel_text(&self) -> String {
         self.cancel_text.clone()
     }
     #[must_use]
+    /// Returns title id for the current component configuration.
     pub fn get_title_id(&self) -> String {
         if self.id.is_empty() {
             "confirmDialogTitle".to_string()
@@ -224,6 +265,7 @@ impl ConfirmDialogProps {
         }
     }
     #[must_use]
+    /// Returns description id for the current component configuration.
     pub fn get_description_id(&self) -> String {
         if self.id.is_empty() {
             "confirmDialogDescription".to_string()
@@ -233,15 +275,19 @@ impl ConfirmDialogProps {
     }
 }
 
+/// Computes attr for the component's markup or client-side bindings.
 fn attr<'a>(attrs: &'a BTreeMap<String, String>, name: &str) -> Option<&'a str> {
     shared::attr_value(attrs, name)
 }
 
+/// Computes close expr for the component's markup or client-side bindings.
 fn close_expr(props: &ConfirmDialogProps) -> String {
     format!("${} = false", props.get_signal_name())
 }
 
-fn render_shell(props: &ConfirmDialogProps, body: Markup) -> Markup {
+/// Render shell for the component's rendered output.
+fn render_shell(props: &ConfirmDialogProps, body: impl std::borrow::Borrow<Markup>) -> Markup {
+    let body = body.borrow();
     let attrs = props.build_attributes();
     html! {
         div
@@ -275,11 +321,13 @@ fn render_shell(props: &ConfirmDialogProps, body: Markup) -> Markup {
 }
 
 #[must_use]
+/// Renders confirm dialog markup.
 pub fn ConfirmDialog(props: &ConfirmDialogProps, children: Markup) -> Markup {
     render_shell(props, children)
 }
 
 #[must_use]
+/// Renders confirm dialog with form markup.
 pub fn ConfirmDialogWithForm(
     props: &ConfirmDialogProps,
     form_action: &str,
@@ -300,6 +348,7 @@ pub fn ConfirmDialogWithForm(
 }
 
 #[must_use]
+/// Renders confirm dialog with dynamic form markup. Emits client-side event bindings for its controls.
 pub fn ConfirmDialogWithDynamicForm(
     props: &ConfirmDialogProps,
     csrf_token: &str,
@@ -319,6 +368,7 @@ pub fn ConfirmDialogWithDynamicForm(
 }
 
 #[must_use]
+/// Computes build delete button classes for the component's markup or client-side bindings.
 pub fn buildDeleteButtonClasses(custom_class: &str) -> String {
     let base = "inline-flex items-center justify-center rounded-md text-sm font-medium transition-colors duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 disabled:opacity-50 disabled:pointer-events-none bg-destructive text-destructive-foreground hover:bg-destructive/90";
     if custom_class.is_empty() {
@@ -329,6 +379,7 @@ pub fn buildDeleteButtonClasses(custom_class: &str) -> String {
 }
 
 #[must_use]
+/// Renders confirm delete button markup. Emits client-side event bindings for its controls.
 pub fn ConfirmDeleteButton(
     dialog_id: &str,
     action_url: &str,
@@ -347,9 +398,11 @@ pub fn ConfirmDeleteButton(
 }
 
 #[cfg(test)]
+/// Rendering and property contract checks for this module.
 mod tests {
     use super::*;
 
+    /// Computes props for the component's markup or client-side bindings.
     fn props() -> ConfirmDialogProps {
         ConfirmDialogProps::default()
             .with_id("deleteUser")
@@ -362,6 +415,7 @@ mod tests {
     }
 
     #[test]
+    /// Verifies confirm props helpers cover defaults signals classes attrs and text.
     fn confirm_props_helpers_cover_defaults_signals_classes_attrs_and_text() {
         let default_props = ConfirmDialogProps::default();
         assert_eq!(default_props.confirm_variant, shared::VARIANT_DESTRUCTIVE);
@@ -458,6 +512,7 @@ mod tests {
     }
 
     #[test]
+    /// Verifies confirm dialog renders shell children and aria.
     fn confirm_dialog_renders_shell_children_and_aria() {
         let html = ConfirmDialog(
             &props(),
@@ -497,6 +552,7 @@ mod tests {
     }
 
     #[test]
+    /// Verifies form variations and delete trigger render expected datastar and html.
     fn form_variations_and_delete_trigger_render_expected_datastar_and_html() {
         let form = ConfirmDialogWithForm(&props(), "/delete", "<csrf>", "csrf_token").into_string();
         assert!(form.contains("<form method=\"POST\" action=\"/delete\" class=\"inline\">"));

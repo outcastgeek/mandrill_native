@@ -10,42 +10,68 @@
 //! resulting contracts and examples.
 
 use quote::quote;
+/// Async Effect block lowering with explicit checkpoint cleanup.
 mod async_expand;
+/// Ordered callback parsing and ordinary Effect constructor lowering.
 mod callback_expand;
+/// Typed codec callback and parse-operation expansion.
 mod codec_expand;
+/// Domain descriptors retaining explicit callbacks and field evaluation order.
 mod descriptor_expand;
+/// Durable workflow body lowering with explicit execution authority.
 mod durable_expand;
+/// Explicit borrowed and shared environment capability delegation.
 mod environment_expand;
+/// Constant enum error-label Display derivation.
 mod error_label_expand;
+/// Ordinary Effect statement binding and construction-storage lowering.
 mod expand;
+/// CMS route registration and response-preparation expansion.
 mod extension_cms;
+/// Explicit memory configuration, capacity and allocation-operation syntax.
 mod memory_expand;
+/// Scope, resource, state and demand callback expansion.
 mod ownership_expand;
+/// Effect block syntax parsing and lexical validation.
 mod parse;
+/// Typed persistence-definition syntax and explicit codec selections.
 mod persistable_expand;
+/// Prepared root descriptions, plans, admission and execution modes.
 mod prepared_expand;
+/// Native future and provider callbacks lowered to concrete prepared descriptions.
 mod prepared_future_expand;
+/// Prepared layer construction and provision lowering.
 mod prepared_layer_expand;
+/// Typed program grammar lowered before ordinary Effect erasure.
 mod prepared_program_expand;
+/// Prepared acquisition, use and release callback lowering.
 mod prepared_resource_expand;
+/// Prepared scope operations and scoped-body lowering.
 mod prepared_scope_expand;
+/// Restricted transaction, atom, workflow and entity resource modes.
 mod restricted_expand;
+/// Record-attached explicit SQL row decoder derivation.
 mod row_derive;
+/// Record and enum JSON schema factory derivation.
 mod schema_derive;
+/// Tagged enum schema parsing and codec construction.
 mod schema_enum_expand;
+/// Ordinary, environment-aware and prepared schema expansion.
 mod schema_expand;
+/// Transactional statement and expression lowering.
 mod transaction_expand;
 
 use proc_macro::TokenStream;
 use syn::parse_macro_input;
 
 /// Delegate environment capabilities using an explicit field or borrowed projection.
+///
 /// `#[effect_environment(sql_client = sql)]` borrows `self.sql`.
 /// Use an expression such as `self.sql.as_ref()` for explicit projection.
 #[proc_macro_derive(EffectEnvironment, attributes(effect_environment))]
 pub fn derive_effect_environment(input: TokenStream) -> TokenStream {
     let input = parse_macro_input!(input as syn::DeriveInput);
-    environment_expand::expand(input)
+    environment_expand::expand(&input)
         .unwrap_or_else(syn::Error::into_compile_error)
         .into()
 }
@@ -65,7 +91,7 @@ pub fn derive_effect_json_schema(input: TokenStream) -> TokenStream {
 #[proc_macro_derive(EffectSqlRow, attributes(effect_sql_row))]
 pub fn derive_effect_sql_row(input: TokenStream) -> TokenStream {
     let input = parse_macro_input!(input as syn::DeriveInput);
-    row_derive::expand(input)
+    row_derive::expand(&input)
         .unwrap_or_else(syn::Error::into_compile_error)
         .into()
 }
@@ -76,7 +102,7 @@ pub fn derive_effect_sql_row(input: TokenStream) -> TokenStream {
 pub fn derive_cms_request_environment(args: TokenStream, input: TokenStream) -> TokenStream {
     parse_macro_input!(args as syn::parse::Nothing);
     let input = parse_macro_input!(input as syn::ItemTrait);
-    environment_expand::delegate_cms_request_environment(input)
+    environment_expand::delegate_cms_request_environment(&input)
         .unwrap_or_else(syn::Error::into_compile_error)
         .into()
 }
@@ -87,7 +113,7 @@ pub fn derive_cms_request_environment(args: TokenStream, input: TokenStream) -> 
 pub fn derive_arc_capability(args: TokenStream, input: TokenStream) -> TokenStream {
     let selection = parse_macro_input!(args as environment_expand::ArcCapability);
     let input = parse_macro_input!(input as syn::ItemTrait);
-    environment_expand::delegate_arc_capability(selection, input)
+    environment_expand::delegate_arc_capability(selection, &input)
         .unwrap_or_else(syn::Error::into_compile_error)
         .into()
 }
@@ -101,9 +127,10 @@ pub fn cms(input: TokenStream) -> TokenStream {
         .into()
 }
 
-/// Declare an inert owned memory configuration, or delegate HasMemory from an
-/// environment. Configuration fields are evaluated once in written order. Use
-/// explicit prepare/seal calls; configuration never runs application work.
+/// Declare an inert owned memory configuration, or delegate `HasMemory` from an environment.
+///
+/// Configuration fields are evaluated once in written order. Use explicit prepare/seal calls;
+/// configuration never runs application work.
 #[proc_macro]
 pub fn memory(input: TokenStream) -> TokenStream {
     let input = parse_macro_input!(input as memory_expand::Configuration);
@@ -113,6 +140,7 @@ pub fn memory(input: TokenStream) -> TokenStream {
 }
 
 /// Lazily check out R's explicitly selected prepared pool and map capacity errors.
+///
 /// This uses the ordinary Effect kernel; it does not claim prepared interpreter
 /// execution or early transport admission by itself.
 #[proc_macro]
@@ -133,7 +161,7 @@ pub fn memory_vec(input: TokenStream) -> TokenStream {
         .into()
 }
 
-/// Write fmt::Arguments directly into an existing bounded fmt::Write owner.
+/// Write `fmt::Arguments` directly into an existing bounded `fmt::Write` owner.
 /// The destination is borrowed, not moved; no intermediate String is created.
 #[proc_macro]
 pub fn memory_write(input: TokenStream) -> TokenStream {
@@ -143,9 +171,11 @@ pub fn memory_write(input: TokenStream) -> TokenStream {
         .into()
 }
 
-/// Synchronous, concrete DropGuard rollback. Bind the result to protect ownership;
-/// dismiss only when the receiving owner can accept it without a fallible gap.
-/// Async cleanup still belongs to awaited scopes/resources, not this destructor.
+/// Synchronous, concrete `DropGuard` rollback.
+///
+/// Bind the result to protect ownership; dismiss only when the receiving owner can accept it
+/// without a fallible gap. Async cleanup still belongs to awaited scopes/resources, not this
+/// destructor.
 #[proc_macro]
 pub fn effect_drop_guard(input: TokenStream) -> TokenStream {
     let input = parse_macro_input!(input as domain_expand::Fields);
@@ -159,7 +189,7 @@ pub fn effect_drop_guard(input: TokenStream) -> TokenStream {
 #[proc_macro_derive(EffectErrorLabel, attributes(effect_error_label))]
 pub fn effect_error_label(input: TokenStream) -> TokenStream {
     let definition = parse_macro_input!(input as syn::DeriveInput);
-    error_label_expand::expand(definition)
+    error_label_expand::expand(&definition)
         .unwrap_or_else(syn::Error::into_compile_error)
         .into()
 }
@@ -182,7 +212,13 @@ pub fn effect_error_label(input: TokenStream) -> TokenStream {
 pub fn effect(input: TokenStream) -> TokenStream {
     let input = parse_macro_input!(input as parse::EffectInput);
     let expanded = match input {
-        parse::EffectInput::Statements(statements) => expand::expand(statements),
+        parse::EffectInput::Statements(statements) => expand::expand(&statements),
+        parse::EffectInput::StoredStatements(storage, statements) => {
+            expand::expand_stored(&storage, &statements)
+        }
+        parse::EffectInput::StoredScopedStatements(storage, scopes, statements) => {
+            expand::expand_stored_scoped(&storage, &scopes, statements)
+        }
         parse::EffectInput::Continuation(fields) => callback_expand::continuation(fields),
         parse::EffectInput::WhileLoop(fields) => callback_expand::while_loop(fields),
         parse::EffectInput::Defer(fields) => callback_expand::defer(fields),
@@ -190,8 +226,10 @@ pub fn effect(input: TokenStream) -> TokenStream {
         parse::EffectInput::Either(fields) => callback_expand::either(fields),
         parse::EffectInput::Log(fields) => callback_expand::log(fields),
         parse::EffectInput::ConsoleWrite(fields) => callback_expand::console_write(fields),
-        parse::EffectInput::NativePrimitive(mode, fields) => callback_expand::named_primitive(mode, fields),
-        parse::EffectInput::Interpret(mode, fields) => callback_expand::interpret(mode, fields),
+        parse::EffectInput::NativePrimitive(mode, fields) => {
+            callback_expand::named_primitive(&mode, fields)
+        }
+        parse::EffectInput::Interpret(mode, fields) => callback_expand::interpret(&mode, fields),
     };
     match expanded {
         Ok(output) => output.into(),
@@ -208,7 +246,7 @@ pub fn effect(input: TokenStream) -> TokenStream {
 /// Managed tagged enums use `prepared; enum ...` with explicit `tag_field:`,
 /// `content_field:`, `policy:`, `output:`, and `validation:` owners.
 /// Native records additionally supply both `representation:` and `unknown_fields:`;
-/// all field codecs share Encoded, DecodeEnv and EncodeEnv. Generated constructors
+/// all field codecs share Encoded, `DecodeEnv` and `EncodeEnv`. Generated constructors
 /// move field values; generated destructuring moves the application value without
 /// requiring Clone.
 ///
@@ -221,7 +259,7 @@ pub fn effect(input: TokenStream) -> TokenStream {
 ///
 /// Expansion preserves dependency aliases and never creates a runtime or selects
 /// providers. See the re-exporting effect crate's native record example and
-/// NativeRecordBuilder contract for construction and error behavior.
+/// `NativeRecordBuilder` contract for construction and error behavior.
 #[proc_macro]
 pub fn schema(input: TokenStream) -> TokenStream {
     let definition = parse_macro_input!(input as schema_expand::SchemaInput);
@@ -241,7 +279,7 @@ pub fn schema(input: TokenStream) -> TokenStream {
 /// Returns the expanded Rust tokens.
 pub fn schema_enum(input: TokenStream) -> TokenStream {
     let definition = parse_macro_input!(input as schema_enum_expand::SchemaEnumInput);
-    schema_enum_expand::expand(definition)
+    schema_enum_expand::expand(&definition)
         .unwrap_or_else(syn::Error::into_compile_error)
         .into()
 }
@@ -262,14 +300,15 @@ pub fn persistable(input: TokenStream) -> TokenStream {
     }
 }
 
-/// Compose pure transactional reads, writes, failures, retry and `for` loops
-/// with `?`. An effectful loop reevaluates its iterable for each conflict
-/// retry; clone an owned source explicitly only when its ownership requires it.
-/// A bound step must be a Transaction; Effect and Future values do not typecheck.
-/// Named `map_error;` maps expected journal errors. `modify;` receives a borrowed snapshot
-/// and returns Result<(replacement, result), E>; `update;` returns Result<replacement,E>.
-/// Both delegate TxRef::update in the same journal. No native Future or Effect is admitted.
-/// `prepare_domain;` takes `memory`, `region` and `capacity` to select prepared STM storage.
+/// Compose pure transactional reads, writes, failures, retry and `for` loops with `?`.
+///
+/// An effectful loop reevaluates its iterable for each conflict retry; clone an owned source
+/// explicitly only when its ownership requires it. A bound step must be a Transaction; Effect and
+/// Future values do not typecheck. Named `map_error;` maps expected journal errors. `modify;`
+/// receives a borrowed snapshot and returns Result<(replacement, result), E>; `update;` returns
+/// Result<replacement,E>. Both delegate `TxRef::update` in the same journal. No native Future or
+/// Effect is admitted. `prepare_domain;` takes `memory`, `region` and `capacity` to select prepared
+/// STM storage.
 #[proc_macro]
 /// # Parameters
 /// - `input` (`TokenStream`): The input value or factory consumed by this operation.
@@ -279,7 +318,16 @@ pub fn persistable(input: TokenStream) -> TokenStream {
 /// Returns the expanded Rust tokens.
 pub fn transaction(input: TokenStream) -> TokenStream {
     let tokens: proc_macro2::TokenStream = input.into();
-    let result = if restricted_expand::has_mode(&tokens, &["map_error", "modify", "update", "prepare_domain", "atomically"]) {
+    let result = if restricted_expand::has_mode(
+        &tokens,
+        &[
+            "map_error",
+            "modify",
+            "update",
+            "prepare_domain",
+            "atomically",
+        ],
+    ) {
         syn::parse2(tokens).and_then(restricted_expand::transaction)
     } else {
         syn::parse::Parser::parse2(syn::Block::parse_within, tokens)
@@ -289,8 +337,9 @@ pub fn transaction(input: TokenStream) -> TokenStream {
 }
 
 /// Declare event identity, pure codecs and explicit binary formats.
+///
 /// Optional `aggregate` associates one typed selector with that definition; handled
-/// execution uses the same authority and EventLog Effect boundary. Stored formats are unchanged.
+/// execution uses the same authority and `EventLog` Effect boundary. Stored formats are unchanged.
 #[proc_macro]
 pub fn event(input: TokenStream) -> TokenStream {
     let fields = parse_macro_input!(input as descriptor_expand::NamedFields);
@@ -300,6 +349,7 @@ pub fn event(input: TokenStream) -> TokenStream {
 }
 
 /// Construct a checked group from ordinary, aggregate-bound or handled definitions.
+///
 /// Each typed view retains its original identity/codec authority, duplicate checks and
 /// typed handler access; grouping installs no untyped callback dictionary.
 #[proc_macro]
@@ -311,6 +361,7 @@ pub fn event_group(input: TokenStream) -> TokenStream {
 }
 
 /// Construct a raw pure-fold projection or checked `cases: [definition => fold, ...]`.
+///
 /// Cases derive accepted identities and typed payload/outcome decoding together. Decode,
 /// version and fold failures remain distinct; `advance` is the existing Effect boundary
 /// and checkpoints do not advance on failure. This adds no effectful-fold engine.
@@ -324,15 +375,16 @@ pub fn projection(input: TokenStream) -> TokenStream {
         .into()
 }
 
-/// Compose durable operations, or define a typed workflow with `id`, codecs,
-/// compatibility, limits and a durable `run` closure.
-/// Named map_error/for_each modes preserve Durable coordination. Retry uses explicit
-/// run/branch/policy; compensate uses existing WorkflowCompensation run/on_failure
-/// with its named activity body. Ordinary Effects remain confined to activity boundaries.
-/// `result; value: result,` consumes one owned native Result as a durable success
-/// or typed failure. It accepts values rather than Effects or Futures; construction
-/// does not execute work, and repeated execution retains the native consumed-input defect.
-/// `prepare_engine;` takes `memory`, `region`, and `capacity` at engine startup.
+/// Compose durable operations, or define a typed workflow with `id`, codecs, compatibility, limits
+/// and a durable `run` closure.
+///
+/// Named `map_error/for_each` modes preserve Durable coordination. Retry uses explicit
+/// run/branch/policy; compensate uses existing `WorkflowCompensation` `run/on_failure` with its
+/// named activity body. Ordinary Effects remain confined to activity boundaries. `result; value:
+/// result,` consumes one owned native Result as a durable success or typed failure. It accepts
+/// values rather than Effects or Futures; construction does not execute work, and repeated
+/// execution retains the native consumed-input defect. `prepare_engine;` takes `memory`, `region`,
+/// and `capacity` at engine startup.
 #[proc_macro]
 /// # Parameters
 /// - `input` (`TokenStream`): The input value or factory consumed by this operation.
@@ -344,7 +396,20 @@ pub fn workflow(input: TokenStream) -> TokenStream {
     let tokens: proc_macro2::TokenStream = input.into();
     let result = if restricted_expand::has_mode(
         &tokens,
-        &["map_error", "for_each", "retry", "compensate", "result", "prepare_engine", "run", "register", "start", "cancel", "wait_deferred"],
+        &[
+            "map_error",
+            "for_each",
+            "retry",
+            "compensate",
+            "result",
+            "prepare_engine",
+            "run",
+            "register",
+            "start",
+            "cancel",
+            "wait_deferred",
+            "child",
+        ],
     ) {
         syn::parse2(tokens).and_then(restricted_expand::workflow)
     } else {
@@ -359,9 +424,10 @@ pub fn workflow(input: TokenStream) -> TokenStream {
     result.unwrap_or_else(syn::Error::into_compile_error).into()
 }
 
-/// Pair a named activity's input/result codecs and one-argument Effect body,
-/// or run an existing description with a zero-argument Effect body. Ordinary
-/// Effect operations are confined to that body, not workflow coordination.
+/// Pair a named activity's input/result codecs and one-argument Effect body, or run an existing
+/// description with a zero-argument Effect body.
+///
+/// Ordinary Effect operations are confined to that body, not workflow coordination.
 #[proc_macro]
 /// # Parameters
 /// - `input` (`TokenStream`): The input value or factory consumed by this operation.
@@ -409,7 +475,8 @@ pub fn activity_definition(input: TokenStream) -> TokenStream {
 }
 
 /// Declare a unary operation with explicit identity, version, codecs and limits.
-/// Optional `handler |request| { ... }` composes nested Effects and returns RpcHandler;
+///
+/// Optional `handler |request| { ... }` composes nested Effects and returns `RpcHandler`;
 /// `handler: callback` reuses a typed function. Descriptor-only forms remain supported.
 /// Calling the handler returns an Effect under the original application environment.
 /// Optional pure `project |outer| { Inner }` projects each handler Effect through
@@ -424,10 +491,11 @@ pub fn rpc_operation(input: TokenStream) -> TokenStream {
 }
 
 /// Declare streaming request/chunk/terminal/error codecs with explicit limits.
+///
 /// Optional `handler |request, context| { ... }` returns the existing producer Effect;
 /// typed callbacks reuse the same contract. No unary result or shared transport is inferred.
 /// Optional pure project transforms opening and every producer pull under the outer
-/// environment; the existing RpcStreamContext and transport ownership remain intact.
+/// environment; the existing `RpcStreamContext` and transport ownership remain intact.
 #[proc_macro]
 pub fn rpc_stream_operation(input: TokenStream) -> TokenStream {
     let tokens: proc_macro2::TokenStream = input.into();
@@ -442,6 +510,7 @@ pub fn rpc_stream_operation(input: TokenStream) -> TokenStream {
 }
 
 /// Build a checked unary registry from `policy` and `handlers`.
+///
 /// Grouped form uses separate `unary` and `streaming` handler lists under the explicit
 /// envelope policy. Each registry retains its own typed handle/serve APIs and validation.
 #[proc_macro]
@@ -453,6 +522,7 @@ pub fn rpc_protocol(input: TokenStream) -> TokenStream {
 }
 
 /// Build checked streaming registrations from explicit `policy` and `handlers`.
+///
 /// Handler construction and serving retain chunk/terminal, backend and session types;
 /// an empty literal list is rejected during expansion and dynamic conflicts at construction.
 #[proc_macro]
@@ -464,6 +534,7 @@ pub fn rpc_stream_protocol(input: TokenStream) -> TokenStream {
 }
 
 /// Compose unary callbacks or acquire a typed service through `acquire { ... }`.
+///
 /// Service-producing middleware applies an explicit connector and handler under the
 /// original R, retaining its acquisition resources through handler or complete stream serving
 /// execution. `acquire: effect` reuses a typed acquisition. Callback forms retain their
@@ -477,6 +548,7 @@ pub fn rpc_middleware(input: TokenStream) -> TokenStream {
 }
 
 /// Wrap streaming handlers with explicit error codecs and before/chunk/terminal callbacks.
+///
 /// Colon-free callback bodies compose Effects; typed callbacks pass through unchanged.
 /// Service-producing middleware from `rpc_middleware!` applies to full streaming serving
 /// through its typed `serve_stream` boundary, retaining acknowledgement and cleanup.
@@ -489,6 +561,7 @@ pub fn rpc_stream_middleware(input: TokenStream) -> TokenStream {
 }
 
 /// Declare an inert resource-aware entity with typed activation-scoped handlers.
+///
 /// Resource form supplies `entity_type`, `resources` and `handlers: [operation =>
 /// |state, request| { ... }, ...]`, plus optional address acceptance. `cluster!` supplies
 /// the registration policy; activation acquires into its owner scope and publishes only
@@ -502,6 +575,9 @@ pub fn entity(input: TokenStream) -> TokenStream {
 }
 
 /// Construct a typed writable source atom with an explicit publication policy.
+///
+/// `memory: &AtomRefMemory<_>` selects prepared controls instead of the
+/// `capacity`/`overflow` fields and retains typed constructor refusal.
 #[proc_macro]
 /// # Parameters
 /// - `input` (`TokenStream`): The input value or factory consumed by this operation.
@@ -517,7 +593,10 @@ pub fn reactive_source(input: TokenStream) -> TokenStream {
 }
 
 /// Construct a derived atom with exactly one `evaluate` callback or tracked `program`.
-/// AtomProgram retains its active read context through helpers, branches and ordinary
+///
+/// `memory: &AtomMemory<_, _, _>` replaces `capacity`/`overflow` with prepared
+/// controls and retains typed `AtomError` constructor refusal in either form.
+/// `AtomProgram` retains its active read context through helpers, branches and ordinary
 /// Effect lifting. Each evaluation reconstructs observations; refresh/subscription stay
 /// the existing Effect and scoped stream boundaries.
 #[proc_macro]
@@ -529,6 +608,9 @@ pub fn reactive_derived(input: TokenStream) -> TokenStream {
 }
 
 /// Construct a query whose typed dependency set drives scoped invalidation.
+///
+/// `memory: &ReactiveQueryMemory` selects prepared dependency/evaluator storage
+/// and returns the checked constructor Result; the ordinary form is unchanged.
 #[proc_macro]
 /// # Parameters
 /// - `input` (`TokenStream`): The input value or factory consumed by this operation.
@@ -564,9 +646,11 @@ mod context_expand;
 /// Ordered descriptor parsing for new domain computation surfaces.
 mod domain_expand;
 
-/// Create a lazy named Effect span. `name` is required; use exactly one of `body { ... }`
-/// or `effect: typed_effect`. Optional `annotations` surrounds creation and body execution,
-/// preserving inherited metadata, nested parentage and the existing cleanup/outcome contract.
+/// Create a lazy named Effect span.
+///
+/// `name` is required; use exactly one of `body { ... }` or `effect: typed_effect`. Optional
+/// `annotations` surrounds creation and body execution, preserving inherited metadata, nested
+/// parentage and the existing cleanup/outcome contract.
 #[proc_macro]
 pub fn span(input: TokenStream) -> TokenStream {
     let fields = parse_macro_input!(input as domain_expand::Fields);
@@ -575,13 +659,15 @@ pub fn span(input: TokenStream) -> TokenStream {
         .into()
 }
 /// Select once per Effect evaluation with `select` or an owned `handle`, then execute
-/// `run |service| { ... }` under the original R. `on_error` maps typed ServiceOperation
-/// and ServiceResource failures only. `project` with `body`/`effect` explicitly changes
-/// the environment view using typed provision, retaining the outer runtime context.
-/// `env |outer|` selects a pure value; `operation |receiver|` returns a provider Effect.
-/// Native `sync`/`future` receiver roles return `Result`/`Future<Result>` and may map native
-/// errors with on_error. `acquire`/`release` construct the existing ServiceResource.
-/// Borrowed receivers cannot escape; capture owned data before returning deferred work.
+/// `run |service| { ... }` under the original R.
+///
+/// `on_error` maps typed `ServiceOperation` and `ServiceResource` failures
+/// only. `project` with `body`/`effect` explicitly changes the environment view using typed
+/// provision, retaining the outer runtime context. `env |outer|` selects a pure value; `operation
+/// |receiver|` returns a provider Effect. Native `sync`/`future` receiver roles return
+/// `Result`/`Future<Result>` and may map native errors with `on_error`. `acquire`/`release`
+/// construct the existing `ServiceResource`. Borrowed receivers cannot escape; capture owned data
+/// before returning deferred work.
 #[proc_macro]
 pub fn service(input: TokenStream) -> TokenStream {
     let fields = parse_macro_input!(input as domain_expand::Fields);
@@ -589,10 +675,11 @@ pub fn service(input: TokenStream) -> TokenStream {
         .unwrap_or_else(syn::Error::into_compile_error)
         .into()
 }
-/// Create a cache through its existing scoped Effect boundary. Required `scope`, `config`
-/// and `options` retain caller-chosen equality, TTL, admission and retention. An inline
-/// `load |key| { ... }` composes Effects; `load: callback` reuses an owned-key loader.
-/// `load_shared: callback` retains the native Arc-key callback without cloning its key.
+/// Create a cache through its existing scoped Effect boundary.
+///
+/// Required `scope`, `config` and `options` retain caller-chosen equality, TTL, admission and
+/// retention. An inline `load |key| { ... }` composes Effects; `load: callback` reuses an owned-key
+/// loader. `load_shared: callback` retains the native Arc-key callback without cloning its key.
 /// Lookup and invalidation return existing Effects under the same environment capabilities.
 #[proc_macro]
 pub fn cache(input: TokenStream) -> TokenStream {
@@ -601,9 +688,11 @@ pub fn cache(input: TokenStream) -> TokenStream {
         .unwrap_or_else(syn::Error::into_compile_error)
         .into()
 }
-/// Create a scoped dependency cache Effect with explicit `scope`, `policy` and typed
-/// `load` body/callback returning `(value, dependencies)`. The existing policy determines
-/// dependency bounds, admission, TTL and bounded retention; no new retention mode is inferred.
+/// Create a scoped dependency cache Effect with explicit `scope`, `policy` and typed `load`
+/// body/callback returning `(value, dependencies)`.
+///
+/// The existing policy determines dependency bounds, admission, TTL and bounded retention; no new
+/// retention mode is inferred.
 #[proc_macro]
 pub fn dependency_cache(input: TokenStream) -> TokenStream {
     let fields = parse_macro_input!(input as domain_expand::Fields);
@@ -611,34 +700,46 @@ pub fn dependency_cache(input: TokenStream) -> TokenStream {
         .unwrap_or_else(syn::Error::into_compile_error)
         .into()
 }
-/// Build a reusable AtomProgram whose binds accept tracked helpers and ordinary Effects.
-/// `AtomProgram::read`/`read_derived` carry the active context through nested helpers and
-/// branches. `reactive_derived! { program: ... }` supplies a fresh evaluation context;
-/// refreshing the resulting Atom is the ordinary Effect execution boundary.
-/// `map_error; program: tracked, map |error| { E2 }` maps a standalone AtomProgram
-/// before registration. It retains the evaluation read context and never retypes a
-/// registered atom or introduces a second publication/dependency mechanism.
+/// Build a reusable `AtomProgram` with `storage: &construction; scopes: &scope_pool;` before its
+/// tracked body.
+///
+/// Its binds accept tracked helpers and ordinary Effects. `AtomProgram::read`/`read_derived` carry
+/// the active context through nested helpers and branches. `reactive_derived! { program: ... }`
+/// supplies a fresh evaluation context; refreshing the resulting Atom is the ordinary Effect
+/// execution boundary. `map_error; storage: &target, cleanup: &cleanup, program: tracked, map
+/// |error| { E2 }` maps a standalone `AtomProgram` before registration. It retains the evaluation
+/// read context and never retypes a registered atom or introduces a second publication/dependency
+/// mechanism.
 #[proc_macro]
 pub fn atom(input: TokenStream) -> TokenStream {
     let tokens: proc_macro2::TokenStream = input.into();
-    let result = if restricted_expand::has_mode(&tokens, &["map_error"]) {
-        syn::parse2(tokens).and_then(restricted_expand::atom)
-    } else {
-        syn::parse::Parser::parse2(syn::Block::parse_within, tokens).and_then(|statements| {
-            crate::expand::effect_crate_path().map(|path| {
-                context_expand::expand(
-                    statements,
-                    quote!(#path::reactivity::AtomProgram::from_body),
-                )
+    let result =
+        if restricted_expand::has_mode(&tokens, &["factory", "map", "map_error", "flat_map"]) {
+            syn::parse2(tokens).and_then(restricted_expand::atom)
+        } else {
+            syn::parse2::<parse::EffectInput>(tokens).and_then(|input| {
+                if let parse::EffectInput::StoredScopedStatements(storage, scopes, statements) =
+                    input
+                {
+                    let path = crate::expand::effect_crate_path()?;
+                    let body = context_expand::reusable_callback(statements);
+                    Ok(quote!(#path::reactivity::AtomProgram::from_body(#storage, #scopes, #body)))
+                } else {
+                    Err(syn::Error::new(
+                        proc_macro2::Span::call_site(),
+                        "atom! requires storage: &construction; scopes: &scope_pool;",
+                    ))
+                }
             })
-        })
-    };
+        };
     result.unwrap_or_else(syn::Error::into_compile_error).into()
 }
-/// Build checked heterogeneous hydration bindings with `registry`, `limits` and
-/// `bindings: [source => schema, ...]`. Returns the existing construction Result;
-/// ownership and duplicate validation remain authoritative. `export_all`/`import_all`
-/// execute as Effects and retain the original encoded formats.
+/// Build checked heterogeneous hydration bindings with `registry`, `limits` and `bindings: [source
+/// => schema, ...]`.
+///
+/// Returns the existing construction Result; ownership and duplicate validation remain
+/// authoritative. `export_all`/`import_all` execute as Effects and retain the original encoded
+/// formats.
 #[proc_macro]
 pub fn hydration(input: TokenStream) -> TokenStream {
     let fields = parse_macro_input!(input as domain_expand::Fields);
@@ -646,14 +747,15 @@ pub fn hydration(input: TokenStream) -> TokenStream {
         .unwrap_or_else(syn::Error::into_compile_error)
         .into()
 }
-/// Build a reusable EntityResourcePlan. Effects, ResourceBindings, fenced EntityResources
-/// and nested plans bind under the activation's supplied owner and scope. Construction
-/// acquires nothing; acquiring the plan returns an Effect and resources survive its
-/// lexical body until the activation owner closes the scope. Explicit error mappings
-/// must cover both acquisition and registered finalizers.
-/// `acquire |context| { ... }` exposes a borrowed EntityPlanContext inside the
-/// activation future while binding through its original externally owned scope.
-/// `acquire: helper` accepts the same typed context-to-Future factory.
+/// Build a reusable `EntityResourcePlan`.
+///
+/// Effects, `ResourceBindings`, fenced `EntityResources` and nested plans bind under the
+/// activation's supplied owner and scope. Construction acquires nothing; acquiring the plan returns
+/// an Effect and resources survive its lexical body until the activation owner closes the scope.
+/// Explicit error mappings must cover both acquisition and registered finalizers. `acquire
+/// |context| { ... }` exposes a borrowed `EntityPlanContext` inside the activation future while
+/// binding through its original externally owned scope. `acquire: helper` accepts the same typed
+/// context-to-Future factory.
 #[proc_macro]
 pub fn entity_resource(input: TokenStream) -> TokenStream {
     let tokens: proc_macro2::TokenStream = input.into();
@@ -663,17 +765,19 @@ pub fn entity_resource(input: TokenStream) -> TokenStream {
             crate::expand::effect_crate_path().map(|path| {
                 context_expand::expand(
                     statements,
-                    quote!(#path::cluster::EntityResourcePlan::from_body),
+                    &quote!(#path::cluster::EntityResourcePlan::from_body),
                 )
             })
         }),
     };
     result.unwrap_or_else(syn::Error::into_compile_error).into()
 }
-/// Run a singleton through its existing lazy Effect boundary, with explicit singleton,
-/// activation and lease_until inputs. Inline `run |owner| { ... }` accepts nested Effects;
-/// `run: callback` reuses a typed body. Ownership, clock and activation failures remain
-/// in SingletonError, and construction starts no renewal or scheduling worker.
+/// Run a singleton through its existing lazy Effect boundary, with explicit singleton, activation
+/// and `lease_until` inputs.
+///
+/// Inline `run |owner| { ... }` accepts nested Effects; `run: callback` reuses a typed body.
+/// Ownership, clock and activation failures remain in `SingletonError`, and construction starts no
+/// renewal or scheduling worker.
 #[proc_macro]
 pub fn singleton(input: TokenStream) -> TokenStream {
     let fields = parse_macro_input!(input as domain_expand::Fields);
@@ -681,9 +785,11 @@ pub fn singleton(input: TokenStream) -> TokenStream {
         .unwrap_or_else(syn::Error::into_compile_error)
         .into()
 }
-/// Describe the existing cron schedule with explicit `id`, `cron`, `transitions`,
-/// `catch_up`, `concurrent` and `deadline_after`. Planning occurrences is separate from
-/// Effect orchestration; this macro starts no background worker or interval scheduler.
+/// Describe the existing cron schedule with explicit `id`, `cron`, `transitions`, `catch_up`,
+/// `concurrent` and `deadline_after`.
+///
+/// Planning occurrences is separate from Effect orchestration; this macro starts no background
+/// worker or interval scheduler.
 #[proc_macro]
 pub fn cluster_schedule(input: TokenStream) -> TokenStream {
     let fields = parse_macro_input!(input as domain_expand::Fields);
@@ -691,9 +797,11 @@ pub fn cluster_schedule(input: TokenStream) -> TokenStream {
         .unwrap_or_else(syn::Error::into_compile_error)
         .into()
 }
-/// Define PersistedQueue with explicit `name`, pure `payload` codec, binary `identity`,
-/// `limits` and message `policy`. The compiler infers/checks its identity domain. Offer,
-/// claim and settlement use the existing typed Effects and the store selected by R.
+/// Define `PersistedQueue` with explicit `name`, pure `payload` codec, binary `identity`, `limits`
+/// and message `policy`.
+///
+/// The compiler infers/checks its identity domain. Offer, claim and settlement use the existing
+/// typed Effects and the store selected by R.
 #[proc_macro]
 pub fn persisted_queue(input: TokenStream) -> TokenStream {
     let fields = parse_macro_input!(input as domain_expand::Fields);
@@ -701,10 +809,12 @@ pub fn persisted_queue(input: TokenStream) -> TokenStream {
         .unwrap_or_else(syn::Error::into_compile_error)
         .into()
 }
-/// Wrap `queue` as DurableQueue; optional `environment: R` checks the existing physical
-/// durability marker rather than installing a store. Worker form supplies `delivery`,
-/// `deferred`, `acknowledged_at` and a handler body/callback, returning the existing
-/// handle Effect with result-recording-before-acknowledgement and fencing preserved.
+/// Wrap `queue` as `DurableQueue`; optional `environment: R` checks the existing physical
+/// durability marker rather than installing a store.
+///
+/// Worker form supplies `delivery`, `deferred`, `acknowledged_at` and a handler body/callback,
+/// returning the existing handle Effect with result-recording-before-acknowledgement and fencing
+/// preserved.
 #[proc_macro]
 pub fn durable_queue(input: TokenStream) -> TokenStream {
     let input = parse_macro_input!(input as callback_expand::Input);
@@ -716,35 +826,67 @@ pub fn durable_queue(input: TokenStream) -> TokenStream {
 /// Stable pull-stream yield lowering over the existing typed Effect scope.
 mod stream_expand;
 
-/// Construct a lazy Stream using `yield value;`, Effect/resource binds, native branches,
-/// guards and loops. `yield_from!(stream);` is a stream-local marker consumed here and
-/// has no standalone export. Effects inside a yield run before emission; resource binds
-/// remain owned across yields until the stream scope closes, including early consumption
-/// failure. `open`, `pull` and consume operations remain typed Effects under the same R.
-/// Named iterable/async_iterable/async_iterable_effect and pull/read/release forms
-/// construct scoped sources. An extracted `read: callback` retains the native pull factory;
-/// inline reads construct fresh work for the next pull, sharing the checked resource handle.
-/// map_effect/map_error/project transform an explicit stream.
-/// Native async factories return owned iterators; release is mandatory. Mapped opening,
-/// pull and cleanup errors stay owned by the existing scope; no second stream engine.
-/// `iterable_prepared`, `pull_prepared`, `map_prepared` and `rechunk` construct typed
-/// native pull pipelines using the caller's prepared batch pools.
+/// Construct a lazy Stream using `yield value;`, Effect/resource binds, native branches, guards and
+/// loops.
+///
+/// `yield_from!(stream);` is a stream-local marker consumed here and has no standalone export.
+/// Effects inside a yield run before emission; resource binds remain owned across yields until the
+/// stream scope closes, including early consumption failure. `open`, `pull` and consume operations
+/// remain typed Effects under the same R. Named `iterable/async_iterable/async_iterable_effect` and
+/// pull/read/release forms construct scoped sources. An extracted `read: callback` retains the
+/// native pull factory; inline reads construct fresh work for the next pull, sharing the checked
+/// resource handle. `map_effect/map_error/project` transform an explicit stream. Native async
+/// factories return owned iterators; release is mandatory. Mapped opening, pull and cleanup errors
+/// stay owned by the existing scope; no second stream engine. `iterable_prepared`, `pull_prepared`,
+/// `map_prepared` and `rechunk` construct typed native pull pipelines using the caller's prepared
+/// batch pools.
 #[proc_macro]
 pub fn stream(input: TokenStream) -> TokenStream {
     let tokens: proc_macro2::TokenStream = input.into();
     let result = match syn::parse2::<callback_expand::Input>(tokens.clone()) {
+        Ok(input) if input.mode.as_ref().is_some_and(|mode| mode == "body") => (|| {
+            let mut fields = input.fields;
+            let storage = fields.take("storage")?;
+            let memory = fields.take("memory")?;
+            let has_body = fields.contains("body");
+            let has_factory = fields.contains("factory");
+            if has_body == has_factory {
+                return Err(syn::Error::new(
+                    proc_macro2::Span::call_site(),
+                    "stream body requires exactly one of body or factory",
+                ));
+            }
+            if has_factory {
+                let factory = fields.role("factory", 1, domain_expand::BodyCategory::Native)?;
+                let path = expand::effect_crate_path()?;
+                return fields
+                    .finish(quote!(#path::Stream::from_body(#storage, #memory, #factory)));
+            }
+            let body = fields.raw("body")?;
+            let syn::Expr::Block(body) = body else {
+                return Err(syn::Error::new_spanned(
+                    body,
+                    "stream body requires a braced body",
+                ));
+            };
+            let expanded = stream_expand::expand(&storage, &memory, body.block.stmts)?;
+            fields.finish(expanded)
+        })(),
         Ok(input) => ownership_expand::demand("stream", input),
-        Err(_) => syn::parse::Parser::parse2(syn::Block::parse_within, tokens)
-            .and_then(stream_expand::expand),
+        Err(_) => Err(syn::Error::new_spanned(
+            tokens,
+            "stream yield bodies require `body; storage: &construction, memory: &body_memory` and body or factory",
+        )),
     };
     result.unwrap_or_else(syn::Error::into_compile_error).into()
 }
 
 /// Associate a definition, aggregate selector, explicit commit policy and Effect handler.
+///
 /// `handler |payload| { ... }` retains the domain Result inside Effect; contextual
 /// `handler |context, payload| { ... }` exposes existing invocation metadata. Reusable
 /// callbacks remain typed. Execution requires explicit journal/event/version/time/payload
-/// inputs and delegates to EventLog, preserving journal, handler and expected-domain failures.
+/// inputs and delegates to `EventLog`, preserving journal, handler and expected-domain failures.
 #[proc_macro]
 pub fn handled_event(input: TokenStream) -> TokenStream {
     let fields = parse_macro_input!(input as domain_expand::Fields);
@@ -753,11 +895,12 @@ pub fn handled_event(input: TokenStream) -> TokenStream {
         .into()
 }
 
-/// Build a checked catalog with explicit `policy` and `entities: [...]`. Resource-aware
-/// entity definitions acquire only at activation. Activation returns an Effect using the supplied
-/// owner/scope and the existing dispatcher, preserving typed acquisition/registration
-/// failures and accepted-address checks. `memory`, `region` and `store_capacity`
-/// select the prepared volatile message and activation store startup form.
+/// Build a checked catalog with explicit `policy` and `entities: [...]`.
+///
+/// Resource-aware entity definitions acquire only at activation. Activation returns an Effect using
+/// the supplied owner/scope and the existing dispatcher, preserving typed acquisition/registration
+/// failures and accepted-address checks. `memory`, `region` and `store_capacity` select the
+/// prepared volatile message and activation store startup form.
 #[proc_macro]
 pub fn cluster(input: TokenStream) -> TokenStream {
     let fields = parse_macro_input!(input as domain_expand::Fields);
@@ -996,6 +1139,7 @@ pub fn otel(input: TokenStream) -> TokenStream {
 }
 
 /// Delay `body { value }` with the reusable sync factory. `once;` consumes owned captures without Clone. Ordinary Rust statements and Result boundaries are unchanged; panics remain defects.
+///
 /// Inline roles are braced; `role: helper` reuses the same typed boundary.
 #[proc_macro]
 pub fn effect_sync(input: TokenStream) -> TokenStream {
@@ -1005,7 +1149,11 @@ pub fn effect_sync(input: TokenStream) -> TokenStream {
         .into()
 }
 
-/// Delay a native Result body and map its expected error with optional `on_error |problem| { E }`. `once;` consumes owned input once. Native `?` propagates Result errors and never binds an Effect; panics remain defects.
+/// Delay a native Result body and map its expected error with optional `on_error |problem| { E }`.
+///
+/// `once;` consumes owned input once. Native `?` propagates Result errors and never binds an
+/// Effect; panics remain defects.
+///
 /// Inline roles are braced; `role: helper` reuses the same typed boundary.
 #[proc_macro]
 pub fn effect_try_sync(input: TokenStream) -> TokenStream {
@@ -1015,10 +1163,17 @@ pub fn effect_try_sync(input: TokenStream) -> TokenStream {
         .into()
 }
 
-/// Delay `body |cancel| { future }` with the native Future owner. Use an explicit `async move` tail for awaits. `once;` owns captures once; `with_env;` receives `Arc<R>`, Cancellation on every run. R selects capabilities.
-/// `exit_with_context;` receives `Arc<R>` and NativeContext and returns a future of the complete typed Exit.
+/// Delay `body |cancel| { future }` with the native Future owner.
+///
+/// Use an explicit `async move` tail for awaits. `once;` owns captures once; `with_env;` receives
+/// `Arc<R>`, Cancellation on every run. R selects capabilities.
+///
+/// `exit_with_context;` receives `Arc<R>` and `NativeContext` and returns a future of the complete typed Exit.
+/// `exit_mapper_admit; cleanup: ...` reserves one affine cleanup mapping carrier.
+/// `exit_mapper_map; mapper: ..., outcome: ..., on_error: ...` consumes that carrier
+/// and maps the complete Exit without adding an interpreter operation.
 /// `prepared;` requires explicit `on_capacity` mapping and checked work/cleanup
-/// frames from run_with_frames. Its future and completion storage are reserved
+/// frames from `run_with_frames`. Its future and completion storage are reserved
 /// before factory invocation; this alone is not full prepared interpreter execution.
 /// Inline roles are braced; `role: helper` reuses the same typed boundary.
 #[proc_macro]
@@ -1038,7 +1193,11 @@ pub fn effect_die(input: TokenStream) -> TokenStream {
         .into()
 }
 
-/// Delay a `Future<Result<A, P>>` factory with explicit Cancellation and optional P-to-E mapping. Native awaits/Result `?` stay inside its async block. `once;` owns captures once; `with_env;` receives `Arc<R>`, Cancellation. Cancellation remains the existing Future-owner protocol.
+/// Delay a `Future<Result<A, P>>` factory with explicit Cancellation and optional P-to-E mapping.
+///
+/// Native awaits/Result `?` stay inside its async block. `once;` owns captures once; `with_env;`
+/// receives `Arc<R>`, Cancellation. Cancellation remains the existing Future-owner protocol.
+///
 /// Inline roles are braced; `role: helper` reuses the same typed boundary.
 #[proc_macro]
 pub fn effect_try_future(input: TokenStream) -> TokenStream {
@@ -1048,7 +1207,12 @@ pub fn effect_try_future(input: TokenStream) -> TokenStream {
         .into()
 }
 
-/// Submit `body |cancel| { value }` through R's CPU provider, joining accepted work on cancellation. Reusable by default; `once;` moves captures. `with_context;` and `once_with_context;` additionally receive the existing TraceContext.
+/// Submit `body |cancel| { value }` through R's CPU provider, joining accepted work on
+/// cancellation.
+///
+/// Reusable by default; `once;` moves captures. `with_context;` and `once_with_context;`
+/// additionally receive the existing `TraceContext`.
+///
 /// Inline roles are braced; `role: helper` reuses the same typed boundary.
 #[proc_macro]
 pub fn effect_cpu(input: TokenStream) -> TokenStream {
@@ -1059,6 +1223,7 @@ pub fn effect_cpu(input: TokenStream) -> TokenStream {
 }
 
 /// Submit a native Result body through R's CPU provider, with optional `on_error` mapping. Supports reusable, `once;`, and reusable `with_context;` contracts. Accepted work is joined; panics stay defects.
+///
 /// Inline roles are braced; `role: helper` reuses the same typed boundary.
 #[proc_macro]
 pub fn effect_try_cpu(input: TokenStream) -> TokenStream {
@@ -1069,6 +1234,7 @@ pub fn effect_try_cpu(input: TokenStream) -> TokenStream {
 }
 
 /// Submit `body |cancel| { value }` through R's separate blocking provider. Reusable, `once;`, `with_context;` and `once_with_context;` retain cancellation/join and trace context. No executor is constructed.
+///
 /// Inline roles are braced; `role: helper` reuses the same typed boundary.
 #[proc_macro]
 pub fn effect_blocking(input: TokenStream) -> TokenStream {
@@ -1079,6 +1245,7 @@ pub fn effect_blocking(input: TokenStream) -> TokenStream {
 }
 
 /// Submit a native Result body through R's blocking provider, with optional `on_error`. Reusable, `once;` and reusable `with_context;` preserve native errors, defects and accepted-work settlement.
+///
 /// Inline roles are braced; `role: helper` reuses the same typed boundary.
 #[proc_macro]
 pub fn effect_try_blocking(input: TokenStream) -> TokenStream {
@@ -1089,6 +1256,7 @@ pub fn effect_try_blocking(input: TokenStream) -> TokenStream {
 }
 
 /// Transform the owned success of `program` with pure `map |value| { B }`; execution is delayed and all failure/cleanup channels retain their owners.
+///
 /// Inline roles are braced; `role: helper` reuses the same typed boundary.
 #[proc_macro]
 pub fn effect_map(input: TokenStream) -> TokenStream {
@@ -1099,6 +1267,7 @@ pub fn effect_map(input: TokenStream) -> TokenStream {
 }
 
 /// Transform only expected errors of `program` with pure `map |error| { E2 }`. Defects and interruption remain distinct, including retained cleanup outcomes.
+///
 /// Inline roles are braced; `role: helper` reuses the same typed boundary.
 #[proc_macro]
 pub fn effect_map_error(input: TokenStream) -> TokenStream {
@@ -1109,6 +1278,7 @@ pub fn effect_map_error(input: TokenStream) -> TokenStream {
 }
 
 /// Project borrowed outer R with `project |outer| { Inner }` for `program`. Existing provision preserves trace/runtime context; inputs do not define an alternate environment.
+///
 /// Inline roles are braced; `role: helper` reuses the same typed boundary.
 #[proc_macro]
 pub fn effect_provide_some(input: TokenStream) -> TokenStream {
@@ -1119,6 +1289,7 @@ pub fn effect_provide_some(input: TokenStream) -> TokenStream {
 }
 
 /// Explicitly convert a defect from `program` using `defect |defect| { E }`. Expected errors and interruption retain their existing channels; no implicit panic-to-domain conversion.
+///
 /// Inline roles are braced; `role: helper` reuses the same typed boundary.
 #[proc_macro]
 pub fn effect_sandbox(input: TokenStream) -> TokenStream {
@@ -1155,7 +1326,11 @@ pub fn effect_from_result(input: TokenStream) -> TokenStream {
         .into()
 }
 
-/// Map absence lazily using `missing { E }`. `once; value: option` consumes non-Clone payloads; reusable `value { option }` creates fresh input on each execution. Colon values retain the existing constructor's Clone bound.
+/// Map absence lazily using `missing { E }`.
+///
+/// `once; value: option` consumes non-Clone payloads; reusable `value { option }` creates fresh
+/// input on each execution. Colon values retain the existing constructor's Clone bound.
+///
 /// Inline roles are braced; `role: helper` reuses the same typed boundary.
 #[proc_macro]
 pub fn effect_from_option(input: TokenStream) -> TokenStream {
@@ -1166,6 +1341,7 @@ pub fn effect_from_option(input: TokenStream) -> TokenStream {
 }
 
 /// Apply explicit `duration: Duration` and lazy `on_timeout { E }` to `program` or an Effect `body`. The existing timeout owns cancellation and join; construction runs no body.
+///
 /// Inline roles are braced; `role: helper` reuses the same typed boundary.
 #[proc_macro]
 pub fn effect_timeout(input: TokenStream) -> TokenStream {
@@ -1176,6 +1352,7 @@ pub fn effect_timeout(input: TokenStream) -> TokenStream {
 }
 
 /// Recover expected errors with `recover |error| { Effect-bound body }` or an extracted typed factory. Each owned error feeds one fresh one-shot Effect; defects/interruption are not caught.
+///
 /// Inline roles are braced; `role: helper` reuses the same typed boundary.
 #[proc_macro]
 pub fn effect_recover(input: TokenStream) -> TokenStream {
@@ -1185,7 +1362,11 @@ pub fn effect_recover(input: TokenStream) -> TokenStream {
         .into()
 }
 
-/// Traverse `values` through the existing owned collection contract, or supply reusable `produce { iterable }` for fresh inputs. `body |item|` binds Effects; producer traversal returns unit and rebuilds on execution.
+/// Traverse `values` through the existing owned collection contract, or supply reusable `produce {
+/// iterable }` for fresh inputs.
+///
+/// `body |item|` binds Effects; producer traversal returns unit and rebuilds on execution.
+///
 /// Inline roles are braced; `role: helper` reuses the same typed boundary.
 #[proc_macro]
 pub fn effect_for_each(input: TokenStream) -> TokenStream {
@@ -1195,7 +1376,11 @@ pub fn effect_for_each(input: TokenStream) -> TokenStream {
         .into()
 }
 
-/// Traverse with mandatory `concurrency: NonZeroUsize` and borrowed item callback. `shared;` accepts the existing Arc slice variant. Capture owned data explicitly before a delayed body; no payload Clone is added.
+/// Traverse with mandatory `concurrency: NonZeroUsize` and borrowed item callback.
+///
+/// `shared;` accepts the existing Arc slice variant. Capture owned data explicitly before a delayed
+/// body; no payload Clone is added.
+///
 /// Inline roles are braced; `role: helper` reuses the same typed boundary.
 #[proc_macro]
 pub fn effect_for_each_concurrent(input: TokenStream) -> TokenStream {
@@ -1206,6 +1391,7 @@ pub fn effect_for_each_concurrent(input: TokenStream) -> TokenStream {
 }
 
 /// Provide the explicit `environment: Arc<R>` to `program` or an Effect `body`, retaining the existing context. The returned Effect requires unit environment.
+///
 /// Inline roles are braced; `role: helper` reuses the same typed boundary.
 #[proc_macro]
 pub fn effect_provided(input: TokenStream) -> TokenStream {
@@ -1226,6 +1412,7 @@ pub fn effect_race(input: TokenStream) -> TokenStream {
 }
 
 /// Mask interruption for `program` or an Effect `body` with the existing operator. Braces construct a reusable description and do not execute a nested run.
+///
 /// Inline roles are braced; `role: helper` reuses the same typed boundary.
 #[proc_macro]
 pub fn effect_uninterruptible(input: TokenStream) -> TokenStream {
@@ -1236,6 +1423,7 @@ pub fn effect_uninterruptible(input: TokenStream) -> TokenStream {
 }
 
 /// Attach `finalizer: effect` or inline `finalizer { Effect body }` to `program`/`body`. Cleanup runs only under the existing interruption boundary and retains cleanup failures.
+///
 /// Inline roles are braced; `role: helper` reuses the same typed boundary.
 #[proc_macro]
 pub fn effect_on_interrupt(input: TokenStream) -> TokenStream {
@@ -1245,7 +1433,11 @@ pub fn effect_on_interrupt(input: TokenStream) -> TokenStream {
         .into()
 }
 
-/// Assemble ordered inert `items: Vec<Effect>` or `items { item!(effect); items_from!(effects); }` with ordinary Rust control flow. Local markers are consumed here; effects execute only when the resulting description runs.
+/// Assemble ordered inert `items: Vec<Effect>` or `items { item!(effect); items_from!(effects); }`
+/// with ordinary Rust control flow.
+///
+/// Local markers are consumed here; effects execute only when the resulting description runs.
+///
 /// Inline roles are braced; `role: helper` reuses the same typed boundary.
 #[proc_macro]
 pub fn effect_all(input: TokenStream) -> TokenStream {
@@ -1255,7 +1447,8 @@ pub fn effect_all(input: TokenStream) -> TokenStream {
         .into()
 }
 
-/// Assemble ordered inert items using the same owner-local markers as effect_all, then run with mandatory `concurrency: NonZeroUsize`. Existing admission/cancellation/ordered cleanup remain authoritative.
+/// Assemble ordered inert items using the same owner-local markers as `effect_all`, then run with mandatory `concurrency: NonZeroUsize`. Existing admission/cancellation/ordered cleanup remain authoritative.
+///
 /// Inline roles are braced; `role: helper` reuses the same typed boundary.
 #[proc_macro]
 pub fn effect_all_concurrent(input: TokenStream) -> TokenStream {
@@ -1266,6 +1459,7 @@ pub fn effect_all_concurrent(input: TokenStream) -> TokenStream {
 }
 
 /// Retry `program` or reusable Effect `body` with an explicit typed `schedule`. R supplies the clock and schedule sampling capability; one-shot payloads are not made replayable.
+///
 /// Inline roles are braced; `role: helper` reuses the same typed boundary.
 #[proc_macro]
 pub fn effect_retry(input: TokenStream) -> TokenStream {
@@ -1276,6 +1470,7 @@ pub fn effect_retry(input: TokenStream) -> TokenStream {
 }
 
 /// Repeat successful execution of `program` or reusable Effect `body` with an explicit typed `schedule`. R supplies clock/sampling; failures/interruption and cleanup retain existing semantics.
+///
 /// Inline roles are braced; `role: helper` reuses the same typed boundary.
 #[proc_macro]
 pub fn effect_repeat(input: TokenStream) -> TokenStream {
@@ -1285,15 +1480,23 @@ pub fn effect_repeat(input: TokenStream) -> TokenStream {
         .into()
 }
 
-/// Acquire through ResourceBinding, pass checked `ResourceValue<T>` to Effect `body |handle|`, and consume T in cleanup. One-input `release` binds Effects; two-input `release |resource, primary|` synchronously inspects borrowed PrimaryOutcomeRef and returns `Effect<(), E, R>` or Release. Colon release helpers use the factory boundary; the primary borrow cannot escape.
+/// Acquire through `ResourceBinding`, pass checked `ResourceValue<T>` to Effect `body |handle|`,
+/// and consume T in cleanup.
+///
+/// One-input `release` binds Effects; two-input `release |resource, primary|` synchronously
+/// inspects borrowed `PrimaryOutcomeRef` and returns `Effect<(), E, R>` or Release. Colon release
+/// helpers use the factory boundary; the primary borrow cannot escape.
+///
 /// `ensuring; program: effect, release: callback` attaches a primary-aware Effect cleanup through the native ensuring operator.
 /// `release_exit_future; body: callback` constructs a one-shot native Release whose future returns the complete Exit.
 /// `release_sync; body: callback` defers a one-shot synchronous native disposal without an Effect wrapper.
 /// `release_try_sync`, `release_future`, and `release_try_future` retain the native one-shot release boundaries.
 /// `release_effect; program: effect` adapts an existing cleanup description into a Release.
 /// `ensuring_release; program: effect, release: callback` retains a primary-aware native Release factory.
-/// `use; binding: resource, body: callback` consumes an existing ResourceBinding without reacquisition.
-/// `binding; acquire: effect, release: callback` returns the inert ResourceBinding for an existing scoped binder.
+/// `use; binding: resource, body: callback` consumes an existing `ResourceBinding` without reacquisition.
+/// `binding; acquire: effect, release: callback` returns the inert `ResourceBinding` for an existing scoped binder.
+/// `admit_prepared_in_context; binding: resource, scope: &scope, environment: env, context: &native, on_capacity: mapper`
+/// reserves the existing prepared acquisition/release token without polling acquisition.
 /// Inline roles are braced; `role: helper` reuses the same typed boundary.
 #[proc_macro]
 pub fn effect_resource(input: TokenStream) -> TokenStream {
@@ -1303,7 +1506,11 @@ pub fn effect_resource(input: TokenStream) -> TokenStream {
         .into()
 }
 
-/// Use a checked resource handle with Drop-backed cleanup by default, or an explicit release role with the same factory/Effect distinction as effect_resource. ResourceBinding owns protected release; no AsyncDrop protocol is invented.
+/// Use a checked resource handle with Drop-backed cleanup by default, or an explicit release role
+/// with the same factory/Effect distinction as `effect_resource`.
+///
+/// `ResourceBinding` owns protected release; no `AsyncDrop` protocol is invented.
+///
 /// `binding; acquire: effect` returns its inert Drop-backed binding without acquiring or opening a scope.
 /// Inline roles are braced; `role: helper` reuses the same typed boundary.
 #[proc_macro]
@@ -1314,18 +1521,18 @@ pub fn effect_using(input: TokenStream) -> TokenStream {
         .into()
 }
 
-/// Concrete native-root plan/prepare/admit with compiler-derived layouts and
-/// physical checked ownership before invocation. Opaque Effect graphs are not
-/// silently classified prepared. Prepared callbacks use non-Clone companions.
-/// `provider_result; result: ...` adapts an already finally-settled unique provider
-/// result into the same typed graph continuation, preserving A and attaching D;
-/// it does not submit/wait for work or expose a public bare value extraction.
-/// Graph `construction` plus native `reserve` pre-admits finite typed foreign
-/// sites before project/build callbacks. `import; key: ...` consumes an admitted
-/// dynamic prepared run; construction-selected `scheduled` uses actual provider
-/// ownership without reading an unpublished projected environment.
-/// `description; program: ...` lowers the existing Effect DSL to one typed
-/// prepared description without preparing or admitting a graph.
+/// Concrete native-root plan/prepare/admit with compiler-derived layouts and physical checked
+/// ownership before invocation.
+///
+/// Opaque Effect graphs are not silently classified prepared. Prepared callbacks use non-Clone
+/// companions. `provider_result; result: ...` adapts an already finally-settled unique provider
+/// result into the same typed graph continuation, preserving A and attaching D; it does not
+/// submit/wait for work or expose a public bare value extraction. Graph `construction` plus native
+/// `reserve` pre-admits finite typed foreign sites before project/build callbacks. `import; key:
+/// ...` consumes an admitted dynamic prepared run; construction-selected `scheduled` uses actual
+/// provider ownership without reading an unpublished projected environment. `description; program:
+/// ...` lowers the existing Effect DSL to one typed prepared description without preparing or
+/// admitting a graph.
 #[proc_macro]
 pub fn effect_prepare(input: TokenStream) -> TokenStream {
     let definition = parse_macro_input!(input as callback_expand::Input);
@@ -1335,6 +1542,7 @@ pub fn effect_prepare(input: TokenStream) -> TokenStream {
 }
 
 /// Default mode creates a fresh owner per run with Effect `body |scope|`.
+///
 /// Its existing close joins ordered finalizers and retains primary/cleanup failures.
 /// `prepare;` provisions finite scope storage; `prepared; owner:` transfers one
 /// dedicated prepared owner with checked sharing before body invocation. Explicit
@@ -1348,7 +1556,11 @@ pub fn effect_scope(input: TokenStream) -> TokenStream {
         .into()
 }
 
-/// Acquire into explicit `scope`, returning checked `ResourceValue<T>`. Resource-only `release |resource|` binds Effects; colon release factories return Effect/Release. Existing scope owns close and late acquisition.
+/// Acquire into explicit `scope`, returning checked `ResourceValue<T>`.
+///
+/// Resource-only `release |resource|` binds Effects; colon release factories return Effect/Release.
+/// Existing scope owns close and late acquisition.
+///
 /// Inline roles are braced; `role: helper` reuses the same typed boundary.
 #[proc_macro]
 pub fn effect_scope_acquire(input: TokenStream) -> TokenStream {
@@ -1358,7 +1570,11 @@ pub fn effect_scope_acquire(input: TokenStream) -> TokenStream {
         .into()
 }
 
-/// Register `program` or Effect `body` in explicit `scope`. `release; release { Release }` registers a fresh factory. The scope retains the registration environment and owns protected close/late-registration behavior.
+/// Register `program` or Effect `body` in explicit `scope`.
+///
+/// `release; release { Release }` registers a fresh factory. The scope retains the registration
+/// environment and owns protected close/late-registration behavior.
+///
 /// `plan;` exposes an inert typed factory/layout descriptor; `prepare;` stores its
 /// captures in counted memory. `prepared;` registers that factory in a prepared
 /// scope with explicit capacity mapping and immediate cleanup on refusal/closure.
@@ -1371,7 +1587,12 @@ pub fn effect_finalizer(input: TokenStream) -> TokenStream {
         .into()
 }
 
-/// Construct a Layer with Effect `build |scope|`. `scoped;` uses acquire/release ResourceBinding roles; `merge;` requires left/right and pure two-input combine; `provide;` composes typed input/output Layers. Acquisition remains deferred to its owner.
+/// Construct a Layer with Effect `build |scope|`.
+///
+/// `scoped;` uses acquire/release `ResourceBinding` roles; `merge;` requires left/right and pure
+/// two-input combine; `provide;` composes typed input/output Layers. Acquisition remains deferred
+/// to its owner.
+///
 /// Inline roles are braced; `role: helper` reuses the same typed boundary.
 #[proc_macro]
 pub fn layer(input: TokenStream) -> TokenStream {
@@ -1382,6 +1603,7 @@ pub fn layer(input: TokenStream) -> TokenStream {
 }
 
 /// Provide the explicit `layer` to `program` or Effect `body`. Existing Layer ownership retains services until application cleanup and keeps typed input/output environments.
+///
 /// Inline roles are braced; `role: helper` reuses the same typed boundary.
 #[proc_macro]
 pub fn effect_with_layer(input: TokenStream) -> TokenStream {
@@ -1391,7 +1613,15 @@ pub fn effect_with_layer(input: TokenStream) -> TokenStream {
         .into()
 }
 
-/// Acquire explicit `permits: NonZeroUsize` from `semaphore`, run `program`/Effect `body`, and release the owned permit through ResourceBinding. Optional on_error maps admission and release. `partitioned;` requires key or reusable key_factory; no default capacity is inferred.
+/// Acquire explicit `permits: NonZeroUsize` from `semaphore`, run `program`/Effect `body`, and
+/// release the owned permit through `ResourceBinding`.
+///
+/// Optional `on_error` maps admission and release. `partitioned;` requires key or reusable
+/// `key_factory`; no default capacity is inferred.
+///
+/// `acquire; semaphore: &Semaphore, count: NonZeroUsize` forwards the typed
+/// acquisition Effect directly, retaining FIFO, cancellation and permit Drop
+/// semantics without introducing a body or resource binding.
 /// Inline roles are braced; `role: helper` reuses the same typed boundary.
 #[proc_macro]
 pub fn effect_permit(input: TokenStream) -> TokenStream {
@@ -1401,7 +1631,11 @@ pub fn effect_permit(input: TokenStream) -> TokenStream {
         .into()
 }
 
-/// Unfold explicit `state` through pure `step |state, input, elapsed, sample|`. Inputs borrow State/I and receive Duration/`Option<UnitInterval>`; output is the existing transition Result. State and sampling policy retain current semantics.
+/// Unfold explicit `state` through pure `step |state, input, elapsed, sample|`.
+///
+/// Inputs borrow State/I and receive Duration/`Option<UnitInterval>`; output is the existing
+/// transition Result. State and sampling policy retain current semantics.
+///
 /// Inline roles are braced; `role: helper` reuses the same typed boundary.
 #[proc_macro]
 pub fn schedule(input: TokenStream) -> TokenStream {
@@ -1411,7 +1645,12 @@ pub fn schedule(input: TokenStream) -> TokenStream {
         .into()
 }
 
-/// Require modify/update/in_place/synchronized/synchronized_pure mode and explicit reference. Pure roles use existing Ref transitions; synchronized roles use modify_effect and mandatory on_error admission mapping. Owned snapshots may feed delayed work; publication is not replaced by read-then-set.
+/// Require `modify/update/in_place/synchronized/synchronized_pure` mode and explicit reference.
+///
+/// Pure roles use existing Ref transitions; synchronized roles use `modify_effect` and mandatory
+/// `on_error` admission mapping. Owned snapshots may feed delayed work; publication is not replaced
+/// by read-then-set.
+///
 /// Inline roles are braced; `role: helper` reuses the same typed boundary.
 #[proc_macro]
 pub fn effect_ref(input: TokenStream) -> TokenStream {
@@ -1421,7 +1660,12 @@ pub fn effect_ref(input: TokenStream) -> TokenStream {
         .into()
 }
 
-/// Create a scoped pool with explicit capacity/idle_ttl, Effect create, borrowed validate and owned dispose roles. Borrowed validation is inspected before returning owned delayed work. `exists_idle;` supplies pool/predicate. Existing admission, TTL and protected disposal remain authoritative.
+/// Create a scoped pool with explicit `capacity/idle_ttl`, Effect create, borrowed validate and
+/// owned dispose roles.
+///
+/// Borrowed validation is inspected before returning owned delayed work. `exists_idle;` supplies
+/// pool/predicate. Existing admission, TTL and protected disposal remain authoritative.
+///
 /// Add `memory: snapshots, on_capacity: map_memory_error` to `exists_idle;` to inspect
 /// the idle set using a caller-prepared table. The predicate runs after the pool lock releases.
 /// Inline roles are braced; `role: helper` reuses the same typed boundary.
@@ -1433,7 +1677,11 @@ pub fn pool(input: TokenStream) -> TokenStream {
         .into()
 }
 
-/// Load explicit cache/key through zero-input Effect load with optional partition. The existing weak index owns key lifetime; expansion captures no implicit strong key. Extracted loaders keep the same reusable factory contract.
+/// Load explicit cache/key through zero-input Effect load with optional partition.
+///
+/// The existing weak index owns key lifetime; expansion captures no implicit strong key. Extracted
+/// loaders keep the same reusable factory contract.
+///
 /// Inline roles are braced; `role: helper` reuses the same typed boundary.
 #[proc_macro]
 pub fn weak_cache(input: TokenStream) -> TokenStream {
@@ -1443,7 +1691,11 @@ pub fn weak_cache(input: TokenStream) -> TokenStream {
         .into()
 }
 
-/// Construct the existing scoped grouped resolver with Effect `run |group, requests|`. Return ordered `Vec<Exit<A, E>>` with one outcome per request; whole-batch E remains separate. R supplies sharing; no timed batching policy is added.
+/// Construct the existing scoped grouped resolver with Effect `run |group, requests|`.
+///
+/// Return ordered `Vec<Exit<A, E>>` with one outcome per request; whole-batch E remains separate. R
+/// supplies sharing; no timed batching policy is added.
+///
 /// Inline roles are braced; `role: helper` reuses the same typed boundary.
 #[proc_macro]
 pub fn request_resolver(input: TokenStream) -> TokenStream {
@@ -1453,7 +1705,12 @@ pub fn request_resolver(input: TokenStream) -> TokenStream {
         .into()
 }
 
-/// Require for_each/fold/fold_effect mode. Effect body consumes owned items; folds require native initial factory and two-input step. Pure fold executes via delayed sync-once step over the existing fold engine; construction opens no stream.
+/// Require `for_each/fold/fold_effect` mode.
+///
+/// Effect body consumes owned items; folds require native initial factory and two-input step. Pure
+/// fold executes via delayed sync-once step over the existing fold engine; construction opens no
+/// stream.
+///
 /// Inline roles are braced; `role: helper` reuses the same typed boundary.
 /// `collect_prepared` and `fold_prepared` borrow a prepared stream and its configured
 /// output or accumulator pool, returning a native future with a lease-backed outcome.
@@ -1466,6 +1723,7 @@ pub fn sink(input: TokenStream) -> TokenStream {
 }
 
 /// Consume explicit stream with Effect `body |item|`. Stream scope owns opening, pulls and release on success/failure/interruption; the callback consumes each item once.
+///
 /// Inline roles are braced; `role: helper` reuses the same typed boundary.
 #[proc_macro]
 pub fn effect_stream_for_each(input: TokenStream) -> TokenStream {
@@ -1475,7 +1733,12 @@ pub fn effect_stream_for_each(input: TokenStream) -> TokenStream {
         .into()
 }
 
-/// Use explicit socket acquire/limits or connection options with Effect `body |connection|` and optional on_error. The checked connection handle retains existing native transport/cleanup ownership. No WebSocket runtime or policy defaults are added.
+/// Use explicit socket acquire/limits or connection options with Effect `body |connection|` and
+/// optional `on_error`.
+///
+/// The checked connection handle retains existing native transport/cleanup ownership. No WebSocket
+/// runtime or policy defaults are added.
+///
 /// Inline roles are braced; `role: helper` reuses the same typed boundary.
 #[proc_macro]
 pub fn effect_socket(input: TokenStream) -> TokenStream {
@@ -1485,7 +1748,13 @@ pub fn effect_socket(input: TokenStream) -> TokenStream {
         .into()
 }
 
-/// Construct paired directions with pure/effectful/contextual modes. Pure inputs borrow and return Result; effectful inputs own and bind Effects under separate decode/encode environments. Contextual mode requires ast and forwards optional ParseContext. Transform modes use source; recursive modes require name/shape/build; lazy returns a standard LazyLock description. No validator/writer witness is inferred.
+/// Construct paired directions with pure/effectful/contextual modes.
+///
+/// Pure inputs borrow and return Result; effectful inputs own and bind Effects under separate
+/// decode/encode environments. Contextual mode requires ast and forwards optional `ParseContext`.
+/// Transform modes use source; recursive modes require name/shape/build; lazy returns a standard
+/// `LazyLock` description. No validator/writer witness is inferred.
+///
 /// Inline roles are braced; `role: helper` reuses the same typed boundary.
 #[proc_macro]
 pub fn codec(input: TokenStream) -> TokenStream {
@@ -1495,7 +1764,12 @@ pub fn codec(input: TokenStream) -> TokenStream {
         .into()
 }
 
-/// Parse text using explicit ConfiguredCodec in `codec`, preserving its directional decode environment and configured schema/JSON/pattern/issue budgets. `prepared; parser: ...` selects its explicitly prepared managed-document parser. Optional on_error maps SchemaIssue; parsing remains lazy.
+/// Parse text using explicit `ConfiguredCodec` in `codec`, preserving its directional decode
+/// environment and configured schema/JSON/pattern/issue budgets.
+///
+/// `prepared; parser: ...` selects its explicitly prepared managed-document parser. Optional
+/// `on_error` maps `SchemaIssue`; parsing remains lazy.
+///
 /// Inline roles are braced; `role: helper` reuses the same typed boundary.
 #[proc_macro]
 pub fn effect_schema_parse(input: TokenStream) -> TokenStream {

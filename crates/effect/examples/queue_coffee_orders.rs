@@ -4,6 +4,9 @@
 //! Input: ticket 106 for one cup. Output: one set of pickup instructions, its recorded
 //! result, and an empty claim after acknowledgement. Stores are process-local.
 
+#[path = "support/program_memory.rs"]
+mod program_memory;
+
 use effect::{effect_die, effect_from_result, effect_map_error, effect_provide_some};
 pub mod cafe_support;
 use cafe_support::tickets::{Pickup, Ticket, TicketError, error_codec, pickup_codec, ticket_codec};
@@ -25,8 +28,12 @@ use std::num::NonZeroUsize;
 use std::{num::NonZeroU32, sync::Arc, time::Duration};
 
 /// The producer admits a ticket; the consumer records pickup before acknowledging it.
-fn serve_queued_ticket() -> Effect<(), DeliveryError, Cafe> {
+fn serve_queued_ticket(
+    control: Arc<program_memory::ScopedExecution<Cafe, DeliveryError>>,
+) -> Effect<(), DeliveryError, Cafe> {
     effect! {
+        storage: &control.storage;
+        scopes: &control.scopes;
         let workflow_id = match WorkflowDefinitionId::new("queued-pickup") { Ok(value) => value, Err(error) => effect_die! { defect: effect::Defect::new(format!("definition: {error:?}")), }?, };
         let input_codec = match ticket_codec() { Ok(value) => value, Err(error) => effect_die! { defect: error, }?, };
         let result_codec = match pickup_codec() { Ok(value) => value, Err(error) => effect_die! { defect: error, }?, };
@@ -38,7 +45,8 @@ fn serve_queued_ticket() -> Effect<(), DeliveryError, Cafe> {
             compatibility: Arc::from(&b"queued-pickup-v1"[..]), limits: limits(),
         };
         let ticket = Ticket { number: "106".into(), customer: "Nora".into(), cups: 1 };
-        let run = WorkflowRunId::from_stable(match key("delivery-106") { Ok(value) => value, Err(error) => effect_die! { defect: error, }?, });
+        let resolved_run_key = match key("delivery-106") { Ok(value) => value, Err(error) => effect_die! { defect: error, }?, };
+        let run = WorkflowRunId::from_stable(resolved_run_key);
         let engine = service! { env |env: &Cafe| { env.workflow.clone() }, }?;
         effect_map_error! { program: effect_provide_some! { program: workflow! { register; engine: engine, registration: definition.registration(), }, project: |_: &Cafe| (), }, map: DeliveryError::Workflow, }?;
         let input = effect_from_result! {
@@ -46,16 +54,18 @@ fn serve_queued_ticket() -> Effect<(), DeliveryError, Cafe> {
             result: definition.encode_input_bytes(&ticket),
             on_error: DeliveryError::Codec,
         }?;
-        effect_map_error! { 
-            program: effect_provide_some! { 
+        effect_map_error! {
+            program: effect_provide_some! {
             program: workflow! {
                 start; engine: engine,
                 handle: WorkflowHandle { run: run.clone(), definition: definition.id, version: definition.version },
                 input: input,
             }, project: |_: &Cafe| (), }, map: DeliveryError::Workflow, }?;
+        let signal_key = match key("pickup-106") { Ok(value) => value, Err(error) => effect_die! { defect: error, }?, };
+        let codec = match pickup_codec() { Ok(value) => value, Err(error) => effect_die! { defect: error, }?, };
         let pickup = DurableDeferred {
-            run, signal: WorkflowSignalId::from_stable(match key("pickup-106") { Ok(value) => value, Err(error) => effect_die! { defect: error, }?, }),
-            version: definition.version, codec: match pickup_codec() { Ok(value) => value, Err(error) => effect_die! { defect: error, }?, }, limits: limits() };
+            run, signal: WorkflowSignalId::from_stable(signal_key),
+            version: definition.version, codec, limits: limits() };
         let queue_name = match PersistedQueueName::new("pickup-tickets") { Ok(name) => name, Err(error) => effect_die! { defect: effect::Defect::new(format!("queue: {error:?}")), }?, };
         let queued_ticket_codec = match ticket_codec() { Ok(codec) => codec, Err(error) => effect_die! { defect: error, }?, };
         let queue_identity = match binary("pickup-ticket") { Ok(identity) => identity, Err(error) => effect_die! { defect: error, }?, };
@@ -68,7 +78,7 @@ fn serve_queued_ticket() -> Effect<(), DeliveryError, Cafe> {
         };
         let queue = Arc::new(durable_queue! { queue: queue });
         let delivery_key = match key("delivery-106") { Ok(value) => value, Err(error) => effect_die! { defect: error, }?, };
-        effect_map_error! { 
+        effect_map_error! {
             program: durable_queue! {
                 enqueue; queue: queue, key: delivery_key, payload: move || ticket.clone(),
                 deferred: &pickup, occurred_at: UtcMillis::new(0), available_at: UtcMillis::new(0),
@@ -82,18 +92,20 @@ fn serve_queued_ticket() -> Effect<(), DeliveryError, Cafe> {
             result: durable_queue! { decode_claim; queue: queue, claim: claimed, },
             on_error: DeliveryError::Decode,
         }?;
-        effect_map_error! { 
+        effect_map_error! {
             program: durable_queue! {
             queue: queue.clone(), delivery: delivery, deferred: pickup.clone(),
             acknowledged_at: UtcMillis::new(1),
-            handler |ticket: Ticket| {
+            handler: |ticket: Ticket| -> Effect<Pickup, TicketError, Cafe> {
+                let output = effect::effect_sync! {
+                    once; body: move || {
                 use std::io::Write;
-                let (ticket, written) = {
-                    let written = writeln!(std::io::stdout().lock(), "Issue pickup instructions: {} cup for {}, ticket {}.", ticket.cups, ticket.customer, ticket.number);
-                    (ticket, written)
-                };
-                match written { Ok(()) => (), Err(error) => effect_die! { defect: effect::Defect::from_io(error), }?, };
-                Pickup { number: ticket.number, customer: ticket.customer, cups: ticket.cups }
+                match writeln!(std::io::stdout().lock(), "Issue pickup instructions: {} cup for {}, ticket {}.", ticket.cups, ticket.customer, ticket.number) {
+                    Ok(()) => Exit::Success(Pickup { number: ticket.number, customer: ticket.customer, cups: ticket.cups }),
+                    Err(error) => Exit::Die(effect::Defect::from_io(error)),
+                }
+                }, };
+                effect! { bind; program: output, body: |outcome| effect! { from_exit_once; exit: outcome, }, }
             },
         }, map: DeliveryError::Worker, }?;
         match effect_map_error! { program: workflow! { wait_deferred; deferred: pickup, }, map: DeliveryError::Pickup, }? {
@@ -110,6 +122,8 @@ fn serve_queued_ticket() -> Effect<(), DeliveryError, Cafe> {
 /// Each queue phase retains its own failure type.
 #[derive(Debug)]
 pub enum DeliveryError {
+    /// Caller-owned execution storage could not admit a frame.
+    Memory(effect::memory::MemoryError),
     /// Registration/start failed before delivery.
     Workflow(WorkflowEngineError),
     /// Input did not match the registered codec.
@@ -125,16 +139,42 @@ pub enum DeliveryError {
 }
 /// Run once with local queue/workflow stores, then join provider work.
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let backing = program_memory::initialize(64 * 1024 * 1024)?;
+    let activation_region = effect::memory::RegionId::named("cafe-activation");
+    let activation_bytes = cafe_support::activation_capacity()
+        .storage_bytes()?
+        .checked_add(effect::memory::Bytes::new(32 * 1024))?;
+    let activation_memory = effect::memory::MemoryPlan::new(
+        activation_bytes,
+        &[effect::memory::Partition {
+            id: activation_region,
+            capacity: activation_bytes,
+        }],
+    )?
+    .metadata(activation_region)?
+    .alignment(64)?
+    .prepare_in(backing)?;
+    let activation = std::sync::Arc::new(effect::cluster! {
+        memory: &activation_memory,
+        region: activation_region,
+        store_capacity: cafe_support::activation_capacity(),
+    }?);
+    let _activation_memory = activation_memory.seal();
     let env = Cafe::open(
         (),
         NonZeroUsize::MIN.saturating_add(15),
         NonZeroUsize::MIN.saturating_add(3),
+        activation,
+    )?;
+    let control = Arc::new(program_memory::scoped(
+        backing,
+        "queued-ticket",
+        DeliveryError::Memory,
+    )?);
+    let program = serve_queued_ticket(control.clone());
+    let result = futures_executor::block_on(
+        program.run_with_frames(env.clone(), control.frames.try_clone()?),
     );
-    let result = futures_executor::block_on(effect! {
-        run;
-        program: serve_queued_ticket(),
-        environment: env.clone(),
-    });
     env.base
         .finish()
         .map_err(|error| error.message().to_owned())?;

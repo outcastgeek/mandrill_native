@@ -1,9 +1,12 @@
+//! List markup, configuration, and rendering helpers.
+
 #![allow(non_snake_case)]
 
 use crate::components::{ComponentInfo, shared};
 use maud::{Markup, html};
 use std::collections::BTreeMap;
 
+/// Registry entries identifying the renderers exported by this module.
 pub const COMPONENTS: &[ComponentInfo] = &[
     ComponentInfo {
         family: "unstyled",
@@ -48,17 +51,26 @@ pub const COMPONENTS: &[ComponentInfo] = &[
 ];
 
 #[derive(Clone, Debug, Eq, PartialEq)]
+/// Configuration for rendering list markup.
 pub struct ListProps {
+    /// Additional CSS classes merged into the rendered element's class list.
     pub class: String,
+    /// Additional named HTML attributes available to the renderer.
     pub attributes: BTreeMap<String, String>,
+    /// Whether the list uses ordered-list markup.
     pub ordered: bool,
+    /// Size token used to choose dimensions, spacing, or typography.
     pub size: &'static str,
+    /// Spacing used when rendering this component.
     pub spacing: &'static str,
+    /// Accessible name supplied to assistive technology.
     pub aria_label: String,
+    /// IDs of elements that provide an accessible description.
     pub aria_described_by: String,
 }
 
 impl Default for ListProps {
+    /// Creates the initial property values with `ordered = false`, `size = shared::SIZE_MD`.
     fn default() -> Self {
         Self {
             class: String::new(),
@@ -74,48 +86,56 @@ impl Default for ListProps {
 
 impl ListProps {
     #[must_use]
+    /// Sets `class` and returns the updated properties. Additional CSS classes merged into the rendered element's class list.
     pub fn with_class(mut self, value: impl Into<String>) -> Self {
         self.class = value.into();
         self
     }
 
     #[must_use]
+    /// Adds or replaces one named attribute and returns the updated properties.
     pub fn with_attribute(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
         self.attributes.insert(name.into(), value.into());
         self
     }
 
     #[must_use]
+    /// Sets `ordered` and returns the updated properties. Whether the list uses ordered-list markup.
     pub const fn with_ordered(mut self, value: bool) -> Self {
         self.ordered = value;
         self
     }
 
     #[must_use]
+    /// Sets `size` and returns the updated properties. Size token used to choose dimensions, spacing, or typography.
     pub const fn with_size(mut self, value: &'static str) -> Self {
         self.size = value;
         self
     }
 
     #[must_use]
+    /// Sets `spacing` and returns the updated properties.
     pub const fn with_spacing(mut self, value: &'static str) -> Self {
         self.spacing = value;
         self
     }
 
     #[must_use]
+    /// Sets `aria_label` and returns the updated properties. Accessible name supplied to assistive technology.
     pub fn with_aria_label(mut self, value: impl Into<String>) -> Self {
         self.aria_label = value.into();
         self
     }
 
     #[must_use]
+    /// Sets `aria_described_by` and returns the updated properties. IDs of elements that provide an accessible description.
     pub fn with_aria_described_by(mut self, value: impl Into<String>) -> Self {
         self.aria_described_by = value.into();
         self
     }
 
     #[must_use]
+    /// Computes classes from `ordered`, `spacing`, `size`, `class`.
     pub fn build_classes(&self) -> String {
         let list_style = if self.ordered {
             "list-decimal"
@@ -138,6 +158,7 @@ impl ListProps {
     }
 
     #[must_use]
+    /// Builds attributes from component configuration and supplied attribute values.
     pub fn build_attributes(&self) -> BTreeMap<String, String> {
         let mut attrs = self.attributes.clone();
         if !self.aria_label.is_empty() {
@@ -154,32 +175,40 @@ impl ListProps {
 }
 
 #[derive(Clone, Debug, Default)]
+/// Configuration for rendering list item markup.
 pub struct ListItemProps {
+    /// Additional CSS classes merged into the rendered element's class list.
     pub class: String,
+    /// Additional named HTML attributes available to the renderer.
     pub attributes: BTreeMap<String, String>,
+    /// Optional icon; `None` leaves this content or override unset.
     pub icon: Option<Markup>,
 }
 
 impl ListItemProps {
     #[must_use]
+    /// Sets `class` and returns the updated properties. Additional CSS classes merged into the rendered element's class list.
     pub fn with_class(mut self, value: impl Into<String>) -> Self {
         self.class = value.into();
         self
     }
 
     #[must_use]
+    /// Adds or replaces one named attribute and returns the updated properties.
     pub fn with_attribute(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
         self.attributes.insert(name.into(), value.into());
         self
     }
 
     #[must_use]
+    /// Sets `icon` and returns the updated properties.
     pub fn with_icon(mut self, icon: Markup) -> Self {
         self.icon = Some(icon);
         self
     }
 
     #[must_use]
+    /// Computes classes from `icon`, `class`.
     pub fn build_classes(&self) -> String {
         shared::build_classes(&[
             if self.icon.is_some() {
@@ -193,14 +222,20 @@ impl ListItemProps {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
+/// Configuration for rendering description list markup.
 pub struct DescriptionListProps {
+    /// Additional CSS classes merged into the rendered element's class list.
     pub class: String,
+    /// Additional named HTML attributes available to the renderer.
     pub attributes: BTreeMap<String, String>,
+    /// Whether to enable horizontal for this component.
     pub horizontal: bool,
+    /// Size token used to choose dimensions, spacing, or typography.
     pub size: &'static str,
 }
 
 impl Default for DescriptionListProps {
+    /// Creates the initial property values with `horizontal = false`, `size = shared::SIZE_MD`.
     fn default() -> Self {
         Self {
             class: String::new(),
@@ -213,30 +248,35 @@ impl Default for DescriptionListProps {
 
 impl DescriptionListProps {
     #[must_use]
+    /// Sets `class` and returns the updated properties. Additional CSS classes merged into the rendered element's class list.
     pub fn with_class(mut self, value: impl Into<String>) -> Self {
         self.class = value.into();
         self
     }
 
     #[must_use]
+    /// Adds or replaces one named attribute and returns the updated properties.
     pub fn with_attribute(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
         self.attributes.insert(name.into(), value.into());
         self
     }
 
     #[must_use]
+    /// Sets `horizontal` and returns the updated properties.
     pub const fn with_horizontal(mut self, value: bool) -> Self {
         self.horizontal = value;
         self
     }
 
     #[must_use]
+    /// Sets `size` and returns the updated properties. Size token used to choose dimensions, spacing, or typography.
     pub const fn with_size(mut self, value: &'static str) -> Self {
         self.size = value;
         self
     }
 
     #[must_use]
+    /// Computes classes from `horizontal`, `size`, `class`.
     pub fn build_classes(&self) -> String {
         let layout = if self.horizontal {
             "grid grid-cols-[auto_1fr] gap-x-4 gap-y-2"
@@ -253,57 +293,71 @@ impl DescriptionListProps {
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
+/// Configuration for rendering description term markup.
 pub struct DescriptionTermProps {
+    /// Additional CSS classes merged into the rendered element's class list.
     pub class: String,
+    /// Additional named HTML attributes available to the renderer.
     pub attributes: BTreeMap<String, String>,
 }
 
 impl DescriptionTermProps {
     #[must_use]
+    /// Sets `class` and returns the updated properties. Additional CSS classes merged into the rendered element's class list.
     pub fn with_class(mut self, value: impl Into<String>) -> Self {
         self.class = value.into();
         self
     }
 
     #[must_use]
+    /// Adds or replaces one named attribute and returns the updated properties.
     pub fn with_attribute(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
         self.attributes.insert(name.into(), value.into());
         self
     }
 
     #[must_use]
+    /// Computes classes from `class`.
     pub fn build_classes(&self) -> String {
         shared::build_classes(&["font-semibold text-foreground", self.class.as_str()])
     }
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
+/// Configuration for rendering description details markup.
 pub struct DescriptionDetailsProps {
+    /// Additional CSS classes merged into the rendered element's class list.
     pub class: String,
+    /// Additional named HTML attributes available to the renderer.
     pub attributes: BTreeMap<String, String>,
 }
 
 impl DescriptionDetailsProps {
     #[must_use]
+    /// Sets `class` and returns the updated properties. Additional CSS classes merged into the rendered element's class list.
     pub fn with_class(mut self, value: impl Into<String>) -> Self {
         self.class = value.into();
         self
     }
 
     #[must_use]
+    /// Adds or replaces one named attribute and returns the updated properties.
     pub fn with_attribute(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
         self.attributes.insert(name.into(), value.into());
         self
     }
 
     #[must_use]
+    /// Computes classes from `class`.
     pub fn build_classes(&self) -> String {
         shared::build_classes(&["text-muted-foreground", self.class.as_str()])
     }
 }
 
 #[must_use]
-pub fn List(props: &ListProps, children: Markup) -> Markup {
+/// Renders list markup.
+pub fn List(props: &ListProps, children: impl std::borrow::Borrow<Markup>) -> Markup {
+    let children = children.borrow();
     let attrs = props.build_attributes();
     if props.ordered {
         html! {
@@ -333,7 +387,9 @@ pub fn List(props: &ListProps, children: Markup) -> Markup {
 }
 
 #[must_use]
-pub fn ListItem(props: &ListItemProps, children: Markup) -> Markup {
+/// Renders list item markup.
+pub fn ListItem(props: &ListItemProps, children: impl std::borrow::Borrow<Markup>) -> Markup {
+    let children = children.borrow();
     let attrs = props.attributes.clone();
     html! {
         li
@@ -356,7 +412,12 @@ pub fn ListItem(props: &ListItemProps, children: Markup) -> Markup {
 }
 
 #[must_use]
-pub fn DescriptionList(props: &DescriptionListProps, children: Markup) -> Markup {
+/// Renders description list markup.
+pub fn DescriptionList(
+    props: &DescriptionListProps,
+    children: impl std::borrow::Borrow<Markup>,
+) -> Markup {
+    let children = children.borrow();
     let attrs = props.attributes.clone();
     html! {
         dl
@@ -370,7 +431,12 @@ pub fn DescriptionList(props: &DescriptionListProps, children: Markup) -> Markup
 }
 
 #[must_use]
-pub fn DescriptionTerm(props: &DescriptionTermProps, children: Markup) -> Markup {
+/// Renders description term markup.
+pub fn DescriptionTerm(
+    props: &DescriptionTermProps,
+    children: impl std::borrow::Borrow<Markup>,
+) -> Markup {
+    let children = children.borrow();
     let attrs = props.attributes.clone();
     html! {
         dt
@@ -384,7 +450,12 @@ pub fn DescriptionTerm(props: &DescriptionTermProps, children: Markup) -> Markup
 }
 
 #[must_use]
-pub fn DescriptionDetails(props: &DescriptionDetailsProps, children: Markup) -> Markup {
+/// Renders description details markup.
+pub fn DescriptionDetails(
+    props: &DescriptionDetailsProps,
+    children: impl std::borrow::Borrow<Markup>,
+) -> Markup {
+    let children = children.borrow();
     let attrs = props.attributes.clone();
     html! {
         dd
@@ -398,6 +469,7 @@ pub fn DescriptionDetails(props: &DescriptionDetailsProps, children: Markup) -> 
 }
 
 #[must_use]
+/// Renders unordered list markup.
 pub fn UnorderedList(props: &ListProps, children: Markup) -> Markup {
     let mut list_props = props.clone();
     list_props.ordered = false;
@@ -405,6 +477,7 @@ pub fn UnorderedList(props: &ListProps, children: Markup) -> Markup {
 }
 
 #[must_use]
+/// Renders ordered list markup.
 pub fn OrderedList(props: &ListProps, children: Markup) -> Markup {
     let mut list_props = props.clone();
     list_props.ordered = true;
@@ -412,15 +485,18 @@ pub fn OrderedList(props: &ListProps, children: Markup) -> Markup {
 }
 
 #[must_use]
+/// Renders icon list markup.
 pub fn IconList(props: &ListProps, _icon: Markup, children: Markup) -> Markup {
     List(props, children)
 }
 
 #[cfg(test)]
+/// Rendering and property contract checks for this module.
 mod tests {
     use super::*;
 
     #[test]
+    /// Verifies helper classes cover list spacing sizes and attributes.
     fn helper_classes_cover_list_spacing_sizes_and_attributes() {
         assert_eq!(
             ListProps::default().build_classes(),
@@ -466,6 +542,7 @@ mod tests {
     }
 
     #[test]
+    /// Verifies helper classes cover items and description list parts.
     fn helper_classes_cover_items_and_description_list_parts() {
         assert_eq!(ListItemProps::default().build_classes(), "");
         assert_eq!(
@@ -508,6 +585,7 @@ mod tests {
     }
 
     #[test]
+    /// Verifies list and list item render all variations and escape content.
     fn list_and_list_item_render_all_variations_and_escape_content() {
         let child = ListItem(
             &ListItemProps::default().with_attribute("data-testid", "one"),
@@ -553,6 +631,7 @@ mod tests {
     }
 
     #[test]
+    /// Verifies description list renders terms and details.
     fn description_list_renders_terms_and_details() {
         let rendered = DescriptionList(
             &DescriptionListProps::default()

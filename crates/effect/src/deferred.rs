@@ -15,9 +15,13 @@ use std::sync::{Arc, Mutex};
 /// - `A`: Application value type. Bound or type: `Send + 'static`.
 /// - `E`: Domain-error type. Bound or type: `Send + 'static`.
 enum Completion<A: Send + 'static, E: Send + 'static> {
+    /// No producer has supplied a terminal outcome.
     Pending,
-    Ready(Exit<A, E>),
-    Shared(SharedExit<A, E>),
+    /// One terminal outcome remains available for owned observation.
+    Ready(/** Terminal outcome available for one owned observation. */ Exit<A, E>),
+    /// Canonical outcome retained by shared observers.
+    Shared(/** Canonical retained outcome shared by observers. */ SharedExit<A, E>),
+    /// The terminal outcome was moved to an owned observer.
     Consumed,
 }
 
@@ -27,7 +31,9 @@ enum Completion<A: Send + 'static, E: Send + 'static> {
 /// - `A`: Application value type. Bound or type: `Send + 'static`.
 /// - `E`: Domain-error type. Bound or type: `Send + 'static`.
 struct Inner<A: Send + 'static, E: Send + 'static> {
+    /// Serializes first completion and owned-versus-shared outcome transfer.
     completion: Mutex<Completion<A, E>>,
+    /// Broadcasts completion readiness to waiting observers.
     changed: Event,
 }
 
@@ -42,6 +48,7 @@ struct Inner<A: Send + 'static, E: Send + 'static> {
 /// - `A`: Application value type. Bound or type: `Send + 'static`.
 /// - `E`: Domain-error type. Bound or type: `Send + 'static`.
 pub struct Deferred<A: Send + 'static, E: Send + 'static> {
+    /// Shared single-assignment state retained by producers and observers.
     inner: Arc<Inner<A, E>>,
 }
 
@@ -198,23 +205,25 @@ impl<A: Send + 'static, E: Send + 'static> Deferred<A, E> {
                 .completion
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if matches!(*completion, Completion::Pending) {
+            let rejected = if matches!(*completion, Completion::Pending) {
                 *completion = Completion::Ready(outcome);
                 None
             } else {
                 Some(outcome)
-            }
+            };
+            drop(completion);
+            rejected
         };
-        match rejected {
-            Some(outcome) => {
-                drop(outcome);
-                false
-            }
-            None => {
+        rejected.map_or_else(
+            || {
                 notify_all(&self.inner.changed);
                 true
-            }
-        }
+            },
+            |outcome| {
+                drop(outcome);
+                false
+            },
+        )
     }
 
     /// Transfer the full outcome into this Effect's success/error channels once.
@@ -244,7 +253,7 @@ impl<A: Send + 'static, E: Send + 'static> Deferred<A, E> {
     }
 
     /// Repeatable shared observation. A failed stored outcome is data inside
-    /// SharedExit; inspect it explicitly instead of silently handling its E.
+    /// `SharedExit`; inspect it explicitly instead of silently handling its E.
     ///
     /// # Type parameters
     /// - `R`: Environment type. Bounds: `Send + Sync + 'static`.
@@ -301,7 +310,7 @@ impl<A: Send + 'static, E: Send + 'static> Deferred<A, E> {
             .completion
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        match std::mem::replace(&mut *completion, Completion::Consumed) {
+        let outcome = match std::mem::replace(&mut *completion, Completion::Consumed) {
             Completion::Pending => {
                 *completion = Completion::Pending;
                 Ok(None)
@@ -315,7 +324,9 @@ impl<A: Send + 'static, E: Send + 'static> Deferred<A, E> {
                 }
             },
             Completion::Consumed => Err(Defect::from(LibraryDefect::DeferredOutcomeConsumed)),
-        }
+        };
+        drop(completion);
+        outcome
     }
 
     ///
@@ -331,24 +342,30 @@ impl<A: Send + 'static, E: Send + 'static> Deferred<A, E> {
             .completion
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        match std::mem::replace(&mut *completion, Completion::Consumed) {
+        let outcome = match std::mem::replace(&mut *completion, Completion::Consumed) {
             Completion::Pending => {
                 *completion = Completion::Pending;
                 Ok(None)
             }
             Completion::Ready(outcome) => {
                 let shared = SharedExit::new(outcome);
-                let observed = shared.clone();
+                let observed = shared.try_clone();
                 *completion = Completion::Shared(shared);
-                Ok(Some(observed))
+                observed
+                    .map(Some)
+                    .map_err(|_| Defect::from(LibraryDefect::RuntimeStorageRefused))
             }
             Completion::Shared(shared) => {
-                let observed = shared.clone();
+                let observed = shared.try_clone();
                 *completion = Completion::Shared(shared);
-                Ok(Some(observed))
+                observed
+                    .map(Some)
+                    .map_err(|_| Defect::from(LibraryDefect::RuntimeStorageRefused))
             }
             Completion::Consumed => Err(Defect::from(LibraryDefect::DeferredOutcomeConsumed)),
-        }
+        };
+        drop(completion);
+        outcome
     }
 
     ///

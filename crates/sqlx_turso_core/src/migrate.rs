@@ -1,3 +1,5 @@
+//! `SQLx` migration storage, file lifecycle, locking, and transactional application for Turso.
+
 use std::{
     fmt,
     path::Path,
@@ -30,16 +32,21 @@ impl MigrateDatabase for Turso {
             return Ok(());
         }
 
-        options.connect().await?.close().await
+        let result = options.connect().await?.close().await;
+        drop(options);
+        result
     }
 
-    async fn database_exists(url: &str) -> Result<bool, Error> {
-        let options = TursoConnectOptions::from_str(url)?;
-
-        match options.target() {
-            TursoDatabaseTarget::Memory { .. } => Ok(true),
-            TursoDatabaseTarget::File(path) => Ok(path.exists()),
-        }
+    fn database_exists(
+        url: &str,
+    ) -> impl std::future::Future<Output = Result<bool, Error>> + Send + '_ {
+        futures_util::FutureExt::map(std::future::ready(url), |url| {
+            let options = TursoConnectOptions::from_str(url)?;
+            match options.target() {
+                TursoDatabaseTarget::Memory { .. } => Ok(true),
+                TursoDatabaseTarget::File(path) => Ok(path.exists()),
+            }
+        })
     }
 
     async fn drop_database(url: &str) -> Result<(), Error> {
@@ -62,7 +69,7 @@ impl Migrate for TursoConnection {
         schema_name: &'e str,
     ) -> BoxFuture<'e, Result<(), MigrateError>> {
         Box::pin(async move {
-            self.begin_migration_operation()?;
+            self.begin_migration_operation();
             let result = async {
                 let schema_name = SqliteIdentifier::parse(schema_name)?;
                 let schema_version: Option<i64> = query_scalar(AssertSqlSafe(format!(
@@ -89,11 +96,11 @@ impl Migrate for TursoConnection {
         table_name: &'e str,
     ) -> BoxFuture<'e, Result<(), MigrateError>> {
         Box::pin(async move {
-            self.begin_migration_operation()?;
+            self.begin_migration_operation();
             let result = async {
                 let table_name = SqliteIdentifierPath::parse(table_name)?;
                 self.execute(AssertSqlSafe(format!(
-                    r#"
+                    r"
 CREATE TABLE IF NOT EXISTS {table_name} (
     version BIGINT PRIMARY KEY,
     description TEXT NOT NULL,
@@ -102,7 +109,7 @@ CREATE TABLE IF NOT EXISTS {table_name} (
     checksum BLOB NOT NULL,
     execution_time BIGINT NOT NULL
 );
-                    "#
+                    "
                 )))
                 .await?;
 
@@ -118,7 +125,7 @@ CREATE TABLE IF NOT EXISTS {table_name} (
         table_name: &'e str,
     ) -> BoxFuture<'e, Result<Option<i64>, MigrateError>> {
         Box::pin(async move {
-            self.begin_migration_operation()?;
+            self.begin_migration_operation();
             let result = async {
                 let table_name = SqliteIdentifierPath::parse(table_name)?;
                 let row: Option<(i64,)> = query_as(AssertSqlSafe(format!(
@@ -143,7 +150,7 @@ CREATE TABLE IF NOT EXISTS {table_name} (
         table_name: &'e str,
     ) -> BoxFuture<'e, Result<Vec<AppliedMigration>, MigrateError>> {
         Box::pin(async move {
-            self.begin_migration_operation()?;
+            self.begin_migration_operation();
             let result = async {
                 let table_name = SqliteIdentifierPath::parse(table_name)?;
                 let rows: Vec<(i64, Vec<u8>)> = query_as(AssertSqlSafe(format!(
@@ -185,7 +192,7 @@ CREATE TABLE IF NOT EXISTS {table_name} (
         migration: &'e Migration,
     ) -> BoxFuture<'e, Result<Duration, MigrateError>> {
         Box::pin(async move {
-            self.begin_migration_operation()?;
+            self.begin_migration_operation();
             let result = async {
                 let table_name = SqliteIdentifierPath::parse(table_name)?;
                 let start = Instant::now();
@@ -194,12 +201,16 @@ CREATE TABLE IF NOT EXISTS {table_name} (
                     execute_migration(self, &table_name, migration).await
                 } else {
                     let mut transaction = self.begin().await?;
-                    let result = execute_migration(&mut transaction, &table_name, migration).await;
-                    if result.is_ok() {
-                        transaction.commit().await?;
+                    match execute_migration(&mut transaction, &table_name, migration).await {
+                        Ok(elapsed) => {
+                            transaction.commit().await?;
+                            Ok(elapsed)
+                        }
+                        Err(error) => {
+                            drop(transaction);
+                            Err(error)
+                        }
                     }
-
-                    result
                 };
 
                 if let Err(error) = result {
@@ -209,15 +220,14 @@ CREATE TABLE IF NOT EXISTS {table_name} (
 
                 let elapsed = start.elapsed();
 
-                #[allow(clippy::cast_possible_truncation)]
                 let _ = query(AssertSqlSafe(format!(
-                    r#"
+                    r"
 UPDATE {table_name}
 SET execution_time = ?1
 WHERE version = ?2
-                    "#
+                    "
                 )))
-                .bind(elapsed.as_nanos() as i64)
+                .bind(i64::try_from(elapsed.as_nanos()).unwrap_or(i64::MAX))
                 .bind(migration.version)
                 .execute(&mut *self)
                 .await?;
@@ -235,7 +245,7 @@ WHERE version = ?2
         migration: &'e Migration,
     ) -> BoxFuture<'e, Result<Duration, MigrateError>> {
         Box::pin(async move {
-            self.begin_migration_operation()?;
+            self.begin_migration_operation();
             let result = async {
                 let table_name = SqliteIdentifierPath::parse(table_name)?;
                 let start = Instant::now();
@@ -243,9 +253,7 @@ WHERE version = ?2
                 if migration.no_tx {
                     revert_migration(self, &table_name, migration).await?;
                 } else {
-                    let mut transaction = self.begin().await?;
-                    revert_migration(&mut transaction, &table_name, migration).await?;
-                    transaction.commit().await?;
+                    revert_transaction(self.begin().await?, &table_name, migration).await?;
                 }
 
                 Ok(start.elapsed())
@@ -261,14 +269,14 @@ WHERE version = ?2
         migration: &'e Migration,
     ) -> BoxFuture<'e, Result<(), MigrateError>> {
         Box::pin(async move {
-            self.begin_migration_operation()?;
+            self.begin_migration_operation();
             let result = async {
                 let table_name = SqliteIdentifierPath::parse(table_name)?;
                 let _ = query(AssertSqlSafe(format!(
-                    r#"
+                    r"
 INSERT INTO {table_name} ( version, description, success, checksum, execution_time )
 VALUES ( ?1, ?2, TRUE, ?3, -1 )
-                    "#
+                    "
                 )))
                 .bind(migration.version)
                 .bind(&*migration.description)
@@ -284,17 +292,24 @@ VALUES ( ?1, ?2, TRUE, ?3, -1 )
     }
 }
 
-async fn finish_migration_operation<T>(
-    connection: &mut TursoConnection,
+/// End the operation and release its migration lock when execution failed.
+fn finish_migration_operation<'a, T: 'a>(
+    connection: &'a mut TursoConnection,
     result: Result<T, MigrateError>,
-) -> Result<T, MigrateError> {
-    connection.end_migration_operation();
-    if result.is_err() {
-        connection.release_migration_lock()?;
-    }
-    result
+) -> impl std::future::Future<Output = Result<T, MigrateError>> + 'a {
+    futures_util::FutureExt::map(
+        std::future::ready((connection, result)),
+        |(connection, result)| {
+            connection.end_migration_operation();
+            if result.is_err() {
+                connection.release_migration_lock()?;
+            }
+            result
+        },
+    )
 }
 
+/// Remove the database and its known sidecars, tolerating files already absent.
 async fn remove_known_database_files(path: &Path) -> Result<(), Error> {
     for file in known_database_files(path) {
         match tokio::fs::remove_file(file).await {
@@ -307,6 +322,7 @@ async fn remove_known_database_files(path: &Path) -> Result<(), Error> {
     Ok(())
 }
 
+/// Execute the migration SQL and mark its version as applied after successful execution.
 async fn execute_migration(
     conn: &mut TursoConnection,
     table_name: &SqliteIdentifierPath,
@@ -322,6 +338,7 @@ async fn execute_migration(
     Ok(())
 }
 
+/// Write the version, checksum, and success flag to the validated migration table.
 async fn insert_migration_row(
     conn: &mut TursoConnection,
     table_name: &SqliteIdentifierPath,
@@ -329,10 +346,10 @@ async fn insert_migration_row(
     success: bool,
 ) -> Result<(), MigrateError> {
     let _ = query(AssertSqlSafe(format!(
-        r#"
+        r"
 INSERT OR REPLACE INTO {table_name} ( version, description, success, checksum, execution_time )
 VALUES ( ?1, ?2, ?3, ?4, -1 )
-        "#
+        "
     )))
     .bind(migration.version)
     .bind(&*migration.description)
@@ -344,6 +361,18 @@ VALUES ( ?1, ?2, ?3, ?4, -1 )
     Ok(())
 }
 
+/// Revert the migration within the supplied transaction and commit on success.
+async fn revert_transaction(
+    mut transaction: sqlx_core::transaction::Transaction<'_, Turso>,
+    table_name: &SqliteIdentifierPath,
+    migration: &Migration,
+) -> Result<(), MigrateError> {
+    revert_migration(&mut transaction, table_name, migration).await?;
+    transaction.commit().await?;
+    Ok(())
+}
+
+/// Execute the revert SQL and remove the version from the migration table.
 async fn revert_migration(
     conn: &mut TursoConnection,
     table_name: &SqliteIdentifierPath,
@@ -355,10 +384,10 @@ async fn revert_migration(
         .map_err(|error| MigrateError::ExecuteMigration(error, migration.version))?;
 
     let _ = query(AssertSqlSafe(format!(
-        r#"
+        r"
 DELETE FROM {table_name}
 WHERE version = ?1
-        "#
+        "
     )))
     .bind(migration.version)
     .execute(conn)
@@ -368,9 +397,14 @@ WHERE version = ?1
 }
 
 #[derive(Debug, Eq, PartialEq)]
-struct SqliteIdentifier(String);
+/// Validated identifier component formatted with `SQLite` double-quote escaping.
+struct SqliteIdentifier(
+    /// Validated component text held before SQL quoting.
+    String,
+);
 
 impl SqliteIdentifier {
+    /// Parse exactly one complete identifier component.
     fn parse(value: &str) -> Result<Self, MigrateError> {
         let (identifier, rest) = Self::parse_prefix(value, value)?;
         if !rest.is_empty() {
@@ -380,6 +414,7 @@ impl SqliteIdentifier {
         Ok(identifier)
     }
 
+    /// Read an identifier component and return the unconsumed suffix.
     fn parse_prefix<'a>(value: &'a str, original: &str) -> Result<(Self, &'a str), MigrateError> {
         if let Some(quoted) = value.strip_prefix('"') {
             return Self::parse_quoted_prefix(quoted, original);
@@ -388,6 +423,7 @@ impl SqliteIdentifier {
         Self::parse_bare_prefix(value, original)
     }
 
+    /// Parse an unquoted identifier using the restricted ASCII name grammar.
     fn parse_bare_prefix<'a>(
         value: &'a str,
         original: &str,
@@ -414,6 +450,7 @@ impl SqliteIdentifier {
         Ok((Self(value[..end].to_owned()), &value[end..]))
     }
 
+    /// Parse a double-quoted identifier and interpret doubled quotes as a literal quote.
     fn parse_quoted_prefix<'a>(
         value: &'a str,
         original: &str,
@@ -444,6 +481,7 @@ impl SqliteIdentifier {
         Err(invalid_identifier(original))
     }
 
+    /// Double every embedded quote for safe insertion within quoted SQL identifiers.
     fn escaped(&self) -> String {
         self.0.replace('"', "\"\"")
     }
@@ -456,9 +494,14 @@ impl fmt::Display for SqliteIdentifier {
 }
 
 #[derive(Debug, Eq, PartialEq)]
-struct SqliteIdentifierPath(Vec<SqliteIdentifier>);
+/// Validated possibly schema-qualified identifier path for migration table SQL.
+struct SqliteIdentifierPath(
+    /// One table name and its optional leading schema component.
+    Vec<SqliteIdentifier>,
+);
 
 impl SqliteIdentifierPath {
+    /// Read a table identifier with at most one schema qualifier and reject trailing content.
     fn parse(value: &str) -> Result<Self, MigrateError> {
         let (first, mut rest) = SqliteIdentifier::parse_prefix(value, value)?;
         let mut parts = vec![first];
@@ -496,14 +539,17 @@ impl fmt::Display for SqliteIdentifierPath {
     }
 }
 
-fn is_identifier_start(ch: char) -> bool {
+/// Recognize the ASCII alphabetic characters and underscore accepted at the start of a bare name.
+const fn is_identifier_start(ch: char) -> bool {
     ch == '_' || ch.is_ascii_alphabetic()
 }
 
-fn is_identifier_continue(ch: char) -> bool {
+/// Recognize the ASCII alphanumerics and underscore accepted after the first name character.
+const fn is_identifier_continue(ch: char) -> bool {
     ch == '_' || ch.is_ascii_alphanumeric()
 }
 
+/// Report a rejected migration table identifier through the configuration error channel.
 fn invalid_identifier(value: &str) -> MigrateError {
     MigrateError::Execute(Error::Configuration(
         format!("invalid SQLite identifier `{value}`").into(),
@@ -511,6 +557,7 @@ fn invalid_identifier(value: &str) -> MigrateError {
 }
 
 #[cfg(test)]
+/// Migration file lifecycle, lock isolation, journal quoting, and rollback contracts.
 mod tests {
     use tokio::join;
 
@@ -529,9 +576,11 @@ mod tests {
         migrate::remove_known_database_files,
     };
 
+    /// Schema-qualified journal name used by migration isolation and quoting contracts.
     const MIGRATIONS_TABLE: &str = "_sqlx_migrations";
 
     #[tokio::test]
+    /// Verify detection and disposal of a file database and its recognized sidecars.
     async fn creates_checks_and_drops_file_database_with_known_sidecars() -> sqlx_core::Result<()> {
         let path = temp_database_path("lifecycle");
         remove_known_database_files(&path).await?;
@@ -564,6 +613,7 @@ mod tests {
     }
 
     #[tokio::test]
+    /// Verify journal publication and removal as migration steps apply and revert.
     async fn applies_lists_and_reverts_migrations() -> sqlx_core::Result<()> {
         let mut conn = TursoConnectOptions::new().connect().await?;
         conn.ensure_migrations_table(MIGRATIONS_TABLE).await?;
@@ -609,6 +659,7 @@ mod tests {
     }
 
     #[tokio::test]
+    /// Verify that migration steps can target a quoted, schema-qualified history table.
     async fn supports_quoted_schema_qualified_migration_table_name() -> sqlx_core::Result<()> {
         let mut conn = TursoConnectOptions::new().connect().await?;
         let migrations_table = r#""main"."sqlx migrations""#;
@@ -655,6 +706,7 @@ mod tests {
     }
 
     #[tokio::test]
+    /// Verify that a failed migration is recorded as dirty.
     async fn records_dirty_migration_on_failure() -> sqlx_core::Result<()> {
         let mut conn = TursoConnectOptions::new().connect().await?;
         conn.ensure_migrations_table(MIGRATIONS_TABLE).await?;
@@ -680,6 +732,7 @@ mod tests {
     }
 
     #[tokio::test]
+    /// Verify stable migration ordering, idempotent reruns and history validation.
     async fn migrator_orders_is_idempotent_and_validates_history() -> sqlx_core::Result<()> {
         let pool = TursoPoolOptions::new()
             .max_connections(1)
@@ -744,6 +797,7 @@ mod tests {
     }
 
     #[tokio::test]
+    /// Verify serialization of competing migrators and lock release after refusal.
     async fn concurrent_migrators_serialize_and_error_releases_lock() -> sqlx_core::Result<()> {
         let path = temp_database_path("concurrent-lock");
         remove_known_database_files(&path).await?;
@@ -805,6 +859,7 @@ mod tests {
     }
 
     #[tokio::test]
+    /// Verify that malformed history table identifiers are rejected.
     async fn rejects_invalid_migration_table_identifier() -> sqlx_core::Result<()> {
         let mut conn = TursoConnectOptions::new().connect().await?;
 
@@ -826,6 +881,7 @@ mod tests {
     }
 
     #[test]
+    /// Verify component parsing and canonical escaping of quoted identifier paths.
     fn parses_and_escapes_quoted_identifier_paths() -> sqlx_core::Result<()> {
         let path = super::SqliteIdentifierPath::parse(r#""main"."migration ""audit""""#)
             .map_err(Error::config)?;
@@ -834,6 +890,7 @@ mod tests {
         Ok(())
     }
 
+    /// Construct a fixture migration with borrowed SQL and known transaction behavior.
     fn migration(
         version: i64,
         description: &'static str,
@@ -849,10 +906,12 @@ mod tests {
         )
     }
 
+    /// Generate the fixture database path from the test name and process identifier.
     fn temp_database_path(name: &str) -> std::path::PathBuf {
         std::env::temp_dir().join(format!("sqlx-turso-migrate-{name}-{}.db", process::id()))
     }
 
+    /// Create the connection URL that opens or creates the fixture database.
     fn database_url(path: &std::path::Path) -> String {
         format!("turso://{}?mode=rwc", path.display())
     }

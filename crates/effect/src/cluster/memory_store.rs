@@ -5,16 +5,14 @@ use super::{
     AcceptedRequest, ActivationId, ActivationLease, ActivationOutcome, ActivationPhase,
     ActivationStatus, ClaimOptions, ClaimToken, ClusterActivationStore, ClusterAddress,
     ClusterMessageStore, ClusterObserverId, ClusterOwner, ClusterRequestId, ClusterStoreError,
-    CompletedReply, MessageAcceptance,
-    MessageClaim, MessageDisposition, MessageInspection, MessageScan, MessageStoreCapacity,
-    ObserverCursor, OwnershipGeneration, PassivationOutcome, SavedChunk, SavedMessage,
-    SavedMessageState, StoreCompletion, StoreMutation, StoreObservation,
+    CompletedReply, MessageAcceptance, MessageDisposition, MessageInspection, MessageScan,
+    MessageStoreCapacity, ObserverCursor, OwnershipGeneration, PassivationOutcome, SavedChunk,
+    SavedMessage, SavedMessageState, StoreCompletion, StoreMutation, StoreObservation,
 };
 use crate::effect_try_sync;
 use crate::memory::Bytes;
-use crate::{Effect, Layer, UtcMillis};
-use std::collections::BTreeMap;
-use std::num::{NonZeroU32, NonZeroU64, NonZeroUsize};
+use crate::{Effect, UtcMillis};
+use std::num::{NonZeroU32, NonZeroU64};
 use std::sync::{Arc, Mutex};
 
 mod prepared;
@@ -72,7 +70,7 @@ struct MemoryState {
     next_claim_generation: Option<NonZeroU64>,
 }
 
-/// Volatile in-process implementation of the stronger ClusterMessageStore
+/// Volatile in-process implementation of the stronger `ClusterMessageStore`
 /// contract. It promises atomicity only inside this handle, never durability
 /// or multi-process ownership coordination.
 pub struct MemoryClusterMessageStore {
@@ -93,39 +91,6 @@ impl Clone for MemoryClusterMessageStore {
 }
 
 impl MemoryClusterMessageStore {
-    #[must_use]
-    /// Construct a `MemoryClusterMessageStore` from its required inputs and explicit policies.
-    ///
-    /// # Parameters
-    /// - `capacity` (`MessageStoreCapacity`): The caller-supplied capacity bound.
-    ///
-    /// # Returns
-    /// Type: `Self`.
-    pub fn new(capacity: MessageStoreCapacity) -> Self {
-        Self {
-            state: Arc::new(Mutex::new(MemoryState {
-                records: RecordIndex::Ordinary(BTreeMap::new()),
-                prepared: None,
-                current_owner: ActivationTable::ordinary(),
-                next_order: Some(NonZeroU64::MIN),
-                next_claim_generation: Some(NonZeroU64::MIN),
-            })),
-            capacity,
-        }
-    }
-
-    #[must_use]
-    /// Build a scoped dependency layer for this service.
-    ///
-    /// # Parameters
-    /// - `capacity` (`MessageStoreCapacity`): The caller-supplied capacity bound.
-    ///
-    /// # Returns
-    /// Type: `Layer<(), ClusterStoreError, Self>`.
-    pub fn layer(capacity: MessageStoreCapacity) -> Layer<(), ClusterStoreError, Self> {
-        Layer::make_with(move || Self::new(capacity))
-    }
-
     ///
     /// # Type parameters
     /// - `I`: Bounds: `Send + 'static`.
@@ -170,7 +135,7 @@ impl MemoryClusterMessageStore {
 /// # Returns
 /// Type: `MessageDisposition`.
 /// Returns `MessageDisposition`.
-fn disposition(state: &InternalState) -> MessageDisposition {
+const fn disposition(state: &InternalState) -> MessageDisposition {
     match state {
         InternalState::Pending => MessageDisposition::Pending,
         InternalState::Claimed(_) => MessageDisposition::Claimed,
@@ -316,7 +281,7 @@ fn validate_claim_options(
 
 impl ClusterMessageStore for MemoryClusterMessageStore {
     /// Type alias for error in cluster memory store.
-    type Error = ClusterStoreError;
+    type Error = PreparedClusterStoreError;
 
     ///
     /// # Parameters
@@ -348,7 +313,6 @@ impl ClusterMessageStore for MemoryClusterMessageStore {
                 },
                 RetainedBytes::Ordinary(payload),
             )
-            .map_err(PreparedClusterStoreError::into_legacy)
         })
     }
 
@@ -357,111 +321,10 @@ impl ClusterMessageStore for MemoryClusterMessageStore {
     /// - `options` (`ClaimOptions`): Caller-selected bounds and behavior for this operation.
     ///
     /// # Returns
-    /// Type: `Effect<Vec<MessageClaim>, Self::Error>`.
+    /// Type: `Effect<PreparedClusterClaims, Self::Error>`.
     /// Returns a lazy `Effect` with the declared success, error, and environment types.
-    fn claim(&self, options: ClaimOptions) -> Effect<Vec<MessageClaim>, Self::Error> {
-        self.transact(options, |state, options| {
-            if state.prepared.is_some() {
-                return prepared::claim(state, options)
-                    .map(PreparedClusterClaims::into_legacy)
-                    .map_err(PreparedClusterStoreError::into_legacy);
-            }
-            validate_claim_options(&state.current_owner, &options)?;
-            let owner = &options.owner;
-            let mut candidates = state
-                .records
-                .iter()
-                .filter(|((address, _), record)| {
-                    address == &owner.address
-                        && match &record.state {
-                            InternalState::Pending => true,
-                            InternalState::Claimed(token) => {
-                                token.owner != *owner || options.now >= token.lease_until
-                            }
-                            InternalState::Completed { .. } | InternalState::DeadLetter { .. } => {
-                                false
-                            }
-                        }
-                })
-                .map(|(key, record)| (record.order, key.clone()))
-                .collect::<Vec<_>>();
-            candidates.sort_by_key(|(order, _)| *order);
-            let mut selected = Vec::new();
-            let mut dead_letters = Vec::new();
-            let mut processed = 0usize;
-            for (_, key) in candidates {
-                if processed >= options.limit.get() {
-                    break;
-                }
-                processed = processed
-                    .checked_add(NonZeroUsize::MIN.get())
-                    .ok_or(ClusterStoreError::CapacityExceeded)?;
-                let record = state
-                    .records
-                    .get(&key)
-                    .ok_or(ClusterStoreError::MissingRequest)?;
-                let next_attempt = match record.attempts {
-                    None => Some(NonZeroU32::MIN),
-                    Some(attempt) => attempt.get().checked_add(1).and_then(NonZeroU32::new),
-                };
-                if record
-                    .attempts
-                    .is_some_and(|attempt| attempt >= record.request.info.policy.maximum_attempts)
-                {
-                    dead_letters.push((
-                        key,
-                        record.attempts.ok_or(ClusterStoreError::AttemptExhausted)?,
-                    ));
-                    continue;
-                }
-                let attempt = next_attempt.ok_or(ClusterStoreError::AttemptExhausted)?;
-                selected.push((key, attempt));
-            }
-            let first_generation = state.next_claim_generation;
-            if !selected.is_empty() {
-                let first = first_generation.ok_or(ClusterStoreError::ClaimGenerationExhausted)?;
-                let count = u64::try_from(selected.len())
-                    .map_err(|_| ClusterStoreError::ClaimGenerationExhausted)?;
-                first
-                    .get()
-                    .checked_add(count - NonZeroU64::MIN.get())
-                    .ok_or(ClusterStoreError::ClaimGenerationExhausted)?;
-            }
-            for (key, attempts) in dead_letters {
-                if let Some(record) = state.records.get_mut(&key) {
-                    record.state = InternalState::DeadLetter { attempts };
-                }
-            }
-            let mut claims = Vec::with_capacity(selected.len());
-            for (key, attempt) in selected {
-                let generation = state
-                    .next_claim_generation
-                    .ok_or(ClusterStoreError::ClaimGenerationExhausted)?;
-                state.next_claim_generation =
-                    generation.get().checked_add(1).and_then(NonZeroU64::new);
-                let record = state
-                    .records
-                    .get_mut(&key)
-                    .ok_or(ClusterStoreError::MissingRequest)?;
-                let token = ClaimToken {
-                    address: key.0.clone(),
-                    request: key.1.clone(),
-                    owner: owner.clone(),
-                    claim_generation: generation,
-                    attempt,
-                    lease_until: options.lease_until,
-                };
-                record.attempts = Some(attempt);
-                record.state = InternalState::Claimed(token.clone());
-                claims.push(MessageClaim {
-                    token,
-                    payload: record.request.payload.legacy(),
-                    accepted_at: record.request.info.accepted_at,
-                    chunks: record.chunks.iter().map(StoredChunk::legacy).collect(),
-                });
-            }
-            Ok(claims)
-        })
+    fn claim(&self, options: ClaimOptions) -> Effect<PreparedClusterClaims, Self::Error> {
+        self.transact(options, prepared::claim)
     }
 
     ///
@@ -487,7 +350,6 @@ impl ClusterMessageStore for MemoryClusterMessageStore {
                 RetainedBytes::Ordinary(chunk.payload),
                 now,
             )
-            .map_err(PreparedClusterStoreError::into_legacy)
         })
     }
 
@@ -507,7 +369,6 @@ impl ClusterMessageStore for MemoryClusterMessageStore {
                 RetainedBytes::Ordinary(completion.reply.payload),
                 completion.completed_at,
             )
-            .map_err(PreparedClusterStoreError::into_legacy)
         })
     }
 
@@ -632,7 +493,7 @@ impl ClusterMessageStore for MemoryClusterMessageStore {
                     .ok()
                     .is_none_or(|value| value > record.chunks.len())
                 {
-                    return Err(ClusterStoreError::InvalidAcknowledgement);
+                    return Err(ClusterStoreError::InvalidAcknowledgement.into());
                 }
                 let cursor = record
                     .observers
@@ -673,7 +534,7 @@ impl ClusterMessageStore for MemoryClusterMessageStore {
                     .get_mut(&(address, request))
                     .ok_or(ClusterStoreError::MissingRequest)?;
                 if !matches!(&record.state, InternalState::Completed { .. }) {
-                    return Err(ClusterStoreError::InvalidAcknowledgement);
+                    return Err(ClusterStoreError::InvalidAcknowledgement.into());
                 }
                 let cursor = record
                     .observers
@@ -684,7 +545,7 @@ impl ClusterMessageStore for MemoryClusterMessageStore {
                         .last_acknowledged
                         .is_none_or(|acknowledged| acknowledged < last.sequence)
                 {
-                    return Err(ClusterStoreError::InvalidAcknowledgement);
+                    return Err(ClusterStoreError::InvalidAcknowledgement.into());
                 }
                 if cursor.reply_acknowledged {
                     return Ok(StoreMutation::AlreadyStored);
@@ -796,7 +657,7 @@ impl ClusterActivationStore for MemoryClusterMessageStore {
                     .count();
                 let lease = ActivationLease {
                     owner: ClusterOwner {
-                        address: address.clone(),
+                        address,
                         activation,
                         generation: OwnershipGeneration::new(generation),
                     },

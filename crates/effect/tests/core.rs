@@ -11,6 +11,7 @@ use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
+/// Drives the borrowed description with the unit environment and returns its complete exit.
 fn run<A: Send + 'static, E: Send + 'static>(program: &Effect<A, E>) -> Exit<A, E> {
     block_on(program.run(Arc::new(())))
 }
@@ -19,6 +20,7 @@ fn run<A: Send + 'static, E: Send + 'static>(program: &Effect<A, E>) -> Exit<A, 
 struct Owned(String);
 
 #[test]
+/// Checks that a reusable description defers statements and transfers non-cloneable outputs on each run.
 fn reusable_macro_moves_non_clone_values_and_defers_all_statements() {
     let calls = Arc::new(AtomicUsize::new(0));
     let witness = Arc::clone(&calls);
@@ -37,6 +39,7 @@ fn reusable_macro_moves_non_clone_values_and_defers_all_statements() {
 }
 
 #[test]
+/// Exercises statement sequencing, pattern binding, tail delegation, and nested scopes.
 fn statements_tail_delegation_patterns_and_nested_scopes() {
     let program: Effect<usize, ()> = effect! {
         let ordinary = || -> Result<usize, ()> {
@@ -62,7 +65,9 @@ fn statements_tail_delegation_patterns_and_nested_scopes() {
 }
 
 #[test]
+/// Compares the execution trace of the macro with the same computation written using explicit combinators.
 fn macro_and_explicit_combinators_have_the_same_lazy_evaluation_order() {
+    /// Appends an event to the shared execution trace under its mutex.
     fn record(trace: &Mutex<Vec<&'static str>>, event: &'static str) {
         trace
             .lock()
@@ -144,6 +149,7 @@ fn macro_and_explicit_combinators_have_the_same_lazy_evaluation_order() {
 }
 
 #[test]
+/// Checks the outcome channels for stored result and option values and an empty traversal.
 fn stored_result_option_and_empty_traversal_preserve_their_channels() {
     let success: Effect<usize, String> = effect_try_sync! { body: { let __dsl_result = Ok(42); move || __dsl_result.clone() }, on_error: ::core::convert::identity, };
     let failure: Effect<usize, String> = effect_try_sync! { body: { let __dsl_result = Err(String::from("expected")); move || __dsl_result.clone() }, on_error: ::core::convert::identity, };
@@ -168,6 +174,7 @@ fn stored_result_option_and_empty_traversal_preserve_their_channels() {
 }
 
 #[test]
+/// Checks that environment projection supplies the right service without replacing the surrounding environment.
 fn typed_environment_and_projections() {
     struct Config {
         port: u16,
@@ -201,6 +208,7 @@ fn typed_environment_and_projections() {
 }
 
 #[test]
+/// Checks that expected-error conversion preserves factory-owned errors without requiring `Clone`.
 fn expected_error_conversion_and_non_clone_error_factories() {
     let failure: Effect<usize, Owned> = effect_try_sync! { body: { let __dsl_error = || Owned(String::from("expected")); move || Err(__dsl_error()) }, on_error: ::core::convert::identity, };
     assert_eq!(
@@ -231,6 +239,7 @@ fn expected_error_conversion_and_non_clone_error_factories() {
 }
 
 #[test]
+/// Checks that mapping errors retains both the primary and every release failure.
 fn error_mapping_preserves_every_finalization_error() {
     let exit: Exit<(), usize> = Exit::FinalizationFailed(Finalization {
         primary: PrimaryOutcome::Failed(1),
@@ -239,7 +248,8 @@ fn error_mapping_preserves_every_finalization_error() {
             CleanupFailure::ReleaseFailure(3),
             CleanupFailure::ReleaseDefect(Defect::new("release")),
             CleanupFailure::ReleaseInterrupted,
-        ].into(),
+        ]
+        .into(),
     });
     assert_eq!(
         exit.map_error(|value| value.to_string()),
@@ -250,12 +260,14 @@ fn error_mapping_preserves_every_finalization_error() {
                 CleanupFailure::ReleaseFailure(String::from("3")),
                 CleanupFailure::ReleaseDefect(Defect::new("release")),
                 CleanupFailure::ReleaseInterrupted
-            ].into(),
+            ]
+            .into(),
         })
     );
 }
 
 #[test]
+/// Checks that sequential traversal constructs callbacks in order and stops constructing them at failure.
 fn sequential_traversal_is_ordered_lazy_and_short_circuits_callback_creation() {
     let calls = Arc::new(AtomicUsize::new(0));
     let witness = Arc::clone(&calls);
@@ -287,8 +299,9 @@ fn sequential_traversal_is_ordered_lazy_and_short_circuits_callback_creation() {
 }
 
 #[test]
-fn cancellation_skips_start_and_success_continuation() {
-    let token = Cancellation::new();
+/// Checks that cancellation prevents an unstarted effect and its success continuation from running.
+fn cancellation_skips_start_and_success_continuation() -> Result<(), Box<dyn std::error::Error>> {
+    let token = Cancellation::try_new()?;
     assert!(token.request());
     let calls = Arc::new(AtomicUsize::new(0));
     let witness = Arc::clone(&calls);
@@ -302,7 +315,7 @@ fn cancellation_skips_start_and_success_continuation() {
         Exit::Interrupted
     );
     assert_eq!(calls.load(Ordering::SeqCst), 0);
-    let token = Cancellation::new();
+    let token = Cancellation::try_new()?;
     let requester = token.clone();
     let witness = Arc::clone(&calls);
     let program: Effect<usize, ()> = effect! {
@@ -320,9 +333,11 @@ fn cancellation_skips_start_and_success_continuation() {
         Exit::Interrupted
     );
     assert_eq!(calls.load(Ordering::SeqCst), 0);
+    Ok(())
 }
 
 #[test]
+/// Checks that a cooperative yield gives a sibling computation an opportunity to advance.
 fn cooperative_yield_allows_sibling_progress() {
     let entered = Arc::new(AtomicBool::new(false));
     let witness = Arc::clone(&entered);

@@ -44,12 +44,17 @@ pub enum AsyncResult<A: Send + 'static, E: Send + 'static> {
     },
 }
 
-impl<A: Send + 'static, E: Send + 'static> Clone for AsyncResult<A, E> {
+impl<A: Send + 'static, E: Send + 'static> AsyncResult<A, E> {
     ///
     /// # Returns
     /// Type: `Self`.
-    fn clone(&self) -> Self {
-        match self {
+    ///
+    /// # Errors
+    ///
+    /// Returns a memory refusal if any retained ownership handle cannot be copied.
+    /// The original owner and its stored state remain unchanged.
+    pub fn try_clone(&self) -> Result<Self, crate::memory::MemoryError> {
+        Ok(match self {
             Self::Initial => Self::Initial,
             Self::Running {
                 generation,
@@ -57,7 +62,10 @@ impl<A: Send + 'static, E: Send + 'static> Clone for AsyncResult<A, E> {
                 refreshing,
             } => Self::Running {
                 generation: *generation,
-                previous_success: previous_success.clone(),
+                previous_success: previous_success
+                    .as_ref()
+                    .map(SharedValue::try_clone)
+                    .transpose()?,
                 refreshing: *refreshing,
             },
             Self::Settled {
@@ -66,10 +74,13 @@ impl<A: Send + 'static, E: Send + 'static> Clone for AsyncResult<A, E> {
                 previous_success,
             } => Self::Settled {
                 generation: *generation,
-                outcome: outcome.clone(),
-                previous_success: previous_success.clone(),
+                outcome: crate::cache::clone_observed(outcome, false, &mut None)?,
+                previous_success: previous_success
+                    .as_ref()
+                    .map(SharedValue::try_clone)
+                    .transpose()?,
             },
-        }
+        })
     }
 }
 
@@ -116,7 +127,7 @@ impl<A: Send + 'static, E: Send + 'static> AsyncResult<A, E> {
     /// # Returns
     /// Type: `Option<&SharedValue<A>>`.
     /// Returns the value when present, or `None`.
-    pub fn previous_success(&self) -> Option<&SharedValue<A>> {
+    pub const fn previous_success(&self) -> Option<&SharedValue<A>> {
         match self {
             Self::Initial => None,
             Self::Running {
@@ -138,7 +149,7 @@ impl<A: Send + 'static, E: Send + 'static> AsyncResult<A, E> {
     /// # Returns
     /// Type: `Option<&SharedValue<A>>`.
     /// Returns the value when present, or `None`.
-    pub fn current_success(&self) -> Option<&SharedValue<A>> {
+    pub const fn current_success(&self) -> Option<&SharedValue<A>> {
         match self {
             Self::Settled {
                 outcome: Exit::Success(value),
@@ -182,7 +193,7 @@ impl<A: Send + 'static, E: Send + 'static> AsyncResult<A, E> {
     /// # Returns
     /// Type: `Option<&Exit<SharedValue<A>, SharedValue<E>>>`.
     /// Returns the value when present, or `None`.
-    pub fn outcome(&self) -> Option<&Exit<SharedValue<A>, SharedValue<E>>> {
+    pub const fn outcome(&self) -> Option<&Exit<SharedValue<A>, SharedValue<E>>> {
         match self {
             Self::Settled { outcome, .. } => Some(outcome),
             Self::Initial | Self::Running { .. } => None,

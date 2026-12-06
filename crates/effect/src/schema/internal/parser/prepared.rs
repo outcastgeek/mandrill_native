@@ -1,6 +1,16 @@
 //! Managed document backing for the shared JSON parser state machine.
-use super::*;
+use super::{
+    Arc, Backend, Container, DuplicateFields, JSON_SYNTAX_AT_BYTE, JsonValue, ParseLimits,
+    ParsePolicy, ParseStack, PathMode, SchemaErrorMode, SchemaIssue, SchemaIssueKind,
+    SchemaResource, StringDecodeError, UnknownFields, decode_quoted, exceeded, parse_machine,
+};
 use crate::memory::MemoryError;
+
+/// Internal typed reader for wire records that ignore unknown members.
+mod projection;
+/// Byte-only wire scanning; ignored values use the existing prepared stack.
+mod skipped;
+pub use projection::{PreparedJsonField, PreparedJsonProjectionError, PreparedJsonShape};
 
 /// Explicit finite managed JSON documents and per-document parser backing.
 /// Physical arena, stack, and text shortages produce memory issues separately
@@ -33,33 +43,56 @@ pub struct PreparedJsonParserDemand {
     pub slot_bytes: crate::memory::Bytes,
 }
 #[derive(Clone, Copy)]
+/// Half-open byte range into a managed document's retained decoded text.
 struct TextSpan {
+    /// Inclusive byte offset of this retained text span.
     start: usize,
+    /// Exclusive byte offset of this retained text span.
     end: usize,
 }
 #[derive(Clone, Copy)]
+/// Compact JSON value kind whose scalar text refers into the same retained document.
 enum ManagedKind {
+    /// JSON null value with no scalar payload.
     Null,
-    Bool(bool),
-    Number(TextSpan),
-    String(TextSpan),
+    /// JSON boolean value stored without string or number conversion.
+    Bool(/** Boolean scalar stored directly in this representation node. */ bool),
+    /// Numeric token retained as exact text rather than rounded through floating point.
+    Number(/** Half-open span into the document's retained decoded text backing. */ TextSpan),
+    /// Decoded string value whose text remains owned by its selected backing.
+    String(/** Half-open span into the document's retained decoded text backing. */ TextSpan),
+    /// Ordered array container whose children retain their original positional meaning.
     Array,
+    /// Named-member object retaining the selected duplicate and member-order policy.
     Object,
 }
 #[derive(Clone, Copy)]
+/// Arena value linked to its parent, ordered siblings, and retained property name.
 struct ManagedNode {
+    /// Encoded JSON or schema-issue kind carried by this node.
     kind: ManagedKind,
+    /// Parent arena-node index used to reconstruct a subtree-relative issue path.
     parent: Option<usize>,
+    /// First linked child node retained in input order.
     first: Option<usize>,
+    /// Last linked child node used to append without scanning preceding siblings.
     last: Option<usize>,
+    /// Next linked sibling, path, or tree frame in the current traversal.
     next: Option<usize>,
+    /// Encoded field/property name used for selection, omission, and diagnostic paths.
     name: Option<TextSpan>,
+    /// Number of linked retained children belonging to this node.
     len: usize,
 }
+/// Parser frame whose accumulated children are arena indices and retained text spans.
 type ManagedContainer = Container<usize, usize, TextSpan>;
+/// Actual fixed node arena, text buffer, and parse stack returned together on document retirement.
 struct DocumentStorage {
+    /// Arena nodes or shared invocation node counter retained for this operation.
     nodes: crate::memory::FixedVector<'static, ManagedNode>,
+    /// Input text or decoded text backing borrowed or retained by this parser operation.
     text: crate::memory::Buffer<'static>,
+    /// Bounded container scratch reused by retained parsing and ignored-value scanning.
     stack: crate::memory::FixedVector<'static, ManagedContainer>,
 }
 /// An owned document retaining its actual region-backed arena and text.
@@ -69,28 +102,40 @@ struct DocumentStorage {
 /// charged to this document until it retires. Caller-owned input and any native
 /// diagnostic payloads supplied by callbacks remain separately accounted.
 pub struct PreparedJsonDocument {
-    storage: Option<crate::memory::SlotLease<'static, DocumentStorage>>,
+    /// Actual document, issue, or writer backing retained until the final owner retires.
+    storage: DocumentGuard,
+    /// Root node index or root-value boundary state for the selected owned document.
     root: usize,
 }
-impl Drop for PreparedJsonDocument {
-    fn drop(&mut self) {
-        if let Some(storage) = &mut self.storage {
-            storage.clear();
-        }
-    }
+/// Exclusive checked-out managed document generation before it is shared.
+type DocumentSlot = crate::memory::SlotLease<'static, DocumentStorage>;
+/// Document owner clearing stack, nodes, and text before returning its physical slot.
+type DocumentGuard = std::mem::DropGuard<DocumentSlot, fn(DocumentSlot)>;
+
+/// Clears stack, nodes, and text before the checked-out document slot returns to its pool.
+fn retire_document(mut storage: DocumentSlot) {
+    storage.clear();
+}
+/// Attaches clear-before-return retirement to this exclusive document generation.
+fn guard_document(storage: DocumentSlot) -> DocumentGuard {
+    std::mem::DropGuard::new(storage, retire_document as fn(DocumentSlot))
 }
 impl DocumentStorage {
+    /// Clears retained traversal and payload state before its physical generation is returned for reuse.
     fn clear(&mut self) {
         self.stack.clear();
         self.nodes.clear();
         self.text.clear();
     }
+    /// Borrows a checked UTF-8 span from the retained input or document text backing.
     fn text(&self, span: TextSpan) -> Option<&str> {
         std::str::from_utf8(self.text.as_slice().get(span.start..span.end)?).ok()
     }
+    /// Borrows the arena node at the selected index, returning absence for invalid identity.
     fn node(&self, index: usize) -> Option<&ManagedNode> {
         self.nodes.as_slice().get(index)
     }
+    /// Walks parent/sibling links to prepend a subtree-relative path, reporting diagnostic-backing refusal separately.
     fn locate_subtree(
         &self,
         root: usize,
@@ -181,20 +226,29 @@ impl DocumentStorage {
 /// The kind of a borrowed managed JSON value.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PreparedJsonKind {
+    /// A JSON null value with no scalar payload.
     Null,
-    Bool(bool),
+    /// A JSON boolean scalar.
+    Bool(/** Boolean payload represented by this JSON node. */ bool),
+    /// A validated JSON number token.
     Number,
+    /// A UTF-8 JSON string value.
     String,
+    /// An ordered JSON array and its child values.
     Array,
+    /// A JSON object retaining its property names and child values.
     Object,
 }
 /// A value view borrows its document; it cannot survive the backing lease.
 #[derive(Clone, Copy)]
 pub struct PreparedJsonValue<'a> {
+    /// Actual document, issue, or writer backing retained until the final owner retires.
     storage: &'a DocumentStorage,
+    /// Zero-based child position or retained node identity within the current traversal.
     index: usize,
 }
 impl DocumentStorage {
+    /// Traverses the selected retained subtree into the caller's writer without converting it to a native JSON tree.
     fn write_value(
         &self,
         root: usize,
@@ -212,7 +266,7 @@ impl DocumentStorage {
                     writer
                         .string(self.text(span).ok_or_else(|| {
                             SchemaIssue::new(SchemaIssueKind::InvalidDefinition)
-                        })?)?
+                        })?)?;
                 }
                 ManagedKind::Number(span) => {
                     let token = self
@@ -288,9 +342,9 @@ impl DocumentStorage {
     }
 }
 impl PreparedJsonDocument {
-    #[allow(clippy::expect_used)] // A live public document owns its slot until consuming share.
+    /// Borrows document storage while this owner retains its complete physical generation.
     fn storage(&self) -> &DocumentStorage {
-        self.storage.as_deref().expect("live prepared document")
+        &self.storage
     }
     /// Borrow the document root.
     #[must_use]
@@ -300,7 +354,18 @@ impl PreparedJsonDocument {
             index: self.root,
         }
     }
+    /// Reborrow a retained node index against this document's own backing.
+    /// Value accessors continue to validate node and text bounds.
+    pub(crate) fn value_at(&self, index: usize) -> PreparedJsonValue<'_> {
+        PreparedJsonValue {
+            storage: self.storage(),
+            index,
+        }
+    }
     /// Encode the complete document through the supplied writer.
+    ///
+    /// # Errors
+    /// Returns a writer policy/capacity issue or an invalid document representation issue.
     pub fn write_to(
         &self,
         writer: &mut super::super::super::JsonWriter,
@@ -308,25 +373,41 @@ impl PreparedJsonDocument {
         self.storage().write_value(self.root, writer)
     }
     /// Transfer this actual document slot into a shared, fallibly cloneable view.
-    #[allow(clippy::expect_used)] // Consuming self guarantees the unique slot remains present.
     #[must_use]
-    pub fn share(mut self) -> SharedPreparedJsonValue {
-        let storage = self.storage.take().expect("live prepared document").share();
+    pub fn share(self) -> SharedPreparedJsonValue {
+        let storage = std::mem::DropGuard::dismiss(self.storage).share();
         SharedPreparedJsonValue {
-            storage: Some(storage),
+            storage: guard_shared_document(storage),
             index: self.root,
         }
     }
 }
 /// Owned view retaining the complete managed document backing, not only visible bytes.
 pub struct SharedPreparedJsonValue {
-    storage: Option<crate::memory::SharedSlot<'static, DocumentStorage>>,
+    /// Actual document, issue, or writer backing retained until the final owner retires.
+    storage: SharedDocumentGuard,
+    /// Zero-based child position or retained node identity within the current traversal.
     index: usize,
 }
+/// Counted managed document generation retained by shared nodes and strings.
+type SharedDocumentSlot = crate::memory::SharedSlot<'static, DocumentStorage>;
+/// Shared document owner applying explicit cleared-payload retirement on final release.
+type SharedDocumentGuard = std::mem::DropGuard<SharedDocumentSlot, fn(SharedDocumentSlot)>;
+
+/// On the final document owner, clears retained payload backing before the physical slot returns.
+fn retire_shared_document(storage: SharedDocumentSlot) {
+    if let Some(mut storage) = storage.into_last() {
+        storage.clear();
+    }
+}
+/// Attaches final-owner document clearing to the counted shared storage handle.
+fn guard_shared_document(storage: SharedDocumentSlot) -> SharedDocumentGuard {
+    std::mem::DropGuard::new(storage, retire_shared_document as fn(SharedDocumentSlot))
+}
 impl SharedPreparedJsonValue {
-    #[allow(clippy::expect_used)] // The slot is taken only by this owner's Drop.
-    fn storage(&self) -> &crate::memory::SharedSlot<'static, DocumentStorage> {
-        self.storage.as_ref().expect("live shared prepared value")
+    /// Borrows document storage while this owner retains its complete physical generation.
+    fn storage(&self) -> &SharedDocumentSlot {
+        &self.storage
     }
     /// Borrow this value while retaining the complete document.
     #[must_use]
@@ -337,51 +418,65 @@ impl SharedPreparedJsonValue {
         }
     }
     /// Retain another actual owner of the complete document.
+    ///
+    /// # Errors
+    /// Returns a memory error if the complete document owner cannot be retained.
     pub fn try_clone(&self) -> Result<Self, crate::memory::MemoryError> {
         Ok(Self {
-            storage: Some(self.storage().try_clone()?),
+            storage: guard_shared_document(self.storage().try_clone()?),
             index: self.index,
         })
     }
+    /// Retains an owned view of the first child, propagating counted-owner refusal instead of allocating replacement backing.
     pub(crate) fn try_first_child(&self) -> Result<Option<Self>, crate::memory::MemoryError> {
         let Some(child) = self.view().first_child() else {
             return Ok(None);
         };
         Ok(Some(Self {
-            storage: Some(self.storage().try_clone()?),
+            storage: guard_shared_document(self.storage().try_clone()?),
             index: child.index,
         }))
     }
+    /// Retains an owned sibling view from the same document generation, propagating owner-limit refusal.
     pub(crate) fn try_next_sibling(&self) -> Result<Option<Self>, crate::memory::MemoryError> {
         let Some(child) = self.view().next_sibling() else {
             return Ok(None);
         };
         Ok(Some(Self {
-            storage: Some(self.storage().try_clone()?),
+            storage: guard_shared_document(self.storage().try_clone()?),
             index: child.index,
         }))
     }
     /// Look up and retain an object child, if present.
+    ///
+    /// # Errors
+    /// Returns a memory error if the matching field's document owner cannot be retained.
     pub fn try_get(&self, name: &str) -> Result<Option<Self>, crate::memory::MemoryError> {
         let Some(child) = self.view().get(name) else {
             return Ok(None);
         };
         Ok(Some(Self {
-            storage: Some(self.storage().try_clone()?),
+            storage: guard_shared_document(self.storage().try_clone()?),
             index: child.index,
         }))
     }
     /// Look up and retain an array child, if present.
+    ///
+    /// # Errors
+    /// Returns a memory error if the matching element's document owner cannot be retained.
     pub fn try_get_index(&self, index: usize) -> Result<Option<Self>, crate::memory::MemoryError> {
         let Some(child) = self.view().get_index(index) else {
             return Ok(None);
         };
         Ok(Some(Self {
-            storage: Some(self.storage().try_clone()?),
+            storage: guard_shared_document(self.storage().try_clone()?),
             index: child.index,
         }))
     }
     /// Encode this subtree only, retaining the complete document while writing.
+    ///
+    /// # Errors
+    /// Returns a writer policy/capacity issue or an invalid subtree representation issue.
     pub fn write_to(
         &self,
         writer: &mut super::super::super::JsonWriter,
@@ -389,17 +484,15 @@ impl SharedPreparedJsonValue {
         self.storage().write_value(self.index, writer)
     }
 }
-impl Drop for SharedPreparedJsonValue {
-    fn drop(&mut self) {
-        if let Some(storage) = self.storage.take()
-            && let Some(mut storage) = storage.into_last()
-        {
-            storage.clear();
-        }
-    }
-}
 impl<'a> PreparedJsonValue<'a> {
+    /// Retain this node's index for a later borrow of the same owned document.
+    pub(crate) const fn node_index(self) -> usize {
+        self.index
+    }
     /// Encode only this borrowed subtree through the supplied writer.
+    ///
+    /// # Errors
+    /// Returns a writer policy/capacity issue or an invalid subtree representation issue.
     pub fn write_to(self, writer: &mut super::super::super::JsonWriter) -> Result<(), SchemaIssue> {
         self.storage.write_value(self.index, writer)
     }
@@ -501,29 +594,72 @@ impl<'a> PreparedJsonValue<'a> {
 }
 /// Fixed document slots and caller-supplied normalized counting writer pool.
 pub struct PreparedJsonParserPool {
+    /// Provisioned document generations retaining nodes, text, and parser scratch together.
     documents: crate::memory::SlotPool<'static, DocumentStorage>,
-    writers: Arc<super::super::super::PreparedJsonWriterPool>,
+    /// Selected counting/direct writer pool; its capacity is independent of parser document storage.
+    writers: CountingWriters,
+}
+
+/// Ordinary or physically prepared byte-counting writer authority selected by the reader.
+enum CountingWriters {
+    /// Native ownership or allocation backend preserving ordinary behavior.
+    Ordinary(/** Selected writer state retained through this operation's completion. */ Arc<super::super::super::PreparedJsonWriterPool>),
+    /// Caller-provisioned counted backing whose capacity and lifetime remain explicit.
+    Prepared(/** Selected writer state retained through this operation's completion. */ crate::memory::SharedFrameValue<super::super::super::PreparedJsonWriterPool>),
+}
+
+impl std::ops::Deref for CountingWriters {
+    /// Borrowed payload or mutable scratch exposed by this retained ownership adapter.
+    type Target = super::super::super::PreparedJsonWriterPool;
+
+    /// Borrows the retained payload without changing physical storage or generation identity.
+    fn deref(&self) -> &Self::Target {
+        match self {
+            Self::Ordinary(writers) => writers,
+            Self::Prepared(writers) => writers.value(),
+        }
+    }
+}
+/// Fixed managed document slots for syntax-only and projected input reads.
+///
+/// No counting writer or normalized output pass is admitted. Object properties
+/// remain in input order. Raw syntax reads preserve repeated names; projected
+/// reads permit a typed codec to accept or skip members in source order.
+pub struct PreparedJsonReaderPool {
+    /// Provisioned document generations retaining nodes, text, and parser scratch together.
+    documents: crate::memory::SlotPool<'static, DocumentStorage>,
 }
 
 /// The document and normalized counting writer admitted before input is consumed.
-pub(crate) struct PreparedJsonParseReservation {
+pub struct PreparedJsonParseReservation {
+    /// Caller-selected logical limits, field behavior, and error-accumulation policy.
     policy: ParsePolicy,
+    /// Admitted output document retained until assembly finishes or is abandoned.
     document: PreparedJsonDocument,
+    /// Selected direct/counting writer or genuine witness retained through this operation.
     writer: super::super::super::JsonWriter,
 }
 
 impl PreparedJsonParseReservation {
+    /// Parses into the selected admitted document using the common grammar and caller-selected limits.
     pub(crate) fn parse(self, input: &[u8]) -> Result<PreparedJsonDocument, SchemaIssue> {
         PreparedJsonParserPool::parse_admitted(input, self.policy, self.document, self.writer)
     }
 }
-pub(crate) enum PreparedWriteStageError {
-    Admission(SchemaIssue),
-    Write(SchemaIssue),
-    Parse(SchemaIssue),
+/// Failure while admitting, writing, or parsing a prepared JSON write stage.
+pub enum PreparedWriteStageError {
+    /// Physical storage could not admit the write stage.
+    Admission(/** Structured issue from reserving actual parser/writer ownership before callback execution. */ SchemaIssue),
+    /// The selected writer refused or failed while producing JSON.
+    Write(/** Structured issue returned by the direct writer witness or its selected output backing. */ SchemaIssue),
+    /// The produced JSON failed parsing or representation validation.
+    Parse(/** Structured issue returned while parsing retained writer bytes into the admitted document. */ SchemaIssue),
 }
 impl PreparedJsonParserCapacity {
     /// Actual selected-region components; counting-writer backing is separately supplied.
+    ///
+    /// # Errors
+    /// Returns a memory error if a node/stack layout or total storage count overflows.
     pub fn demand(self) -> Result<PreparedJsonParserDemand, crate::memory::MemoryError> {
         use crate::memory::{Bytes, MemoryError, SlotPool};
         let nodes = std::alloc::Layout::array::<ManagedNode>(self.nodes_per_document)
@@ -549,13 +685,114 @@ impl PreparedJsonParserCapacity {
         })
     }
     /// Actual selected-region total; the supplied counting writer is separate.
+    ///
+    /// # Errors
+    /// Returns a memory error if a node/stack layout or total storage count overflows.
     pub fn storage_bytes(self) -> Result<crate::memory::Bytes, crate::memory::MemoryError> {
         Ok(self.demand()?.region_bytes)
     }
 }
+/// Stable text fragment used to format byte-positioned JSON syntax diagnostics.
 const UTF8_INVALID_SEQUENCE: &str = "invalid utf-8 sequence of ";
+/// Stable text fragment used to format byte-positioned JSON syntax diagnostics.
 const UTF8_BYTES_FROM_INDEX: &str = " bytes from index ";
+/// Stable text fragment used to format byte-positioned JSON syntax diagnostics.
 const UTF8_INCOMPLETE_SEQUENCE: &str = "incomplete utf-8 byte sequence from index ";
+
+/// Provisions complete typed node, text, and stack backing for every selected document slot.
+fn prepare_documents(
+    memory: &crate::memory::PreparedMemory<'static>,
+    region: crate::memory::RegionId,
+    capacity: PreparedJsonParserCapacity,
+) -> Result<crate::memory::SlotPool<'static, DocumentStorage>, crate::memory::MemoryError> {
+    let _ = capacity.storage_bytes()?;
+    memory.slots(region, capacity.documents, |_| {
+        Ok(DocumentStorage {
+            nodes: crate::memory::FixedVector::prepare(
+                memory.allocator(region)?,
+                capacity.nodes_per_document,
+            )?,
+            text: memory.buffer(
+                region,
+                crate::memory::Bytes::new(capacity.text_bytes_per_document),
+            )?,
+            stack: crate::memory::FixedVector::prepare(
+                memory.allocator(region)?,
+                capacity.depth_per_document,
+            )?,
+        })
+    })
+}
+
+/// Checks out one complete document slot and installs clear-before-return retirement.
+fn reserve_document_slot(
+    documents: &crate::memory::SlotPool<'static, DocumentStorage>,
+) -> Result<PreparedJsonDocument, crate::memory::MemoryError> {
+    let storage = documents.checkout()?;
+    Ok(PreparedJsonDocument {
+        storage: guard_document(storage),
+        root: 0,
+    })
+}
+
+/// Checks borrowed input bytes as UTF-8, preserving the selected structured syntax diagnostic.
+fn decode_utf8<'a>(
+    input: &'a [u8],
+    issues: Option<&super::super::super::PreparedIssueMemory>,
+) -> Result<&'a str, SchemaIssue> {
+    std::str::from_utf8(input).map_err(|error| {
+        let offset = error.valid_up_to();
+        let detail = error.error_len().map_or_else(
+            || {
+                super::super::super::schema_issue::format_diagnostic_text(
+                    issues,
+                    format_args!("{UTF8_INCOMPLETE_SEQUENCE}{offset}"),
+                )
+            },
+            |width| {
+                super::super::super::schema_issue::format_diagnostic_text(
+                    issues,
+                    format_args!("{UTF8_INVALID_SEQUENCE}{width}{UTF8_BYTES_FROM_INDEX}{offset}"),
+                )
+            },
+        );
+        match detail {
+            Ok(detail) => SchemaIssue::new(SchemaIssueKind::PreparedJsonSyntax { detail }),
+            Err(issue) => issue,
+        }
+    })
+}
+
+/// Runs the common bounded grammar into an already-checked-out document generation.
+fn parse_document(
+    input: &[u8],
+    policy: ParsePolicy,
+    mut document: PreparedJsonDocument,
+    issues: Option<&super::super::super::PreparedIssueMemory>,
+    retain_members: bool,
+) -> Result<PreparedJsonDocument, SchemaIssue> {
+    if input.len() > policy.limits.bytes.get() {
+        return Err(exceeded(SchemaResource::Bytes));
+    }
+    let text = decode_utf8(input, issues)?;
+    let root = {
+        let storage = &mut **document.storage;
+        let mut arena = Arena {
+            nodes: &mut storage.nodes,
+            text: &mut storage.text,
+            retain_members,
+        };
+        parse_machine(
+            text,
+            policy,
+            &mut arena,
+            &mut storage.stack,
+            PathMode::Prepared(issues),
+        )?
+    };
+    document.root = root;
+    Ok(document)
+}
 
 impl PreparedJsonParserPool {
     /// Bytes per text owner sufficient for a syntax diagnostic or retained field
@@ -572,19 +809,26 @@ impl PreparedJsonParserPool {
         input_bytes.max(message_prefix + offset_digits)
     }
 
+    /// Reserves the physical document and counting-writer ownership before scanning input.
     pub(crate) fn reserve_parse(
         &self,
         policy: ParsePolicy,
     ) -> Result<PreparedJsonParseReservation, crate::memory::MemoryError> {
         let document = PreparedJsonDocument {
-            storage: Some(self.documents.try_checkout()?),
+            storage: guard_document(self.documents.try_checkout()?),
             root: 0,
         };
-        let writer = self.writers.admit_serde_counting(super::super::super::JsonWriterPolicy {
-            bytes: policy.limits.bytes,
-            depth: policy.limits.depth,
-        })?;
-        Ok(PreparedJsonParseReservation { policy, document, writer })
+        let writer = self
+            .writers
+            .admit_serde_counting(super::super::super::JsonWriterPolicy {
+                bytes: policy.limits.bytes,
+                depth: policy.limits.depth,
+            })?;
+        Ok(PreparedJsonParseReservation {
+            policy,
+            document,
+            writer,
+        })
     }
     /// Borrow the diagnostic service selected for its admitted writers.
     #[doc(hidden)]
@@ -592,6 +836,7 @@ impl PreparedJsonParserPool {
     pub fn issue_memory(&self) -> Option<&super::super::super::PreparedIssueMemory> {
         self.writers.issue_memory()
     }
+    /// Admits a managed string document for a property name before object child callbacks begin.
     pub(crate) fn prepare_name(
         &self,
         name: &str,
@@ -601,6 +846,7 @@ impl PreparedJsonParserPool {
         let root = document.node(AssemblyKind::String(name), 1)?;
         super::super::super::PreparedJsonString::new(document.finish_merge_for_writer(root)?)
     }
+    /// Copies the selected native JSON template into admitted managed backing, retaining independent physical and logical bounds.
     pub(crate) fn copy_native_template(
         &self,
         value: &JsonValue,
@@ -610,6 +856,7 @@ impl PreparedJsonParserPool {
         let root = document.copy_native(value, 1)?;
         document.finish(root)
     }
+    /// Parses retained writer bytes into the already-admitted document, preserving the selected bounded double-pass behavior.
     pub(crate) fn assemble_bytes(
         &self,
         values: &[u8],
@@ -644,10 +891,7 @@ impl PreparedJsonParserPool {
         if encoded > policy.limits.bytes.get() {
             return Err(exceeded(SchemaResource::Bytes));
         }
-        let storage = document
-            .storage
-            .as_deref_mut()
-            .ok_or_else(|| SchemaIssue::new(SchemaIssueKind::InvalidDefinition))?;
+        let storage = &mut **document.storage;
         if required_nodes > storage.nodes.capacity() {
             return Err(SchemaIssue::new(SchemaIssueKind::Memory(
                 MemoryError::NoSlot,
@@ -664,6 +908,7 @@ impl PreparedJsonParserPool {
         let mut arena = Arena {
             nodes: &mut storage.nodes,
             text: &mut storage.text,
+            retain_members: false,
         };
         document.root = arena.add(ManagedKind::Array)?;
         for value in values {
@@ -685,32 +930,42 @@ impl PreparedJsonParserPool {
         Ok(document.share())
     }
     /// Prepare all arena/text/stack slots; writer pool backing is separately supplied.
+    ///
+    /// # Errors
+    /// Returns a memory error if the selected region cannot prepare document slots, arenas, text and stacks.
     pub fn prepare(
         memory: &crate::memory::PreparedMemory<'static>,
         region: crate::memory::RegionId,
         capacity: PreparedJsonParserCapacity,
         writers: Arc<super::super::super::PreparedJsonWriterPool>,
     ) -> Result<Self, crate::memory::MemoryError> {
-        let _ = capacity.storage_bytes()?;
-        let documents = memory.slots(region, capacity.documents, |_| {
-            Ok(DocumentStorage {
-                nodes: crate::memory::FixedVector::prepare(
-                    memory.allocator(region)?,
-                    capacity.nodes_per_document,
-                )?,
-                text: memory.buffer(
-                    region,
-                    crate::memory::Bytes::new(capacity.text_bytes_per_document),
-                )?,
-                stack: crate::memory::FixedVector::prepare(
-                    memory.allocator(region)?,
-                    capacity.depth_per_document,
-                )?,
-            })
-        })?;
-        Ok(Self { documents, writers })
+        let documents = prepare_documents(memory, region, capacity)?;
+        Ok(Self {
+            documents,
+            writers: CountingWriters::Ordinary(writers),
+        })
+    }
+
+    /// Retain the counting writer in caller-selected construction storage.
+    ///
+    /// # Errors
+    /// Returns a memory error if the selected region cannot prepare document slots, arenas, text and stacks.
+    pub fn prepare_with_prepared_writer(
+        memory: &crate::memory::PreparedMemory<'static>,
+        region: crate::memory::RegionId,
+        capacity: PreparedJsonParserCapacity,
+        writers: crate::memory::SharedFrameValue<super::super::super::PreparedJsonWriterPool>,
+    ) -> Result<Self, crate::memory::MemoryError> {
+        let documents = prepare_documents(memory, region, capacity)?;
+        Ok(Self {
+            documents,
+            writers: CountingWriters::Prepared(writers),
+        })
     }
     /// Parse text into an owned managed document and check normalized byte demand.
+    ///
+    /// # Errors
+    /// Returns a document/writer admission, JSON syntax, parse policy limit, or normalized-byte validation issue.
     pub fn parse(
         &self,
         text: &str,
@@ -719,6 +974,9 @@ impl PreparedJsonParserPool {
         self.parse_bytes(text.as_bytes(), policy)
     }
     /// Admit all physical owners before validating and parsing the UTF-8 input.
+    ///
+    /// # Errors
+    /// Returns a document/writer admission, UTF-8/JSON syntax, parse policy limit, or normalized-byte validation issue.
     pub fn parse_bytes(
         &self,
         input: &[u8],
@@ -728,16 +986,11 @@ impl PreparedJsonParserPool {
         let writer = self.counting_writer(policy)?;
         Self::parse_admitted(input, policy, document, writer)
     }
+    /// Checks out a complete node/text/stack document generation before any input work begins.
     fn reserve_document(&self) -> Result<PreparedJsonDocument, SchemaIssue> {
-        let storage = self
-            .documents
-            .checkout()
-            .map_err(|_| exceeded(SchemaResource::JsonDocuments))?;
-        Ok(PreparedJsonDocument {
-            storage: Some(storage),
-            root: 0,
-        })
+        reserve_document_slot(&self.documents).map_err(|_| exceeded(SchemaResource::JsonDocuments))
     }
+    /// Obtains the selected byte-counting writer used for representation-size admission.
     fn counting_writer(
         &self,
         policy: ParsePolicy,
@@ -749,58 +1002,23 @@ impl PreparedJsonParserPool {
             })
             .map_err(|_| exceeded(SchemaResource::RepresentationChecks))
     }
+    /// Runs parsing with the document and writer ownership already held by the admission object.
     fn parse_admitted(
         input: &[u8],
         policy: ParsePolicy,
-        mut document: PreparedJsonDocument,
+        document: PreparedJsonDocument,
         mut writer: super::super::super::JsonWriter,
     ) -> Result<PreparedJsonDocument, SchemaIssue> {
-        if input.len() > policy.limits.bytes.get() {
-            return Err(exceeded(SchemaResource::Bytes));
-        }
-        let text = std::str::from_utf8(input).map_err(|error| {
-            let offset = error.valid_up_to();
-            let memory = writer.issue_memory();
-            let detail = if let Some(width) = error.error_len() {
-                super::super::super::schema_issue::format_diagnostic_text(
-                    memory,
-                    format_args!("{UTF8_INVALID_SEQUENCE}{width}{UTF8_BYTES_FROM_INDEX}{offset}"),
-                )
-            } else {
-                super::super::super::schema_issue::format_diagnostic_text(
-                    memory,
-                    format_args!("{UTF8_INCOMPLETE_SEQUENCE}{offset}"),
-                )
-            };
-            match detail {
-                Ok(detail) => SchemaIssue::new(SchemaIssueKind::PreparedJsonSyntax { detail }),
-                Err(issue) => issue,
-            }
-        })?;
-        let root = {
-            let storage = document
-                .storage
-                .as_deref_mut()
-                .ok_or_else(|| SchemaIssue::new(SchemaIssueKind::InvalidDefinition))?;
-            let mut arena = Arena {
-                nodes: &mut storage.nodes,
-                text: &mut storage.text,
-            };
-            parse_machine(
-                text,
-                policy,
-                &mut arena,
-                &mut storage.stack,
-                PathMode::Prepared(writer.issue_memory()),
-            )?
-        };
-        document.root = root;
+        let document = parse_document(input, policy, document, writer.issue_memory(), false)?;
         document.write_to(&mut writer)?;
         writer.finish_sink()?;
         Ok(document)
     }
     /// Assemble one managed array from encoded children without a DOM conversion.
     /// The document and normalized counting writer are admitted before any child factory.
+    ///
+    /// # Errors
+    /// Returns an admission, collection/node/depth limit, child callback, subtree copy, or writer issue.
     pub fn assemble_array(
         &self,
         count: usize,
@@ -822,10 +1040,7 @@ impl PreparedJsonParserPool {
             return Err(exceeded(SchemaResource::Depth));
         }
         {
-            let storage = document
-                .storage
-                .as_deref_mut()
-                .ok_or_else(|| SchemaIssue::new(SchemaIssueKind::InvalidDefinition))?;
+            let storage = &mut **document.storage;
             if minimum_nodes > storage.nodes.capacity() {
                 return Err(SchemaIssue::new(SchemaIssueKind::Memory(
                     MemoryError::NoSlot,
@@ -834,19 +1049,18 @@ impl PreparedJsonParserPool {
             let mut arena = Arena {
                 nodes: &mut storage.nodes,
                 text: &mut storage.text,
+                retain_members: false,
             };
             document.root = arena.add(ManagedKind::Array)?;
         }
         let mut nodes = 1usize;
         for index in 0..count {
             let value = child(index)?;
-            let storage = document
-                .storage
-                .as_deref_mut()
-                .ok_or_else(|| SchemaIssue::new(SchemaIssueKind::InvalidDefinition))?;
+            let storage = &mut **document.storage;
             let mut arena = Arena {
                 nodes: &mut storage.nodes,
                 text: &mut storage.text,
+                retain_members: false,
             };
             arena.copy_subtree(
                 value.storage(),
@@ -870,6 +1084,9 @@ impl PreparedJsonParserPool {
     /// Encode with a genuine direct-writer witness, then parse into one preadmitted document.
     /// This bounded double pass retains one document and two writer records concurrently;
     /// the witness also needs its physically prepared codec-boundary snapshots.
+    ///
+    /// # Errors
+    /// Returns a document/writer admission, codec writing, JSON parsing, or parse policy issue.
     pub fn encode_with<A: Send + 'static, Encoded: Send + 'static>(
         &self,
         codec: &super::super::super::PureCodec<A, Encoded>,
@@ -890,6 +1107,7 @@ impl PreparedJsonParserPool {
         let document = Self::parse_admitted(output.as_bytes(), policy, document, counting)?;
         Ok(document.share())
     }
+    /// Invokes the direct writer witness with pre-held document/writer/boundary backing, then parses its retained bytes into managed output.
     pub(crate) fn encode_with_writer_policy<A: Send + 'static, Encoded: Send + 'static>(
         &self,
         codec: &super::super::super::PureCodec<A, Encoded>,
@@ -920,39 +1138,104 @@ impl PreparedJsonParserPool {
         Ok(document.share())
     }
 }
+impl PreparedJsonReaderPool {
+    /// Prepare all arena/text/stack document slots; no writer pool is required.
+    ///
+    /// # Errors
+    /// Returns a memory error if the selected region cannot prepare document slots, arenas, text and stacks.
+    pub fn prepare(
+        memory: &crate::memory::PreparedMemory<'static>,
+        region: crate::memory::RegionId,
+        capacity: PreparedJsonParserCapacity,
+    ) -> Result<Self, crate::memory::MemoryError> {
+        Ok(Self {
+            documents: prepare_documents(memory, region, capacity)?,
+        })
+    }
+    /// Parse syntax only under the supplied input byte, width, node and depth
+    /// budgets, retaining every property in input order including duplicates.
+    ///
+    /// # Errors
+    /// Returns a physical admission, UTF-8/JSON syntax, diagnostic backing, or parse limit issue.
+    pub fn read_bytes(
+        &self,
+        input: &[u8],
+        limits: ParseLimits,
+        issues: &super::super::super::PreparedIssueMemory,
+    ) -> Result<PreparedJsonDocument, SchemaIssue> {
+        // Physical slot refusal is a capacity cause, not a logical JSON limit.
+        let document = reserve_document_slot(&self.documents)
+            .map_err(|error| SchemaIssue::new(SchemaIssueKind::Memory(error)))?;
+        let policy = ParsePolicy {
+            limits,
+            errors: SchemaErrorMode::First,
+            unknown_fields: UnknownFields::Ignore,
+            duplicate_fields: DuplicateFields::KeepFirst,
+        };
+        parse_document(input, policy, document, Some(issues), true)
+    }
+}
+/// Borrowed mutable node/text backing used while parsing or copying into one admitted document.
 struct Arena<'a> {
+    /// Arena nodes or shared invocation node counter retained for this operation.
     nodes: &'a mut crate::memory::FixedVector<'static, ManagedNode>,
+    /// Input text or decoded text backing borrowed or retained by this parser operation.
     text: &'a mut crate::memory::Buffer<'static>,
+    /// Whether object insertion retains member names and children in this arena.
+    retain_members: bool,
 }
 #[derive(Clone, Copy)]
+/// Selected copy limits and path-decoration policy applied to retained subtree transfer.
 struct CopySettings<'a> {
+    /// Logical byte, node, depth, collection, and issue bounds checked independently of physical backing.
     limits: ParseLimits,
+    /// Whether logical-limit issues are returned before subtree path decoration.
     unpathed_logical_limits: bool,
+    /// Whether copying checks caller logical limits in addition to actual destination capacity.
     enforce_logical_limits: bool,
+    /// Selected diagnostic backing or pre-admitted issue collection retained for this invocation.
     issues: Option<&'a super::super::super::PreparedIssueMemory>,
+    /// Optional enclosing element index prepended to subtree-copy failures.
     outer_index: Option<usize>,
 }
-pub(crate) struct PreparedDocumentAssembly {
+/// Exclusive document assembly retaining its prepared representation storage.
+pub struct PreparedDocumentAssembly {
+    /// Admitted output document retained until assembly finishes or is abandoned.
     document: PreparedJsonDocument,
+    /// Selected direct/counting writer or genuine witness retained through this operation.
     writer: super::super::super::JsonWriter,
+    /// Caller-selected logical limits, field behavior, and error-accumulation policy.
     policy: ParsePolicy,
 }
-pub(crate) struct PreparedArrayAssembly {
+/// Admitted incremental array assembly retaining its destination and child owners.
+pub struct PreparedArrayAssembly {
+    /// Admitted output document retained until assembly finishes or is abandoned.
     document: PreparedDocumentAssembly,
+    /// Root node index or root-value boundary state for the selected owned document.
     root: usize,
+    /// Arena nodes or shared invocation node counter retained for this operation.
     nodes: usize,
+    /// Number of children or bytes already charged to this container operation.
     count: usize,
 }
 #[derive(Clone, Copy)]
-pub(crate) enum AssemblyKind<'a> {
+/// Value role accepted by the prepared representation assembler.
+pub enum AssemblyKind<'a> {
+    /// A JSON null value with no scalar payload.
     Null,
-    Bool(bool),
-    Number(&'a str),
-    String(&'a str),
+    /// A JSON boolean scalar.
+    Bool(/** Boolean payload represented by this JSON node. */ bool),
+    /// A validated JSON number token.
+    Number(/** Borrowed exact number spelling retained by the surrounding managed document. */ &'a str),
+    /// A UTF-8 JSON string value.
+    String(/** Borrowed decoded string text, or the selected string-shape mismatch error. */ &'a str),
+    /// An ordered JSON array and its child values.
     Array,
+    /// A JSON object retaining its property names and child values.
     Object,
 }
 impl PreparedJsonParserPool {
+    /// Reserves actual managed array output backing before child encoders or values are appended.
     pub(crate) fn admit_array(
         &self,
         policy: ParsePolicy,
@@ -966,6 +1249,7 @@ impl PreparedJsonParserPool {
             count: 0,
         })
     }
+    /// Reserves actual output-document ownership before beginning assembly.
     pub(crate) fn admit_document(
         &self,
         policy: ParsePolicy,
@@ -978,6 +1262,7 @@ impl PreparedJsonParserPool {
     }
 }
 impl PreparedArrayAssembly {
+    /// Checks the promised collection count against logical limits and physical node capacity before child dispatch.
     pub(crate) fn preflight_count(&self, count: usize) -> Result<(), SchemaIssue> {
         if count > self.document.policy.limits.collection.get() {
             return Err(exceeded(SchemaResource::Width));
@@ -991,12 +1276,7 @@ impl PreparedArrayAssembly {
         if count > 0 && self.document.policy.limits.depth.get() < 2 {
             return Err(exceeded(SchemaResource::Depth));
         }
-        let storage = self
-            .document
-            .document
-            .storage
-            .as_deref()
-            .ok_or_else(|| SchemaIssue::new(SchemaIssueKind::InvalidDefinition))?;
+        let storage = &**self.document.document.storage;
         if nodes > storage.nodes.capacity() {
             return Err(SchemaIssue::new(SchemaIssueKind::Memory(
                 MemoryError::NoSlot,
@@ -1004,6 +1284,7 @@ impl PreparedArrayAssembly {
         }
         Ok(())
     }
+    /// Appends one admitted value/frame to its selected backing; bounded refusal remains a structured memory issue.
     pub(crate) fn push(
         &mut self,
         produce: impl FnOnce() -> Result<SharedPreparedJsonValue, SchemaIssue>,
@@ -1012,6 +1293,7 @@ impl PreparedArrayAssembly {
         let value = produce()?;
         self.push_value(value)
     }
+    /// Checks placement capacity and logical bounds before invoking the corresponding child encoder.
     pub(crate) fn preflight(&self) -> Result<(), SchemaIssue> {
         let next = self
             .count
@@ -1030,12 +1312,7 @@ impl PreparedArrayAssembly {
         {
             return Err(exceeded(SchemaResource::Steps));
         }
-        let storage = self
-            .document
-            .document
-            .storage
-            .as_deref()
-            .ok_or_else(|| SchemaIssue::new(SchemaIssueKind::InvalidDefinition))?;
+        let storage = &**self.document.document.storage;
         if storage.nodes.len() == storage.nodes.capacity() {
             return Err(SchemaIssue::new(SchemaIssueKind::Memory(
                 MemoryError::NoSlot,
@@ -1043,21 +1320,22 @@ impl PreparedArrayAssembly {
         }
         Ok(())
     }
-    pub(crate) fn push_value(&mut self, value: SharedPreparedJsonValue) -> Result<(), SchemaIssue> {
+    /// Copies one owned child subtree into admitted output, preserving retained sibling order and source issue paths.
+    pub(crate) fn push_value(
+        &mut self,
+        value: impl std::borrow::Borrow<SharedPreparedJsonValue>,
+    ) -> Result<(), SchemaIssue> {
+        let value: &SharedPreparedJsonValue = std::borrow::Borrow::borrow(&value);
         self.preflight()?;
         let next = self
             .count
             .checked_add(1)
             .ok_or_else(|| exceeded(SchemaResource::Width))?;
-        let storage = self
-            .document
-            .document
-            .storage
-            .as_deref_mut()
-            .ok_or_else(|| SchemaIssue::new(SchemaIssueKind::InvalidDefinition))?;
+        let storage = &mut **self.document.document.storage;
         let mut arena = Arena {
             nodes: &mut storage.nodes,
             text: &mut storage.text,
+            retain_members: false,
         };
         arena.copy_subtree(
             value.storage(),
@@ -1076,11 +1354,13 @@ impl PreparedArrayAssembly {
         self.count = next;
         Ok(())
     }
+    /// Publishes the completed admitted output after checking its promised value/container boundary.
     pub(crate) fn finish(self) -> Result<SharedPreparedJsonValue, SchemaIssue> {
         self.document.finish(self.root)
     }
 }
 impl PreparedDocumentAssembly {
+    /// Merges one named child into existing admitted object backing using the selected duplicate behavior.
     pub(crate) fn merge_object_insert(
         &mut self,
         target: usize,
@@ -1123,6 +1403,7 @@ impl PreparedDocumentAssembly {
         }
         Ok(root)
     }
+    /// Appends a copied child to the retained managed container without changing prior sibling order.
     fn merge_append(
         &mut self,
         target: usize,
@@ -1130,15 +1411,12 @@ impl PreparedDocumentAssembly {
         name: Option<&str>,
         fallback: Option<&super::super::super::PreparedIssueMemory>,
     ) -> Result<(), SchemaIssue> {
-        let storage = self
-            .document
-            .storage
-            .as_deref_mut()
-            .ok_or_else(|| SchemaIssue::new(SchemaIssueKind::InvalidDefinition))?;
+        let storage = &mut **self.document.storage;
         let mut nodes = storage.nodes.len();
         let mut arena = Arena {
             nodes: &mut storage.nodes,
             text: &mut storage.text,
+            retain_members: false,
         };
         let span = if let Some(name) = name {
             let start = arena.text.len();
@@ -1221,6 +1499,7 @@ impl PreparedDocumentAssembly {
             Err(SchemaIssue::new(SchemaIssueKind::MergeConflict))
         }
     }
+    /// Copies native JSON nodes/text into this already-admitted arena under the selected logical/physical limits.
     fn copy_native(&mut self, value: &JsonValue, depth: usize) -> Result<usize, SchemaIssue> {
         let kind = match value {
             JsonValue::Null => AssemblyKind::Null,
@@ -1260,6 +1539,7 @@ impl PreparedDocumentAssembly {
         }
         Ok(root)
     }
+    /// Borrows the arena node at the selected index, returning absence for invalid identity.
     pub(crate) fn node(
         &mut self,
         kind: AssemblyKind<'_>,
@@ -1273,17 +1553,14 @@ impl PreparedDocumentAssembly {
         if depth > self.policy.limits.depth.get() {
             return Err(exceeded(SchemaResource::Depth));
         }
-        let storage = self
-            .document
-            .storage
-            .as_deref_mut()
-            .ok_or_else(|| SchemaIssue::new(SchemaIssueKind::InvalidDefinition))?;
+        let storage = &mut **self.document.storage;
         if storage.nodes.len() >= self.policy.limits.nodes.get() {
             return Err(exceeded(SchemaResource::Steps));
         }
         let mut arena = Arena {
             nodes: &mut storage.nodes,
             text: &mut storage.text,
+            retain_members: false,
         };
         let managed = match kind {
             AssemblyKind::Null => ManagedKind::Null,
@@ -1314,20 +1591,18 @@ impl PreparedDocumentAssembly {
         };
         arena.add(managed)
     }
+    /// Links one admitted child to its parent, updating parent, sibling, name, and child-count metadata.
     pub(crate) fn append(
         &mut self,
         parent: usize,
         child: usize,
         name: Option<&str>,
     ) -> Result<(), SchemaIssue> {
-        let storage = self
-            .document
-            .storage
-            .as_deref_mut()
-            .ok_or_else(|| SchemaIssue::new(SchemaIssueKind::InvalidDefinition))?;
+        let storage = &mut **self.document.storage;
         let mut arena = Arena {
             nodes: &mut storage.nodes,
             text: &mut storage.text,
+            retain_members: false,
         };
         let parent_node = *arena.node(parent)?;
         if child <= parent
@@ -1361,23 +1636,17 @@ impl PreparedDocumentAssembly {
         };
         arena.append(parent, child, name)
     }
+    /// Borrows representation-independent node or diagnostic data while its actual owner remains live.
     pub(crate) fn view(&self, index: usize) -> Result<PreparedJsonValue<'_>, SchemaIssue> {
-        let storage = self
-            .document
-            .storage
-            .as_deref()
-            .ok_or_else(|| SchemaIssue::new(SchemaIssueKind::InvalidDefinition))?;
+        let storage = &**self.document.storage;
         storage
             .node(index)
             .ok_or_else(|| SchemaIssue::new(SchemaIssueKind::InvalidDefinition))?;
         Ok(PreparedJsonValue { storage, index })
     }
+    /// Publishes the completed admitted output after checking its promised value/container boundary.
     pub(crate) fn finish(mut self, root: usize) -> Result<SharedPreparedJsonValue, SchemaIssue> {
-        let storage = self
-            .document
-            .storage
-            .as_deref()
-            .ok_or_else(|| SchemaIssue::new(SchemaIssueKind::InvalidDefinition))?;
+        let storage = &**self.document.storage;
         if storage.node(root).is_none_or(|node| node.parent.is_some()) {
             return Err(SchemaIssue::new(SchemaIssueKind::InvalidDefinition));
         }
@@ -1408,10 +1677,7 @@ impl PreparedDocumentAssembly {
             writer,
             policy,
         } = self;
-        let storage = document
-            .storage
-            .as_deref()
-            .ok_or_else(|| SchemaIssue::new(SchemaIssueKind::InvalidDefinition))?;
+        let storage = &**document.storage;
         if storage.node(root).is_none_or(|node| node.parent.is_some()) {
             return Err(SchemaIssue::new(SchemaIssueKind::InvalidDefinition));
         }
@@ -1431,11 +1697,7 @@ impl PreparedDocumentAssembly {
         mut self,
         root: usize,
     ) -> Result<SharedPreparedJsonValue, SchemaIssue> {
-        let storage = self
-            .document
-            .storage
-            .as_deref()
-            .ok_or_else(|| SchemaIssue::new(SchemaIssueKind::InvalidDefinition))?;
+        let storage = &**self.document.storage;
         if storage.node(root).is_none_or(|node| node.parent.is_some()) {
             return Err(SchemaIssue::new(SchemaIssueKind::InvalidDefinition));
         }
@@ -1444,25 +1706,30 @@ impl PreparedDocumentAssembly {
     }
 }
 #[doc(hidden)]
+/// Admitted incremental object assembly with bounded property and child storage.
 pub struct PreparedObjectAssembly {
+    /// Admitted output document retained until assembly finishes or is abandoned.
     document: PreparedJsonDocument,
+    /// Selected direct/counting writer or genuine witness retained through this operation.
     writer: super::super::super::JsonWriter,
+    /// Caller-selected logical limits, field behavior, and error-accumulation policy.
     policy: ParsePolicy,
+    /// Arena nodes or shared invocation node counter retained for this operation.
     nodes: usize,
+    /// Retained object fields or typed field definitions in the selected representation order.
     fields: usize,
 }
 impl PreparedJsonParserPool {
     #[doc(hidden)]
+    /// Reserve the complete destination storage required for assembling an object.
     pub fn admit_object(&self, policy: ParsePolicy) -> Result<PreparedObjectAssembly, SchemaIssue> {
         let mut document = self.reserve_document()?;
         let writer = self.counting_writer(policy)?;
-        let storage = document
-            .storage
-            .as_deref_mut()
-            .ok_or_else(|| SchemaIssue::new(SchemaIssueKind::InvalidDefinition))?;
+        let storage = &mut **document.storage;
         let mut arena = Arena {
             nodes: &mut storage.nodes,
             text: &mut storage.text,
+            retain_members: false,
         };
         document.root = arena.add(ManagedKind::Object)?;
         Ok(PreparedObjectAssembly {
@@ -1475,15 +1742,12 @@ impl PreparedJsonParserPool {
     }
 }
 impl PreparedObjectAssembly {
+    /// Checks guaranteed emitted names, total name bytes, and minimum object backing before field callbacks run.
     pub(crate) fn preflight_names<'a>(
         &self,
         names: impl Iterator<Item = &'a str>,
     ) -> Result<usize, SchemaIssue> {
-        let storage = self
-            .document
-            .storage
-            .as_deref()
-            .ok_or_else(|| SchemaIssue::new(SchemaIssueKind::InvalidDefinition))?;
+        let storage = &**self.document.storage;
         let mut count = 0usize;
         let mut bytes = storage.text.len();
         for name in names {
@@ -1521,6 +1785,7 @@ impl PreparedObjectAssembly {
         }
         Ok(count)
     }
+    /// Copies a string member into the admitted object while checking duplicate and placement rules.
     pub(crate) fn insert_string(&mut self, name: &str, value: &str) -> Result<(), SchemaIssue> {
         let next = self
             .fields
@@ -1539,11 +1804,7 @@ impl PreparedObjectAssembly {
         {
             return Err(exceeded(SchemaResource::Steps));
         }
-        let storage = self
-            .document
-            .storage
-            .as_deref_mut()
-            .ok_or_else(|| SchemaIssue::new(SchemaIssueKind::InvalidDefinition))?;
+        let storage = &mut **self.document.storage;
         if storage.nodes.len() == storage.nodes.capacity() {
             return Err(SchemaIssue::new(SchemaIssueKind::Memory(
                 MemoryError::NoSlot,
@@ -1570,6 +1831,7 @@ impl PreparedObjectAssembly {
         let mut arena = Arena {
             nodes: &mut storage.nodes,
             text: &mut storage.text,
+            retain_members: false,
         };
         let child = arena.add(ManagedKind::String(value))?;
         arena.append(self.document.root, child, Some(name))?;
@@ -1577,6 +1839,7 @@ impl PreparedObjectAssembly {
         self.fields = next;
         Ok(())
     }
+    /// Checks placement capacity and logical bounds before invoking the corresponding child encoder.
     pub(crate) fn preflight(&self, name: &str) -> Result<(), SchemaIssue> {
         let next = self
             .fields
@@ -1595,11 +1858,7 @@ impl PreparedObjectAssembly {
         {
             return Err(exceeded(SchemaResource::Steps));
         }
-        let storage = self
-            .document
-            .storage
-            .as_deref()
-            .ok_or_else(|| SchemaIssue::new(SchemaIssueKind::InvalidDefinition))?;
+        let storage = &**self.document.storage;
         if storage.nodes.len() == storage.nodes.capacity() {
             return Err(SchemaIssue::new(SchemaIssueKind::Memory(
                 MemoryError::NoSlot,
@@ -1618,6 +1877,7 @@ impl PreparedObjectAssembly {
         }
         Ok(())
     }
+    /// Copies one encoded child subtree into the admitted named-member destination.
     pub(crate) fn insert_value(
         &mut self,
         name: &str,
@@ -1627,6 +1887,7 @@ impl PreparedObjectAssembly {
         self.insert(name, || Ok(value))
     }
     #[doc(hidden)]
+    /// Insert one named child value into the admitted object assembly.
     pub fn insert(
         &mut self,
         name: &str,
@@ -1649,11 +1910,7 @@ impl PreparedObjectAssembly {
         {
             return Err(exceeded(SchemaResource::Steps));
         }
-        let storage = self
-            .document
-            .storage
-            .as_deref_mut()
-            .ok_or_else(|| SchemaIssue::new(SchemaIssueKind::InvalidDefinition))?;
+        let storage = &mut **self.document.storage;
         if storage.nodes.len() == storage.nodes.capacity() {
             return Err(SchemaIssue::new(SchemaIssueKind::Memory(
                 MemoryError::NoSlot,
@@ -1669,14 +1926,11 @@ impl PreparedObjectAssembly {
             end: storage.text.len(),
         };
         let value = encode()?;
-        let storage = self
-            .document
-            .storage
-            .as_deref_mut()
-            .ok_or_else(|| SchemaIssue::new(SchemaIssueKind::InvalidDefinition))?;
+        let storage = &mut **self.document.storage;
         let mut arena = Arena {
             nodes: &mut storage.nodes,
             text: &mut storage.text,
+            retain_members: false,
         };
         arena.copy_subtree(
             value.storage(),
@@ -1696,6 +1950,7 @@ impl PreparedObjectAssembly {
         Ok(())
     }
     #[doc(hidden)]
+    /// Publish the completed object as a retained prepared JSON value.
     pub fn finish(mut self) -> Result<SharedPreparedJsonValue, SchemaIssue> {
         self.document.write_to(&mut self.writer)?;
         self.writer.finish_sink()?;
@@ -1703,18 +1958,21 @@ impl PreparedObjectAssembly {
     }
 }
 impl Arena<'_> {
+    /// Borrows the arena node at the selected index, returning absence for invalid identity.
     fn node(&self, index: usize) -> Result<&ManagedNode, SchemaIssue> {
         self.nodes
             .as_slice()
             .get(index)
             .ok_or_else(|| SchemaIssue::new(SchemaIssueKind::InvalidDefinition))
     }
+    /// Borrows the checked node index mutably while the arena's backing is exclusively held.
     fn node_mut(&mut self, index: usize) -> Result<&mut ManagedNode, SchemaIssue> {
         self.nodes
             .as_mut_slice()
             .get_mut(index)
             .ok_or_else(|| SchemaIssue::new(SchemaIssueKind::InvalidDefinition))
     }
+    /// Borrows a checked UTF-8 span from the retained input or document text backing.
     fn text(&self, span: TextSpan) -> Result<&str, SchemaIssue> {
         std::str::from_utf8(
             self.text
@@ -1724,6 +1982,7 @@ impl Arena<'_> {
         )
         .map_err(|_| SchemaIssue::new(SchemaIssueKind::InvalidDefinition))
     }
+    /// Adds one node/field definition after its selected capacity and definition checks.
     fn add(&mut self, kind: ManagedKind) -> Result<usize, SchemaIssue> {
         let index = self.nodes.len();
         self.nodes
@@ -1739,6 +1998,7 @@ impl Arena<'_> {
             .map_err(|_| SchemaIssue::new(SchemaIssueKind::Memory(MemoryError::NoSlot)))?;
         Ok(index)
     }
+    /// Copies selected retained text bytes into destination backing and returns the destination span.
     fn copy_span(
         &mut self,
         source: &DocumentStorage,
@@ -1758,6 +2018,7 @@ impl Arena<'_> {
             end: self.text.len(),
         })
     }
+    /// Copies the selected retained subtree iteratively, honoring destination bounds and selected error-path policy.
     fn copy_subtree(
         &mut self,
         source: &DocumentStorage,
@@ -1845,36 +2106,10 @@ impl Arena<'_> {
                 }
             }
         })();
-        result.map_err(|issue| {
-            if settings.unpathed_logical_limits
-                && matches!(
-                    issue.kind(),
-                    SchemaIssueKind::LimitExceeded {
-                        resource: SchemaResource::Depth
-                            | SchemaResource::Steps
-                            | SchemaResource::Width
-                    }
-                )
-            {
-                issue
-            } else {
-                let (issue, refused) =
-                    source.locate_subtree(source_root, source_index, issue, settings.issues);
-                if refused {
-                    issue
-                } else if let Some(index) = settings.outer_index {
-                    super::super::super::parse_context::selected_issue_at_control(
-                        settings.issues,
-                        issue,
-                        super::super::super::IssueSegment::Index(index),
-                    )
-                    .0
-                } else {
-                    issue
-                }
-            }
-        })
+        result
+            .map_err(|issue| locate_copy_issue(source, source_root, source_index, settings, issue))
     }
+    /// Links one admitted child to its parent, updating parent, sibling, name, and child-count metadata.
     fn append(
         &mut self,
         parent: usize,
@@ -1901,11 +2136,52 @@ impl Arena<'_> {
         Ok(())
     }
 }
+
+/// Prepends source subtree/outer-element location to copy failure without hiding physical storage refusal.
+fn locate_copy_issue(
+    source: &DocumentStorage,
+    source_root: usize,
+    source_index: usize,
+    settings: CopySettings<'_>,
+    issue: SchemaIssue,
+) -> SchemaIssue {
+    if settings.unpathed_logical_limits
+        && matches!(
+            issue.kind(),
+            SchemaIssueKind::LimitExceeded {
+                resource: SchemaResource::Depth | SchemaResource::Steps | SchemaResource::Width
+            }
+        )
+    {
+        issue
+    } else {
+        let (issue, refused) =
+            source.locate_subtree(source_root, source_index, issue, settings.issues);
+        if refused {
+            issue
+        } else if let Some(index) = settings.outer_index {
+            super::super::super::parse_context::selected_issue_at_control(
+                settings.issues,
+                issue,
+                super::super::super::IssueSegment::Index(index),
+            )
+            .0
+        } else {
+            issue
+        }
+    }
+}
+
 impl Backend for Arena<'_> {
+    /// Backend-owned encoded value representation.
     type Value = usize;
+    /// Backend-owned decoded object key or string text.
     type Key = TextSpan;
+    /// Backend array accumulator holding parsed children.
     type Array = usize;
+    /// Backend object accumulator holding named children.
     type Object = usize;
+    /// Decodes quoted text into the selected backend's owned key/text representation.
     fn string(&mut self, token: &str) -> Result<TextSpan, StringDecodeError> {
         decode_quoted(token, |_| Ok(()))?;
         let start = self.text.len();
@@ -1919,9 +2195,11 @@ impl Backend for Arena<'_> {
             end: self.text.len(),
         })
     }
+    /// Turns an owned decoded key/text representation into a JSON string node without rescanning its token.
     fn string_value(&mut self, value: TextSpan) -> Result<usize, SchemaIssue> {
         self.add(ManagedKind::String(value))
     }
+    /// Parses a non-container token into the selected backend while preserving explicit storage failure versus syntax failure.
     fn scalar(&mut self, token: &str) -> Result<usize, Option<SchemaIssue>> {
         let kind = match token {
             "null" => ManagedKind::Null,
@@ -1941,18 +2219,23 @@ impl Backend for Arena<'_> {
         };
         self.add(kind).map_err(Some)
     }
+    /// Starts an empty array accumulator in the selected backend.
     fn array(&mut self) -> Result<usize, SchemaIssue> {
         self.add(ManagedKind::Array)
     }
+    /// Starts an empty object accumulator in the selected backend.
     fn object(&mut self) -> Result<usize, SchemaIssue> {
         self.add(ManagedKind::Object)
     }
+    /// Returns the retained child count used for logical collection-width admission.
     fn array_len(&self, array: &usize) -> Result<usize, SchemaIssue> {
         Ok(self.node(*array)?.len)
     }
+    /// Adds one parsed child after width admission, transferring its ownership into the parent array.
     fn array_push(&mut self, array: &mut usize, value: usize) -> Result<(), SchemaIssue> {
         self.append(*array, value, None)
     }
+    /// Applies duplicate-member policy and transfers a parsed named child into the retained object.
     fn object_insert(
         &mut self,
         object: &mut usize,
@@ -1961,6 +2244,9 @@ impl Backend for Arena<'_> {
         policy: DuplicateFields,
         mode: PathMode<'_>,
     ) -> Result<(), SchemaIssue> {
+        if self.retain_members {
+            return self.append(*object, value, Some(key));
+        }
         let mut previous = None;
         let mut cursor = self.node(*object)?.first;
         while let Some(index) = cursor {
@@ -2011,12 +2297,15 @@ impl Backend for Arena<'_> {
         }
         self.append(*object, value, Some(key))
     }
+    /// Completes the backend array accumulator as one owned encoded value.
     fn array_value(&mut self, array: usize) -> Result<usize, SchemaIssue> {
         Ok(array)
     }
+    /// Completes the backend object accumulator as one owned encoded value.
     fn object_value(&mut self, object: usize) -> Result<usize, SchemaIssue> {
         Ok(object)
     }
+    /// Borrows a decoded object key so equality/path checks do not require another string owner.
     fn key_text<'a>(&'a self, key: &'a TextSpan) -> Result<&'a str, SchemaIssue> {
         self.text(*key)
     }

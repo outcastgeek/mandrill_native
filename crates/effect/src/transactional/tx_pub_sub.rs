@@ -2,7 +2,7 @@
 
 use super::internal::journal::JournalError;
 use super::{Transaction, TransactionDomain, TransactionDomainError, TxRef, TxValue};
-use crate::{Chunk, Effect, Release, Stream};
+use crate::{Chunk, Effect, Exit, Stream};
 use crate::{effect, effect_map, effect_try_future, effect_try_sync, transaction};
 use event_listener::Event;
 use futures_util::future::select;
@@ -23,7 +23,7 @@ pub enum TxPubSubOverflow {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-/// A publication, capacity, or lifecycle failure in transactional PubSub.
+/// A publication, capacity, or lifecycle failure in transactional `PubSub`.
 pub enum TxPubSubError {
     /// The configured capacity has been reached.
     Full,
@@ -110,6 +110,8 @@ impl<T: TxValue> TxPubSub<T> {
     ///
     /// # Returns
     /// Type: `Result<Self, TransactionDomainError>`.
+    /// # Errors
+    /// Returns the selected transaction domain's cell capacity, identity or memory admission refusal.
     pub fn new(
         domain: &TransactionDomain,
         capacity: NonZeroUsize,
@@ -227,21 +229,29 @@ impl<T: TxValue> TxPubSub<T> {
     /// Returns a scoped stream with the declared item, error, and environment types.
     pub fn stream<R: Send + Sync + 'static>(
         &self,
+        storage: &crate::EffectConstruction<R, TxPubSubError>,
+        cleanup: &crate::PreparedCleanupConfig<TxPubSubError>,
     ) -> Stream<(NonZeroU64, Arc<T>), TxPubSubError, R> {
-        Stream::from_pull(
-            self.subscribe::<R>(),
-            |resource| {
-                let __dsl_program = resource.access(|subscription| subscription.clone());
+        let construction = crate::effect! { retain_construction; storage: &storage, };
+        crate::stream! {pull_future;
+            storage: storage,
+            cleanup: cleanup,
+            pull: self.subscribe::<R>(),
+            read: move |resource| {
+                let construction = construction.clone();
+                effect! {
+                let construction = construction.clone(); let resource = resource.try_clone(); let storage = construction?;
+                let resource = crate::effect_from_result! { once; result: resource.map_err(storage.on_capacity), }?;
+                let __dsl_program = resource.access(&storage, std::clone::Clone::clone);
                 effect! { let subscription = __dsl_program.clone()?; {
-                    effect_map! { program: subscription.next(), map: |value| Chunk::Values(vec![value]), }
-                }? }
+                    effect_map! { program: subscription.next(), map: Chunk::One, }
+                }? }? }
             },
-            |subscription| {
-                Release::sync(move || {
-                    let _ = subscription.dispose();
-                })
+            release: |subscription, _, _, _| {
+                let _disposed=subscription.dispose();
+                std::future::ready(Exit::Success(()))
             },
-        )
+        }
     }
 }
 
@@ -338,15 +348,18 @@ impl<T: TxValue> TxPubSubSubscription<T> {
                             .find(|(sequence, _)| sequence.get() > *cursor)
                         {
                             *cursor = sequence.get();
-                            return Ok((*sequence, Arc::clone(value)));
+                            let item = (*sequence, Arc::clone(value));
+                            drop(cursor);
+                            return Ok(item);
                         }
+                        drop(cursor);
                     }
                     if subscription.inner.disposed.load(Ordering::Acquire) {
                         return Err(TxPubSubError::Disposed);
                     }
                     let _ = select(
-                        Box::pin(changed),
-                        Box::pin(select(Box::pin(closed), Box::pin(cancellation.cancelled()))),
+                        std::pin::pin!(changed),
+                        std::pin::pin!(select(std::pin::pin!(closed), std::pin::pin!(cancellation.cancelled()))),
                     )
                     .await;
                     if cancellation.is_requested() {

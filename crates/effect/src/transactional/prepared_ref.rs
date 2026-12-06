@@ -15,6 +15,7 @@ use std::sync::Arc;
 pub use super::internal::value::PreparedTxValue;
 
 /// Startup pool of immutable transaction payload frames for one value type.
+///
 /// Size for committed values, pending replacements, and old snapshots still
 /// retained by transactions or readers. Any pointees owned separately by `T`
 /// retain their own allocation and lifetime contract.
@@ -25,11 +26,20 @@ pub struct PreparedTxValuePool<T: TxValue> {
 
 impl<T: TxValue> PreparedTxValuePool<T> {
     /// Actual payload and frame bookkeeping bytes. Region allocator overhead is additional.
+    ///
+    /// # Errors
+    ///
+    /// Returns arithmetic overflow or invalid layout for unrepresentable value
+    /// counts or payload layouts.
     pub fn storage_bytes(values: NonZeroUsize) -> Result<Bytes, MemoryError> {
         FramePool::storage_bytes(values.get(), Layout::new::<T>())
     }
 
     /// Prepare all payload backing in the selected region before execution.
+    ///
+    /// # Errors
+    ///
+    /// Propagates selected-region layout, allocation and frame-pool failures.
     pub fn prepare(
         memory: &PreparedMemory<'static>,
         region: RegionId,
@@ -44,6 +54,11 @@ impl<T: TxValue> PreparedTxValuePool<T> {
     }
 
     /// Retain the same prepared pool.
+    ///
+    /// # Errors
+    ///
+    /// Returns a memory refusal if retained regional ownership cannot be copied.
+    /// The original owner and its stored value remain unchanged.
     pub fn try_clone(&self) -> Result<Self, MemoryError> {
         Ok(Self {
             frames: self.frames.try_clone()?,
@@ -60,6 +75,11 @@ impl<T: TxValue> PreparedTxValuePool<T> {
     }
 
     /// Move an immutable value into a reserved frame, returning it on refusal.
+    ///
+    /// # Errors
+    ///
+    /// Returns the memory refusal together with the untouched input value if no
+    /// payload frame can be reserved.
     pub fn try_store(&self, value: T) -> Result<PreparedTxValue<T>, (MemoryError, T)> {
         match self.reserve() {
             Ok(reservation) => Ok(PreparedTxValue::publish(reservation, value)),
@@ -78,6 +98,11 @@ pub struct PreparedTxRef<T: TxValue> {
 impl TransactionDomain {
     /// Create a reference at startup with an actual regional initial payload.
     /// Later journal evaluations reuse the selected pool and reference handle.
+    ///
+    /// # Errors
+    ///
+    /// Returns a domain capacity or identity error, or a memory refusal when
+    /// the initial payload or domain cell cannot be admitted.
     pub fn reference_prepared<T: TxValue>(
         &self,
         initial: T,
@@ -93,6 +118,11 @@ impl TransactionDomain {
 
 impl<T: TxValue> PreparedTxRef<T> {
     /// Retain the same reference and value pool without copying its value.
+    ///
+    /// # Errors
+    ///
+    /// Returns a memory refusal if retained regional ownership cannot be copied.
+    /// The original owner and its stored value remain unchanged.
     pub fn try_clone(&self) -> Result<Self, MemoryError> {
         Ok(Self {
             handle: Arc::clone(&self.handle),
@@ -133,6 +163,12 @@ impl<T: TxValue> PreparedTxRef<T> {
 
     /// Build a reusable update description. Every attempt reserves the replacement
     /// frame and its read/write journal space before invoking `update`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a memory refusal if the value pool cannot be retained while
+    /// constructing the update. Errors from evaluating `update` remain transaction
+    /// outcomes and do not occur during construction.
     pub fn update<B: Send + 'static, E: Send + 'static>(
         &self,
         update: impl Fn(&T) -> Result<(T, B), E> + Send + Sync + 'static,

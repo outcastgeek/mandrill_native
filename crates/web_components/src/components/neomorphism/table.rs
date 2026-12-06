@@ -1,3 +1,5 @@
+//! Neomorphic table markup built on the unstyled component contracts.
+
 #![allow(non_snake_case)]
 #![allow(clippy::needless_pass_by_value)]
 
@@ -11,6 +13,7 @@ pub use base::{
     TableRowProps,
 };
 
+/// Registry entries identifying the renderers exported by this module.
 pub const COMPONENTS: &[ComponentInfo] = &[
     ComponentInfo {
         family: "neomorphism",
@@ -70,6 +73,7 @@ pub const COMPONENTS: &[ComponentInfo] = &[
 ];
 
 #[must_use]
+/// Clones the base properties and merges component classes with the caller's classes.
 fn addTableNeomorphClasses(props: &TableProps) -> TableProps {
     let mut props = props.clone();
     props.class = format!("neomorph-card {}", props.class);
@@ -77,6 +81,7 @@ fn addTableNeomorphClasses(props: &TableProps) -> TableProps {
 }
 
 #[must_use]
+/// Computes with striped for the component's markup or client-side bindings.
 pub fn withStriped(props: &TableProps) -> TableProps {
     let mut props = props.clone();
     props.striped = true;
@@ -84,6 +89,7 @@ pub fn withStriped(props: &TableProps) -> TableProps {
 }
 
 #[must_use]
+/// Clones the base properties and merges component classes with the caller's classes.
 fn addTableHeaderNeomorphClasses(props: &TableHeaderProps) -> TableHeaderProps {
     let mut props = props.clone();
     props.class = format!(
@@ -94,6 +100,7 @@ fn addTableHeaderNeomorphClasses(props: &TableHeaderProps) -> TableHeaderProps {
 }
 
 #[must_use]
+/// Clones the base properties and merges component classes with the caller's classes.
 fn addTableFooterNeomorphClasses(props: &TableFooterProps) -> TableFooterProps {
     let mut props = props.clone();
     props.class = format!("neomorph-flat-sm {}", props.class);
@@ -101,6 +108,7 @@ fn addTableFooterNeomorphClasses(props: &TableFooterProps) -> TableFooterProps {
 }
 
 #[must_use]
+/// Clones the base properties and merges component classes with the caller's classes.
 fn addTableRowNeomorphClasses(props: &TableRowProps) -> TableRowProps {
     let mut props = props.clone();
     if props.clickable {
@@ -110,6 +118,7 @@ fn addTableRowNeomorphClasses(props: &TableRowProps) -> TableRowProps {
 }
 
 #[must_use]
+/// Clones the base properties and merges component classes with the caller's classes.
 fn addTableHeadNeomorphClasses(props: &TableHeadProps) -> TableHeadProps {
     let mut props = props.clone();
     props.class = format!("neomorph-flat-sm font-semibold {}", props.class);
@@ -117,44 +126,52 @@ fn addTableHeadNeomorphClasses(props: &TableHeadProps) -> TableHeadProps {
 }
 
 #[must_use]
+/// Renders `Table` using the base markup with this family's styling applied.
 pub fn Table(props: &TableProps, children: Markup) -> Markup {
     let neo_props = addTableNeomorphClasses(props);
     base::Table(&neo_props, children)
 }
 
 #[must_use]
+/// Renders `TableHeader` using the base markup with this family's styling applied.
 pub fn TableHeader(props: &TableHeaderProps, children: Markup) -> Markup {
     let neo_props = addTableHeaderNeomorphClasses(props);
     base::TableHeader(&neo_props, children)
 }
 
 #[must_use]
+/// Renders `TableBody` using the base markup with this family's styling applied.
 pub fn TableBody(props: &TableBodyProps, children: Markup) -> Markup {
     base::TableBody(props, children)
 }
 
 #[must_use]
+/// Renders `TableFooter` using the base markup with this family's styling applied.
 pub fn TableFooter(props: &TableFooterProps, children: Markup) -> Markup {
     let neo_props = addTableFooterNeomorphClasses(props);
     base::TableFooter(&neo_props, children)
 }
 
 #[must_use]
+/// Renders `TableRow` using the base markup with this family's styling applied.
 pub fn TableRow(props: &TableRowProps, children: Markup) -> Markup {
     let neo_props = addTableRowNeomorphClasses(props);
     base::TableRow(&neo_props, children)
 }
 
 #[must_use]
+/// Renders `TableHead` using the base markup with this family's styling applied.
 pub fn TableHead(props: &TableHeadProps, children: Markup) -> Markup {
     let neo_props = addTableHeadNeomorphClasses(props);
     base::TableHead(&neo_props, children)
 }
 
 #[cfg(test)]
+/// Rendering and property contract checks for this module.
 mod tests {
     use super::*;
     use maud::html;
+    /// Asserts no placeholder markers in rendered HTML, reporting the output on failure.
     fn assert_no_placeholder_markers(html: &str) {
         assert!(
             !html.contains("data-family="),
@@ -171,6 +188,7 @@ mod tests {
     }
 
     #[test]
+    /// Verifies registry matches neomorphism source components.
     fn registry_matches_neomorphism_source_components() {
         assert_eq!(COMPONENTS.len(), 11);
         assert!(
@@ -232,6 +250,7 @@ mod tests {
     }
 
     #[test]
+    /// Verifies neomorphism only components render html without generated stub markers.
     fn neomorphism_only_components_render_html_without_generated_stub_markers() {
         let table_props = addTableNeomorphClasses(&TableProps::default().with_class("custom"));
         assert_eq!(table_props.class, "neomorph-card custom");

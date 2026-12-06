@@ -5,6 +5,7 @@ use quote::quote;
 use syn::parse::{Parse, ParseStream};
 use syn::{Expr, Ident, Token, Type};
 
+/// Require the expected persistable declaration label before its value.
 ///
 /// # Parameters
 /// - `input` (`ParseStream<'_>`): Owned input decoded or consumed by this operation.
@@ -24,19 +25,28 @@ fn label(input: ParseStream<'_>, expected: &str) -> syn::Result<()> {
     Ok(())
 }
 
-/// Typed persistable input used by persistable expand.
-pub(crate) struct PersistableInput {
+/// Persistence declaration retaining explicit request, key, codecs, policy and limits.
+pub struct PersistableInput {
+    /// Whether key syntax selects a native typed key callback.
     native_key: bool,
+    /// Expression identifying the persistence namespace.
     namespace: Expr,
+    /// Rust request type accepted by the definition.
     request: Type,
+    /// Explicit callback selecting a request's persistence key.
     key: Expr,
+    /// Codec selected for successful persisted outcomes.
     success: Expr,
+    /// Codec selected for expected persisted failures.
     error: Expr,
+    /// Explicit persistence policy applied to this definition.
     policy: Expr,
+    /// Explicit runtime persistence limits for this definition.
     limits: Option<Expr>,
 }
 
 impl Parse for PersistableInput {
+    /// Parse request, key, schema and persistence-policy selections in the required order.
     ///
     /// # Parameters
     /// - `input` (`ParseStream<'_>`): Owned input decoded or consumed by this operation.
@@ -105,12 +115,13 @@ impl Parse for PersistableInput {
     }
 }
 
+/// Construct the persistable definition from explicit key, codecs, policy and limits.
 /// # Parameters
 /// - `input` (`PersistableInput`): The input value or factory consumed by this operation.
 ///
 /// # Returns
 /// Type: `syn::Result<TokenStream>`.
-pub(crate) fn expand(input: PersistableInput) -> syn::Result<TokenStream> {
+pub fn expand(input: PersistableInput) -> syn::Result<TokenStream> {
     let effect = crate::expand::effect_crate_path()?;
     let PersistableInput {
         native_key,
@@ -141,20 +152,23 @@ pub(crate) fn expand(input: PersistableInput) -> syn::Result<TokenStream> {
             #effect::KeyParts::key_segments(selected)
         })
     };
-    let construct = if let Some(limits) = limits {
-        quote!({
-            let __effect_persist_limits = #limits;
-            #effect::persistence::Persistable::<#request, _, _, _>::new(
+    let construct = limits.map_or_else(
+        || {
+            quote!(#effect::persistence::Persistable::<#request, _, _, _>::with_policy(
                 __effect_persist_namespace, __effect_persist_policy, #selected_key,
-                __effect_persist_success, __effect_persist_error, __effect_persist_limits,
-            )
-        })
-    } else {
-        quote!(#effect::persistence::Persistable::<#request, _, _, _>::with_policy(
-            __effect_persist_namespace, __effect_persist_policy, #selected_key,
-            __effect_persist_success, __effect_persist_error,
-        ))
-    };
+                __effect_persist_success, __effect_persist_error,
+            ))
+        },
+        |limits| {
+            quote!({
+                let __effect_persist_limits = #limits;
+                #effect::persistence::Persistable::<#request, _, _, _>::new(
+                    __effect_persist_namespace, __effect_persist_policy, #selected_key,
+                    __effect_persist_success, __effect_persist_error, __effect_persist_limits,
+                )
+            })
+        },
+    );
     let native_version = native_key.then(|| quote!(let __effect_persist_policy = #policy;));
     let record_policy = (!native_key).then(|| quote!(let __effect_persist_policy = #policy;));
     Ok(quote!({

@@ -40,6 +40,7 @@ impl HasWorkflowEngine for Environment {
 }
 
 #[test]
+/// Checks that the handler persists a workflow result before acknowledging the queue claim.
 fn queue_handler_records_deferred_result_then_acknowledges_claim() -> Result<(), String> {
     let limit = NonZeroUsize::MIN.saturating_add(127);
     let binary_limits = BinaryLimits {

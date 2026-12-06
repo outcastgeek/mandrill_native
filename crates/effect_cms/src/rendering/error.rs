@@ -13,11 +13,20 @@ use crate::seo::SEOError;
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum RenderingError<E> {
     /// The requested kind is not registered for rendering.
-    Definition(UnknownResourceKind),
+    Definition(
+        /// Unknown resource kind returned during rendering.
+        UnknownResourceKind,
+    ),
     /// The SEO owner refused or could not produce the page value.
-    Seo(SEOError<E>),
+    Seo(
+        /// Error from the SEO owner.
+        SEOError<E>,
+    ),
     /// The consumer's page validator refused the page.
-    Consumer(E),
+    Consumer(
+        /// Original failure from the page validator.
+        E,
+    ),
 }
 
 impl<E: fmt::Display> fmt::Display for RenderingError<E> {

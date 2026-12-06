@@ -1,4 +1,5 @@
 //! Cargo-native wrapper retaining both compiler DSL enforcement and Clippy.
+use std::alloc::{GlobalAlloc, Layout, System};
 use std::env;
 use std::ffi::{OsStr, OsString};
 use std::fs::{self, File};
@@ -6,7 +7,59 @@ use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
+use std::ptr;
+use std::sync::atomic::{AtomicUsize, Ordering};
+/// Reconciliation of exported macro identities and reviewed lowering fingerprints.
 mod coverage;
+
+// Budget for live Rust allocation layouts in this launcher process. The
+// compiler and the cached lint driver run in their own processes.
+/// Maximum charged bytes of live Rust allocation layouts in the launcher process.
+const WRAPPER_HEAP_BYTES: usize = 64 * 1024 * 1024;
+
+/// System allocator wrapper enforcing the launcher's live-layout byte budget.
+struct WrapperAllocator {
+    /// Atomic charge for currently live padded allocation layouts.
+    live: AtomicUsize,
+}
+
+/// Process-global allocator enforcing the wrapper's heap budget.
+#[global_allocator]
+static ALLOCATOR: WrapperAllocator = WrapperAllocator {
+    live: AtomicUsize::new(0),
+};
+
+// SAFETY: each successful allocation and its matching deallocation go through
+// System with the original layout. Accounting uses only atomic operations.
+unsafe impl GlobalAlloc for WrapperAllocator {
+    /// Reserve the padded layout's charge before allocation, rolling it back on system failure.
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        let bytes = layout.pad_to_align().size();
+        if self
+            .live
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |live| {
+                live.checked_add(bytes)
+                    .filter(|&total| total <= WRAPPER_HEAP_BYTES)
+            })
+            .is_err()
+        {
+            return ptr::null_mut();
+        }
+        // SAFETY: the caller supplied a valid allocation layout.
+        let pointer = unsafe { System.alloc(layout) };
+        if pointer.is_null() {
+            self.live.fetch_sub(bytes, Ordering::Relaxed);
+        }
+        pointer
+    }
+
+    /// Release the original system allocation and subtract its padded layout charge.
+    unsafe fn dealloc(&self, pointer: *mut u8, layout: Layout) {
+        // SAFETY: the caller supplied the live allocation and its original layout.
+        unsafe { System.dealloc(pointer, layout) };
+        self.live.fetch_sub(layout.pad_to_align().size(), Ordering::Relaxed);
+    }
+}
 
 /// Compiler information requests stop before analysis; linking requests do not.
 fn compiler_query(arguments: &[OsString]) -> bool {
@@ -215,6 +268,7 @@ fn run() -> io::Result<i32> {
     Ok(status.code().unwrap_or(1))
 }
 
+/// Run the Cargo wrapper and convert its result or diagnostic into a process exit code.
 fn main() -> ExitCode {
     match run() {
         Ok(0) => ExitCode::SUCCESS,
@@ -222,6 +276,31 @@ fn main() -> ExitCode {
         Err(error) => {
             eprintln!("effect-dsl-lints: {error}");
             ExitCode::FAILURE
+        }
+    }
+}
+
+/// Checks for the wrapper allocator's refusal and charge-release behavior.
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Verify oversized allocation is refused and deallocation restores the live-byte charge.
+    #[test]
+    fn wrapper_heap_refuses_over_budget_and_releases_its_charge() {
+        let layout = Layout::new::<u64>();
+        let reserved = WRAPPER_HEAP_BYTES - layout.size();
+        let allocator = WrapperAllocator {
+            live: AtomicUsize::new(reserved),
+        };
+        // SAFETY: the layout has nonzero size, and each live allocation below
+        // is returned to this allocator with the same layout.
+        unsafe {
+            let first = allocator.alloc(layout);
+            assert!(!first.is_null());
+            assert!(allocator.alloc(layout).is_null());
+            allocator.dealloc(first, layout);
+            assert_eq!(allocator.live.load(Ordering::Relaxed), reserved);
         }
     }
 }

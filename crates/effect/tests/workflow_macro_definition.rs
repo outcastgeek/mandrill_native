@@ -28,6 +28,7 @@ impl HasWorkflowEngine for Environment {
 struct Payload(String);
 
 #[test]
+/// Checks that replay of a non-cloneable typed workflow value does not invoke the original body again.
 fn typed_macro_replays_a_non_clone_payload_without_rerunning_the_body() -> Result<(), String> {
     let text = codec! { pure; decode: |json| match json {
         JsonValue::String(value) => Ok(value.clone()),
@@ -57,6 +58,15 @@ fn typed_macro_replays_a_non_clone_payload_without_rerunning_the_body() -> Resul
     let observed = Arc::clone(&calls);
     let definition_id = WorkflowDefinitionId::new("typed-workflow")
         .map_err(|error| format!("typed workflow definition: {error:?}"))?;
+    let process = move |input: Payload| {
+        workflow! {
+            result;
+            value: {
+                observed.fetch_add(1, Ordering::SeqCst);
+                Ok::<_, std::convert::Infallible>(Ok::<_, String>(input.0))
+            },
+        }
+    };
     let definition: TypedWorkflowDefinition<
         Payload,
         String,
@@ -71,11 +81,7 @@ fn typed_macro_replays_a_non_clone_payload_without_rerunning_the_body() -> Resul
         error: text,
         compatibility: Arc::from(&b"typed-workflow-v1"[..]),
         limits: limits,
-        run |input| {
-            let observed = observed.clone();
-            observed.fetch_add(1, Ordering::SeqCst);
-            Ok::<_, String>(input.0)
-        },
+        run: process,
     };
     let namespace = KeyNamespace::<Domain>::new("runs")
         .map_err(|error| format!("workflow namespace: {error:?}"))?;

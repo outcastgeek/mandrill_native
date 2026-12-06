@@ -24,14 +24,15 @@
 use crate::commands::InputBytes;
 use std::sync::Arc;
 
+type MediaFormStateResolver =
+    Arc<dyn Fn(&ResourceMediaFormFrame) -> ResourceFormState + Send + Sync>;
+
 use effect::{Effect, effect, effect_sync};
 use effect_server::{ByteFormData, Request, ServerError};
 use uuid::Uuid;
 
 use crate::attachments::MediaAttachmentFormItem;
-use crate::definitions::{
-    RESOURCE_VIEW_MODE_EDIT, Registry, ResourceKind, ResourceViewMode,
-};
+use crate::definitions::{RESOURCE_VIEW_MODE_EDIT, Registry, ResourceKind, ResourceViewMode};
 use crate::forms::{
     FormPageSource, ResourceFieldOptionVM, ResourceFormPageVM, ResourceFormState,
     resolve_resource_form_frame_with_validation,
@@ -154,7 +155,7 @@ where
     /// The owner form identity.
     pub owner_form_id: String,
     /// Builds the canonical form state from the resolved frame.
-    pub state: Option<Arc<dyn Fn(&ResourceMediaFormFrame) -> ResourceFormState + Send + Sync>>,
+    pub state: Option<MediaFormStateResolver>,
     /// The translation port.
     pub translate_key: Option<TranslateKeyFunc<Request>>,
 }
@@ -183,7 +184,7 @@ where
 ///
 /// A native form-read failure contributes no body values while query values still
 /// apply, so the request parser's mapped error never reaches the caller.
-
+///
 /// Parse a stored asset record into form input.
 #[must_use]
 pub fn media_asset_form_input_from_record(record: &MediaAssetRecord) -> MediaAssetFormInput {
@@ -218,19 +219,22 @@ where
     R: Send + Sync + 'static,
 {
     if request.method().as_str().eq_ignore_ascii_case("GET") {
-        return effect_sync! { body: || default_media_asset_form_input() };
+        return effect_sync! { body: default_media_asset_form_input };
     }
     crate::media::assets::media_asset_form_input_from_request(request, form, policy, on_error)
 }
 
 /// Resolve the requested content identity, generating one when absent.
-#[must_use]
-pub fn requested_resource_content_id<E: Send + 'static, R: Send + Sync + 'static>(request: Option<&ByteFormData>, fallback: Option<&InputBytes>) -> Effect<InputBytes, E, R> {
+pub fn requested_resource_content_id<E: Send + 'static, R: Send + Sync + 'static>(
+    request: Option<&ByteFormData>,
+    fallback: Option<&InputBytes>,
+) -> Effect<InputBytes, E, R> {
     let requested = request
         .and_then(|form| form.values.get(b"content_id".as_slice()))
         .and_then(|values| values.first())
-        .map(|value| InputBytes::from(crate::validation::trim_unicode_whitespace(value)))
-        .unwrap_or_default();
+        .map_or_default(|value| {
+            InputBytes::from(crate::validation::trim_unicode_whitespace(value))
+        });
     if requested.is_empty() {
         ensure_resource_content_id(fallback)
     } else {
@@ -239,14 +243,15 @@ pub fn requested_resource_content_id<E: Send + 'static, R: Send + Sync + 'static
 }
 
 /// Preserve a trimmed content identity, generating one when absent.
-#[must_use]
-pub fn ensure_resource_content_id<E: Send + 'static, R: Send + Sync + 'static>(raw: Option<&InputBytes>) -> Effect<InputBytes, E, R> {
+pub fn ensure_resource_content_id<E: Send + 'static, R: Send + Sync + 'static>(
+    raw: Option<&InputBytes>,
+) -> Effect<InputBytes, E, R> {
     let raw = raw.cloned();
     effect_sync! { body: move || {
         if let Some(value) = raw.as_ref() {
             let trimmed = value.trim();
             if !trimmed.is_empty() {
-                return trimmed.to_owned();
+                return trimmed;
             }
         }
         Uuid::new_v4().to_string().into()
@@ -263,10 +268,14 @@ where
     E: Send + 'static,
     R: Send + Sync + 'static,
 {
-    let request_owner = request.clone();
+    let request_owner = match request.try_clone() {
+        Ok(request) => request,
+        Err(error) => return effect::effect_die! {defect:effect::Defect::from(error),},
+    };
     effect! {
-        let request_owner = request_owner.clone();
+        let request_owner_capture = request_owner.try_clone();
         let options = options.clone();
+        let request_owner = crate::media::assets::checked_media_capture(request_owner_capture)?;
         let result = crate::forms::resource_form_frame_validation(
             &options.mode,
             &options.error_message,
@@ -293,8 +302,9 @@ where
             attachments: Vec::new(),
             manager: None,
         };
+        let attachment_request = crate::media::assets::checked_media_capture(request_owner.try_clone())?;
         let attachments = load_media_form_attachments(
-            request_owner.clone(),
+            attachment_request,
             options.runtime.clone(),
             options.owner_type.clone(),
             frame.content_id.clone(),
@@ -338,11 +348,12 @@ where
         return effect_sync! { body { Vec::new() } };
     }
     effect! {
-        let request = request.clone();
+        let request_capture = request.try_clone();
         let runtime = runtime.clone();
         let owner_type = owner_type.clone();
         let owner_content_id = owner_content_id.clone();
         let load_attachments = load_attachments.clone();
+        let request = crate::media::assets::checked_media_capture(request_capture)?;
         match load_attachments {
             Some(load) => load(&request, owner_type, owner_content_id)?,
             None => runtime.list_attachment_items(&request, owner_type, owner_content_id)?,
@@ -360,10 +371,14 @@ where
     E: Send + 'static,
     R: Send + Sync + 'static,
 {
-    let request_owner = request.clone();
+    let request_owner = match request.try_clone() {
+        Ok(request) => request,
+        Err(error) => return effect::effect_die! {defect:effect::Defect::from(error),},
+    };
     effect! {
-        let request_owner = request_owner.clone();
+        let request_owner_capture = request_owner.try_clone();
         let options = options.clone();
+        let request_owner = crate::media::assets::checked_media_capture(request_owner_capture)?;
         let frame = build_resource_media_form_frame(&request_owner, options.frame.clone())?;
         let mut page = frame.page_vm.clone();
         page.action_href = resource_form_action_href(
@@ -450,10 +465,30 @@ pub fn media_asset_resource_form_state(
     );
     insert_field(&mut state, "url", input.url.trim(), Vec::new());
     insert_field(&mut state, "title", input.title.trim(), Vec::new());
-    insert_field(&mut state, "description", input.description.trim(), Vec::new());
-    insert_field(&mut state, "thumbnail_url", input.thumbnail_url.trim(), Vec::new());
+    insert_field(
+        &mut state,
+        "description",
+        input.description.trim(),
+        Vec::new(),
+    );
+    insert_field(
+        &mut state,
+        "thumbnail_url",
+        input.thumbnail_url.trim(),
+        Vec::new(),
+    );
     insert_field(&mut state, "alt", input.alt.trim(), Vec::new());
-    insert_field(&mut state, "duration", &media_asset_duration_value(input.duration.as_ref().map(|value|value.load(std::sync::atomic::Ordering::SeqCst))), Vec::new());
+    insert_field(
+        &mut state,
+        "duration",
+        media_asset_duration_value(
+            input
+                .duration
+                .as_ref()
+                .map(|value| value.load(std::sync::atomic::Ordering::SeqCst)),
+        ),
+        Vec::new(),
+    );
     insert_field(
         &mut state,
         "status",
@@ -513,12 +548,12 @@ fn media_asset_form_options(
         if value.is_empty() {
             continue;
         }
-        let mut label = label_key.trim().to_owned();
-        if let Some(translate) = translate_key {
-            label = translate(request, label_key);
-        }
+        let mut label = translate_key.map_or_else(
+            || label_key.trim().to_owned(),
+            |translate| translate(request, label_key),
+        );
         if label.trim().is_empty() {
-            label = value.to_owned();
+            value.clone_into(&mut label);
         }
         values.push(ResourceFieldOptionVM {
             value: value.to_owned(),

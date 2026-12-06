@@ -1,27 +1,56 @@
 //! Shared root ownership adapter for typed generated graph transitions.
-use super::*;
+use super::{
+    Arc, AssertUnwindSafe, AtomicBool, AtomicUsize, Bytes, Consume, Continuation, Demand,
+    Description, Domain, DynamicRunContract, Environment, Exit, Finish, FramePool,
+    FrameReservation, InputPublisher, InputRecipe, Invoke, Kind, Layout, Loss, MemoryError,
+    MemoryPolicy, Mutex, Once, Ordering, PhantomData, PreparedInvocation, PreparedMemory,
+    PreparedOutput, PreparedPollInstrumentation, PreparedRunContext, PreparedTraceContext,
+    RegionId, Root, RootRecipe, SharedSlot, SlotPool, Spec, Step, Store, TraceContext,
+    catch_unwind, output_owner_shape,
+};
+/// Root invocation ownership for late or externally supplied graph input.
+///
 #[path = "owned_input.rs"]
 mod owned_input;
 
+/// Typed graph factory, execution contract and ownership selections awaiting provisioning.
 pub struct PreparedGraphPlan<F, D: Description> {
+    /// Callback that constructs the next concrete operation.
     factory: F,
+    /// Selected storage and execution contract.
     contract: DynamicRunContract,
+    /// Exclusive environment ownership transferred during promotion.
     owned_environment: bool,
+    /// Counted environment owner retained for shared access.
     shared_environment: bool,
+    /// Cleanup authority retained through completion or abandonment.
     cleanup: Option<crate::PreparedCleanupConfig<D::Error>>,
+    /// Pool selected for retaining panic diagnostics.
     panic_pool: Option<crate::PreparedPanicPool>,
+    /// Prepared trace context retained by this execution owner.
     prepared_trace: Option<PreparedTraceContext>,
+    /// Instrumentation selected for this execution context.
     instrumentation: Option<PreparedPollInstrumentation>,
+    /// Tracks type relationships without storing an additional value.
     marker: PhantomData<fn() -> D>,
 }
+/// Provisioned graph recipe and reusable storage admitting bounded concrete invocations.
 pub struct PreparedGraph<F, D: Description> {
+    /// Retained description used to construct the execution state.
     recipe: SharedSlot<'static, F>,
+    /// Table of provisioned records.
     rows: SlotPool<'static, Root<D::Value, D::Error>>,
+    /// Frame pool selected for this operation.
     frames: FramePool<'static>,
+    /// Backing retained for this description.
     storage: D::Storage,
+    /// Memory or execution policy selected for this operation.
     policy: MemoryPolicy,
+    /// Exclusive environment ownership transferred during promotion.
     owned_environment: bool,
+    /// Counted environment owner retained for shared access.
     shared_environment: bool,
+    /// Prepared trace context retained by this execution owner.
     prepared_trace: Option<PreparedTraceContext>,
 }
 impl<F, I, D> PreparedGraphPlan<InputRecipe<F, I>, D>
@@ -55,26 +84,33 @@ pub struct PendingInputSharedGraph<
     E: Send + 'static,
     R: Send + Sync + 'static,
 > {
+    /// Future retained until the active step can make progress.
     pending: PendingSharedGraphInvocation<A, E, R>,
+    /// Input retained until the operation can consume it.
     input: InputPublisher<I, A, E>,
 }
+/// Admitted owned graph driver waiting for its late input and shared environment publication.
 pub struct PendingOwnedInputSharedGraph<
     I: Send + 'static,
     A: Send + 'static,
     E: Send + 'static,
     R: Send + Sync + 'static,
 > {
+    /// Future retained until the active step can make progress.
     pending: PendingOwnedSharedGraph<A, E, R>,
+    /// Input retained until the operation can consume it.
     input: InputPublisher<I, A, E>,
 }
 impl<I: Send + 'static, A: Send + 'static, E: Send + 'static, R: Send + Sync + 'static>
     PendingInputSharedGraph<I, A, E, R>
 {
+    /// Reserve output-origin ownership before converting the admitted invocation to an owned driver.
     pub fn reserve_output_origins(
         &self,
     ) -> Result<super::super::ReservedOutputOrigins<A, E>, MemoryError> {
         self.pending.reserve_output_origins()
     }
+    /// Claim the unique driver with its reserved output origins, returning both inputs if conversion fails.
     #[allow(clippy::result_large_err, clippy::type_complexity)]
     pub fn into_owned(
         self,
@@ -102,7 +138,9 @@ impl<I: Send + 'static, A: Send + 'static, E: Send + 'static, R: Send + Sync + '
 /// Fully admitted owned driver held until its input has been published.
 /// Dropping this value retires the unused invocation and publication authority.
 pub struct PendingOwnedInputGraph<I: Send + 'static, A: Send + 'static, E: Send + 'static> {
+    /// Driver retained until the operation is complete.
     driver: super::super::PreparedOwnedDriver<A, E>,
+    /// Input retained until the operation can consume it.
     input: InputPublisher<I, A, E>,
 }
 impl<I: Send + 'static, A: Send + 'static, E: Send + 'static> PendingOwnedInputGraph<I, A, E> {
@@ -127,17 +165,38 @@ where
         if self.owned_environment {
             return Err(MemoryError::UnsupportedRunContract);
         }
-        let (invocation, _, _, input) = self.admit_with(
-            RootEnvironment::External(environment),
-            |_| Ok(()),
-            |_, (), _| Ok(()),
-        )?;
+        self.admit_late_input_owned(RootEnvironment::External(environment))
+    }
+
+    /// Admit late input with `R` itself stored in the prepared environment
+    /// cell. Provider admission can select the published `R` before the
+    /// caller moves the input. No external `Arc<R>` is created or required.
+    /// The owned environment is consumed on refusal, like `admit_value`.
+    pub fn admit_value_owned_input(
+        &self,
+        environment: D::Env,
+    ) -> Result<PendingOwnedInputGraph<I, D::Value, D::Error>, MemoryError> {
+        if !self.owned_environment || self.shared_environment {
+            return Err(MemoryError::UnsupportedRunContract);
+        }
+        self.admit_late_input_owned(RootEnvironment::Owned(environment))
+    }
+
+    /// Admit an owned-input graph while leaving input publication to its caller.
+    fn admit_late_input_owned(
+        &self,
+        environment: RootEnvironment<D::Env>,
+    ) -> Result<PendingOwnedInputGraph<I, D::Value, D::Error>, MemoryError> {
+        let (invocation, _, _, input) =
+            self.admit_with(environment, |_| Ok(()), |_, (), _| Ok(()))?;
         let origins = invocation.reserve_output_origins()?;
         let driver = invocation
             .into_owned_driver(origins)
             .map_err(|_| MemoryError::UnsupportedRunContract)?;
         Ok(PendingOwnedInputGraph { driver, input })
     }
+
+    /// Admit the graph with late owned input and an explicitly shared environment.
     #[allow(clippy::type_complexity)]
     pub fn admit_input_shared(
         &self,
@@ -162,7 +221,9 @@ where
         }
     }
 }
+/// Graph invocation paired with its uniquely owned output view.
 pub type OwnedGraphInvocation<A, E, R> = (PreparedInvocation<A, E>, Environment<R>);
+/// Fallible admission result containing a graph invocation and its owned output view.
 pub type OwnedGraphAdmission<D> = Result<
     OwnedGraphInvocation<<D as Spec>::Value, <D as Spec>::Error, <D as Spec>::Env>,
     MemoryError,
@@ -170,19 +231,24 @@ pub type OwnedGraphAdmission<D> = Result<
 /// Fully admitted body whose actual selected R is not yet published. No run
 /// handle escapes before publication; dropping rolls back the unused body.
 pub struct PendingGraphInvocation<A: Send + 'static, E: Send + 'static, R: Send + Sync + 'static> {
+    /// Admitted invocation retained until execution is dispatched.
     invocation: PreparedInvocation<A, E>,
+    /// Exclusive publishing authority for an admitted value.
     publisher: super::environment::PreparedEnvironmentPublisher<R>,
 }
 impl<A: Send + 'static, E: Send + 'static, R: Send + Sync + 'static>
     PendingGraphInvocation<A, E, R>
 {
+    /// Check whether this run plan includes prepared panic storage.
     pub(super) fn has_panic_diagnostics(&self) -> bool {
         self.invocation.context.root.panic_pool.is_some()
     }
+    /// Publish the selected value before exposing the admitted execution state.
     pub fn publish(self, value: R) -> PreparedInvocation<A, E> {
         self.publisher.publish(value);
         self.invocation
     }
+    /// Publish the supplied result using its selected ownership.
     pub(super) fn publish_from(
         self,
         value: R,
@@ -202,17 +268,21 @@ pub struct PendingSharedGraphInvocation<
     E: Send + 'static,
     R: Send + Sync + 'static,
 > {
+    /// Admitted invocation retained until execution is dispatched.
     invocation: PreparedInvocation<A, E>,
+    /// Exclusive publishing authority for an admitted value.
     publisher: super::environment::PreparedEnvironmentPublisher<Arc<R>>,
 }
 impl<A: Send + 'static, E: Send + 'static, R: Send + Sync + 'static>
     PendingSharedGraphInvocation<A, E, R>
 {
+    /// Reserve output-origin ownership before converting the admitted invocation to an owned driver.
     pub fn reserve_output_origins(
         &self,
     ) -> Result<super::super::ReservedOutputOrigins<A, E>, MemoryError> {
         self.invocation.reserve_output_origins()
     }
+    /// Claim the unique driver with its reserved output origins, returning both inputs if conversion fails.
     #[allow(clippy::result_large_err, clippy::type_complexity)]
     pub fn into_owned(
         self,
@@ -234,35 +304,43 @@ impl<A: Send + 'static, E: Send + 'static, R: Send + Sync + 'static>
             )),
         }
     }
+    /// Publish the shared environment before exposing its admitted driver.
     pub fn publish_shared(self, value: Arc<R>) -> PreparedInvocation<A, E> {
         self.publisher.publish(value);
         self.invocation
     }
+    /// Acquire a checked handle to the admitted cancellation and trace context without starting work.
     pub fn context(&self) -> Result<PreparedRunContext<A, E>, MemoryError> {
         self.invocation.context()
     }
 }
 /// A pre-claimed unique driver awaiting selected shared R.
 pub struct PendingOwnedSharedGraph<A: Send + 'static, E: Send + 'static, R: Send + Sync + 'static> {
+    /// Driver retained until the operation is complete.
     driver: super::super::PreparedOwnedDriver<A, E>,
+    /// Exclusive publishing authority for an admitted value.
     publisher: super::environment::PreparedEnvironmentPublisher<Arc<R>>,
 }
 impl<A: Send + 'static, E: Send + 'static, R: Send + Sync + 'static>
     PendingOwnedSharedGraph<A, E, R>
 {
+    /// Publish the shared environment before exposing its admitted driver.
     pub fn publish_shared(self, value: Arc<R>) -> super::super::PreparedOwnedDriver<A, E> {
         self.publisher.publish(value);
         self.driver
     }
 }
+/// Admission result retaining authority to publish a shared environment before execution.
 pub type DeferredSharedGraphAdmission<D> = Result<
     PendingSharedGraphInvocation<<D as Spec>::Value, <D as Spec>::Error, <D as Spec>::Env>,
     MemoryError,
 >;
+/// Admission result retaining authority to publish an owned environment before execution.
 pub type DeferredGraphAdmission<D> = Result<
     PendingGraphInvocation<<D as Spec>::Value, <D as Spec>::Error, <D as Spec>::Env>,
     MemoryError,
 >;
+/// Concrete admission backing needed to dispatch the root description.
 type RootAdmission<D, P> = Result<
     (
         PreparedInvocation<<D as Spec>::Value, <D as Spec>::Error>,
@@ -272,23 +350,39 @@ type RootAdmission<D, P> = Result<
     ),
     MemoryError,
 >;
+/// Publication authority selected for the pending outcome.
 enum PendingPublisher<R: Send + Sync + 'static> {
-    Owned(super::environment::PreparedEnvironmentPublisher<R>),
-    Shared(super::environment::PreparedEnvironmentPublisher<Arc<R>>),
+    /// Publish a concrete environment value into checked backing.
+    Owned(#[doc = "Publisher matched to the admitted owned environment."] super::environment::PreparedEnvironmentPublisher<R>),
+    /// Publish a counted environment owner into checked backing.
+    Shared(#[doc = "Publisher matched to the admitted shared environment."] super::environment::PreparedEnvironmentPublisher<Arc<R>>),
 }
+/// Ownership representation of the root environment.
 enum RootEnvironment<R: Send + Sync + 'static> {
-    External(Arc<R>),
-    Owned(R),
+    /// Use the existing environment without publishing it into a frame.
+    External(#[doc = "Counted environment owner retained by the root."] Arc<R>),
+    /// Publish the environment value into the backing admitted for this root.
+    Owned(#[doc = "Concrete environment value transferred into the root."] R),
+    /// The value or ownership is reserved but not published yet.
     Unpublished,
+    /// Shared backing exists but does not yet contain a published value.
     UnpublishedShared,
 }
+/// Owns a captured callback until construction invokes it.
 struct Factory<F: RootRecipe<D>, D: Description> {
+    /// Retained description used to construct the execution state.
     recipe: SharedSlot<'static, F>,
+    /// Input retained until the operation can consume it.
     input: F::Held,
+    /// Concrete reservations retained until execution or abandonment.
     admission: D::Admission<D::Value>,
+    /// Reserved publication backing used when this phase fails.
     failed: FrameReservation<'static, Invoke<D::Value, D::Error>>,
+    /// Continuation that receives the completed operation outcome.
     finish: Finish<D::Value, D::Error>,
+    /// Execution context retained across this operation.
     context: PreparedRunContext<D::Value, D::Error>,
+    /// Optional reservation for a panic diagnostic from this operation.
     panic: Option<crate::PreparedPanicReservation>,
 }
 impl<F, D> Consume<(), Step> for Factory<F, D>
@@ -296,6 +390,7 @@ where
     D: Description,
     F: RootRecipe<D>,
 {
+    /// Consume this retained state and perform its typed handoff.
     fn consume(self, (): ()) -> Step {
         self.context
             .root
@@ -338,6 +433,7 @@ where
     D: Description,
     F: RootRecipe<D>,
 {
+    /// Create a graph preparation plan retaining its typed factory and explicit run contract.
     pub fn new(factory: F, contract: DynamicRunContract) -> Self {
         Self {
             factory,
@@ -355,14 +451,14 @@ where
     /// This is distinct from the ordinary external Arc environment mode. No R
     /// clone or caller allocator is needed; admission returns a retained view.
     #[must_use]
-    pub fn with_owned_environment(mut self) -> Self {
+    pub const fn with_owned_environment(mut self) -> Self {
         self.owned_environment = true;
         self.shared_environment = false;
         self
     }
     /// Reserve a late-published external Arc owner without allocating its control block.
     #[must_use]
-    pub fn with_shared_environment(mut self) -> Self {
+    pub const fn with_shared_environment(mut self) -> Self {
         self.owned_environment = true;
         self.shared_environment = true;
         self
@@ -391,6 +487,7 @@ where
         self.instrumentation = Some(hook);
         self
     }
+    /// Return the checked concrete storage demand used by this preparation plan.
     pub fn demand(&self, capacity: usize) -> Result<Demand, MemoryError> {
         self.demand_for_layout(capacity, None)
     }
@@ -402,6 +499,7 @@ where
     ) -> Result<Demand, MemoryError> {
         self.demand_for_layout(capacity, Some(layout))
     }
+    /// Compute the backing demand for the supplied payload layout.
     fn demand_for_layout(
         &self,
         capacity: usize,
@@ -462,6 +560,7 @@ where
             .checked_add(D::storage_bytes::<D::Value>(capacity, layout)?)?;
         Ok(demand)
     }
+    /// Provision the selected plan's reusable storage in the explicit memory region.
     pub fn prepare(
         self,
         memory: &PreparedMemory<'static>,
@@ -553,17 +652,21 @@ where
     D: Description,
     F: RootRecipe<D>,
 {
+    /// Return the memory refusal policy selected when this owner was prepared.
     #[must_use]
-    pub fn policy(&self) -> MemoryPolicy {
+    pub const fn policy(&self) -> MemoryPolicy {
         self.policy
     }
+    /// Return the number of currently checked-out invocation records.
     #[must_use]
     pub fn active(&self) -> usize {
         self.rows.active()
     }
+    /// Close this owner to new admissions while allowing retained invocations to settle.
     pub fn close(&self) {
         self.rows.close();
     }
+    /// Reserve an invocation's concrete owners before executing its recipe.
     pub fn admit(
         &self,
         environment: Arc<D::Env>,
@@ -584,6 +687,7 @@ where
     {
         self.admit_external(environment, Some(trace))
     }
+    /// Admit a root using the supplied externally owned environment.
     fn admit_external(
         &self,
         environment: Arc<D::Env>,
@@ -664,6 +768,7 @@ where
             _ => Err(MemoryError::UnsupportedRunContract),
         }
     }
+    /// Admit the operation using the supplied root environment representation.
     fn admit_with<S>(
         &self,
         environment: RootEnvironment<D::Env>,
@@ -676,6 +781,7 @@ where
     ) -> RootAdmission<D, F::Publisher> {
         self.admit_with_trace(environment, self.prepared_trace.as_ref(), setup, preflight)
     }
+    /// Admit the root operation with the selected prepared trace context.
     fn admit_with_trace<S>(
         &self,
         environment: RootEnvironment<D::Env>,
@@ -787,22 +893,37 @@ where
 }
 
 /// An explicit native pre-business constructor over a finite typed site shape.
+///
 /// Base graph frames and every site vacancy are acquired before this callback;
 /// actual foreign target construction finishes before description factories.
 /// Native constructor over an actual region-owned environment view.
-pub struct OwnedConstructor<G>(G);
+pub struct OwnedConstructor<G>(#[doc = "Constructor that consumes its owned graph input."] G);
 /// Native construction over actual caller-supplied pre-business inputs; no
 /// projected/unpublished target R is read to acquire its dependencies.
-pub struct InputConstructor<I, G>(G, PhantomData<fn() -> I>);
+pub struct InputConstructor<I, G>(
+    /// Constructor that receives the graph input.
+    G,
+    /// Tracks the accepted input type without storing an input value.
+    PhantomData<fn() -> I>,
+);
+/// Graph plan paired with a closed construction shape and its dependency preflight callback.
 pub struct ConstructedGraphPlan<F, D: Description, P, G> {
+    /// Provisioned run plan selected for this invocation.
     plan: PreparedGraphPlan<F, D>,
+    /// Admission state checked before the transition commits.
     preflight: G,
+    /// Tracks type relationships without storing an additional value.
     marker: PhantomData<fn() -> P>,
 }
+/// Provisioned graph with construction vacancies and preflight logic reserved before business execution.
 pub struct ConstructedGraph<F, D: Description, P, G: Send + Sync + 'static> {
+    /// Concrete graph or retained state used to execute it.
     graph: PreparedGraph<F, D>,
+    /// Pool supplying backing for the retained owner.
     pool: super::super::PreparedConstructionPool,
+    /// Admission state checked before the transition commits.
     preflight: SharedSlot<'static, G>,
+    /// Tracks type relationships without storing an additional value.
     marker: PhantomData<fn() -> P>,
 }
 impl<F, D> PreparedGraphPlan<F, D>
@@ -858,6 +979,7 @@ where
             marker: PhantomData,
         }
     }
+    /// Attach the closed construction shape and dependency preflight callback to the graph plan.
     #[must_use]
     pub fn with_construction<P, G>(
         self,
@@ -885,6 +1007,7 @@ where
     P: super::super::ConstructionShape,
     G: Send + Sync + 'static,
 {
+    /// Return the checked concrete storage demand used by this preparation plan.
     pub fn demand(&self, capacity: usize) -> Result<Demand, MemoryError> {
         self.demand_for_layout(capacity, None)
     }
@@ -896,6 +1019,7 @@ where
     ) -> Result<Demand, MemoryError> {
         self.demand_for_layout(capacity, Some(layout))
     }
+    /// Compute the backing demand for the supplied payload layout.
     fn demand_for_layout(
         &self,
         capacity: usize,
@@ -947,6 +1071,7 @@ where
             >())?
             .add(extra_demand)
     }
+    /// Provision the selected plan's reusable storage in the explicit memory region.
     pub fn prepare(
         self,
         memory: &PreparedMemory<'static>,
@@ -975,6 +1100,7 @@ where
     P: super::super::ConstructionShape,
     G: Send + Sync + 'static,
 {
+    /// Reserve the construction vacancy used for the root description.
     fn reserve_construction(
         &self,
         context: &PreparedRunContext<D::Value, D::Error>,
@@ -1003,6 +1129,7 @@ where
         + Sync
         + 'static,
 {
+    /// Reserve an invocation's concrete owners before executing its recipe.
     pub fn admit(
         &self,
         environment: Arc<D::Env>,
@@ -1017,6 +1144,7 @@ where
     ) -> Result<PreparedInvocation<D::Value, D::Error>, MemoryError> {
         self.admit_using_trace(environment, Some(trace))
     }
+    /// Admit the operation with the supplied trace context.
     fn admit_using_trace(
         &self,
         environment: Arc<D::Env>,
@@ -1038,15 +1166,18 @@ where
             )
             .map(|(invocation, _, _, ())| invocation)
     }
+    /// Close this owner to new admissions while allowing retained invocations to settle.
     pub fn close(&self) {
         self.graph.close();
     }
+    /// Return the number of currently checked-out invocation records.
     #[must_use]
     pub fn active(&self) -> usize {
         self.graph.active()
     }
+    /// Return the memory refusal policy selected when this owner was prepared.
     #[must_use]
-    pub fn policy(&self) -> MemoryPolicy {
+    pub const fn policy(&self) -> MemoryPolicy {
         self.graph.policy()
     }
 }

@@ -58,11 +58,11 @@ impl ClusterSingleton {
     ///
     /// # Returns
     /// Type: `Self`.
-    pub fn new(address: ClusterAddress) -> Self {
+    pub const fn new(address: ClusterAddress) -> Self {
         Self { address }
     }
 
-    /// Lazily claim this singleton activation until lease_until, then run body with its exact owner.
+    /// Lazily claim this singleton activation until `lease_until`, then run body with its exact owner.
     ///
     /// R supplies activation storage and wall time. Body construction and execution
     /// remain within protected ownership cleanup; release failure is retained with

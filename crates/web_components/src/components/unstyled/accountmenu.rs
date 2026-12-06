@@ -1,3 +1,5 @@
+//! Accountmenu markup, configuration, and rendering helpers.
+
 #![allow(non_snake_case)]
 
 use crate::components::unstyled::{avatar, badge, text};
@@ -5,6 +7,7 @@ use crate::components::{ComponentInfo, shared};
 use maud::{Markup, html};
 use std::collections::BTreeMap;
 
+/// Registry entries identifying the renderers exported by this module.
 pub const COMPONENTS: &[ComponentInfo] = &[ComponentInfo {
     family: "unstyled",
     module: "accountmenu",
@@ -12,21 +15,34 @@ pub const COMPONENTS: &[ComponentInfo] = &[ComponentInfo {
 }];
 
 #[derive(Clone, Debug, Eq, PartialEq)]
+/// Configuration for rendering trigger row markup.
 pub struct TriggerRowProps {
+    /// User name used when rendering this component.
     pub user_name: String,
+    /// Displayed role label.
     pub role_label: String,
+    /// Initials used when rendering this component.
     pub initials: String,
+    /// Client-side state signal for menu.
     pub menu_signal: String,
+    /// Accessible name supplied to assistive technology.
     pub aria_label: String,
+    /// Additional CSS classes for the name element.
     pub name_class: String,
+    /// Additional CSS classes for the avatar element.
     pub avatar_class: String,
+    /// Additional CSS classes for the button element.
     pub button_class: String,
+    /// Additional CSS classes for the role badge element.
     pub role_badge_class: String,
+    /// Additional CSS classes for the chevron element.
     pub chevron_class: String,
+    /// Additional named HTML attributes available to the renderer.
     pub attributes: BTreeMap<String, String>,
 }
 
 impl Default for TriggerRowProps {
+    /// Creates the initial property values used by this component.
     fn default() -> Self {
         Self {
             user_name: String::new(),
@@ -46,72 +62,84 @@ impl Default for TriggerRowProps {
 
 impl TriggerRowProps {
     #[must_use]
+    /// Sets `user_name` and returns the updated properties.
     pub fn with_user_name(mut self, value: impl Into<String>) -> Self {
         self.user_name = value.into();
         self
     }
 
     #[must_use]
+    /// Sets `role_label` and returns the updated properties.
     pub fn with_role_label(mut self, value: impl Into<String>) -> Self {
         self.role_label = value.into();
         self
     }
 
     #[must_use]
+    /// Sets `initials` and returns the updated properties.
     pub fn with_initials(mut self, value: impl Into<String>) -> Self {
         self.initials = value.into();
         self
     }
 
     #[must_use]
+    /// Sets `menu_signal` and returns the updated properties.
     pub fn with_menu_signal(mut self, value: impl Into<String>) -> Self {
         self.menu_signal = value.into();
         self
     }
 
     #[must_use]
+    /// Sets `aria_label` and returns the updated properties. Accessible name supplied to assistive technology.
     pub fn with_aria_label(mut self, value: impl Into<String>) -> Self {
         self.aria_label = value.into();
         self
     }
 
     #[must_use]
+    /// Sets `name_class` and returns the updated properties.
     pub fn with_name_class(mut self, value: impl Into<String>) -> Self {
         self.name_class = value.into();
         self
     }
 
     #[must_use]
+    /// Sets `avatar_class` and returns the updated properties.
     pub fn with_avatar_class(mut self, value: impl Into<String>) -> Self {
         self.avatar_class = value.into();
         self
     }
 
     #[must_use]
+    /// Sets `button_class` and returns the updated properties.
     pub fn with_button_class(mut self, value: impl Into<String>) -> Self {
         self.button_class = value.into();
         self
     }
 
     #[must_use]
+    /// Sets `role_badge_class` and returns the updated properties.
     pub fn with_role_badge_class(mut self, value: impl Into<String>) -> Self {
         self.role_badge_class = value.into();
         self
     }
 
     #[must_use]
+    /// Sets `chevron_class` and returns the updated properties.
     pub fn with_chevron_class(mut self, value: impl Into<String>) -> Self {
         self.chevron_class = value.into();
         self
     }
 
     #[must_use]
+    /// Adds or replaces one named attribute and returns the updated properties.
     pub fn with_attribute(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
         self.attributes.insert(name.into(), value.into());
         self
     }
 
     #[must_use]
+    /// Computes button classes from `button_class`.
     pub fn build_button_classes(&self) -> String {
         shared::build_classes(&[
             "account-menu-trigger-base relative inline-flex w-full items-center justify-start gap-3 text-left appearance-none cursor-pointer select-none transition-colors duration-150 focus-visible:outline-none",
@@ -120,6 +148,7 @@ impl TriggerRowProps {
     }
 
     #[must_use]
+    /// Builds attributes from component configuration and supplied attribute values.
     pub fn build_attributes(&self) -> BTreeMap<String, String> {
         let mut attrs = self.attributes.clone();
         if !self.menu_signal.is_empty() {
@@ -135,6 +164,7 @@ impl TriggerRowProps {
     }
 }
 
+/// Computes chevron down for the component's markup or client-side bindings.
 fn chevron_down() -> Markup {
     html! {
         svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" {
@@ -143,6 +173,7 @@ fn chevron_down() -> Markup {
     }
 }
 
+/// Computes chevron up for the component's markup or client-side bindings.
 fn chevron_up() -> Markup {
     html! {
         svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" {
@@ -152,6 +183,7 @@ fn chevron_up() -> Markup {
 }
 
 #[must_use]
+/// Renders trigger row markup. Emits client-side event bindings for its controls.
 pub fn TriggerRow(props: &TriggerRowProps) -> Markup {
     let attrs = props.build_attributes();
     html! {
@@ -222,10 +254,12 @@ pub fn TriggerRow(props: &TriggerRowProps) -> Markup {
 }
 
 #[cfg(test)]
+/// Rendering and property contract checks for this module.
 mod tests {
     use super::*;
 
     #[test]
+    /// Verifies helpers cover defaults button classes and attrs.
     fn helpers_cover_defaults_button_classes_and_attrs() {
         let props = TriggerRowProps::default();
         assert_eq!(props.name_class, "text-foreground");
@@ -252,6 +286,7 @@ mod tests {
     }
 
     #[test]
+    /// Verifies trigger row renders avatar text badge datastar chevrons and escaping.
     fn trigger_row_renders_avatar_text_badge_datastar_chevrons_and_escaping() {
         let html = TriggerRow(
             &TriggerRowProps::default()
@@ -291,6 +326,7 @@ mod tests {
     }
 
     #[test]
+    /// Verifies trigger row without signal or role renders single chevron.
     fn trigger_row_without_signal_or_role_renders_single_chevron() {
         let html = TriggerRow(
             &TriggerRowProps::default()

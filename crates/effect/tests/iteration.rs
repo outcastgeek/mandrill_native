@@ -5,6 +5,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 #[test]
+/// Checks that guards and body factories are evaluated lazily and stop at the first false guard.
 fn guards_and_body_factories_are_lazy_and_short_circuit() {
     let steps = Arc::new(AtomicUsize::new(0));
     let guards = Arc::new(AtomicUsize::new(0));
@@ -39,7 +40,9 @@ fn guards_and_body_factories_are_lazy_and_short_circuit() {
 }
 
 #[test]
-fn expected_failure_and_cancellation_stop_guards_and_factories() {
+/// Checks that failure or cancellation prevents subsequent guards and body factories from running.
+fn expected_failure_and_cancellation_stop_guards_and_factories()
+-> Result<(), Box<dyn std::error::Error>> {
     let guards = Arc::new(AtomicUsize::new(0));
     let witness = Arc::clone(&guards);
     let program: Effect<(), usize> = effect! { while_loop;
@@ -52,7 +55,7 @@ fn expected_failure_and_cancellation_stop_guards_and_factories() {
     assert_eq!(block_on(program.run(Arc::new(()))), Exit::Fail(42));
     assert_eq!(guards.load(Ordering::SeqCst), 1);
 
-    let token = Arc::new(Cancellation::new());
+    let token = Arc::new(Cancellation::try_new()?);
     let request = Arc::clone(&token);
     let witness = Arc::clone(&guards);
     let program: Effect<(), usize, Cancellation> = effect! { while_loop;
@@ -77,9 +80,11 @@ fn expected_failure_and_cancellation_stop_guards_and_factories() {
     assert_eq!(guards.load(Ordering::SeqCst), 2);
     assert_eq!(block_on(program.run_cancellable(token)), Exit::Interrupted);
     assert_eq!(guards.load(Ordering::SeqCst), 2);
+    Ok(())
 }
 
 #[test]
+/// Checks that panic in a guard or body factory is recorded as a defect.
 fn guard_and_body_factory_panics_are_defects() {
     let guard: Effect<(), ()> = effect! { while_loop;
         guard: || std::panic::resume_unwind(Box::new("guard")),

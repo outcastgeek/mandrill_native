@@ -27,26 +27,43 @@ use crate::localization::{NormalizerRef, TranslateKeyFunc, normalize_authoring_l
 
 use super::{LocalizedTab, LocalizedTabsProps};
 
+/// Configured process-wide availability for localized authoring.
 static LOCALIZED_AUTHORING_AVAILABILITY: AtomicBool = AtomicBool::new(false);
+/// Records whether availability has been explicitly configured.
 static LOCALIZED_AUTHORING_AVAILABILITY_SET: AtomicBool = AtomicBool::new(false);
 
+/// Signal controlling automatic translation for one widget.
 const LOCALIZED_SIGNAL_AUTO_TRANSLATE: &str = "locAutoTranslate";
+/// Form-wide signal indicating that normal submission must wait.
 const LOCALIZED_SIGNAL_SUBMIT_BLOCKED: &str = "locSubmitBlocked";
+/// Form-wide signal controlling visibility of the submission error.
 const LOCALIZED_SIGNAL_SUBMIT_ERROR_OPEN: &str = "locSubmitErrorOpen";
+/// Form-wide signal holding the displayed submission error message.
 const LOCALIZED_SIGNAL_SUBMIT_ERROR_TEXT: &str = "locSubmitErrorText";
+/// Widget signal carrying its current translation status message.
 const LOCALIZED_SIGNAL_STATUS_TEXT: &str = "locStatusText";
+/// Widget signal identifying the language used as the translation source.
 const LOCALIZED_SIGNAL_SOURCE_LANGUAGE: &str = "locSourceLanguage";
+/// Widget signal indicating an active translation request.
 const LOCALIZED_SIGNAL_TRANSLATING: &str = "locTranslating";
+/// Widget signal indicating whether the translation transport can run.
 const LOCALIZED_SIGNAL_TRANSLATION_READY: &str = "locTranslationAvailable";
+/// Form-wide signal identifying the widget that triggered translation.
 const LOCALIZED_SIGNAL_ACTIVE_WIDGET: &str = "locActiveTranslationWidget";
 
+/// Posted field identifying the authoring scope to translate.
 const LOCALIZED_TRANSLATION_SCOPE_FIELD_NAME: &str = "scope";
 /// The translation transport widget-key field name.
 pub const LOCALIZED_TRANSLATION_WIDGET_KEY_FIELD_NAME: &str = "widget_key";
+/// Posted field identifying the source locale.
 const LOCALIZED_TRANSLATION_SOURCE_LANGUAGE_FIELD_NAME: &str = "source_language";
+/// Posted field identifying the target locale.
 const LOCALIZED_TRANSLATION_TARGET_LANGUAGE_FIELD_NAME: &str = "target_language";
+/// Posted field identifying the named value to translate.
 const LOCALIZED_TRANSLATION_FIELD_NAME_FIELD_NAME: &str = "field_name";
+/// Posted field carrying a source field's text.
 const LOCALIZED_TRANSLATION_FIELD_VALUE_FIELD_NAME: &str = "field_value";
+/// Posted field describing the source text format to preserve.
 const LOCALIZED_TRANSLATION_FIELD_FORMAT_FIELD_NAME: &str = "field_format";
 
 /// Configures the authoring widget state.
@@ -144,6 +161,7 @@ pub fn set_localized_authoring_availability(available: bool) {
     LOCALIZED_AUTHORING_AVAILABILITY_SET.store(true, Ordering::SeqCst);
 }
 
+/// Read configured availability, treating unset availability as enabled.
 fn localized_authoring_is_available() -> bool {
     if !LOCALIZED_AUTHORING_AVAILABILITY_SET.load(Ordering::SeqCst) {
         return true;
@@ -155,11 +173,14 @@ fn localized_authoring_is_available() -> bool {
 #[must_use]
 pub fn new_localized_tabs_authoring_props(
     request: &Request,
-    options: LocalizedTabsAuthoringOptions,
+    options: impl std::borrow::Borrow<LocalizedTabsAuthoringOptions>,
 ) -> LocalizedTabsAuthoringProps {
-    let text = |key: &str| match options.text.as_ref() {
-        Some(translate) => translate(request, key),
-        None => key.to_owned(),
+    let options: &LocalizedTabsAuthoringOptions = std::borrow::Borrow::borrow(&options);
+    let text = |key: &str| {
+        options
+            .text
+            .as_ref()
+            .map_or_else(|| key.to_owned(), |translate| translate(request, key))
     };
     let translation_available = options.translation_available && localized_authoring_is_available();
     LocalizedTabsAuthoringProps {
@@ -205,7 +226,10 @@ pub fn localized_submit_control_attributes(
     extra: BTreeMap<String, String>,
 ) -> BTreeMap<String, String> {
     let mut attributes = BTreeMap::new();
-    attributes.insert("data-localized-submit-control".to_owned(), "true".to_owned());
+    attributes.insert(
+        "data-localized-submit-control".to_owned(),
+        "true".to_owned(),
+    );
     attributes.insert(
         "data-attr:aria-disabled".to_owned(),
         format!("${LOCALIZED_SIGNAL_SUBMIT_BLOCKED} ? 'true' : 'false'"),
@@ -288,6 +312,7 @@ pub fn localized_has_content_signal_name(
     localized_authoring_scoped_signal_name(base.as_str(), widget_key)
 }
 
+/// Build a normalized signal name from its purpose, locale, and optional field key.
 fn localized_authoring_signal_name(prefix: &str, lang: &str, field_key: &str) -> String {
     let mut parts = vec![
         "loc".to_owned(),
@@ -330,6 +355,7 @@ pub fn localized_authoring_signals_for_widget(widget_key: &str) -> LocalizedAuth
     }
 }
 
+/// Normalize a widget key and use `authoring` when it has no usable characters.
 fn localized_authoring_widget_key(widget_key: &str) -> String {
     let normalized = normalize_localized_signal_part(widget_key);
     if normalized.is_empty() {
@@ -339,6 +365,7 @@ fn localized_authoring_widget_key(widget_key: &str) -> String {
     }
 }
 
+/// Qualify a normalized signal base with its widget key.
 fn localized_authoring_scoped_signal_name(base: &str, widget_key: &str) -> String {
     let base = normalize_localized_signal_part(base);
     let widget_key = localized_authoring_widget_key(widget_key);
@@ -371,6 +398,7 @@ pub fn normalize_localized_signal_part(value: &str) -> String {
     builder.trim_matches('_').to_owned()
 }
 
+/// Compare the active translation widget signal with this widget's quoted normalized identity.
 fn localized_transport_inactive_expr(widget_key: &str) -> String {
     let signals = localized_authoring_signals_for_widget(widget_key);
     format!(
@@ -379,10 +407,15 @@ fn localized_transport_inactive_expr(widget_key: &str) -> String {
     )
 }
 
+/// Convert inactive-widget state into a disabled attribute value or null.
 fn localized_transport_disabled_expr(widget_key: &str) -> String {
-    format!("{} ? 'true' : null", localized_transport_inactive_expr(widget_key))
+    format!(
+        "{} ? 'true' : null",
+        localized_transport_inactive_expr(widget_key)
+    )
 }
 
+/// Build form attributes for signal initialization, validation, busy state, and event handling.
 fn localized_authoring_form_root_attributes(
     props_list: &[LocalizedTabsProps],
 ) -> BTreeMap<String, String> {
@@ -422,10 +455,7 @@ fn localized_authoring_form_root_attributes(
             localized_any_widget_translating_expr(props_list)
         ),
     );
-    attributes.insert(
-        "data-init".to_owned(),
-        localized_authoring_init_action(),
-    );
+    attributes.insert("data-init".to_owned(), localized_authoring_init_action());
     attributes.insert(
         "data-on:input__capture".to_owned(),
         localized_authoring_sync_submit_action(),
@@ -441,23 +471,22 @@ fn localized_authoring_form_root_attributes(
     attributes
 }
 
+/// Serialize initial form and enabled widget signals for the client binding.
 fn localized_authoring_signals_for_widgets(props_list: &[LocalizedTabsProps]) -> String {
     let mut signals: Vec<(String, String)> = vec![
-        (LOCALIZED_SIGNAL_SUBMIT_BLOCKED.to_owned(), "true".to_owned()),
-        (LOCALIZED_SIGNAL_SUBMIT_ERROR_OPEN.to_owned(), "false".to_owned()),
         (
-            LOCALIZED_SIGNAL_SUBMIT_ERROR_TEXT.to_owned(),
-            quoted_js(""),
+            LOCALIZED_SIGNAL_SUBMIT_BLOCKED.to_owned(),
+            "true".to_owned(),
         ),
         (
-            LOCALIZED_SIGNAL_ACTIVE_WIDGET.to_owned(),
-            quoted_js(""),
+            LOCALIZED_SIGNAL_SUBMIT_ERROR_OPEN.to_owned(),
+            "false".to_owned(),
         ),
+        (LOCALIZED_SIGNAL_SUBMIT_ERROR_TEXT.to_owned(), quoted_js("")),
+        (LOCALIZED_SIGNAL_ACTIVE_WIDGET.to_owned(), quoted_js("")),
     ];
-    let mut seen: std::collections::BTreeSet<String> = signals
-        .iter()
-        .map(|(name, _value)| name.clone())
-        .collect();
+    let mut seen: std::collections::BTreeSet<String> =
+        signals.iter().map(|(name, _value)| name.clone()).collect();
     for props in props_list {
         let Some(authoring) = props.authoring.as_ref() else {
             continue;
@@ -491,18 +520,29 @@ fn localized_authoring_signals_for_widgets(props_list: &[LocalizedTabsProps]) ->
             signals.push((name, value));
         }
         for tab in &props.tabs {
-            let lang = localized_normalize_language(tab.value.as_str(), props.normalize_language.as_deref());
+            let lang = localized_normalize_language(
+                tab.value.as_str(),
+                props.normalize_language.as_deref(),
+            );
             let field_key = tab.field_key.trim();
             if field_key.is_empty() || lang.is_empty() {
                 continue;
             }
             for (name, value) in [
                 (
-                    localized_field_signal_name(lang.as_str(), field_key, props.normalize_language.as_deref()),
+                    localized_field_signal_name(
+                        lang.as_str(),
+                        field_key,
+                        props.normalize_language.as_deref(),
+                    ),
                     quoted_js_bytes(tab.field_value.as_bytes()),
                 ),
                 (
-                    localized_format_signal_name(lang.as_str(), field_key, props.normalize_language.as_deref()),
+                    localized_format_signal_name(
+                        lang.as_str(),
+                        field_key,
+                        props.normalize_language.as_deref(),
+                    ),
                     quoted_js_bytes(tab.format_value.as_bytes()),
                 ),
                 (
@@ -511,7 +551,9 @@ fn localized_authoring_signals_for_widgets(props_list: &[LocalizedTabsProps]) ->
                         lang.as_str(),
                         props.normalize_language.as_deref(),
                     ),
-                    (!crate::validation::trim_unicode_whitespace(tab.field_value.as_bytes()).is_empty()).to_string(),
+                    (!crate::validation::trim_unicode_whitespace(tab.field_value.as_bytes())
+                        .is_empty())
+                    .to_string(),
                 ),
             ] {
                 if !seen.insert(name.clone()) {
@@ -528,10 +570,12 @@ fn localized_authoring_signals_for_widgets(props_list: &[LocalizedTabsProps]) ->
     format!("{{{}}}", parts.join(","))
 }
 
+/// Initialize the submission gate from the current form validity.
 fn localized_authoring_init_action() -> String {
     localized_authoring_recompute_submit_action()
 }
 
+/// Clear the displayed submission error and recompute whether the form may submit.
 fn localized_authoring_sync_submit_action() -> String {
     format!(
         "${LOCALIZED_SIGNAL_SUBMIT_ERROR_OPEN} = false; ${LOCALIZED_SIGNAL_SUBMIT_ERROR_TEXT} = ''; {}",
@@ -539,6 +583,7 @@ fn localized_authoring_sync_submit_action() -> String {
     )
 }
 
+/// Send automatic translation after an eligible nonempty field edit in an available widget.
 fn localized_authoring_debounced_translate_action(widget_key: &str) -> String {
     let signals = localized_authoring_signals_for_widget(widget_key);
     [
@@ -565,6 +610,7 @@ fn localized_authoring_debounced_translate_action(widget_key: &str) -> String {
     .join(" ")
 }
 
+/// Update automatic translation and its status message from the checkbox state.
 fn localized_authoring_toggle_action(widget_key: &str) -> String {
     let signals = localized_authoring_signals_for_widget(widget_key);
     [
@@ -587,6 +633,7 @@ fn localized_authoring_toggle_action(widget_key: &str) -> String {
     .join(" ")
 }
 
+/// Trigger available automatic translation after the user changes the field format.
 fn localized_authoring_format_change_action(widget_key: &str) -> String {
     let signals = localized_authoring_signals_for_widget(widget_key);
     [
@@ -613,6 +660,7 @@ fn localized_authoring_format_change_action(widget_key: &str) -> String {
     .join(" ")
 }
 
+/// Capture the active widget and source locale before a manual translation run.
 fn localized_authoring_prepare_run_action(props: &LocalizedTabsProps) -> String {
     let Some(authoring) = props.authoring.as_ref() else {
         return String::new();
@@ -632,6 +680,7 @@ fn localized_authoring_prepare_run_action(props: &LocalizedTabsProps) -> String 
     .join(" ")
 }
 
+/// Start manual translation for the active locale when the transport is available.
 fn localized_authoring_run_action(props: &LocalizedTabsProps) -> String {
     let Some(authoring) = props.authoring.as_ref() else {
         return String::new();
@@ -661,10 +710,12 @@ fn localized_authoring_run_action(props: &LocalizedTabsProps) -> String {
     .join(" ")
 }
 
+/// Recompute the submission gate after a client signal patch.
 fn localized_authoring_signal_patch_action() -> String {
     localized_authoring_recompute_submit_action()
 }
 
+/// Generate the submit handler that reports the first applicable blocking condition.
 fn localized_authoring_submit_attempt_action() -> String {
     format!(
         "const root = el.closest('[data-localized-authoring=\"true\"]'); \
@@ -728,6 +779,7 @@ ${LOCALIZED_SIGNAL_SUBMIT_ERROR_TEXT} = '';"
     )
 }
 
+/// POST the enclosing form as translation input while temporarily disabling native validation.
 fn localized_authoring_post_action(url_expr: &str) -> String {
     format!(
         "const form = el.closest('form'); if (!(form instanceof HTMLFormElement)) return; if (!form.id) {{ form.id = 'localized-authoring-form'; }} const previousNoValidate = form.noValidate; form.noValidate = true; @post({url_expr}, {{contentType: 'form'}}); form.noValidate = previousNoValidate;"
@@ -767,7 +819,10 @@ pub fn localized_field_attributes(
     );
     attributes.insert(
         "data-on:input".to_owned(),
-        localized_authoring_field_input_action(signals.widget_key.as_str(), normalized_lang.as_str()),
+        localized_authoring_field_input_action(
+            signals.widget_key.as_str(),
+            normalized_lang.as_str(),
+        ),
     );
     attributes.insert(
         "data-on:input__debounce.500ms".to_owned(),
@@ -820,6 +875,7 @@ pub fn localized_normalize_language(lang: &str, normalize: Option<NormalizerRef<
     normalize_authoring_language(lang, normalize)
 }
 
+/// Update the widget's active locale and content-presence signal on input.
 fn localized_authoring_field_input_action(widget_key: &str, normalized_lang: &str) -> String {
     let signals = localized_authoring_signals_for_widget(widget_key);
     [
@@ -834,17 +890,14 @@ fn localized_authoring_field_input_action(widget_key: &str, normalized_lang: &st
         ),
         format!(
             "${} = String(evt.target.value ?? '').trim() !== ''",
-            localized_has_content_signal_name(
-                signals.widget_key.as_str(),
-                normalized_lang,
-                None
-            )
+            localized_has_content_signal_name(signals.widget_key.as_str(), normalized_lang, None)
         ),
         localized_authoring_sync_submit_action(),
     ]
     .join("; ")
 }
 
+/// Block submission while translation is active or required form data is incomplete.
 fn localized_authoring_recompute_submit_action() -> String {
     format!(
         "${LOCALIZED_SIGNAL_SUBMIT_BLOCKED} = (() => {{ \
@@ -864,14 +917,19 @@ return anyWidgetTranslating || !(form instanceof HTMLFormElement && form.checkVa
     )
 }
 
+/// Select the first enabled authoring widget for shared form-level messages.
 fn localized_primary_authoring_props(
     props_list: &[LocalizedTabsProps],
 ) -> Option<&LocalizedTabsAuthoringProps> {
-    props_list
-        .iter()
-        .find_map(|props| props.authoring.as_deref().filter(|authoring| authoring.enabled))
+    props_list.iter().find_map(|props| {
+        props
+            .authoring
+            .as_deref()
+            .filter(|authoring| authoring.enabled)
+    })
 }
 
+/// Combine distinct enabled widget translating signals into one busy-state expression.
 fn localized_any_widget_translating_expr(props_list: &[LocalizedTabsProps]) -> String {
     let mut terms: Vec<String> = Vec::new();
     let mut seen = std::collections::BTreeSet::new();
@@ -895,25 +953,24 @@ fn localized_any_widget_translating_expr(props_list: &[LocalizedTabsProps]) -> S
     }
 }
 
-pub(crate) fn localized_tabs_default_value(props: &LocalizedTabsProps) -> String {
+/// Use the explicit default tab value when nonempty, otherwise the first tab value.
+pub fn localized_tabs_default_value(props: &LocalizedTabsProps) -> String {
     if !props.default_value.is_empty() {
         return props.default_value.clone();
     }
-    props
-        .tabs
-        .first()
-        .map(|tab| tab.value.clone())
-        .unwrap_or_default()
+    props.tabs.first().map_or_default(|tab| tab.value.clone())
 }
 
-pub(crate) fn localized_tabs_has_authoring(props: &LocalizedTabsProps) -> bool {
+/// Require enabled authoring props and a nonempty translation stream URL.
+pub fn localized_tabs_has_authoring(props: &LocalizedTabsProps) -> bool {
     props
         .authoring
         .as_ref()
         .is_some_and(|authoring| authoring.enabled && !authoring.stream_url.is_empty())
 }
 
-pub(crate) fn localized_tabs_initial_status(props: &LocalizedTabsProps) -> String {
+/// Choose empty, unavailable, idle, or off status from authoring enablement and checkbox state.
+pub fn localized_tabs_initial_status(props: &LocalizedTabsProps) -> String {
     let Some(authoring) = props.authoring.as_ref() else {
         return String::new();
     };
@@ -929,9 +986,8 @@ pub(crate) fn localized_tabs_initial_status(props: &LocalizedTabsProps) -> Strin
     authoring.status_off_text.clone()
 }
 
-pub(crate) fn localized_tabs_root_attributes(
-    props: &LocalizedTabsProps,
-) -> BTreeMap<String, String> {
+/// Build widget identity, translation metadata, status labels, and reactive busy/authoring state attributes.
+pub fn localized_tabs_root_attributes(props: &LocalizedTabsProps) -> BTreeMap<String, String> {
     let Some(authoring) = props.authoring.as_ref() else {
         return BTreeMap::new();
     };
@@ -949,10 +1005,7 @@ pub(crate) fn localized_tabs_root_attributes(
         "data-translation-url".to_owned(),
         authoring.stream_url.clone(),
     );
-    attributes.insert(
-        "data-translation-scope".to_owned(),
-        authoring.scope.clone(),
-    );
+    attributes.insert("data-translation-scope".to_owned(), authoring.scope.clone());
     attributes.insert(
         "data-status-idle".to_owned(),
         authoring.status_idle_text.clone(),
@@ -1016,17 +1069,22 @@ pub(crate) fn localized_tabs_root_attributes(
     attributes
 }
 
-pub(crate) fn localized_tab_trigger_attributes(tab: &LocalizedTab) -> BTreeMap<String, String> {
+/// Link a tab trigger ID to its panel ID when the field identity is nonempty.
+pub fn localized_tab_trigger_attributes(tab: &LocalizedTab) -> BTreeMap<String, String> {
     if tab.field_id.is_empty() {
         return BTreeMap::new();
     }
     let mut attributes = BTreeMap::new();
     attributes.insert("id".to_owned(), format!("{}-tab", tab.field_id));
-    attributes.insert("aria-controls".to_owned(), format!("{}-panel", tab.field_id));
+    attributes.insert(
+        "aria-controls".to_owned(),
+        format!("{}-panel", tab.field_id),
+    );
     attributes
 }
 
-pub(crate) fn localized_tab_panel_attributes(tab: &LocalizedTab) -> BTreeMap<String, String> {
+/// Link a tab panel ID to its labelled-by trigger when the field identity is nonempty.
+pub fn localized_tab_panel_attributes(tab: &LocalizedTab) -> BTreeMap<String, String> {
     if tab.field_id.is_empty() {
         return BTreeMap::new();
     }
@@ -1039,11 +1097,13 @@ pub(crate) fn localized_tab_panel_attributes(tab: &LocalizedTab) -> BTreeMap<Str
     attributes
 }
 
-pub(crate) fn localized_tab_required_value(required: bool) -> &'static str {
+/// Serialize required state as lowercase HTML data-attribute text.
+pub const fn localized_tab_required_value(required: bool) -> &'static str {
     if required { "true" } else { "false" }
 }
 
-pub(crate) fn localized_tab_field_label(tab: &LocalizedTab) -> String {
+/// Choose the trimmed field label, tab label, or uppercased tab value in that order.
+pub fn localized_tab_field_label(tab: &LocalizedTab) -> String {
     let label = tab.field_label.trim();
     if !label.is_empty() {
         return label.to_owned();
@@ -1055,7 +1115,8 @@ pub(crate) fn localized_tab_field_label(tab: &LocalizedTab) -> String {
     tab.value.trim().to_uppercase()
 }
 
-pub(crate) fn localized_tab_indicator_class_expr(
+/// Build a reactive indicator class expression distinguishing complete, missing-required, and empty-optional content.
+pub fn localized_tab_indicator_class_expr(
     props: &LocalizedTabsProps,
     tab: &LocalizedTab,
 ) -> String {
@@ -1078,7 +1139,8 @@ pub(crate) fn localized_tab_indicator_class_expr(
     }
 }
 
-pub(crate) fn localized_tab_indicator_state_expr(
+/// Build the reactive complete/missing/empty state expression from the tab's content signal.
+pub fn localized_tab_indicator_state_expr(
     props: &LocalizedTabsProps,
     tab: &LocalizedTab,
 ) -> String {
@@ -1097,7 +1159,8 @@ pub(crate) fn localized_tab_indicator_state_expr(
     }
 }
 
-pub(crate) fn localized_tab_indicator_title_expr(
+/// Build a reactive indicator tooltip using configured authoring labels or canonical fallback text.
+pub fn localized_tab_indicator_title_expr(
     props: &LocalizedTabsProps,
     tab: &LocalizedTab,
 ) -> String {
@@ -1138,81 +1201,104 @@ pub(crate) fn localized_tab_indicator_title_expr(
     }
 }
 
-pub(crate) fn localized_tabs_widget_key(props: &LocalizedTabsProps) -> String {
+/// Clone the authoring widget key, returning empty text when authoring props are absent.
+pub fn localized_tabs_widget_key(props: &LocalizedTabsProps) -> String {
     props
         .authoring
         .as_ref()
-        .map(|authoring| authoring.widget_key.clone())
-        .unwrap_or_default()
+        .map_or_default(|authoring| authoring.widget_key.clone())
 }
 
-pub(crate) fn localized_tabs_language(props: &LocalizedTabsProps, lang: &str) -> String {
+/// Normalize a language with the tab widget's selected language normalizer.
+pub fn localized_tabs_language(props: &LocalizedTabsProps, lang: &str) -> String {
     normalize_authoring_language(lang, props.normalize_language.as_deref())
 }
 
-fn quoted_js_bytes(mut value: &[u8]) -> String {
+/// Quote byte-preserving input for JavaScript, escaping invalid bytes and control characters explicitly.
+fn quoted_js_bytes(value: &[u8]) -> String {
     use std::fmt::Write as _;
     let mut output = String::from("\"");
-    loop {
-        let (prefix, invalid) = match std::str::from_utf8(value) {
-            Ok(text) => (text, false),
-            Err(error) => (std::str::from_utf8(&value[..error.valid_up_to()]).expect("validated prefix"), true),
-        };
-        let quoted = serde_json::to_string(prefix).expect("string serialization");
-        output.push_str(&quoted[1..quoted.len() - 1]);
-        value = &value[prefix.len()..];
-        if !invalid { break; }
-        let _ = write!(output, "\\x{:02x}", value[0]);
-        value = &value[1..];
+    for chunk in value.utf8_chunks() {
+        for character in chunk.valid().chars() {
+            match character {
+                '\"' => output.push_str("\\\""),
+                '\\' => output.push_str("\\\\"),
+                '\u{08}' => output.push_str("\\b"),
+                '\u{0c}' => output.push_str("\\f"),
+                '\n' => output.push_str("\\n"),
+                '\r' => output.push_str("\\r"),
+                '\t' => output.push_str("\\t"),
+                '\0'..='\u{1f}' => {
+                    // String's fmt::Write and integer formatting cannot refuse.
+                    let _ = write!(output, "\\u{:04x}", u32::from(character));
+                }
+                character => output.push(character),
+            }
+        }
+        for byte in chunk.invalid() {
+            let _ = write!(output, "\\x{byte:02x}");
+        }
     }
     output.push('"');
     output
 }
 
-pub(crate) fn quoted_js(value: &str) -> String {
+/// Trim text and serialize it as a JSON string literal for generated JavaScript.
+pub fn quoted_js(value: &str) -> String {
     serde_json::to_string(value.trim()).unwrap_or_else(|_| "\"\"".to_owned())
 }
 
-pub(crate) fn localized_transport_disabled_expr_for(widget_key: &str) -> String {
+/// Expose the reactive transport-disabled attribute expression for the selected widget.
+pub fn localized_transport_disabled_expr_for(widget_key: &str) -> String {
     localized_transport_disabled_expr(widget_key)
 }
 
-pub(crate) fn localized_transport_inactive_expr_for(widget_key: &str) -> String {
+/// Expose the expression comparing the selected widget with the active translation widget.
+pub fn localized_transport_inactive_expr_for(widget_key: &str) -> String {
     localized_transport_inactive_expr(widget_key)
 }
 
-pub(crate) fn localized_authoring_toggle_action_for(widget_key: &str) -> String {
+/// Build the selected widget's auto-translation toggle action.
+pub fn localized_authoring_toggle_action_for(widget_key: &str) -> String {
     localized_authoring_toggle_action(widget_key)
 }
 
-pub(crate) fn localized_authoring_prepare_run_action_for(props: &LocalizedTabsProps) -> String {
+/// Build the selected widget's translation preparation action.
+pub fn localized_authoring_prepare_run_action_for(props: &LocalizedTabsProps) -> String {
     localized_authoring_prepare_run_action(props)
 }
 
-pub(crate) fn localized_authoring_run_action_for(props: &LocalizedTabsProps) -> String {
+/// Build the selected widget's translation invocation action.
+pub fn localized_authoring_run_action_for(props: &LocalizedTabsProps) -> String {
     localized_authoring_run_action(props)
 }
 
-pub(crate) const fn localized_translation_scope_field_name() -> &'static str {
+/// Return the submitted field carrying the translation scope.
+pub const fn localized_translation_scope_field_name() -> &'static str {
     LOCALIZED_TRANSLATION_SCOPE_FIELD_NAME
 }
 
-pub(crate) const fn localized_translation_source_language_field_name() -> &'static str {
+/// Return the submitted field carrying the translation source language.
+pub const fn localized_translation_source_language_field_name() -> &'static str {
     LOCALIZED_TRANSLATION_SOURCE_LANGUAGE_FIELD_NAME
 }
 
-pub(crate) const fn localized_translation_target_language_field_name() -> &'static str {
+/// Return the repeated submitted field carrying translation target languages.
+pub const fn localized_translation_target_language_field_name() -> &'static str {
     LOCALIZED_TRANSLATION_TARGET_LANGUAGE_FIELD_NAME
 }
 
-pub(crate) const fn localized_translation_field_name_field_name() -> &'static str {
+/// Return the repeated submitted field carrying source field names.
+pub const fn localized_translation_field_name_field_name() -> &'static str {
     LOCALIZED_TRANSLATION_FIELD_NAME_FIELD_NAME
 }
 
-pub(crate) const fn localized_translation_field_value_field_name() -> &'static str {
+/// Return the repeated submitted field carrying source field values.
+pub const fn localized_translation_field_value_field_name() -> &'static str {
     LOCALIZED_TRANSLATION_FIELD_VALUE_FIELD_NAME
 }
 
-pub(crate) const fn localized_translation_field_format_field_name() -> &'static str {
+/// Return the repeated submitted field carrying source content formats.
+pub const fn localized_translation_field_format_field_name() -> &'static str {
     LOCALIZED_TRANSLATION_FIELD_FORMAT_FIELD_NAME
 }

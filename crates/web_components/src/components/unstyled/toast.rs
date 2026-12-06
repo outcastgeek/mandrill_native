@@ -1,9 +1,12 @@
+//! Toast markup, configuration, and rendering helpers.
+
 #![allow(non_snake_case)]
 
 use crate::components::{ComponentInfo, shared};
 use maud::{Markup, html};
 use std::collections::BTreeMap;
 
+/// Registry entries identifying the renderers exported by this module.
 pub const COMPONENTS: &[ComponentInfo] = &[
     ComponentInfo {
         family: "unstyled",
@@ -98,21 +101,34 @@ pub const COMPONENTS: &[ComponentInfo] = &[
 ];
 
 #[derive(Clone, Debug, Eq, PartialEq)]
+/// Configuration for rendering toast markup.
 pub struct ToastProps {
+    /// DOM identifier used to associate this element with labels and controls.
     pub id: String,
+    /// Visual variant token used to choose colors and emphasis.
     pub variant: &'static str,
+    /// Duration used when rendering this component.
     pub duration: i32,
+    /// Whether a dismissal control is included.
     pub dismissible: bool,
+    /// Placement token used to position the component.
     pub position: &'static str,
+    /// Additional CSS classes merged into the rendered element's class list.
     pub class: String,
+    /// Additional named HTML attributes available to the renderer.
     pub attributes: BTreeMap<String, String>,
+    /// Accessible name supplied to assistive technology.
     pub aria_label: String,
+    /// Live-region announcement mode for content updates.
     pub aria_live: String,
+    /// IDs of elements that provide an accessible description.
     pub aria_described_by: String,
+    /// Semantic role used by the component.
     pub role: String,
 }
 
 impl Default for ToastProps {
+    /// Creates the initial property values with `variant = shared::VARIANT_DEFAULT`, `dismissible = true`, `position = shared::POSITION_TOP_RIGHT`.
     fn default() -> Self {
         Self {
             id: String::new(),
@@ -131,16 +147,24 @@ impl Default for ToastProps {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
+/// Configuration for rendering toast container markup.
 pub struct ToastContainerProps {
+    /// Placement token used to position the component.
     pub position: &'static str,
+    /// Additional CSS classes merged into the rendered element's class list.
     pub class: String,
+    /// Additional named HTML attributes available to the renderer.
     pub attributes: BTreeMap<String, String>,
+    /// Accessible name supplied to assistive technology.
     pub aria_label: String,
+    /// Live-region announcement mode for content updates.
     pub aria_live: String,
+    /// Semantic role used by the component.
     pub role: String,
 }
 
 impl Default for ToastContainerProps {
+    /// Creates the initial property values with `position = shared::POSITION_TOP_RIGHT`.
     fn default() -> Self {
         Self {
             position: shared::POSITION_TOP_RIGHT,
@@ -154,88 +178,114 @@ impl Default for ToastContainerProps {
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
+/// Configuration for rendering toast title markup.
 pub struct ToastTitleProps {
+    /// Additional CSS classes merged into the rendered element's class list.
     pub class: String,
+    /// Additional named HTML attributes available to the renderer.
     pub attributes: BTreeMap<String, String>,
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
+/// Configuration for rendering toast description markup.
 pub struct ToastDescriptionProps {
+    /// Additional CSS classes merged into the rendered element's class list.
     pub class: String,
+    /// Additional named HTML attributes available to the renderer.
     pub attributes: BTreeMap<String, String>,
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
+/// Configuration for rendering toast icon markup.
 pub struct ToastIconProps {
+    /// Additional CSS classes merged into the rendered element's class list.
     pub class: String,
+    /// Additional named HTML attributes available to the renderer.
     pub attributes: BTreeMap<String, String>,
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
+/// Configuration for rendering toast close markup.
 pub struct ToastCloseProps {
+    /// DOM identifier for the toast element or controlled region.
     pub toast_id: String,
+    /// Additional CSS classes merged into the rendered element's class list.
     pub class: String,
+    /// Additional named HTML attributes available to the renderer.
     pub attributes: BTreeMap<String, String>,
+    /// Accessible name supplied to assistive technology.
     pub aria_label: String,
 }
 
 impl ToastProps {
     #[must_use]
+    /// Sets `id` and returns the updated properties. DOM identifier used to associate this element with labels and controls.
     pub fn with_id(mut self, value: impl Into<String>) -> Self {
         self.id = value.into();
         self
     }
     #[must_use]
+    /// Sets `variant` and returns the updated properties. Visual variant token used to choose colors and emphasis.
     pub const fn with_variant(mut self, value: &'static str) -> Self {
         self.variant = value;
         self
     }
     #[must_use]
+    /// Sets `duration` and returns the updated properties.
     pub const fn with_duration(mut self, value: i32) -> Self {
         self.duration = value;
         self
     }
     #[must_use]
+    /// Sets `dismissible` and returns the updated properties. Whether a dismissal control is included.
     pub const fn with_dismissible(mut self, value: bool) -> Self {
         self.dismissible = value;
         self
     }
     #[must_use]
+    /// Sets `position` and returns the updated properties. Placement token used to position the component.
     pub const fn with_position(mut self, value: &'static str) -> Self {
         self.position = value;
         self
     }
     #[must_use]
+    /// Sets `class` and returns the updated properties. Additional CSS classes merged into the rendered element's class list.
     pub fn with_class(mut self, value: impl Into<String>) -> Self {
         self.class = value.into();
         self
     }
     #[must_use]
+    /// Adds or replaces one named attribute and returns the updated properties.
     pub fn with_attribute(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
         self.attributes.insert(name.into(), value.into());
         self
     }
     #[must_use]
+    /// Sets `aria_label` and returns the updated properties. Accessible name supplied to assistive technology.
     pub fn with_aria_label(mut self, value: impl Into<String>) -> Self {
         self.aria_label = value.into();
         self
     }
     #[must_use]
+    /// Sets `aria_live` and returns the updated properties. Live-region announcement mode for content updates.
     pub fn with_aria_live(mut self, value: impl Into<String>) -> Self {
         self.aria_live = value.into();
         self
     }
     #[must_use]
+    /// Sets `aria_described_by` and returns the updated properties. IDs of elements that provide an accessible description.
     pub fn with_aria_described_by(mut self, value: impl Into<String>) -> Self {
         self.aria_described_by = value.into();
         self
     }
     #[must_use]
+    /// Sets `role` and returns the updated properties. Semantic role used by the component.
     pub fn with_role(mut self, value: impl Into<String>) -> Self {
         self.role = value.into();
         self
     }
     #[must_use]
+    /// Computes classes from `position`, `variant`, `class`.
     pub fn build_classes(&self) -> String {
         shared::build_classes(&[
             "pointer-events-auto relative flex w-full max-w-md items-center justify-between space-x-4 overflow-hidden rounded-lg border p-4 pr-8 shadow-lg transition-all duration-200",
@@ -245,10 +295,12 @@ impl ToastProps {
         ])
     }
     #[must_use]
+    /// Computes progress classes from `variant`.
     pub fn build_progress_classes(&self) -> &'static str {
         shared::toast_progress_classes(self.variant)
     }
     #[must_use]
+    /// Builds attributes from component configuration and supplied attribute values.
     pub fn build_attributes(&self) -> BTreeMap<String, String> {
         let mut attrs = self.attributes.clone();
         if !self.id.is_empty() {
@@ -283,36 +335,43 @@ impl ToastProps {
 
 impl ToastContainerProps {
     #[must_use]
+    /// Sets `position` and returns the updated properties. Placement token used to position the component.
     pub const fn with_position(mut self, value: &'static str) -> Self {
         self.position = value;
         self
     }
     #[must_use]
+    /// Sets `class` and returns the updated properties. Additional CSS classes merged into the rendered element's class list.
     pub fn with_class(mut self, value: impl Into<String>) -> Self {
         self.class = value.into();
         self
     }
     #[must_use]
+    /// Adds or replaces one named attribute and returns the updated properties.
     pub fn with_attribute(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
         self.attributes.insert(name.into(), value.into());
         self
     }
     #[must_use]
+    /// Sets `aria_label` and returns the updated properties. Accessible name supplied to assistive technology.
     pub fn with_aria_label(mut self, value: impl Into<String>) -> Self {
         self.aria_label = value.into();
         self
     }
     #[must_use]
+    /// Sets `aria_live` and returns the updated properties. Live-region announcement mode for content updates.
     pub fn with_aria_live(mut self, value: impl Into<String>) -> Self {
         self.aria_live = value.into();
         self
     }
     #[must_use]
+    /// Sets `role` and returns the updated properties. Semantic role used by the component.
     pub fn with_role(mut self, value: impl Into<String>) -> Self {
         self.role = value.into();
         self
     }
     #[must_use]
+    /// Computes classes from `position`, `class`.
     pub fn build_classes(&self) -> String {
         shared::build_classes(&[
             "fixed z-50 flex max-h-screen flex-col-reverse gap-2 p-4 pointer-events-none",
@@ -321,6 +380,7 @@ impl ToastContainerProps {
         ])
     }
     #[must_use]
+    /// Builds container attributes from component configuration and supplied attribute values.
     pub fn build_container_attributes(&self) -> BTreeMap<String, String> {
         let mut attrs = self.attributes.clone();
         attrs.insert(
@@ -343,16 +403,19 @@ impl ToastContainerProps {
 
 impl ToastTitleProps {
     #[must_use]
+    /// Sets `class` and returns the updated properties. Additional CSS classes merged into the rendered element's class list.
     pub fn with_class(mut self, value: impl Into<String>) -> Self {
         self.class = value.into();
         self
     }
     #[must_use]
+    /// Adds or replaces one named attribute and returns the updated properties.
     pub fn with_attribute(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
         self.attributes.insert(name.into(), value.into());
         self
     }
     #[must_use]
+    /// Computes classes from `class`.
     pub fn build_classes(&self) -> String {
         shared::build_classes(&["text-sm font-semibold", self.class.as_str()])
     }
@@ -360,16 +423,19 @@ impl ToastTitleProps {
 
 impl ToastDescriptionProps {
     #[must_use]
+    /// Sets `class` and returns the updated properties. Additional CSS classes merged into the rendered element's class list.
     pub fn with_class(mut self, value: impl Into<String>) -> Self {
         self.class = value.into();
         self
     }
     #[must_use]
+    /// Adds or replaces one named attribute and returns the updated properties.
     pub fn with_attribute(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
         self.attributes.insert(name.into(), value.into());
         self
     }
     #[must_use]
+    /// Computes classes from `class`.
     pub fn build_classes(&self) -> String {
         shared::build_classes(&["text-sm opacity-90", self.class.as_str()])
     }
@@ -377,16 +443,19 @@ impl ToastDescriptionProps {
 
 impl ToastIconProps {
     #[must_use]
+    /// Sets `class` and returns the updated properties. Additional CSS classes merged into the rendered element's class list.
     pub fn with_class(mut self, value: impl Into<String>) -> Self {
         self.class = value.into();
         self
     }
     #[must_use]
+    /// Adds or replaces one named attribute and returns the updated properties.
     pub fn with_attribute(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
         self.attributes.insert(name.into(), value.into());
         self
     }
     #[must_use]
+    /// Computes classes from `class`.
     pub fn build_classes(&self) -> String {
         shared::build_classes(&["h-5 w-5 flex-shrink-0", self.class.as_str()])
     }
@@ -394,26 +463,31 @@ impl ToastIconProps {
 
 impl ToastCloseProps {
     #[must_use]
+    /// Sets `toast_id` and returns the updated properties.
     pub fn with_toast_id(mut self, value: impl Into<String>) -> Self {
         self.toast_id = value.into();
         self
     }
     #[must_use]
+    /// Sets `class` and returns the updated properties. Additional CSS classes merged into the rendered element's class list.
     pub fn with_class(mut self, value: impl Into<String>) -> Self {
         self.class = value.into();
         self
     }
     #[must_use]
+    /// Adds or replaces one named attribute and returns the updated properties.
     pub fn with_attribute(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
         self.attributes.insert(name.into(), value.into());
         self
     }
     #[must_use]
+    /// Sets `aria_label` and returns the updated properties. Accessible name supplied to assistive technology.
     pub fn with_aria_label(mut self, value: impl Into<String>) -> Self {
         self.aria_label = value.into();
         self
     }
     #[must_use]
+    /// Computes classes from `class`.
     pub fn build_classes(&self) -> String {
         shared::build_classes(&[
             "absolute right-2 top-2 rounded-md p-1 opacity-70 transition-opacity hover:opacity-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2",
@@ -421,6 +495,7 @@ impl ToastCloseProps {
         ])
     }
     #[must_use]
+    /// Builds attributes from component configuration and supplied attribute values.
     pub fn build_attributes(&self) -> BTreeMap<String, String> {
         let mut attrs = self.attributes.clone();
         attrs.insert("aria-label".to_string(), resolveToastCloseAriaLabel(self));
@@ -432,6 +507,7 @@ impl ToastCloseProps {
 }
 
 #[must_use]
+/// Returns toast container aria label for the current component configuration.
 pub fn resolveToastContainerAriaLabel(props: &ToastContainerProps) -> String {
     if props.aria_label.is_empty() {
         "Notifications".to_string()
@@ -441,6 +517,7 @@ pub fn resolveToastContainerAriaLabel(props: &ToastContainerProps) -> String {
 }
 
 #[must_use]
+/// Returns toast close aria label for the current component configuration.
 pub fn resolveToastCloseAriaLabel(props: &ToastCloseProps) -> String {
     if props.aria_label.is_empty() {
         "Close".to_string()
@@ -450,7 +527,12 @@ pub fn resolveToastCloseAriaLabel(props: &ToastCloseProps) -> String {
 }
 
 #[must_use]
-pub fn ToastContainer(props: &ToastContainerProps, children: Markup) -> Markup {
+/// Renders toast container markup.
+pub fn ToastContainer(
+    props: &ToastContainerProps,
+    children: impl std::borrow::Borrow<Markup>,
+) -> Markup {
+    let children: &Markup = children.borrow();
     let attrs = props.build_container_attributes();
     html! {
         div
@@ -468,7 +550,9 @@ pub fn ToastContainer(props: &ToastContainerProps, children: Markup) -> Markup {
 }
 
 #[must_use]
-pub fn Toast(props: &ToastProps, children: Markup) -> Markup {
+/// Renders toast markup.
+pub fn Toast(props: &ToastProps, children: impl std::borrow::Borrow<Markup>) -> Markup {
+    let children: &Markup = children.borrow();
     let attrs = props.build_attributes();
     html! {
         div
@@ -490,7 +574,9 @@ pub fn Toast(props: &ToastProps, children: Markup) -> Markup {
 }
 
 #[must_use]
-pub fn ToastIcon(props: &ToastIconProps, children: Markup) -> Markup {
+/// Renders toast icon markup.
+pub fn ToastIcon(props: &ToastIconProps, children: impl std::borrow::Borrow<Markup>) -> Markup {
+    let children: &Markup = children.borrow();
     html! {
         div
             class=(props.build_classes())
@@ -503,7 +589,9 @@ pub fn ToastIcon(props: &ToastIconProps, children: Markup) -> Markup {
 }
 
 #[must_use]
-pub fn ToastTitle(props: &ToastTitleProps, children: Markup) -> Markup {
+/// Renders toast title markup.
+pub fn ToastTitle(props: &ToastTitleProps, children: impl std::borrow::Borrow<Markup>) -> Markup {
+    let children: &Markup = children.borrow();
     html! {
         div
             class=(props.build_classes())
@@ -516,7 +604,12 @@ pub fn ToastTitle(props: &ToastTitleProps, children: Markup) -> Markup {
 }
 
 #[must_use]
-pub fn ToastDescription(props: &ToastDescriptionProps, children: Markup) -> Markup {
+/// Renders toast description markup.
+pub fn ToastDescription(
+    props: &ToastDescriptionProps,
+    children: impl std::borrow::Borrow<Markup>,
+) -> Markup {
+    let children: &Markup = children.borrow();
     html! {
         div
             class=(props.build_classes())
@@ -529,6 +622,7 @@ pub fn ToastDescription(props: &ToastDescriptionProps, children: Markup) -> Mark
 }
 
 #[must_use]
+/// Renders toast close markup. Emits client-side event bindings for its controls.
 pub fn ToastClose(props: &ToastCloseProps) -> Markup {
     let attrs = props.build_attributes();
     html! {
@@ -549,6 +643,7 @@ pub fn ToastClose(props: &ToastCloseProps) -> Markup {
 }
 
 #[must_use]
+/// Renders simple toast markup. Selects the `variant` visual variant.
 pub fn SimpleToast(
     id: &str,
     variant: &'static str,
@@ -585,6 +680,7 @@ pub fn SimpleToast(
 }
 
 #[must_use]
+/// Renders toast with icon markup. Selects the `variant` visual variant.
 pub fn ToastWithIcon(
     id: &str,
     variant: &'static str,
@@ -623,10 +719,12 @@ pub fn ToastWithIcon(
 }
 
 #[must_use]
+/// Renders info toast markup.
 pub fn InfoToast(id: &str, title: &str, description: &str, duration: i32) -> Markup {
     SimpleToast(id, shared::VARIANT_INFO, title, description, duration, true)
 }
 #[must_use]
+/// Renders success toast markup.
 pub fn SuccessToast(id: &str, title: &str, description: &str, duration: i32) -> Markup {
     SimpleToast(
         id,
@@ -638,6 +736,7 @@ pub fn SuccessToast(id: &str, title: &str, description: &str, duration: i32) -> 
     )
 }
 #[must_use]
+/// Renders warning toast markup.
 pub fn WarningToast(id: &str, title: &str, description: &str, duration: i32) -> Markup {
     SimpleToast(
         id,
@@ -649,6 +748,7 @@ pub fn WarningToast(id: &str, title: &str, description: &str, duration: i32) -> 
     )
 }
 #[must_use]
+/// Renders error toast markup.
 pub fn ErrorToast(id: &str, title: &str, description: &str, duration: i32) -> Markup {
     SimpleToast(
         id,
@@ -661,11 +761,13 @@ pub fn ErrorToast(id: &str, title: &str, description: &str, duration: i32) -> Ma
 }
 
 #[must_use]
-pub fn sseToastDismissAction() -> &'static str {
+/// Computes sse toast dismiss action for the component's markup or client-side bindings.
+pub const fn sseToastDismissAction() -> &'static str {
     "var toast = evt.currentTarget.closest('[role=status]'); if (toast) toast.remove()"
 }
 
 #[must_use]
+/// Computes sse toast attributes for the component's markup or client-side bindings.
 pub fn sseToastAttributes(auto_dismiss_seconds: i32) -> BTreeMap<String, String> {
     let mut attrs = BTreeMap::new();
     if auto_dismiss_seconds > 0 {
@@ -678,6 +780,7 @@ pub fn sseToastAttributes(auto_dismiss_seconds: i32) -> BTreeMap<String, String>
 }
 
 #[must_use]
+/// Computes sse toast progress class for the component's markup or client-side bindings.
 pub fn sseToastProgressClass(variant: &str) -> &'static str {
     match variant {
         shared::VARIANT_SUCCESS => "toast-progress-success",
@@ -689,6 +792,7 @@ pub fn sseToastProgressClass(variant: &str) -> &'static str {
 }
 
 #[must_use]
+/// Computes sse toast variant classes for the component's markup or client-side bindings.
 pub fn sseToastVariantClasses(variant: &str) -> &'static str {
     match variant {
         shared::VARIANT_SUCCESS => "bg-success text-success-foreground",
@@ -700,6 +804,7 @@ pub fn sseToastVariantClasses(variant: &str) -> &'static str {
 }
 
 #[must_use]
+/// Computes sse toast icon for the component's markup or client-side bindings.
 pub fn sseToastIcon(variant: &str) -> Markup {
     let label = match variant {
         shared::VARIANT_SUCCESS => "check-circle",
@@ -741,6 +846,7 @@ pub fn sseToastIcon(variant: &str) -> Markup {
 }
 
 #[must_use]
+/// Renders ssetoast markup. Emits client-side event bindings for its controls.
 pub fn SSEToast(variant: &'static str, message: &str, auto_dismiss_seconds: i32) -> Markup {
     let attrs = sseToastAttributes(auto_dismiss_seconds);
     html! {
@@ -781,27 +887,33 @@ pub fn SSEToast(variant: &'static str, message: &str, auto_dismiss_seconds: i32)
 }
 
 #[must_use]
+/// Renders ssetoast success markup.
 pub fn SSEToastSuccess(message: &str) -> Markup {
     SSEToast(shared::VARIANT_SUCCESS, message, 5)
 }
 #[must_use]
+/// Renders ssetoast error markup.
 pub fn SSEToastError(message: &str) -> Markup {
     SSEToast(shared::VARIANT_DESTRUCTIVE, message, 8)
 }
 #[must_use]
+/// Renders ssetoast warning markup.
 pub fn SSEToastWarning(message: &str) -> Markup {
     SSEToast(shared::VARIANT_WARNING, message, 5)
 }
 #[must_use]
+/// Renders ssetoast info markup.
 pub fn SSEToastInfo(message: &str) -> Markup {
     SSEToast(shared::VARIANT_INFO, message, 5)
 }
 
 #[cfg(test)]
+/// Rendering and property contract checks for this module.
 mod tests {
     use super::*;
 
     #[test]
+    /// Verifies helpers cover defaults variants positions and attributes.
     fn helpers_cover_defaults_variants_positions_and_attributes() {
         let props = ToastProps::default();
         assert_eq!(props.variant, shared::VARIANT_DEFAULT);
@@ -941,6 +1053,7 @@ mod tests {
     }
 
     #[test]
+    /// Verifies part helpers and simple parts render html.
     fn part_helpers_and_simple_parts_render_html() {
         assert_eq!(
             ToastTitleProps::default()
@@ -1003,6 +1116,7 @@ mod tests {
     }
 
     #[test]
+    /// Verifies container toast and close render real attributes.
     fn container_toast_and_close_render_real_attributes() {
         let container = ToastContainer(
             &ToastContainerProps::default()
@@ -1055,6 +1169,7 @@ mod tests {
     }
 
     #[test]
+    /// Verifies convenience toasts render variants icons and dismissible states.
     fn convenience_toasts_render_variants_icons_and_dismissible_states() {
         let simple = SimpleToast(
             "t1",
@@ -1119,6 +1234,7 @@ mod tests {
     }
 
     #[test]
+    /// Verifies sse toasts render datastar and auto dismiss variations.
     fn sse_toasts_render_datastar_and_auto_dismiss_variations() {
         assert_eq!(
             sseToastDismissAction(),
@@ -1181,6 +1297,7 @@ mod tests {
     }
 
     #[test]
+    /// Verifies remaining builders and icon toast description validate html.
     fn remaining_builders_and_icon_toast_description_validate_html() {
         let toast = Toast(
             &ToastProps::default()

@@ -28,6 +28,9 @@ http = { workspace = true }
 bytes = { workspace = true }
 tower = { workspace = true, features = ["util"] }
 tower-http = { workspace = true, features = ["cors", "compression-full", "set-header", "fs", "limit", "trace"] }
+# Match compression-codecs' locked version and route native zstd contexts through
+# Rust's selected allocator. No new codec or dependency version is selected.
+zstd = { version = "=0.14.3", default-features = false, features = ["with-rust-allocator"] }
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
 futures-util = { workspace = true }
@@ -48,6 +51,11 @@ tokio = { workspace = true, features = ["signal"] }
 [[example]]
 name = "cafe_application"
 required-features = ["identity", "otel", "sqlx-turso"]
+
+[[test]]
+name = "zstd_allocator"
+path = "tests/zstd_allocator.rs"
+harness = false
 
 [lints]
 workspace = true

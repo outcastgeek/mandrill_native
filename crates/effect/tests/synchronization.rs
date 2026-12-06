@@ -1,3 +1,5 @@
+#[path = "support/scope_memory.rs"]
+mod scope_memory;
 use effect::{effect_for_each_concurrent, effect_future, effect_ref};
 extern crate effect as fx;
 
@@ -19,16 +21,21 @@ mod portable;
 #[path = "support/suspended.rs"]
 mod suspension;
 #[path = "support/task_cases.rs"]
+/// Independent task provider used to exercise concurrent synchronization contracts.
 pub mod tasks;
 
 #[test]
-fn external_synchronization_uses_only_public_apis_and_non_clone_payloads() {
-    block_on(portable::synchronization_cases());
+/// Exercises synchronization from an external fixture using the public API and non-cloneable values.
+fn external_synchronization_uses_only_public_apis_and_non_clone_payloads()
+-> Result<(), Box<dyn std::error::Error>> {
+    block_on(portable::synchronization_cases())?;
+    Ok(())
 }
 
 // Existing finite regression deadline; never a library scheduling policy.
 const DEADLOCK_DEADLINE: Duration = Duration::from_secs(5);
 
+/// Extracts the successful synchronization result or reports a fixture failure.
 fn success<A, E>(outcome: Exit<A, E>) -> Result<A, String> {
     match outcome {
         Exit::Success(value) => Ok(value),
@@ -38,13 +45,27 @@ fn success<A, E>(outcome: Exit<A, E>) -> Result<A, String> {
     }
 }
 
+/// Drives the synchronization fixture without explicit run frames.
 fn run<A: Send + 'static, E: Send + 'static, R: Send + Sync + 'static>(
     program: Effect<A, E, R>,
     env: Arc<R>,
 ) -> Result<Exit<A, E>, String> {
+    run_in_fixture(program, env, None)
+}
+
+/// Drives the fixture with optional prepared run frames and a deadlock deadline.
+fn run_in_fixture<A: Send + 'static, E: Send + 'static, R: Send + Sync + 'static>(
+    program: Effect<A, E, R>,
+    env: Arc<R>,
+    frames: Option<effect::memory::RunFrames>,
+) -> Result<Exit<A, E>, String> {
     let (send, receive) = mpsc::channel();
     let driver = std::thread::spawn(move || {
-        assert!(send.send(block_on(program.run(env))).is_ok());
+        let outcome = match frames {
+            Some(frames) => block_on(program.run_with_frames(env, frames)),
+            None => block_on(program.run(env)),
+        };
+        assert!(send.send(outcome).is_ok());
     });
     let outcome = receive
         .recv_timeout(DEADLOCK_DEADLINE)
@@ -53,6 +74,7 @@ fn run<A: Send + 'static, E: Send + 'static, R: Send + Sync + 'static>(
     Ok(outcome)
 }
 
+/// Constructs a positive synchronization capacity from a fixture input.
 fn limit(value: usize) -> NonZeroUsize {
     assert!(value > 0, "fixture concurrency must be positive");
     NonZeroUsize::MIN.saturating_add(value - 1)
@@ -70,29 +92,36 @@ enum Marker {
 #[derive(Debug, PartialEq, Eq)]
 struct Payload(Cell<Marker>);
 
+/// Constructs a successful exit carrying the fixture's value marker.
 fn success_outcome() -> Exit<Payload, Payload> {
     Exit::Success(Payload(Cell::new(Marker::Value)))
 }
+/// Constructs an expected failure carrying the fixture's error marker.
 fn failure_outcome() -> Exit<Payload, Payload> {
     Exit::Fail(Payload(Cell::new(Marker::Error)))
 }
+/// Constructs a defect representing rejected task submission.
 fn defect_outcome() -> Exit<Payload, Payload> {
     Exit::Die(Defect::library(LibraryDefect::TaskSubmissionRejected))
 }
+/// Constructs the fixture's interrupted exit.
 fn interrupted_outcome() -> Exit<Payload, Payload> {
     Exit::Interrupted
 }
+/// Constructs a failed primary plus ordered release failures for observation tests.
 fn cleanup_outcome() -> Exit<Payload, Payload> {
     Exit::FinalizationFailed(Finalization {
         primary: PrimaryOutcome::Failed(Payload(Cell::new(Marker::Error))),
         first: CleanupFailure::ReleaseFailure(Payload(Cell::new(Marker::Cleanup))),
         rest: vec![CleanupFailure::ReleaseFailure(Payload(Cell::new(
             Marker::Later,
-        )))].into(),
+        )))]
+        .into(),
     })
 }
 
 #[test]
+/// Verify first deferred completion preserves every outcome channel and cleanup order.
 fn deferred_first_completion_preserves_every_outcome_and_ordered_cleanup() -> Result<(), String> {
     // Each terminal category from Facilities.fs, with additional ordered cleanup.
     for outcome in [
@@ -144,16 +173,18 @@ fn deferred_first_completion_preserves_every_outcome_and_ordered_cleanup() -> Re
 }
 
 #[test]
-fn deferred_completion_recipe_moves_once_and_precancel_does_not_consume_it() {
+/// Verify deferred completion captures move once and precancellation leaves them unconsumed.
+fn deferred_completion_recipe_moves_once_and_precancel_does_not_consume_it()
+-> Result<(), fx::memory::MemoryError> {
     let deferred: Deferred<Payload, Payload> = Deferred::new();
     let completion = deferred.succeed(Payload(Cell::new(Marker::Value)));
-    let cancelled = Arc::new(tasks::Environment::default());
+    let cancelled = Arc::new(tasks::Environment::try_default()?);
     assert!(cancelled.cancellation.request());
     assert_eq!(
         block_on(completion.clone().run_cancellable(cancelled)),
         Exit::Interrupted
     );
-    let active = Arc::new(tasks::Environment::default());
+    let active = Arc::new(tasks::Environment::try_default()?);
     assert_eq!(
         block_on(completion.clone().run(Arc::clone(&active))),
         Exit::Success(true)
@@ -163,13 +194,15 @@ fn deferred_completion_recipe_moves_once_and_precancel_does_not_consume_it() {
         block_on(deferred.await_value().run(Arc::new(()))),
         success_outcome()
     );
+    Ok(())
 }
 
 #[test]
+/// Verify cancelled or dropped deferred waiters preserve completion and surviving waiters.
 fn cancelling_or_dropping_deferred_waiters_leaves_completion_and_other_waiters_intact()
 -> Result<(), String> {
     let deferred: Deferred<Payload, Payload> = Deferred::new();
-    let env = Arc::new(tasks::Environment::default());
+    let env = Arc::new(tasks::Environment::try_default().map_err(|error| error.to_string())?);
     let mut cancelled = Box::pin(deferred.await_value().run_cancellable(Arc::clone(&env)));
     let mut surviving = Box::pin(deferred.await_shared().run(Arc::new(())));
     let mut abandoned = Box::pin(deferred.await_shared().run(Arc::new(())));
@@ -220,6 +253,7 @@ impl Drop for Tracked {
 }
 
 #[test]
+/// Verify shared deferred views retain identical data and permit later unique ownership transfer.
 fn shared_deferred_views_retain_identical_data_and_allow_later_unique_owned_transfer()
 -> Result<(), String> {
     let drops = Arc::new(AtomicUsize::new(0));
@@ -266,6 +300,7 @@ fn shared_deferred_views_retain_identical_data_and_allow_later_unique_owned_tran
 }
 
 #[test]
+/// Verify shared deferred data outlives its handle without retaining the execution environment.
 fn shared_deferred_data_outlives_its_handle_without_retaining_an_environment() -> Result<(), String>
 {
     let drops = Arc::new(AtomicUsize::new(0));
@@ -281,7 +316,8 @@ fn shared_deferred_data_outlives_its_handle_without_retaining_an_environment() -
         ),
         Exit::Success(true)
     );
-    let environment = Arc::new(tasks::Environment::default());
+    let environment =
+        Arc::new(tasks::Environment::try_default().map_err(|error| error.to_string())?);
     let weak_environment = Arc::downgrade(&environment);
     let shared = success(block_on(deferred.await_shared().run(environment)))?;
     assert!(weak_environment.upgrade().is_none());
@@ -297,6 +333,7 @@ fn shared_deferred_data_outlives_its_handle_without_retaining_an_environment() -
 }
 
 #[test]
+/// Verify deferred factory and shared inspection panics preserve authoritative completion state.
 fn deferred_factory_and_shared_inspection_panics_preserve_state() -> Result<(), String> {
     let deferred: Deferred<Payload, Payload> = Deferred::new();
     assert!(matches!(
@@ -335,6 +372,7 @@ impl Wake for CountWake {
 }
 
 #[test]
+/// Verify deferred completion broadcasts to every registered waiter.
 fn completion_broadcast_wakes_every_registered_deferred_waiter() -> Result<(), String> {
     const WAITERS: usize = 32; // Explicit broadcast coverage, not queue capacity.
     let deferred: Deferred<Payload, Payload> = Deferred::new();
@@ -391,6 +429,7 @@ impl Wake for InspectWake {
 }
 
 #[test]
+/// Verify deferred completion invokes task wakers after releasing its metadata gate.
 fn deferred_completion_invokes_wakers_after_releasing_its_gate() -> Result<(), String> {
     let deferred: Deferred<Payload, Payload> = Deferred::new();
     let mut waiter = Box::pin(deferred.await_shared().run(Arc::new(())));
@@ -416,15 +455,21 @@ fn deferred_completion_invokes_wakers_after_releasing_its_gate() -> Result<(), S
 }
 
 #[test]
+/// Verify competing deferred completions commit exactly one candidate.
 fn competing_completions_commit_exactly_one_candidate() -> Result<(), String> {
     const PARTICIPANTS: usize = 2; // Two actual completion callbacks meet at the barrier.
     const ATTEMPTS: usize = 32; // Finite race coverage of the source first-write contract.
     for _ in 0..ATTEMPTS {
         let deferred: Deferred<Payload, Payload> = Deferred::new();
         let barrier = Arc::new(Barrier::new(PARTICIPANTS));
-        let env = Arc::new(tasks::Environment::default());
+        let env = Arc::new(tasks::Environment::try_default().map_err(|error| error.to_string())?);
         let completing = deferred.clone();
-        let operations = effect_for_each_concurrent! { concurrency: limit(PARTICIPANTS), values: vec![Marker::Value, Marker::Later], body: move |marker| {
+        let funding = scope_memory::ScopeMemory::prepare_parallel(8, 20)
+            .map_err(|error| error.to_string())?;
+        let storage = funding
+            .construction(|error| panic!("synchronization storage: {error}"))
+            .map_err(|error| error.to_string())?;
+        let operations = effect_for_each_concurrent! { storage: &storage, execution: &funding.execution, concurrency: limit(PARTICIPANTS), values: vec![Marker::Value, Marker::Later], body: move |marker| {
             let marker = *marker;
             let barrier = Arc::clone(&barrier);
             completing.complete_with(move || {
@@ -432,7 +477,11 @@ fn competing_completions_commit_exactly_one_candidate() -> Result<(), String> {
                 Exit::Success(Payload(Cell::new(marker)))
             })
         }, };
-        let accepted = success(run(operations, Arc::clone(&env))?)?;
+        let accepted = success(run_in_fixture(
+            operations,
+            Arc::clone(&env),
+            Some(funding.frames),
+        )?)?;
         assert_eq!(accepted.iter().filter(|accepted| **accepted).count(), 1);
         let stored = success(block_on(deferred.await_value().run(Arc::new(()))))?;
         assert!(matches!(stored.0.get(), Marker::Value | Marker::Later));
@@ -442,6 +491,7 @@ fn competing_completions_commit_exactly_one_candidate() -> Result<(), String> {
 }
 
 #[test]
+/// Verify synchronization factories construct lazily and create independent state per run.
 fn synchronization_factories_are_lazy_and_produce_independent_state_per_run() -> Result<(), String>
 {
     let factory_calls = Arc::new(AtomicUsize::new(0));
@@ -486,9 +536,11 @@ fn synchronization_factories_are_lazy_and_produce_independent_state_per_run() ->
 }
 
 #[test]
-fn latch_cancelled_and_abandoned_waiters_do_not_open_it_or_disturb_survivors() {
+/// Verify cancelled or abandoned latch waiters neither open the latch nor disturb survivors.
+fn latch_cancelled_and_abandoned_waiters_do_not_open_it_or_disturb_survivors()
+-> Result<(), fx::memory::MemoryError> {
     let latch = Latch::new();
-    let env = Arc::new(tasks::Environment::default());
+    let env = Arc::new(tasks::Environment::try_default()?);
     let cancelled: Effect<(), Payload, tasks::Environment> = latch.await_open();
     let waiting: Effect<(), Payload> = latch.await_open();
     let abandoned: Effect<(), Payload> = latch.await_open();
@@ -511,9 +563,11 @@ fn latch_cancelled_and_abandoned_waiters_do_not_open_it_or_disturb_survivors() {
     assert_eq!(block_on(opening.run(Arc::new(()))), Exit::Success(false));
     let late: Effect<(), Payload> = latch.await_open();
     assert_eq!(block_on(late.run(Arc::new(()))), Exit::Success(()));
+    Ok(())
 }
 
 #[test]
+/// Verify latch opening broadcasts to every registered waiter.
 fn opening_broadcast_wakes_every_registered_latch_waiter() {
     const WAITERS: usize = 32; // Same explicit broadcast workload as the Deferred case.
     let latch = Latch::new();
@@ -541,6 +595,7 @@ fn opening_broadcast_wakes_every_registered_latch_waiter() {
 }
 
 #[test]
+/// Verify atomic reference borrowing and in-place updates preserve non-`Clone` payload storage.
 fn atomic_reference_preserves_non_clone_storage_during_borrowed_and_in_place_operations()
 -> Result<(), String> {
     struct Buffer(Vec<Marker>);
@@ -584,6 +639,7 @@ fn atomic_reference_preserves_non_clone_storage_during_borrowed_and_in_place_ope
 }
 
 #[test]
+/// Verify atomic callback panics release the gate and respect committed replacement boundaries.
 fn atomic_reference_callback_panics_release_the_gate_and_preserve_replacement_boundaries() {
     let reference = AtomicRef::new(Payload(Cell::new(Marker::Value)));
     let inspection: Effect<(), Payload> =
@@ -623,6 +679,7 @@ fn atomic_reference_callback_panics_release_the_gate_and_preserve_replacement_bo
 }
 
 #[test]
+/// Verify atomic reference updates serialize correctly across independent workers.
 fn atomic_reference_updates_are_atomic_across_independent_workers() -> Result<(), String> {
     // Exact source Concurrency.fs workload, explicitly supplied fixture policy.
     const UPDATES: usize = 10_000;
@@ -630,11 +687,31 @@ fn atomic_reference_updates_are_atomic_across_independent_workers() -> Result<()
     struct Counter(Cell<usize>);
     let reference = AtomicRef::new(Counter(Cell::new(0)));
     let updating = reference.clone();
-    let workers = effect_for_each_concurrent! { concurrency: limit(WORKERS), values: (0..UPDATES).collect(), body: move |_| {
+    let funding = scope_memory::ScopeMemory::prepare_parallel(WORKERS, 20)
+        .map_err(|error| error.to_string())?;
+    let storage = funding
+        .construction(|error| panic!("synchronization storage: {error}"))
+        .map_err(|error| error.to_string())?;
+    let workers = effect_for_each_concurrent! { storage: &storage, execution: &funding.execution, concurrency: limit(WORKERS), values: (0..UPDATES).collect::<Vec<_>>(), body: move |_| {
         effect_ref! { update; reference: updating, update: |counter| Counter(Cell::new(counter.0.get() + 1)), }
     }, };
-    let env = Arc::new(tasks::Environment::default());
-    let result: Exit<Vec<()>, Payload> = run(workers, Arc::clone(&env))?;
+    let env = Arc::new(tasks::Environment::try_default().map_err(|error| error.to_string())?);
+    let result: Exit<Vec<()>, Payload> = run_in_fixture(
+        workers,
+        Arc::clone(&env),
+        Some(
+            funding
+                .frames
+                .try_clone()
+                .map_err(|error| error.to_string())?,
+        ),
+    )?;
+    assert!(
+        matches!(result, Exit::Success(_)),
+        "concurrent reference updates: {result:?}; callbacks: {:?}; run: {:?}",
+        funding.callbacks.usage(),
+        funding.frames.usage()
+    );
     assert_eq!(success(result)?.len(), UPDATES);
     let current: Effect<usize, Payload> = reference.with(|counter| counter.0.get());
     assert_eq!(block_on(current.run(Arc::new(()))), Exit::Success(UPDATES));
@@ -673,12 +750,13 @@ impl Drop for ReleaseGate {
 }
 
 #[test]
+/// Verify replaced reference payloads are destroyed after releasing the value gate.
 fn replaced_reference_payloads_are_destroyed_outside_the_value_gate() -> Result<(), String> {
     struct State {
         marker: Marker,
         _drop: Option<DropGate>,
     }
-    let entered = Cancellation::new();
+    let entered = Cancellation::try_new().map_err(|error| error.to_string())?;
     let released = Arc::new((Mutex::new(false), Condvar::new()));
     let release = ReleaseGate(Arc::clone(&released));
     let reference = AtomicRef::new(State {
@@ -715,6 +793,7 @@ fn replaced_reference_payloads_are_destroyed_outside_the_value_gate() -> Result<
 }
 
 #[test]
+/// Verify rejected deferred candidates are destroyed after releasing the completion gate.
 fn rejected_deferred_candidates_are_destroyed_outside_the_completion_gate() -> Result<(), String> {
     struct State {
         marker: Marker,
@@ -732,7 +811,7 @@ fn rejected_deferred_candidates_are_destroyed_outside_the_completion_gate() -> R
         ),
         Exit::Success(true)
     );
-    let entered = Cancellation::new();
+    let entered = Cancellation::try_new().map_err(|error| error.to_string())?;
     let released = Arc::new((Mutex::new(false), Condvar::new()));
     let release = ReleaseGate(Arc::clone(&released));
     let rejected = deferred.succeed(State {
@@ -770,6 +849,7 @@ fn rejected_deferred_candidates_are_destroyed_outside_the_completion_gate() -> R
 }
 
 #[test]
+/// Verify explicit copying reference constructors and retained snapshots support repeated use.
 fn explicit_reference_copying_constructors_and_snapshots_remain_reusable() -> Result<(), String> {
     let factory: Effect<AtomicRef<String>, Payload> = AtomicRef::make(String::from("initial"));
     let first = success(block_on(factory.clone().run(Arc::new(()))))?;
@@ -795,6 +875,7 @@ fn explicit_reference_copying_constructors_and_snapshots_remain_reusable() -> Re
 }
 
 #[test]
+/// Verify competing owned deferred waiters transfer the value once and report later consumption.
 fn competing_owned_deferred_waiters_transfer_once_and_report_consumption() {
     let deferred: Deferred<Payload, Payload> = Deferred::new();
     let mut first = Box::pin(deferred.await_value().run(Arc::new(())));
@@ -811,8 +892,10 @@ fn competing_owned_deferred_waiters_transfer_once_and_report_consumption() {
 }
 
 #[test]
-fn precancelled_synchronization_operations_start_no_callbacks_or_state_changes() {
-    let cancelled = Arc::new(Cancellation::new());
+/// Verify precancelled synchronization invokes no callbacks and leaves state unchanged.
+fn precancelled_synchronization_operations_start_no_callbacks_or_state_changes()
+-> Result<(), Box<dyn std::error::Error>> {
+    let cancelled = Arc::new(Cancellation::try_new()?);
     assert!(cancelled.request());
     let calls = Arc::new(AtomicUsize::new(0));
     let witness = Arc::clone(&calls);
@@ -838,9 +921,10 @@ fn precancelled_synchronization_operations_start_no_callbacks_or_state_changes()
         Exit::Interrupted
     );
     assert_eq!(
-        block_on(opening.run(Arc::new(Cancellation::new()))),
+        block_on(opening.run(Arc::new(Cancellation::try_new()?))),
         Exit::Success(true)
     );
+    Ok(())
 }
 
 struct PanickingDrop {
@@ -856,6 +940,7 @@ impl Drop for PanickingDrop {
 }
 
 #[test]
+/// Verify destructor panics become defects while committed synchronization state remains visible.
 fn destruction_panics_report_defects_without_reverting_committed_state() -> Result<(), String> {
     let reference = AtomicRef::new(PanickingDrop {
         marker: Marker::Value,

@@ -31,15 +31,61 @@ fn request(
     uri: &str,
     headers: &[(&str, &str)],
     body: Body,
-) -> Result<Request, http::Error> {
+) -> Result<Request, Box<dyn std::error::Error>> {
     let mut native = http::Request::builder().method(method).uri(uri);
     for (name, value) in headers {
         native = native.header(*name, *value);
     }
     Ok(Request::from_native(
         native.body(body)?,
-        Cancellation::new(),
-    ))
+        Cancellation::try_new()?,
+    )?)
+}
+
+#[test]
+fn validated_content_type_retains_wire_values_and_singleton_validation()
+-> Result<(), Box<dyn std::error::Error>> {
+    let header = "Application/JSON; profile=\"a;b\"; charset=utf-8";
+    let valid = request(
+        http::Method::POST,
+        "/",
+        &[("content-type", header)],
+        Body::empty(),
+    )?;
+    assert_eq!(
+        valid
+            .validated_content_type()
+            .ok()
+            .flatten()
+            .and_then(|value| value.to_str().ok()),
+        Some(header)
+    );
+    let missing = request(http::Method::POST, "/", &[], Body::empty())?;
+    assert!(missing.validated_content_type()?.is_none());
+    let malformed = request(
+        http::Method::POST,
+        "/",
+        &[("content-type", "application")],
+        Body::empty(),
+    )?;
+    assert!(matches!(
+        malformed.validated_content_type(),
+        Err(ServerError::Invalid(_))
+    ));
+    let duplicate = request(
+        http::Method::POST,
+        "/",
+        &[
+            ("content-type", "application/json"),
+            ("content-type", "text/plain"),
+        ],
+        Body::empty(),
+    )?;
+    assert!(matches!(
+        duplicate.validated_content_type(),
+        Err(ServerError::Duplicate(_))
+    ));
+    Ok(())
 }
 /// Typed fields reject duplicates, malformed percent escapes and incompatible body owners.
 #[tokio::test]
@@ -93,14 +139,16 @@ async fn negotiation_and_preconditions_before_rendering() -> Result<(), Box<dyn 
     let head = request(
         http::Method::HEAD,
         "/",
-        &[("accept", "text/plain")],
+        &[("accept", "TEXT/PLAIN;CHARSET=\"UTF-8\"")],
         Body::empty(),
     )?;
     let env = Arc::new(RequestEnv {
         services: Arc::new(()),
-        request: head.clone(),
+        request: head.try_clone()?,
     });
+    let scope_memory = crate::scope_test_memory::ScopeMemory::prepare()?;
     let preparing = effect_scope! {
+    storage: &scope_memory.storage, execution: &scope_memory.execution,
     body: move |scope| {
             let rendered = rendered.clone();
             let choices: Representations<String, ServerError, RequestEnv<()>> = match representations! {text(move |value:String| {let rendered=rendered.clone();effect_sync! { once; body: move || {rendered.fetch_add(1,Ordering::SeqCst);value}, }});}
@@ -108,8 +156,12 @@ async fn negotiation_and_preconditions_before_rendering() -> Result<(), Box<dyn 
                 Ok(choices) => choices,
                 Err(error) => return effect_try_sync! { once; body: { let __dsl_result = Err(error); move || __dsl_result }, on_error: ::core::convert::identity, },
             };
+            let head = match head.try_clone() {
+                Ok(request) => request,
+                Err(error) => return effect::effect_from_result! { once; result: Err(ServerError::Memory(error)), },
+            };
             reply! { negotiate(choices, String::from("latte")); }.prepare(
-                head.clone(),
+                head,
                 scope,
                 BodyPolicy {
                     frames: NonZeroUsize::MIN,
@@ -120,9 +172,16 @@ async fn negotiation_and_preconditions_before_rendering() -> Result<(), Box<dyn 
             )
         },
     };
-    let prepared = preparing.run(env).await;
+    let prepared = preparing
+        .run_with_frames(env, scope_memory.frames.try_clone()?)
+        .await;
     let Exit::Success(prepared) = prepared else {
-        return Err("HEAD preparation must succeed".into());
+        return Err(format!(
+            "HEAD preparation must succeed: {:?}; frames: {:?}",
+            prepared.into_failure::<()>().map(drop),
+            scope_memory.frames.usage()
+        )
+        .into());
     };
     assert_eq!(prepared.response.status(), http::StatusCode::OK);
     assert_eq!(calls.load(Ordering::SeqCst), 0);
@@ -151,6 +210,38 @@ async fn negotiation_and_preconditions_before_rendering() -> Result<(), Box<dyn 
         validators.evaluate(&rejected)?,
         ConditionalOutcome::PreconditionFailed
     );
+    let quoted = ResourceValidators {
+        etag: Some(r#""coffee,latte""#.parse()?),
+        ..validators.clone()
+    };
+    let repeated = request(
+        http::Method::GET,
+        "/",
+        &[
+            ("if-none-match", r#""old""#),
+            ("if-none-match", r#"W/"coffee,latte", "tea""#),
+        ],
+        Body::empty(),
+    )?;
+    assert_eq!(quoted.evaluate(&repeated)?, ConditionalOutcome::NotModified);
+    for headers in [
+        [("if-none-match", "*"), ("if-none-match", r#""coffee""#)],
+        [("if-none-match", r#""coffee""#), ("if-none-match", "*")],
+        [("if-none-match", "*"), ("if-none-match", "*")],
+        [
+            ("if-none-match", r#""coffee""#),
+            ("if-none-match", r#""open"#),
+        ],
+        [
+            ("if-none-match", r#""coffee""#),
+            ("if-none-match", r#""tea","#),
+        ],
+    ] {
+        let malformed = request(http::Method::GET, "/", &headers, Body::empty())?;
+        assert!(
+            matches!(validators.evaluate(&malformed), Err(ServerError::Invalid(name)) if name == "if-none-match")
+        );
+    }
     let get = request(
         http::Method::GET,
         "/",
@@ -159,17 +250,23 @@ async fn negotiation_and_preconditions_before_rendering() -> Result<(), Box<dyn 
     )?;
     let env = Arc::new(RequestEnv {
         services: Arc::new(()),
-        request: get.clone(),
+        request: get.try_clone()?,
     });
+    let scope_memory = crate::scope_test_memory::ScopeMemory::prepare()?;
     let preparing = effect_scope! {
+    storage: &scope_memory.storage, execution: &scope_memory.execution,
     body: move |scope| {
             let excluded: Representations<String, ServerError, RequestEnv<()>> = match representations! {text(|value:String|effect_try_sync! { once; body: { let __dsl_result = Ok(value); move || __dsl_result }, on_error: ::core::convert::identity, });}
             {
                 Ok(excluded) => excluded,
                 Err(error) => return effect_try_sync! { once; body: { let __dsl_result = Err(error); move || __dsl_result }, on_error: ::core::convert::identity, },
             };
+            let get = match get.try_clone() {
+                Ok(request) => request,
+                Err(error) => return effect::effect_from_result! { once; result: Err(ServerError::Memory(error)), },
+            };
             reply! { negotiate(excluded, String::from("latte")); }.prepare(
-                get.clone(),
+                get,
                 scope,
                 BodyPolicy {
                     frames: NonZeroUsize::MIN,
@@ -180,7 +277,9 @@ async fn negotiation_and_preconditions_before_rendering() -> Result<(), Box<dyn 
             )
         },
     };
-    let prepared = preparing.run(env).await;
+    let prepared = preparing
+        .run_with_frames(env, scope_memory.frames.try_clone()?)
+        .await;
     assert!(
         matches!(prepared,Exit::Success(ref prepared) if prepared.response.status()==http::StatusCode::NOT_ACCEPTABLE)
     );
@@ -190,7 +289,7 @@ async fn negotiation_and_preconditions_before_rendering() -> Result<(), Box<dyn 
 #[tokio::test]
 async fn first_byte_backpressure_and_disconnect() -> Result<(), Box<dyn std::error::Error>> {
     let request = request(http::Method::GET, "/", &[], Body::empty())?;
-    let completion = crate::BodyCompletion::new(request.cancellation().clone());
+    let completion = crate::BodyCompletion::new(request.cancellation().try_clone()?);
     let (mut body, writer, _) = crate::body::channel::<ServerError, ()>(
         BodyPolicy {
             frames: NonZeroUsize::MIN,
@@ -198,12 +297,14 @@ async fn first_byte_backpressure_and_disconnect() -> Result<(), Box<dyn std::err
         },
         Arc::new(|error| error),
         crate::body::BodySignal::Ordinary(completion.clone()),
-    );
+    )?;
     completion.arm();
     let cleaned = Arc::new(AtomicUsize::new(0));
     let release = cleaned.clone();
     let settled = completion.clone();
+    let scope_memory = crate::scope_test_memory::ScopeMemory::prepare()?;
     let owned = effect_scope! {
+    storage: &scope_memory.storage, execution: &scope_memory.execution,
     body: move |scope| {
             let release = release.clone();
             let writer = writer.clone();
@@ -238,7 +339,7 @@ async fn first_byte_backpressure_and_disconnect() -> Result<(), Box<dyn std::err
      }
         },
     };
-    let writing = owned.run(Arc::new(()));
+    let writing = owned.run_with_frames(Arc::new(()), scope_memory.frames);
     pin!(writing);
     assert!(
         tokio::time::timeout(Duration::from_millis(10), &mut writing)

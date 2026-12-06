@@ -82,26 +82,33 @@
 //! owner's implementation modules. `publication` is the private stage pipeline that
 //! consumes each prepared value exactly once.
 
+/// Sitemap documents, the sitemap index and sitemap date/time forms.
 mod documents;
+/// The SEO document-head markup.
 mod head;
-mod props;
-mod publication;
+/// Effectful query → rendering → SEO projection used by native page composition.
 mod projection;
+/// SEO page values, render props and the filtered-list projection.
+mod props;
+/// The private publication stage.
+mod publication;
 pub use projection::*;
+/// The SEO service over the registered resource definitions.
 mod service;
+/// Structured data: schema.org nodes, item lists, video objects and JSON text.
 mod structured;
 
 pub use self::documents::{
-    SitemapDocumentVM, SitemapEntryVM, SitemapIndexVM, SitemapWriteError, definition_sitemap_document,
-    definition_sitemap_index, format_sitemap_lastmod_date, format_sitemap_lastmod_date_time,
-    normalize_sitemap_lastmod, write_sitemap_index,
+    SitemapDocumentVM, SitemapEntryVM, SitemapIndexVM, SitemapWriteError,
+    definition_sitemap_document, definition_sitemap_index, format_sitemap_lastmod_date,
+    format_sitemap_lastmod_date_time, normalize_sitemap_lastmod, write_sitemap_index,
 };
 pub use self::head::seo_head;
 pub use self::props::{
     CollectionSEOPropsInput, Hreflang, ResourceFilteredSEOInput, ResourceSEOPropsOptions,
-    SEOCanonicalURLForPathFunc, SEOLocaleFunc, SEOProps, SEOPropsOptions, SEORequestOrigin, SEOSiteNameFunc, SEOVM,
-    StructuredSEOPropsInput, collection_seo_props, collection_seo_props_in_place,
-    resource_filtered_canonical_url, resource_filtered_hreflangs,
+    SEOCanonicalURLForPathFunc, SEOLocaleFunc, SEOProps, SEOPropsOptions, SEORequestOrigin,
+    SEOSiteNameFunc, SEOVM, StructuredSEOPropsInput, collection_seo_props,
+    collection_seo_props_in_place, resource_filtered_canonical_url, resource_filtered_hreflangs,
     resource_filtered_list_seo_description, resource_filtered_list_seo_title,
     resource_filtered_query_values, resource_seo_props, seo_props_from_view_model,
     structured_seo_props, structured_seo_props_in_place,
@@ -111,11 +118,11 @@ pub use self::service::{
     new_service, seo_indexable,
 };
 pub use self::structured::{
-    ItemListEntry, MetaTag, SchemaObjectJSONLDInput, StructuredVideo, build_item_list_entries,
-    collection_list_json_ld_blocks, collection_page_json_ld, item_list_json_ld, json_ld,
-    schema_object_json_ld, schema_object_json_ld_from_map, schema_typed_node, video_object_json_ld,
-    video_open_graph_meta, video_twitter_card, video_twitter_meta, JsonLdLimits, JsonLdWriteError,
-    write_item_list_json_ld, write_json_ld,
+    ItemListEntry, JsonLdLimits, JsonLdWriteError, MetaTag, SchemaObjectJSONLDInput,
+    StructuredVideo, build_item_list_entries, collection_list_json_ld_blocks,
+    collection_page_json_ld, item_list_json_ld, json_ld, schema_object_json_ld,
+    schema_object_json_ld_from_map, schema_typed_node, video_object_json_ld, video_open_graph_meta,
+    video_twitter_card, video_twitter_meta, write_item_list_json_ld, write_json_ld,
 };
 
 /// Compile-time witness that the SEO service keeps the owner's effect shape.

@@ -1,3 +1,8 @@
+#[path = "support/scope_memory.rs"]
+mod scope_memory;
+extern crate effect as fx;
+#[path = "support/stream_memory.rs"]
+mod stream_memory;
 use effect::*;
 use futures_executor::block_on;
 use serde_json::json;
@@ -9,10 +14,12 @@ use std::{
         atomic::{AtomicUsize, Ordering},
     },
 };
+/// Constructs a nonzero limit for the schema policy fixtures.
 fn nz(n: usize) -> NonZeroUsize {
     assert!(n > 0, "zero fixture bound");
     NonZeroUsize::MIN.saturating_add(n - 1)
 }
+/// Returns the parser limits shared by the reference-update fixtures.
 fn policy() -> ParsePolicy {
     ParsePolicy {
         limits: ParseLimits {
@@ -27,9 +34,11 @@ fn policy() -> ParsePolicy {
         duplicate_fields: DuplicateFields::Reject,
     }
 }
+/// Drives an effect with the default environment and returns its full exit.
 fn run<A: Send + 'static, E: Send + 'static>(effect: Effect<A, E>) -> Exit<A, E> {
     block_on(effect.run(Arc::new(())))
 }
+/// Extracts the success value or converts a non-success exit into a fixture failure.
 fn success<A, E>(exit: Exit<A, E>) -> Result<A, &'static str> {
     match exit {
         Exit::Success(value) => Ok(value),
@@ -40,6 +49,7 @@ fn success<A, E>(exit: Exit<A, E>) -> Result<A, &'static str> {
     }
 }
 #[test]
+/// Verify native defaults are owned, validated once, and selected only for absent input.
 fn native_defaults_are_owned_validated_once_and_absence_only()
 -> Result<(), Box<dyn std::error::Error>> {
     struct Record {
@@ -76,6 +86,7 @@ fn native_defaults_are_owned_validated_once_and_absence_only()
     Ok(())
 }
 #[test]
+/// Verify configured native codecs receive fresh budgets for each operation direction.
 fn configured_native_budgets_are_fresh_and_directional() -> Result<(), Box<dyn std::error::Error>> {
     let codec = native_array(
         json_i64().into_effect::<(), ()>(),
@@ -126,6 +137,7 @@ fn configured_native_budgets_are_fresh_and_directional() -> Result<(), Box<dyn s
     Ok(())
 }
 #[test]
+/// Verify composite codecs preserve owned values and domain errors without requiring `Clone`.
 fn domain_composites_preserve_nonclone_errors_and_owned_values()
 -> Result<(), Box<dyn std::error::Error>> {
     #[derive(Debug)]
@@ -173,6 +185,7 @@ fn domain_composites_preserve_nonclone_errors_and_owned_values()
     Ok(())
 }
 #[test]
+/// Verify exact number codecs preserve values without floating-point rounding.
 fn exact_numbers_do_not_round_through_floating_point() -> Result<(), Box<dyn std::error::Error>> {
     let n = |text| JsonExactNumber::parse(text, nz(64));
     assert!(
@@ -199,6 +212,7 @@ fn exact_numbers_do_not_round_through_floating_point() -> Result<(), Box<dyn std
     Ok(())
 }
 #[test]
+/// Verify string, pattern, enum, and alternative codecs enforce their selected constraints.
 fn strings_regex_enums_and_alternatives_preserve_constraints()
 -> Result<(), Box<dyn std::error::Error>> {
     let codec = json_string_constraints(StringConstraints {
@@ -261,6 +275,7 @@ fn strings_regex_enums_and_alternatives_preserve_constraints()
     Ok(())
 }
 #[test]
+/// Verify prefix codecs distinguish absence from null and arrays enforce uniqueness.
 fn prefix_absence_is_distinct_from_null_and_array_uniqueness_is_checked()
 -> Result<(), Box<dyn std::error::Error>> {
     let codec = json_prefix_rest(
@@ -309,6 +324,7 @@ fn prefix_absence_is_distinct_from_null_and_array_uniqueness_is_checked()
     Ok(())
 }
 #[test]
+/// Verify writer failure does not replay encoding and integer output bytes remain exact.
 fn writer_failure_never_replays_the_encoder_and_integer_bytes_are_exact()
 -> Result<(), Box<dyn std::error::Error>> {
     let encodes = Arc::new(AtomicUsize::new(0));
@@ -378,6 +394,7 @@ fn writer_failure_never_replays_the_encoder_and_integer_bytes_are_exact()
     Ok(())
 }
 #[test]
+/// Verify the binary adapter preserves its established format and owned outcome channels.
 fn binary_adapter_reuses_the_existing_format_and_owned_channels()
 -> Result<(), Box<dyn std::error::Error>> {
     use effect::encoding::*;
@@ -408,45 +425,143 @@ fn binary_adapter_reuses_the_existing_format_and_owned_channels()
     Ok(())
 }
 #[test]
+/// Verify callback publication reports full and closed states without executor assistance.
 fn callback_publication_reports_full_and_closed_without_an_executor()
 -> Result<(), Box<dyn std::error::Error>> {
-    let hub = CallbackPubSub::new(CallbackPubSubOptions {
-        capacity: nz(1),
-        overflow: CallbackOverflow::DropNewest,
-        replay: ReplayPolicy::None,
-        contention: CallbackContention::Reject,
-    })
+    use effect::memory::{Bytes, FramePool, MemoryPlan, Partition, RegionId};
+    struct PublicationEnvironment {
+        recipes: FramePool<'static>,
+        cleanup: PreparedCleanupConfig<PubSubError>,
+        subscriptions: PubSubSubscriptionStorage<i32>,
+        publications: PubSubPublicationStorage<i32>,
+        shutdown: effect::PubSubShutdownStorage<i32>,
+    }
+    let region = RegionId(0);
+    let bytes = Bytes::new(1024 * 1024);
+    let memory = MemoryPlan::new(
+        bytes,
+        &[Partition {
+            id: region,
+            capacity: bytes,
+        }],
+    )?
+    .metadata(region)?
+    .prepare()?;
+    let hub = CallbackPubSub::new_with_memory(
+        CallbackPubSubOptions {
+            capacity: nz(1),
+            overflow: CallbackOverflow::DropNewest,
+            replay: ReplayPolicy::None,
+            contention: CallbackContention::Reject,
+        },
+        &memory,
+        region,
+        effect::PubSubMemoryCapacity {
+            subscriptions: 1,
+            publication_waiters: 0,
+            take_waiters_per_subscription: 1,
+        },
+    )
     .map_err(|error| format!("callback hub: {error:?}"))?;
-    let pub_hub = hub.clone();
-    let program: Effect<(), PubSubError> = effect_scope! {
+    let layout = std::alloc::Layout::from_size_align(4096, 8)?;
+    let cleanup = PreparedCleanupConfig::new(
+        PreparedCleanupPool::prepare(&memory, region, 4, 1)?,
+        memory.frames(
+            region,
+            8,
+            PreparedCleanupPool::<PubSubError>::frame_layout(),
+        )?,
+    );
+    let environment = Arc::new(PublicationEnvironment {
+        recipes: memory.frames(region, 16, layout)?,
+        cleanup,
+        subscriptions: hub.prepare_subscriptions(&memory, region, 1)?,
+        shutdown: hub.prepare_shutdown(
+            &memory,
+            region,
+            effect::PubSubShutdownCapacity {
+                operations: 1,
+                subscribers: 1,
+                retired_values: 1,
+            },
+        )?,
+        publications: hub.prepare_publications(
+            &memory,
+            region,
+            effect::PubSubPublicationCapacity {
+                publishers: 1,
+                subscribers: 1,
+                retained_values: 2,
+            },
+        )?,
+    });
+    let storage = Arc::new(
+        effect! {construction;environment: &*environment,select: |environment|&environment.recipes,on_capacity: PubSubError::Memory,}?,
+    );
+    let selected = environment.clone();
+    let pub_hub = hub.try_clone()?;
+    let funding = scope_memory::ScopeMemory::prepare(8, 4)?;
+    let outer = funding.construction(PubSubError::Memory)?;
+    let program: Effect<(), PubSubError, PublicationEnvironment> = effect_scope! {
+        storage: &outer, execution: &funding.execution,
     body: move |scope| {
-            let hub = pub_hub.clone();
+            let hub = match pub_hub.try_clone() {
+                Ok(hub) => hub,
+                Err(error) => return effect::effect_fail! {error: PubSubError::Memory(error),},
+            };
+            let storage=storage.clone();
+            let selected=selected.clone();
             effect! {
      bind;
-     program: hub.subscribe_scoped(&scope),
-     body: move |_| {
+     program: hub.subscribe_scoped(&scope,&storage,&selected.cleanup,&selected.subscriptions),
+     body: move |subscription| {
                 assert!(matches!(
-                    hub.try_publish(1),
+                    hub.try_publish_with_storage(&selected.publications,1),
                     Ok(CallbackPublish::Accepted(_))
                 ));
                 assert!(matches!(
-                    hub.try_publish(2),
+                    hub.try_publish_with_storage(&selected.publications,2),
                     Ok(CallbackPublish::Dropped(_))
                 ));
-                effect_map! { program: hub.shutdown(PubSubShutdown::Discard), map: |_| (), }
+                let take = match subscription.with(|subscription| subscription.take_with_storage(&storage)) {
+                    Ok(take) => take,
+                    Err(defect) => return effect::effect_die! {defect: defect,},
+                };
+                let pull = match subscription.with(|subscription| subscription.pull_chunk_with_storage(&storage)) {
+                    Ok(pull) => pull,
+                    Err(defect) => return effect::effect_die! {defect: defect,},
+                };
+                let shutdown = hub.shutdown_with_storage(&storage,&selected.shutdown,PubSubShutdown::Discard);
+                effect! {
+                    let take = take.clone();
+                    let pull = pull.clone();
+                    let shutdown = shutdown.clone();
+                    let event = take?;
+                    assert!(matches!(event, effect::SubscriptionEvent::Lagged(dropped) if dropped.get() == 1));
+                    let chunk = pull?;
+                    assert!(matches!(chunk, effect::Chunk::One(value) if *value == 1));
+                    shutdown?;
+                }
             },
      }
         },
     };
-    success(run(program))?;
+    let final_publications = environment.publications.try_clone()?;
+    match block_on(program.run_with_frames(environment, funding.frames)) {
+        Exit::Success(()) => {}
+        outcome => {
+            return Err(format!("callback publication did not complete: {outcome:?}").into());
+        }
+    }
     assert_eq!(
-        hub.try_publish(3)
+        hub.try_publish_with_storage(&final_publications, 3)
             .map_err(|error| format!("callback publication: {error:?}"))?,
         CallbackPublish::Closed
     );
     Ok(())
 }
 #[test]
+/// Verify each effectful stream acquires a fresh source and awaits its disposal.
 fn effectful_stream_acquires_fresh_sources_and_awaits_disposal()
 -> Result<(), Box<dyn std::error::Error>> {
     let acquired = Arc::new(AtomicUsize::new(0));
@@ -466,8 +581,28 @@ fn effectful_stream_acquires_fresh_sources_and_awaits_disposal()
             disposed.fetch_add(1, Ordering::SeqCst);
         }, }
     }, };
-    assert_eq!(success(run(stream.run_collect(Some(2))))?, vec![1, 2]);
-    assert_eq!(success(run(stream.run_collect(Some(2))))?, vec![1, 2]);
+    let memory = stream_memory::StreamMemory::prepare(
+        NonZeroUsize::MIN.saturating_add(1),
+        PreparedScopeLimits {
+            finalizers: 1,
+            segments: 0,
+        },
+    )
+    .map_err(|_| "stream memory")?;
+    let storage = memory
+        .construction(|_| ())
+        .map_err(|_| "stream construction")?;
+    for _ in 0..2 {
+        let collected = stream.run_collect(&storage, &memory.execution, &memory.output, Some(2));
+        assert_eq!(
+            success(block_on(collected.run_with_frames(
+                Arc::new(()),
+                memory.frames.try_clone().map_err(|_| "stream frames")?
+            )))?
+            .as_slice(),
+            &[1, 2]
+        );
+    }
     assert_eq!(witness.load(Ordering::SeqCst), 2);
     assert_eq!(cleanup.load(Ordering::SeqCst), 2);
     Ok(())
@@ -476,6 +611,7 @@ struct TestDomain;
 impl KeyDomain for TestDomain {
     const TAG: &'static str = "reference-update-test";
 }
+/// Constructs the stable key used to address test records.
 fn key(name: &'static str) -> Result<StableKey<TestDomain>, String> {
     StableKey::new(
         &KeyNamespace::new("reference-update").map_err(|error| format!("namespace: {error:?}"))?,
@@ -484,6 +620,7 @@ fn key(name: &'static str) -> Result<StableKey<TestDomain>, String> {
     .map_err(|error| format!("{name} key: {error:?}"))
 }
 #[test]
+/// Checks that a stale workflow recovery cannot reset the state of a newer execution.
 fn stale_workflow_recovery_cannot_reset_a_new_execution() -> Result<(), Box<dyn std::error::Error>>
 {
     use effect::workflow::*;
@@ -536,6 +673,7 @@ fn stale_workflow_recovery_cannot_reset_a_new_execution() -> Result<(), Box<dyn 
     Ok(())
 }
 #[test]
+/// Checks that replica identity is authorized before the runtime reads either cursor or journal.
 fn denied_replica_identity_never_reads_a_cursor_or_journal()
 -> Result<(), Box<dyn std::error::Error>> {
     use effect::eventlog::*;
@@ -592,6 +730,7 @@ fn denied_replica_identity_never_reads_a_cursor_or_journal()
     Ok(())
 }
 #[test]
+/// Checks that instances of a repeated local hour are ordered by instant.
 fn repeated_local_hour_is_sorted_by_instant() -> Result<(), Box<dyn std::error::Error>> {
     struct Fold;
     impl CalendarZone for Fold {
@@ -637,6 +776,7 @@ fn repeated_local_hour_is_sorted_by_instant() -> Result<(), Box<dyn std::error::
 }
 
 #[test]
+/// Checks that numeric literal enums preserve spelling constraints and write without invoking a separate encoder.
 fn numeric_literal_enums_reject_equivalent_spellings_and_write_without_encoding()
 -> Result<(), Box<dyn std::error::Error>> {
     assert!(
@@ -663,6 +803,7 @@ fn numeric_literal_enums_reject_equivalent_spellings_and_write_without_encoding(
 }
 
 #[test]
+/// Checks that accumulated native failures retain their field paths and defaults need independent validation.
 fn native_accumulation_retains_field_paths_and_defaults_require_independent_validation()
 -> Result<(), Box<dyn std::error::Error>> {
     struct Record {
@@ -697,6 +838,7 @@ fn native_accumulation_retains_field_paths_and_defaults_require_independent_vali
 }
 
 #[test]
+/// Checks that effect configuration applies defaults only to absent values and retains decoder requirements.
 fn effect_config_defaults_validate_only_absence_and_preserve_decoder_requirements()
 -> Result<(), Box<dyn std::error::Error>> {
     let source = Arc::new(MemoryConfigSource::new());
@@ -734,12 +876,46 @@ fn effect_config_defaults_validate_only_absence_and_preserve_decoder_requirement
 }
 
 #[test]
+/// Checks that an entity acquired after its ownership becomes stale is released before the error is returned.
 fn late_entity_acquisition_is_released_before_stale_ownership_is_reported()
 -> Result<(), Box<dyn std::error::Error>> {
     use effect::cluster::*;
-    let store = Arc::new(MemoryClusterMessageStore::new(
-        MessageStoreCapacity::Bounded(nz(8)),
-    ));
+    let store = Arc::new(
+        (|| -> Result<_, effect::memory::MemoryError> {
+            use effect::memory::{Bytes, MemoryPlan, Partition, RegionId};
+            let records = nz(8);
+            let capacity = effect::cluster::PreparedClusterStoreCapacity {
+                activation: effect::cluster::PreparedClusterActivationCapacity {
+                    addresses: records,
+                    identity_bytes_per_address: Bytes::new(1024),
+                },
+                records,
+                chunks_per_record: NonZeroUsize::MIN,
+                observers_per_record: NonZeroUsize::MIN,
+                identity_bytes_per_record: Bytes::new(1024),
+                identity_bytes_per_observer: Bytes::new(256),
+                payloads: records.saturating_mul(NonZeroUsize::MIN.saturating_add(7)),
+                bytes_per_payload: Bytes::new(4096),
+                snapshots: NonZeroUsize::MIN.saturating_add(3),
+                records_per_page: records,
+            };
+            let region = RegionId::named("cluster-store");
+            let bytes = capacity
+                .storage_bytes()?
+                .checked_add(Bytes::new(64 * 1024))?;
+            let memory = MemoryPlan::new(
+                bytes,
+                &[Partition {
+                    id: region,
+                    capacity: bytes,
+                }],
+            )?
+            .metadata(region)?
+            .prepare()?;
+            effect::cluster! { memory: &memory, region: region, store_capacity: capacity, }
+        })()
+        .map_err(|error| format!("cluster store preparation: {error:?}"))?,
+    );
     let address = ClusterAddress {
         entity_type: ClusterEntityType::new("reference-resource")
             .map_err(|error| format!("entity type: {error:?}"))?,
@@ -777,15 +953,19 @@ fn late_entity_acquisition_is_released_before_stale_ownership_is_reported()
             }, }
         },
     );
+    let funding = scope_memory::ScopeMemory::prepare(8, 4)?;
+    let storage =
+        funding.construction(|error| panic!("entity resource fixture storage: {error}"))?;
     let result = block_on(
         effect_scope! {
+            storage: &storage, execution: &funding.execution,
 body: move |scope| {
             resource.open(&scope, owner.clone(), || {
                 effect_sync! { body: { let __dsl_value = UtcMillis::new(11); move || __dsl_value }, }
             })
         },
 }
-        .run(Arc::new(store)),
+        .run_with_frames(Arc::new(store), funding.frames),
     );
     assert!(matches!(
         result,
@@ -797,6 +977,7 @@ body: move |scope| {
 }
 
 #[test]
+/// Checks that every matching object pattern applies and that intersecting schemas reject conflicting output.
 fn object_patterns_apply_all_matches_and_allof_rejects_conflicting_encodings()
 -> Result<(), Box<dyn std::error::Error>> {
     let pattern = |source| {
@@ -849,6 +1030,7 @@ fn object_patterns_apply_all_matches_and_allof_rejects_conflicting_encodings()
 }
 
 #[test]
+/// Checks that old reactive generations and their cleanup cannot mutate a replacement source.
 fn reactive_generations_and_old_source_cleanup_cannot_reach_a_replacement()
 -> Result<(), Box<dyn std::error::Error>> {
     use effect::reactivity::*;
@@ -877,18 +1059,18 @@ fn reactive_generations_and_old_source_cleanup_cannot_reach_a_replacement()
     assert!(registry.is_current(&derived, second));
     struct Owned(String);
     let source = AtomId::from_stable(key("source")?);
-    let old = reactive_source! { registry: registry.clone(), id: source.clone(), initial: Owned("old".into()), capacity: nz(4), overflow: PubSubOverflow::DropOldest,  }
+    let old = reactive_source! { registry: registry.try_clone()?, id: source.clone(), initial: Owned("old".into()), capacity: nz(4), overflow: PubSubOverflow::DropOldest,  }
     .map_err(|error| format!("old source: {error:?}"))?;
     assert!(success(run(registry.remove(source.clone())))?);
-    let new = reactive_source! { registry: registry.clone(), id: source.clone(), initial: Owned("new".into()), capacity: nz(4), overflow: PubSubOverflow::DropOldest,  }
+    let new = reactive_source! { registry: registry.try_clone()?, id: source.clone(), initial: Owned("new".into()), capacity: nz(4), overflow: PubSubOverflow::DropOldest,  }
     .map_err(|error| format!("new source: {error:?}"))?;
     let rejected = run(old.set(Owned("stale".into())));
     assert!(matches!(
         rejected,
         Exit::Fail(AtomRefError::Registry(AtomRegistryError::StaleOwner(_)))
     ));
-    let stale_source = old.clone();
-    let reader = { let __dsl_program: ::core::result::Result<Atom < () , AtomRefError , () >, effect::reactivity::AtomRegistryError> = reactive_derived! { registry: registry.clone(), id: AtomId::from_stable(key("old-handle-reader")?), capacity: nz(4), overflow: PubSubOverflow::DropOldest, evaluate: move |context| effect_map! { program: context.read(&stale_source), map: |_| (), },  }; __dsl_program }
+    let stale_source = old.try_clone()?;
+    let reader = { let __dsl_program: ::core::result::Result<Atom < () , AtomRefError , () >, effect::reactivity::AtomRegistryError> = reactive_derived! { registry: registry.try_clone()?, id: AtomId::from_stable(key("old-handle-reader")?), capacity: nz(4), overflow: PubSubOverflow::DropOldest, evaluate: move |context| effect_map! { program: context.read(&stale_source), map: |_| (), },  }; __dsl_program }
     .map_err(|error| format!("old handle reader: {error:?}"))?;
     success(run(reader.refresh()))?;
     let status = success(run(reader.read()))?;
@@ -910,7 +1092,7 @@ fn reactive_generations_and_old_source_cleanup_cannot_reach_a_replacement()
     success(run(reader.dispose(PubSubShutdown::Discard)))?;
     let calls = Arc::new(AtomicUsize::new(0));
     let capture = Arc::clone(&calls);
-    let old_derived = { let __dsl_program: ::core::result::Result<Atom < () , () , () >, effect::reactivity::AtomRegistryError> = reactive_derived! { registry: registry.clone(), id: AtomId::from_stable(key("old-derived")?), capacity: nz(4), overflow: PubSubOverflow::DropOldest, evaluate: move |_| {
+    let old_derived = { let __dsl_program: ::core::result::Result<Atom < () , () , () >, effect::reactivity::AtomRegistryError> = reactive_derived! { registry: registry.try_clone()?, id: AtomId::from_stable(key("old-derived")?), capacity: nz(4), overflow: PubSubOverflow::DropOldest, evaluate: move |_| {
             capture.fetch_add(1, Ordering::SeqCst);
             effect_sync! { body: { let __dsl_value = (); move || __dsl_value }, }
         },  }; __dsl_program }
@@ -924,8 +1106,8 @@ fn reactive_generations_and_old_source_cleanup_cannot_reach_a_replacement()
         Exit::Fail(AtomError::Registry(AtomRegistryError::StaleOwner(_)))
     ));
     assert_eq!(calls.load(Ordering::SeqCst), 0);
-    let stale_derived = old_derived.clone();
-    let reader = { let __dsl_program: ::core::result::Result<Atom < () , AtomDependencyError < () > , () >, effect::reactivity::AtomRegistryError> = reactive_derived! { registry: registry.clone(), id: AtomId::from_stable(key("old-derived-reader")?), capacity: nz(4), overflow: PubSubOverflow::DropOldest, evaluate: move |context| effect_map! { program: context.read_derived(&stale_derived), map: |_| (), },  }; __dsl_program }
+    let stale_derived = old_derived.try_clone()?;
+    let reader = { let __dsl_program: ::core::result::Result<Atom < () , AtomDependencyError < () > , () >, effect::reactivity::AtomRegistryError> = reactive_derived! { registry: registry.try_clone()?, id: AtomId::from_stable(key("old-derived-reader")?), capacity: nz(4), overflow: PubSubOverflow::DropOldest, evaluate: move |context| effect_map! { program: context.read_derived(&stale_derived), map: |_| (), },  }; __dsl_program }
     .map_err(|error| format!("old derived reader: {error:?}"))?;
     success(run(reader.refresh()))?;
     let status = success(run(reader.read()))?;
@@ -954,6 +1136,7 @@ fn reactive_generations_and_old_source_cleanup_cannot_reach_a_replacement()
     Ok(())
 }
 
+/// Constructs the concrete schema policy shared by the configured native fixtures.
 fn configured_policy() -> SchemaPolicy {
     SchemaPolicy {
         parse: policy(),
@@ -964,6 +1147,7 @@ fn configured_policy() -> SchemaPolicy {
     }
 }
 #[test]
+/// Checks that composition shares the configured pattern budget across pure and native paths.
 fn configured_patterns_share_one_budget_through_pure_and_native_composition()
 -> Result<(), Box<dyn std::error::Error>> {
     let pattern = CheckedPattern::new(
@@ -1000,6 +1184,7 @@ fn configured_patterns_share_one_budget_through_pure_and_native_composition()
     Ok(())
 }
 #[test]
+/// Checks that configured native schema operations honor run collection and error policies in each direction.
 fn configured_native_uses_run_collection_and_error_policies_in_all_directions()
 -> Result<(), Box<dyn std::error::Error>> {
     struct Pair {
@@ -1047,6 +1232,7 @@ fn configured_native_uses_run_collection_and_error_policies_in_all_directions()
     Ok(())
 }
 #[test]
+/// Checks that JSON preflight locates both nested values and invalid property names.
 fn configured_json_preflight_reports_nested_value_and_property_name_paths()
 -> Result<(), Box<dyn std::error::Error>> {
     let mut limits = configured_policy();
@@ -1062,6 +1248,7 @@ fn configured_json_preflight_reports_nested_value_and_property_name_paths()
     Ok(())
 }
 #[test]
+/// Checks that nested issues consume the budget and prevent evaluation of later alternatives after exhaustion.
 fn issue_budget_counts_nested_children_and_stops_before_later_alternatives()
 -> Result<(), Box<dyn std::error::Error>> {
     let calls = Arc::new(AtomicUsize::new(0));
@@ -1088,6 +1275,7 @@ fn issue_budget_counts_nested_children_and_stops_before_later_alternatives()
     Ok(())
 }
 #[test]
+/// Checks that a writer witness emits exactly one value and preserves ownership of its writer.
 fn writer_witness_must_write_one_value_and_keep_the_owned_writer()
 -> Result<(), Box<dyn std::error::Error>> {
     let zero =
@@ -1120,6 +1308,7 @@ fn writer_witness_must_write_one_value_and_keep_the_owned_writer()
     Ok(())
 }
 #[test]
+/// Checks that constrained and tagged defaults validate and write without replaying the encoder.
 fn constrained_and_tagged_defaults_validate_and_write_without_encoder_replay()
 -> Result<(), Box<dyn std::error::Error>> {
     let options = json_option(json_i64(), "tag", "value", "some", "none", policy())?;
@@ -1175,6 +1364,7 @@ fn constrained_and_tagged_defaults_validate_and_write_without_encoder_replay()
     Ok(())
 }
 #[test]
+/// Checks that the first derived build notices a source change before dependency installation commits.
 fn derived_first_build_tracks_source_changes_before_dependency_installation()
 -> Result<(), Box<dyn std::error::Error>> {
     use effect::reactivity::*;
@@ -1184,12 +1374,15 @@ fn derived_first_build_tracks_source_changes_before_dependency_installation()
         replay: ReplayPolicy::None,
     })
     .map_err(|error| format!("registry: {error:?}"))?;
-    let source = reactive_source! { registry: registry.clone(), id: AtomId::from_stable(key("raced-source")?), initial: 1i64, capacity: nz(8), overflow: PubSubOverflow::DropOldest,  }
+    let source = reactive_source! { registry: registry.try_clone()?, id: AtomId::from_stable(key("raced-source")?), initial: 1i64, capacity: nz(8), overflow: PubSubOverflow::DropOldest,  }
     .map_err(|error| format!("raced source: {error:?}"))?;
     let calls = Arc::new(AtomicUsize::new(0));
-    let source_for_eval = source.clone();
-    let atom = { let __dsl_program: ::core::result::Result<Atom < i64 , AtomRefError , () >, effect::reactivity::AtomRegistryError> = reactive_derived! { registry: registry.clone(), id: AtomId::from_stable(key("raced-derived")?), capacity: nz(8), overflow: PubSubOverflow::DropOldest, evaluate: move |context| {
-            let source = source_for_eval.clone();
+    let source_for_eval = source.try_clone()?;
+    let atom = { let __dsl_program: ::core::result::Result<Atom < i64 , AtomRefError , () >, effect::reactivity::AtomRegistryError> = reactive_derived! { registry: registry.try_clone()?, id: AtomId::from_stable(key("raced-derived")?), capacity: nz(8), overflow: PubSubOverflow::DropOldest, evaluate: move |context| {
+            let source = match source_for_eval.try_clone() {
+                Ok(source) => source,
+                Err(error) => return effect::effect_fail! {error: AtomRefError::Publication(PubSubError::Memory(error)),},
+            };
             let calls = Arc::clone(&calls);
             effect! {
  bind;
@@ -1209,7 +1402,9 @@ fn derived_first_build_tracks_source_changes_before_dependency_installation()
         registry
             .dependencies_of(atom.id())
             .map_err(|error| format!("dependencies: {error:?}"))?,
-        [source.id().clone()].into_iter().collect()
+        [source.id().clone()]
+            .into_iter()
+            .collect::<std::collections::BTreeSet<_>>()
     );
     let status = success(run(atom.read()))?;
     assert!(matches!(
@@ -1237,6 +1432,7 @@ fn derived_first_build_tracks_source_changes_before_dependency_installation()
     Ok(())
 }
 #[test]
+/// Checks that suspended recursive runs retain their own fresh contexts without cloning values.
 fn suspended_effectful_recursive_runs_keep_fresh_contexts_without_cloning_payloads()
 -> Result<(), Box<dyn std::error::Error>> {
     struct Tree(Vec<Tree>);
@@ -1286,6 +1482,7 @@ fn suspended_effectful_recursive_runs_keep_fresh_contexts_without_cloning_payloa
     Ok(())
 }
 #[test]
+/// Checks that configured native defaults respect both pattern and traversal budgets.
 fn configured_native_defaults_preserve_pattern_and_schema_traversal_budgets()
 -> Result<(), Box<dyn std::error::Error>> {
     struct DefaultText {
@@ -1317,6 +1514,7 @@ fn configured_native_defaults_preserve_pattern_and_schema_traversal_budgets()
 }
 
 #[test]
+/// Checks that direct writing retains a non-cloneable input and its checked output across suspension.
 fn suspended_direct_writer_keeps_owned_nonclone_payload_and_checked_output()
 -> Result<(), Box<dyn std::error::Error>> {
     struct Owned(i64);

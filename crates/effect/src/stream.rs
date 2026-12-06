@@ -1,17 +1,20 @@
 //! Scoped pull streams and effectful stream composition.
 
-use crate::internal::workflow::{self, bind, success};
+use crate::effect;
 use crate::{Defect, Effect, Exit, LibraryDefect, Release, Scope};
-use crate::{effect, effect_scope};
 use futures_util::future::{Either, select};
 use std::pin::pin;
 use std::sync::{Arc, Mutex};
 
+mod body;
+mod consumer;
 mod internal;
 mod prepared;
+mod regional;
 pub use internal::StreamBufferOptions;
 pub use prepared::{
-    PreparedChunk, PreparedChunkPool, PreparedChunkValues, PreparedStream, PreparedStreamPull,
+    PreparedChunk, PreparedChunkIntoIter, PreparedChunkPool, PreparedChunkValues, PreparedStream,
+    PreparedStreamPull,
 };
 
 /// A batch of stream items transferred together from a reader.
@@ -19,10 +22,51 @@ pub use prepared::{
 /// # Type parameters
 /// - `A`: Application value type.
 pub enum Chunk<A> {
+    /// One inline owned item, including a caller-funded regional payload handle.
+    One(A),
     /// A batch of application values is available. Contains `Vec<A>`.
     Values(Vec<A>),
     /// The stream has no further items.
     End,
+}
+
+/// Allocation-free iteration preserving inline and vector-owned chunk storage.
+pub enum ChunkIntoIter<A> {
+    /// Iterator over an inline single item.
+    One(std::option::IntoIter<A>),
+    /// Iterator owning a vector-backed batch.
+    Values(std::vec::IntoIter<A>),
+    /// Empty iterator produced by the terminal chunk.
+    End,
+}
+impl<A> Iterator for ChunkIntoIter<A> {
+    type Item = A;
+    fn next(&mut self) -> Option<A> {
+        match self {
+            Self::One(value) => value.next(),
+            Self::Values(values) => values.next(),
+            Self::End => None,
+        }
+    }
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        match self {
+            Self::One(value) => value.size_hint(),
+            Self::Values(values) => values.size_hint(),
+            Self::End => (0, Some(0)),
+        }
+    }
+}
+impl<A> ExactSizeIterator for ChunkIntoIter<A> {}
+impl<A> IntoIterator for Chunk<A> {
+    type Item = A;
+    type IntoIter = ChunkIntoIter<A>;
+    fn into_iter(self) -> Self::IntoIter {
+        match self {
+            Self::One(value) => ChunkIntoIter::One(Some(value).into_iter()),
+            Self::Values(values) => ChunkIntoIter::Values(values.into_iter()),
+            Self::End => ChunkIntoIter::End,
+        }
+    }
 }
 
 /// The scoped handle that pulls the next batch from an open stream.
@@ -82,7 +126,16 @@ impl<A: Send + 'static, E: Send + 'static, R: Send + Sync + 'static> StreamReade
 /// - `A`: Application value type.
 /// - `E`: Domain-error type.
 /// - `R`: Environment type.
-type Open<A, E, R> = Arc<dyn Fn(Scope<E>) -> Effect<StreamReader<A, E, R>, E, R> + Send + Sync>;
+type OrdinaryOpen<A, E, R> =
+    Arc<dyn Fn(Scope<E>) -> Effect<StreamReader<A, E, R>, E, R> + Send + Sync>;
+enum Open<A: Send + 'static, E: Send + 'static, R: Send + Sync + 'static> {
+    Ordinary(OrdinaryOpen<A, E, R>),
+    Regional(regional::StoredOpen<A, E, R>),
+    Refused(
+        crate::memory::MemoryError,
+        fn(crate::memory::MemoryError) -> E,
+    ),
+}
 /// A scoped stream description whose opener runs when the stream is consumed.
 /// The opener's vtable is process-local and is never serialized.
 ///
@@ -98,12 +151,48 @@ impl<A: Send + 'static, E: Send + 'static, R: Send + Sync + 'static> Clone for S
     /// # Returns
     /// Type: `Self`.
     fn clone(&self) -> Self {
-        Self {
-            open: Arc::clone(&self.open),
+        match &self.open {
+            Open::Ordinary(open) => Self {
+                open: Open::Ordinary(Arc::clone(open)),
+            },
+            Open::Regional(open) => match open.try_clone() {
+                Ok(open) => Self {
+                    open: Open::Regional(open),
+                },
+                Err(error) => Self {
+                    open: Open::Refused(error, open.on_capacity),
+                },
+            },
+            Open::Refused(error, mapper) => Self {
+                open: Open::Refused(*error, *mapper),
+            },
         }
     }
 }
 impl<A: Send + 'static, E: Send + 'static, R: Send + Sync + 'static> Stream<A, E, R> {
+    /// Internal refusal carries only the existing explicit policy, never an
+    /// allocating opener callback or replacement backing.
+    pub(crate) fn capacity_refused(
+        error: crate::memory::MemoryError,
+        on_capacity: fn(crate::memory::MemoryError) -> E,
+    ) -> Self {
+        Self {
+            open: Open::Refused(error, on_capacity),
+        }
+    }
+    /// Retain the same opener without hiding regional ownership refusal.
+    ///
+    /// # Errors
+    /// Returns a memory error if retaining the selected regional opener fails.
+    pub fn try_clone(&self) -> Result<Self, crate::memory::MemoryError> {
+        Ok(Self {
+            open: match &self.open {
+                Open::Ordinary(open) => Open::Ordinary(Arc::clone(open)),
+                Open::Regional(open) => Open::Regional(open.try_clone()?),
+                Open::Refused(error, mapper) => Open::Refused(*error, *mapper),
+            },
+        })
+    }
     #[must_use]
     /// Construct a `Stream` from its required inputs and explicit policies.
     ///
@@ -121,7 +210,7 @@ impl<A: Send + 'static, E: Send + 'static, R: Send + Sync + 'static> Stream<A, E
         open: impl Fn(Scope<E>) -> Effect<StreamReader<A, E, R>, E, R> + Send + Sync + 'static,
     ) -> Self {
         Self {
-            open: Arc::new(open),
+            open: Open::Ordinary(Arc::new(open)),
         }
     }
     /// Open the resource within its declared scope and ownership boundary.
@@ -138,10 +227,16 @@ impl<A: Send + 'static, E: Send + 'static, R: Send + Sync + 'static> Stream<A, E
     /// Type: `Effect<StreamReader<A, E, R>, E, R>`.
     /// Returns a lazy `Effect` with the declared success, error, and environment types.
     pub fn open(&self, scope: Scope<E>) -> Effect<StreamReader<A, E, R>, E, R> {
-        let open = Arc::clone(&self.open);
-        {
-            let __dsl_factory = move || open(scope.clone());
-            effect! { __dsl_factory()? }
+        match &self.open {
+            Open::Regional(open) => open.open(scope),
+            Open::Refused(error, mapper) => Effect::capacity_refused(*error, *mapper),
+            Open::Ordinary(open) => {
+                let open = Arc::clone(open);
+                let __dsl_factory = move || {
+                    scope.try_clone().map_or_else(|_| { crate::effect_die! { defect: Defect::from(crate::LibraryDefect::RuntimeStorageRefused), } }, |scope| { open(scope) })
+                };
+                effect! {__dsl_factory()?}
+            }
         }
     }
     /// Project this stream's environment at opening and each pull, using the
@@ -174,38 +269,72 @@ impl<A: Send + 'static, E: Send + 'static, R: Send + Sync + 'static> Stream<A, E
     /// Defects/interruption remain their original channels and values need no Clone.
     pub fn map_error<F: Send + 'static>(
         self,
+        storage: &crate::EffectConstruction<R, E>,
+        target: &crate::EffectConstruction<R, F>,
+        execution: &crate::PreparedScopedExecution<E>,
         map: impl Fn(E) -> F + Send + Sync + 'static,
     ) -> Stream<A, F, R> {
-        let map = Arc::new(map);
-        Stream::new(move |outer| {
-            let source = self.clone();
-            let map = Arc::clone(&map);
-            effect! { defer; body: move || {
-                let inner = Scope::new();
-                let cleanup_map = Arc::clone(&map);
-                let open_map = Arc::clone(&map);
-                let pull_map = Arc::clone(&map);
-                let opened = crate::effect_map! {
-                    program: crate::effect_map_error! {
-                        program: source.open(inner.clone()),
-                        map: move |error| open_map(error),
-                    },
-                    map: move |reader| {
-                        let map = Arc::clone(&pull_map);
-                        StreamReader::new(crate::effect_map_error! {
-                            program: reader.pull(), map: move |error| map(error),
-                        })
-                    },
-                };
-                effect! {
-                    bind;
-                    program: crate::effect_finalizer! {
-                        scope: outer,
-                        program: inner.own_mapped(crate::effect_sync! { body: || (), }, move |error| cleanup_map(error)),
-                    },
-                    body: move |_| opened.clone(),
+        let admitted = (|| {
+            Ok::<_, crate::memory::MemoryError>((
+                storage.try_clone()?,
+                target.try_clone()?,
+                execution.try_clone()?,
+                target.capture(map)?,
+            ))
+        })();
+        let (selected, target_selected, execution, map) = match admitted {
+            Ok(admitted) => admitted,
+            Err(error) => return Stream::capacity_refused(error, target.on_capacity),
+        };
+        regional::from_open(target, move |outer| {
+            let cleanup = match outer
+                .prepared_handle()
+                .and_then(|scope| scope.cleanup_config().ok())
+                .map(crate::PreparedCleanupConfig::try_clone)
+            {
+                Some(Ok(cleanup)) => cleanup,
+                Some(Err(error)) => return Effect::construction_refused(&target_selected, error),
+                None => {
+                    return Effect::construction_refused(
+                        &target_selected,
+                        crate::memory::MemoryError::MissingRuntimeStorage,
+                    );
                 }
-            }, }
+            };
+            let child_map = match map.try_clone() {
+                Ok(map) => map,
+                Err(error) => return Effect::construction_refused(&target_selected, error),
+            };
+            let child = Scope::<E>::make_child(
+                &selected,
+                &target_selected,
+                &execution,
+                outer,
+                move |error| (child_map.value())(error),
+            );
+            let source = self.clone();
+            let storage = target_selected.try_clone();
+            let map = map.try_clone();
+            let (storage, map) = match (storage, map) {
+                (Ok(storage), Ok(map)) => (storage, map),
+                (Err(error), _) | (_, Err(error)) => {
+                    return Effect::construction_refused(&target_selected, error);
+                }
+            };
+            crate::effect! { bind; storage:&target_selected,program:child,body:move|inner| {
+                let open_map=match map.try_clone(){Ok(map)=>map,Err(error)=>return Effect::construction_refused(&storage,error)};
+                let pull_map=match map.try_clone(){Ok(map)=>map,Err(error)=>return Effect::construction_refused(&storage,error)};
+                let opened=crate::scope::child::map_program(source.open(inner),&storage,&cleanup,move|error|(open_map.value())(error));
+                let pull_storage=match storage.try_clone(){Ok(storage)=>storage,Err(error)=>return Effect::construction_refused(&storage,error)};
+                let pull_cleanup=match cleanup.try_clone(){Ok(cleanup)=>cleanup,Err(error)=>return Effect::construction_refused(&storage,error)};
+                crate::effect_map!{storage:&storage,program:opened,map:move|reader| {
+                    let map=pull_map.try_clone();
+                    StreamReader::new(match map {
+                        Ok(map)=>crate::scope::child::map_program(reader.pull(),&pull_storage,&pull_cleanup,move|error|(map.value())(error)),
+                        Err(error)=>Effect::construction_refused(&pull_storage,error),
+                    })
+                },}
+            },}
         })
     }
 
@@ -240,6 +369,28 @@ impl<A: Send + 'static, E: Send + 'static, R: Send + Sync + 'static> Stream<A, E
                 .map(move |resource| StreamReader::new(pull(resource)))
         })
     }
+    /// Use explicit construction authority and a concrete cleanup future. Its
+    /// pending/completion/entry/settlement storage is admitted before acquisition.
+    /// Pull/opener descriptions retain regional owners; the supplied scope owns
+    /// acquisition and protected release through the existing scope engine.
+    pub fn from_pull_future_with_storage<T, F, P>(
+        storage: &crate::EffectConstruction<R, E>,
+        cleanup: &crate::PreparedCleanupConfig<E>,
+        acquire: Effect<T, E, R>,
+        pull: impl Fn(crate::ResourceValue<T>) -> Effect<Chunk<A>, E, R> + Send + Sync + 'static,
+        release: F,
+    ) -> Self
+    where
+        T: Send + Sync + 'static,
+        F: for<'a> Fn(T, crate::PrimaryOutcomeRef<'a, E>, Arc<R>, crate::NativeContext) -> P
+            + Send
+            + Sync
+            + 'static,
+        P: std::future::Future<Output = Exit<(), E>> + Send + 'static,
+    {
+        regional::from_pull_future(storage, cleanup, acquire, pull, release)
+    }
+
     #[must_use]
     /// Build a stream that yields values from a fresh iterable per execution.
     ///
@@ -267,7 +418,7 @@ impl<A: Send + 'static, E: Send + 'static, R: Send + Sync + 'static> Stream<A, E
                             .unwrap_or_else(std::sync::PoisonError::into_inner)
                             .next()
                     }) {
-                        Ok(Some(value)) => Exit::Success(Chunk::Values(vec![value])),
+                        Ok(Some(value)) => Exit::Success(Chunk::One(value)),
                         Ok(None) => Exit::Success(Chunk::End),
                         Err(defect) => Exit::Die(defect),
                     }
@@ -307,6 +458,7 @@ impl<A: Send + 'static, E: Send + 'static, R: Send + Sync + 'static> Stream<A, E
                         program: reader.pull(),
                         body: move |chunk| match chunk {
                             Chunk::End => crate::effect_sync! { body: || Chunk::End, },
+                            Chunk::One(value) => crate::effect_map! { program: transform(value), map: Chunk::One, },
                             Chunk::Values(values) => crate::effect_map! {
                                 program: crate::effect_all! {
                                     items: values.into_iter().map(|value| transform(value)).collect(),
@@ -319,59 +471,29 @@ impl<A: Send + 'static, E: Send + 'static, R: Send + Sync + 'static> Stream<A, E
             }
         })
     }
-    /// Pull the stream into a collection under the caller’s explicit bound.
-    ///
-    /// # Type parameters
-    /// - `A`: Success or application-value type.
-    /// - `E`: Domain-error type.
-    /// - `R`: Environment type.
-    ///
-    /// # Parameters
-    /// - `limit` (`Option<usize>`): The caller-supplied limit.
-    ///
-    /// # Returns
-    /// Type: `Effect<Vec<A>, E, R>`.
-    /// Returns a lazy `Effect` with the declared success, error, and environment types.
-    pub fn run_collect(&self, limit: Option<usize>) -> Effect<Vec<A>, E, R> {
-        let stream = self.clone();
-        effect_scope! {
-            body: move |scope| {
-            let open = stream.open(scope);
-            workflow::reusable(move || {
-                bind(open.clone(), move |reader| {
-                    collect(reader, Vec::new(), limit)
-                })
-            })
-            },
-        }
+    /// Collect under the caller's physical output, recipe and scoped-execution
+    /// authority. `limit` is an additional logical bound; `None` leaves the
+    /// physical destination as the only bound. The batch or owned iterator
+    /// retains the output slot until dropped, including after this stream.
+    /// Moved-out items independently retain any backing they own.
+    pub fn run_collect(
+        &self,
+        storage: &crate::EffectConstruction<R, E>,
+        execution: &crate::PreparedScopedExecution<E>,
+        output: &PreparedChunkPool<A>,
+        limit: Option<usize>,
+    ) -> Effect<PreparedChunkValues<A>, E, R> {
+        consumer::collect(self, storage, execution, output, limit)
     }
-    /// Consume stream items with the supplied Effect callback.
-    ///
-    /// # Type parameters
-    /// - `A`: Success or application-value type.
-    /// - `E`: Domain-error type.
-    /// - `R`: Environment type.
-    ///
-    /// # Parameters
-    /// - `consume` (`impl Fn(A) -> Effect<(), E, R> + Send + Sync + 'static`): The consume supplied to this operation.
-    ///
-    /// # Returns
-    /// Type: `Effect<(), E, R>`.
-    /// Returns a lazy `Effect` with the declared success, error, and environment types.
+    /// Consume items in order and await actual scope cleanup before publishing
+    /// the outcome. The concrete callback is retained in caller recipe storage.
     pub fn run_for_each(
         &self,
+        storage: &crate::EffectConstruction<R, E>,
+        execution: &crate::PreparedScopedExecution<E>,
         consume: impl Fn(A) -> Effect<(), E, R> + Send + Sync + 'static,
     ) -> Effect<(), E, R> {
-        let stream = self.clone();
-        let consume = Arc::new(consume);
-        Scope::scoped(move |scope| {
-            let open = stream.open(scope);
-            let consume = Arc::clone(&consume);
-            workflow::reusable(move || {
-                let consume = Arc::clone(&consume);
-                bind(open.clone(), move |reader| each(reader, consume))
-            })
-        })
+        consumer::for_each(self, storage, execution, consume)
     }
 }
 
@@ -415,86 +537,6 @@ impl<A: Send + 'static, E: Send + 'static, R: crate::HasTaskSpawner + Send + Syn
     /// Type: `Self`.
     pub fn merge(self, other: Self, options: StreamBufferOptions) -> Self {
         internal::merged(self, other, options)
-    }
-}
-///
-/// # Type parameters
-/// - `A`: Bounds: `Send + 'static`.
-/// - `E`: Bounds: `Send + 'static`.
-/// - `R`: Bounds: `Send + Sync + 'static`.
-///
-/// # Parameters
-/// - `reader` (`StreamReader<A, E, R>`): Scoped handle used to pull further items.
-/// - `values` (`Vec<A>`): Owned values processed in their declared order.
-/// - `limit` (`Option<usize>`): The caller-supplied limit.
-///
-/// # Returns
-/// Type: `workflow::Workflow<Vec<A>, E, R>`.
-/// Returns `workflow::Workflow<Vec<A>, E, R>`.
-fn collect<A: Send + 'static, E: Send + 'static, R: Send + Sync + 'static>(
-    reader: StreamReader<A, E, R>,
-    mut values: Vec<A>,
-    limit: Option<usize>,
-) -> workflow::Workflow<Vec<A>, E, R> {
-    bind(reader.pull(), move |chunk| match chunk {
-        Chunk::End => success(values),
-        Chunk::Values(mut chunk) => {
-            if limit.is_some_and(|limit| chunk.len() > limit.saturating_sub(values.len())) {
-                return workflow::Workflow::from_exit(Exit::Die(Defect::from(
-                    LibraryDefect::StreamCollectionLimitExceeded,
-                )));
-            }
-            values.append(&mut chunk);
-            collect(reader, values, limit)
-        }
-    })
-}
-///
-/// # Type parameters
-/// - `A`: Bounds: `Send + 'static`.
-/// - `E`: Bounds: `Send + 'static`.
-/// - `R`: Bounds: `Send + Sync + 'static`.
-///
-/// # Parameters
-/// - `reader` (`StreamReader<A, E, R>`): Scoped handle used to pull further items.
-/// - `consume` (`Arc<dyn Fn(A) -> Effect<(), E, R> + Send + Sync>`): The consume supplied to this operation.
-///
-/// # Returns
-/// Type: `workflow::Workflow<(), E, R>`.
-/// Returns `workflow::Workflow<(), E, R>`.
-fn each<A: Send + 'static, E: Send + 'static, R: Send + Sync + 'static>(
-    reader: StreamReader<A, E, R>,
-    consume: Arc<dyn Fn(A) -> Effect<(), E, R> + Send + Sync>,
-) -> workflow::Workflow<(), E, R> {
-    bind(reader.pull(), move |chunk| match chunk {
-        Chunk::End => success(()),
-        Chunk::Values(chunk) => drain_chunk(reader, chunk.into_iter(), consume),
-    })
-}
-///
-/// # Type parameters
-/// - `A`: Bounds: `Send + 'static`.
-/// - `E`: Bounds: `Send + 'static`.
-/// - `R`: Bounds: `Send + Sync + 'static`.
-///
-/// # Parameters
-/// - `reader` (`StreamReader<A, E, R>`): Scoped handle used to pull further items.
-/// - `chunk` (`std::vec::IntoIter<A>`): The chunk supplied to this operation.
-/// - `consume` (`Arc<dyn Fn(A) -> Effect<(), E, R> + Send + Sync>`): The consume supplied to this operation.
-///
-/// # Returns
-/// Type: `workflow::Workflow<(), E, R>`.
-/// Returns `workflow::Workflow<(), E, R>`.
-fn drain_chunk<A: Send + 'static, E: Send + 'static, R: Send + Sync + 'static>(
-    reader: StreamReader<A, E, R>,
-    mut chunk: std::vec::IntoIter<A>,
-    consume: Arc<dyn Fn(A) -> Effect<(), E, R> + Send + Sync>,
-) -> workflow::Workflow<(), E, R> {
-    match chunk.next() {
-        Some(value) => bind(consume(value), move |()| {
-            drain_chunk(reader, chunk, consume)
-        }),
-        None => each(reader, consume),
     }
 }
 
@@ -568,22 +610,32 @@ impl<A: Send + 'static, E: Send + 'static, R: Send + Sync + 'static> Stream<A, E
                     let on_error = Arc::clone(&on_error);
                     crate::internal::runtime::Step::suspended(Box::pin(async move {
                         let work = async {
-                            let lock = pin!(stream.lock());
-                            let cancelled = pin!(context.cancellation.cancelled());
-                            let mut stream = match select(lock, cancelled).await {
-                                Either::Left((stream, _)) => stream,
-                                Either::Right(_) => return Exit::Interrupted,
-                            };
                             use futures_util::StreamExt;
-                            let next = pin!(stream.next());
-                            let cancelled = pin!(context.cancellation.cancelled());
-                            match select(next, cancelled).await {
-                                Either::Left((Some(Ok(value)), _)) => {
-                                    Exit::Success(Chunk::Values(vec![value]))
-                                }
-                                Either::Left((Some(Err(error)), _)) => Exit::Fail(on_error(error)),
-                                Either::Left((None, _)) => Exit::Success(Chunk::End),
-                                Either::Right(_) => Exit::Interrupted,
+
+                            let next = {
+                                let cancelled = pin!(context.cancellation.cancelled());
+                                let mut stream = {
+                                    let lock = pin!(stream.lock());
+                                    match select(lock, cancelled).await {
+                                        Either::Left((stream, _)) => stream,
+                                        Either::Right(_) => return Exit::Interrupted,
+                                    }
+                                };
+                                let next = {
+                                    let next = pin!(stream.next());
+                                    let cancelled = pin!(context.cancellation.cancelled());
+                                    match select(next, cancelled).await {
+                                        Either::Left((next, _)) => next,
+                                        Either::Right(_) => return Exit::Interrupted,
+                                    }
+                                };
+                                drop(stream);
+                                next
+                            };
+                            match next {
+                                Some(Ok(value)) => Exit::Success(Chunk::One(value)),
+                                Some(Err(error)) => Exit::Fail(on_error(error)),
+                                None => Exit::Success(Chunk::End),
                             }
                         };
                         let result = futures_util::FutureExt::catch_unwind(
@@ -599,11 +651,15 @@ impl<A: Send + 'static, E: Send + 'static, R: Send + Sync + 'static> Stream<A, E
                     }))
                 })
             },
-            move |stream| match Arc::try_unwrap(stream) {
-                Ok(stream) => dispose(stream.into_inner()),
-                Err(_) => Release::from_effect(Effect::die(Defect::from(
-                    LibraryDefect::StreamReaderStillOwned,
-                ))),
+            move |stream| {
+                Arc::try_unwrap(stream).map_or_else(
+                    |_| {
+                        Release::from_effect(Effect::die(Defect::from(
+                            LibraryDefect::StreamReaderStillOwned,
+                        )))
+                    },
+                    |stream| dispose(stream.into_inner()),
+                )
             },
         )
     }
@@ -612,4 +668,4 @@ impl<A: Send + 'static, E: Send + 'static, R: Send + Sync + 'static> Stream<A, E
 /// Native body suspension and sequential stream composition.
 mod composition;
 #[doc(hidden)]
-pub use composition::StreamContext;
+pub use body::{StreamBodyMemory, StreamContext};

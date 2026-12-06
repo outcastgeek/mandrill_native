@@ -1,18 +1,25 @@
+//! Check `SQLx` derived row/type interoperability and optional value-family round trips.
+
 use sqlx::{self, ConnectOptions, Row, types};
 use sqlx_turso::{Turso, TursoConnectOptions};
 use std::str::FromStr;
 
 #[derive(Debug, Eq, PartialEq, sqlx::FromRow)]
+/// Derived row fixture combining a transparent identifier type with a text column.
 struct DerivedRow {
+    /// Identifier column decoded into the fixture record.
     id: UserId,
+    /// Text column decoded into the fixture record.
     name: String,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, sqlx::Type)]
 #[sqlx(transparent)]
+/// Transparent user identifier used to check derived `SQLx` Type compatibility.
 struct UserId(i64);
 
 #[tokio::test]
+/// Verify that supported native and optional value types survive round trips using standard derives.
 async fn supported_types_and_stock_derives_round_trip() -> sqlx::Result<()> {
     let mut connection = TursoConnectOptions::new().connect().await?;
     sqlx::query::<Turso>(

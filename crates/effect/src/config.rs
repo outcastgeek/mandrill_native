@@ -37,7 +37,7 @@ impl std::error::Error for ConfigPathError {}
 /// A typed path assembled from consumer-owned segments. No delimiter parsing
 /// or environment-variable naming convention is built into core.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub struct ConfigPath(Arc<[Arc<str>]>);
+pub struct ConfigPath(/** Validated immutable nonempty path segments. */ Arc<[Arc<str>]>);
 
 impl ConfigPath {
     /// Construct a `ConfigPath` from its required inputs and explicit policies.
@@ -47,6 +47,9 @@ impl ConfigPath {
     ///
     /// # Returns
     /// Type: `Result<Self, ConfigPathError>`.
+    ///
+    /// # Errors
+    /// Returns `EmptyPath` for no segments or `EmptySegment` if any supplied segment is blank after trimming.
     pub fn new(segments: impl IntoIterator<Item = Arc<str>>) -> Result<Self, ConfigPathError> {
         let segments: Vec<_> = segments.into_iter().collect();
         if segments.is_empty() {
@@ -69,6 +72,7 @@ impl ConfigPath {
 }
 
 /// Absence, invalid encoded data and source failure are separate outcomes.
+///
 /// Debug/Display intentionally omit raw values and provider error text;
 /// callers retain typed access to the underlying issue or error.
 ///
@@ -222,15 +226,20 @@ pub trait HasConfigSource {
 /// - `A`: Application value type.
 type DefaultValue<A> = Arc<dyn Fn() -> A + Send + Sync>;
 
-/// Pure schema-backed configuration. Definitions are inert; every load reads
+/// Pure schema-backed configuration.
+///
+/// Definitions are inert; every load reads
 /// the current R-provided source, then decodes once. A default applies only to
 /// a missing value, never to malformed data or source failure.
 ///
 /// # Type parameters
 /// - `A`: Application value type.
 pub struct Config<A> {
+    /// Lookup path supplied to the environment configuration source.
     path: ConfigPath,
+    /// Pure decoder validating the loaded JSON representation.
     schema: PureCodec<A, JsonValue>,
+    /// Factory applied only when the source reports absence.
     default: Option<DefaultValue<A>>,
 }
 
@@ -272,7 +281,7 @@ impl<A: Send + 'static> Config<A> {
     ///
     /// The default is independently validated without encoding or decoding it. Present
     /// null or invalid source data still follows the ordinary schema decode. A missing
-    /// borrowed validator or rejected default becomes ConfigError::Invalid.
+    /// borrowed validator or rejected default becomes `ConfigError::Invalid`.
     #[must_use]
     pub fn with_default(mut self, make: impl Fn() -> A + Send + Sync + 'static) -> Self {
         self.default = Some(Arc::new(make));
@@ -355,10 +364,10 @@ impl<A: Send + 'static> Config<A> {
 
 /// Volatile source for composition and deterministic applications. Returned
 /// encoded values are shared; reads never clone an entire configuration tree.
-#[derive(Clone, Default)]
-#[derive(crate::EffectEnvironment)]
+#[derive(Clone, Default, crate::EffectEnvironment)]
 #[effect_environment(config_source(provider = Self, get = self))]
 pub struct MemoryConfigSource {
+    /// Shared source entries serialized for replacement and concurrent lookup.
     values: Arc<RwLock<BTreeMap<ConfigPath, Arc<JsonValue>>>>,
 }
 
@@ -427,7 +436,7 @@ impl ConfigSource for MemoryConfigSource {
     }
 }
 
-
+/// Reusable effect factory used only when configuration source lookup reports absence.
 type ConfigDefault<A, D> = Arc<dyn Fn() -> Effect<A, SchemaIssue, D> + Send + Sync>;
 
 /// Reusable configuration lookup with an effectful decoder in `D` and encoder metadata in `E`.
@@ -436,13 +445,17 @@ type ConfigDefault<A, D> = Arc<dyn Fn() -> Effect<A, SchemaIssue, D> + Send + Sy
 /// encode capabilities. Absent-value defaults are lazily constructed and checked
 /// through an independent borrowed witness, preserving owned payloads.
 pub struct EffectConfig<A: Send + 'static, D: Send + Sync + 'static, E: Send + Sync + 'static> {
+    /// Lookup path passed to the selected source.
     path: ConfigPath,
+    /// Effectful codec decoding the loaded representation.
     codec: crate::Codec<A, JsonValue, D, E>,
+    /// Missing-value effect factory using the declared dependency environment.
     default: Option<ConfigDefault<A, D>>,
 }
 impl<A: Send + 'static, D: Send + Sync + 'static, E: Send + Sync + 'static> Clone
     for EffectConfig<A, D, E>
 {
+    /// Retain the same configuration path, effectful codec, and default factory.
     fn clone(&self) -> Self {
         Self {
             path: self.path.clone(),
@@ -465,7 +478,7 @@ impl<A: Send + 'static, D: Send + Sync + 'static, E: Send + Sync + 'static> Effe
     ///
     /// Present null or invalid data follows normal decode. The default's owned value
     /// needs a genuine pure borrowed validator; failure or absence of that witness
-    /// becomes ConfigError::Invalid without accessing E or replaying representations.
+    /// becomes `ConfigError::Invalid` without accessing E or replaying representations.
     #[must_use]
     pub fn with_default(
         mut self,
@@ -485,7 +498,7 @@ impl<A: Send + 'static, D: HasConfigSource + Send + Sync + 'static, E: Send + Sy
 {
     /// Create a reusable lazy source lookup and schema decode in `D`.
     ///
-    /// Source errors and schema issues retain separate ConfigError variants and paths.
+    /// Source errors and schema issues retain separate `ConfigError` variants and paths.
     /// On absence, run the configured factory and independently validate its borrowed
     /// result; otherwise report Missing. Defaults do not require encode capabilities.
     /// Defects, interruption and cleanup failures retain their effect outcome channels.

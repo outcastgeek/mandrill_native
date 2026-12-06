@@ -1,3 +1,5 @@
+//! Neomorphic code markup built on the unstyled component contracts.
+
 #![allow(non_snake_case)]
 #![allow(clippy::needless_pass_by_value)]
 
@@ -8,6 +10,7 @@ use maud::{Markup, html};
 
 pub use base::{CodeBlock, CodeBlockWithFileName, CodeProps, CodeSnippet, InlineCode};
 
+/// Registry entries identifying the renderers exported by this module.
 pub const COMPONENTS: &[ComponentInfo] = &[
     ComponentInfo {
         family: "neomorphism",
@@ -47,6 +50,7 @@ pub const COMPONENTS: &[ComponentInfo] = &[
 ];
 
 #[must_use]
+/// Clones the base properties and merges component classes with the caller's classes.
 fn addNeomorphClasses(props: &CodeProps) -> CodeProps {
     let mut props = props.clone();
     let neomorph_class = if props.inline {
@@ -59,12 +63,14 @@ fn addNeomorphClasses(props: &CodeProps) -> CodeProps {
 }
 
 #[must_use]
+/// Renders `Code` using the base markup with this family's styling applied.
 pub fn Code(props: &CodeProps, children: Markup) -> Markup {
     let neo_props = addNeomorphClasses(props);
     base::Code(&neo_props, children)
 }
 
 #[must_use]
+/// Renders neomorphic code block markup.
 pub fn NeomorphicCodeBlock(
     language: &str,
     fileName: &str,
@@ -96,6 +102,7 @@ pub fn NeomorphicCodeBlock(
 }
 
 #[must_use]
+/// Renders terminal code block markup.
 pub fn TerminalCodeBlock(showCopy: bool, children: Markup) -> Markup {
     html! {
         div class="neomorph-card rounded-xl overflow-hidden bg-gray-900" {
@@ -115,9 +122,11 @@ pub fn TerminalCodeBlock(showCopy: bool, children: Markup) -> Markup {
 }
 
 #[cfg(test)]
+/// Rendering and property contract checks for this module.
 mod tests {
     use super::*;
     use maud::html;
+    /// Asserts no placeholder markers in rendered HTML, reporting the output on failure.
     fn assert_no_placeholder_markers(html: &str) {
         assert!(
             !html.contains("data-family="),
@@ -134,6 +143,7 @@ mod tests {
     }
 
     #[test]
+    /// Verifies registry matches neomorphism source components.
     fn registry_matches_neomorphism_source_components() {
         assert_eq!(COMPONENTS.len(), 7);
         assert!(
@@ -175,6 +185,7 @@ mod tests {
     }
 
     #[test]
+    /// Verifies neomorphism only components render html without generated stub markers.
     fn neomorphism_only_components_render_html_without_generated_stub_markers() {
         let html = NeomorphicCodeBlock("rust", "sample.rs", true, html! { "code" }).into_string();
         assert_no_placeholder_markers(&html);
@@ -199,6 +210,7 @@ mod tests {
     }
 
     #[test]
+    /// Verifies code helper adds inline and block neomorph classes.
     fn code_helper_adds_inline_and_block_neomorph_classes() {
         let inline = addNeomorphClasses(&CodeProps::default().with_class("custom"));
         assert_eq!(inline.class, "neomorph-concave-sm custom");

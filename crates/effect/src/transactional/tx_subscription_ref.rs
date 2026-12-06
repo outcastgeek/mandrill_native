@@ -2,7 +2,7 @@
 
 use super::internal::journal::JournalError;
 use super::{Transaction, TransactionDomain, TransactionDomainError, TxRef, TxValue};
-use crate::{Chunk, Effect, Release, Stream};
+use crate::{Chunk, Effect, Exit, Stream};
 use crate::{effect, effect_map, effect_sync, effect_try_future, effect_try_sync};
 use event_listener::Event;
 use futures_util::future::select;
@@ -31,7 +31,7 @@ pub enum TxSubscriptionError {
 /// # Returns
 /// Type: `TxSubscriptionError`.
 /// Returns `TxSubscriptionError`.
-fn map_error(error: JournalError) -> TxSubscriptionError {
+const fn map_error(error: JournalError) -> TxSubscriptionError {
     match error {
         JournalError::WrongValueType => TxSubscriptionError::WrongValueType,
         JournalError::Conflict
@@ -73,6 +73,8 @@ impl<T: TxValue> TxSubscriptionRef<T> {
     ///
     /// # Returns
     /// Type: `Result<Self, TransactionDomainError>`.
+    /// # Errors
+    /// Returns the selected transaction domain's cell capacity, identity or memory admission refusal.
     pub fn new(domain: &TransactionDomain, initial: T) -> Result<Self, TransactionDomainError> {
         domain.reference(initial).map(|cell| Self { cell })
     }
@@ -166,30 +168,40 @@ impl<T: TxValue> TxSubscriptionRef<T> {
     /// # Returns
     /// Type: `Stream<Arc<T>, TxSubscriptionError, R>`.
     /// Returns a scoped stream with the declared item, error, and environment types.
-    pub fn stream<R: Send + Sync + 'static>(&self) -> Stream<Arc<T>, TxSubscriptionError, R> {
+    pub fn stream<R: Send + Sync + 'static>(
+        &self,
+        storage: &crate::EffectConstruction<R, TxSubscriptionError>,
+        cleanup: &crate::PreparedCleanupConfig<TxSubscriptionError>,
+    ) -> Stream<Arc<T>, TxSubscriptionError, R> {
+        let construction = crate::effect! { retain_construction; storage: &storage, };
         let acquire = effect_map! { program: self
         .subscribe::<R>(), map: |(initial, subscription)| (Mutex::new(Some(initial)), subscription), };
-        Stream::from_pull(
-            acquire,
-            |resource| {
-                let __dsl_program = resource.access(|(initial, subscription)| {
+        crate::stream! {pull_future;
+            storage: storage,
+            cleanup: cleanup,
+            pull: acquire,
+            read: move |resource| {
+                let construction = construction.clone();
+                effect! {
+                let construction = construction.clone(); let resource = resource.try_clone(); let storage = construction?;
+                let resource = crate::effect_from_result! { once; result: resource.map_err(storage.on_capacity), }?;
+                let __dsl_program = resource.access(&storage, |(initial, subscription)| {
                     let first = initial
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner)
                         .take();
                     (first, subscription.clone())
                 });
-                effect! { let (first , subscription) = __dsl_program.clone()?; match first {
-                    Some(value) => effect_sync! { once; body: move || Chunk::Values(vec![value]), },
-                    None => effect_map! { program: subscription.next(), map: |value| Chunk::Values(vec![value]), },
-                }? }
+                effect! { let (first , subscription) = __dsl_program.clone()?; first.map_or_else(
+                    || effect_map! { program: subscription.next(), map: Chunk::One, },
+                    |value| effect_sync! { once; body: move || Chunk::One(value), },
+                )? }? }
             },
-            |(_, subscription)| {
-                Release::sync(move || {
-                    let _ = subscription.dispose();
-                })
+            release: |(_, subscription), _, _, _| {
+                let _disposed=subscription.dispose();
+                std::future::ready(Exit::Success(()))
             },
-        )
+        }
     }
 }
 
@@ -274,15 +286,17 @@ impl<T: TxValue> TxSubscription<T> {
                             .unwrap_or_else(std::sync::PoisonError::into_inner);
                         if version > *cursor {
                             *cursor = version;
+                            drop(cursor);
                             return Ok(value);
                         }
+                        drop(cursor);
                     }
                     if subscription.inner.disposed.load(Ordering::Acquire) {
                         return Err(TxSubscriptionError::Disposed);
                     }
                     let _ = select(
-                        Box::pin(listener),
-                        Box::pin(select(Box::pin(closed), Box::pin(cancellation.cancelled()))),
+                        std::pin::pin!(listener),
+                        std::pin::pin!(select(std::pin::pin!(closed), std::pin::pin!(cancellation.cancelled()))),
                     )
                     .await;
                     if cancellation.is_requested() {

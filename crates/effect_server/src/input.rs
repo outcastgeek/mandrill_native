@@ -4,8 +4,8 @@ use crate::{effect_from_result, effect_provide_some, effect_try_future};
 use axum::body::Body;
 use axum::extract::{FromRequest, Multipart};
 use bytes::Bytes;
-use effect::{Cancellation, Effect};
 use effect::memory::{BufferLease, BufferView, MemoryError};
+use effect::{Cancellation, Effect};
 use effect::{effect, service};
 use headers::{Header, HeaderMapExt};
 use http::{Extensions, HeaderMap, HeaderValue, Method, Uri, Version};
@@ -16,6 +16,7 @@ use std::num::NonZeroUsize;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 
+/// Parses reusable form metadata into admitted byte storage.
 mod prepared_form;
 use prepared_form::PreparedForm;
 
@@ -23,15 +24,30 @@ use prepared_form::PreparedForm;
 #[derive(Debug)]
 pub enum ServerError {
     /// A required scalar or body was absent.
-    Missing(String),
+    Missing(
+        /// Required field or body name.
+        String,
+    ),
     /// A scalar field occurred more often than its declared cardinality.
-    Duplicate(String),
+    Duplicate(
+        /// Name of the repeated scalar field.
+        String,
+    ),
     /// Native syntax, encoding or a refinement was rejected.
-    Invalid(String),
+    Invalid(
+        /// Diagnostic describing the rejected syntax, encoding, or value.
+        String,
+    ),
     /// A caller-selected byte/count/text bound was exceeded.
-    Limit(String),
+    Limit(
+        /// Diagnostic identifying the violated input bound.
+        String,
+    ),
     /// A selected native response ingestion limit was exceeded.
-    OutputLimit(crate::OutputLimit),
+    OutputLimit(
+        /// Limit reported by the native response observer.
+        crate::OutputLimit,
+    ),
     /// Another incompatible decoder already owns the native body.
     BodyClaimed,
     /// A compatible form cannot be reused under a different parse policy.
@@ -39,23 +55,62 @@ pub enum ServerError {
     /// The peer disconnected before the operation settled.
     Disconnected,
     /// Prepared endpoint/lifecycle admission was refused.
-    Memory(effect::memory::MemoryError),
+    Memory(
+        /// Capacity or ownership error from prepared memory.
+        effect::memory::MemoryError,
+    ),
     /// The selected prepared native provider refused admission.
-    Provider(effect::prepared_provider::ProviderRefusal),
+    Provider(
+        /// Refusal reason from the selected native provider.
+        effect::prepared_provider::ProviderRefusal,
+    ),
     /// Native connection transport failed with its retained defect diagnostics.
-    Transport(effect::Defect),
+    Transport(
+        /// Retained defect from the native connection transport.
+        effect::Defect,
+    ),
     /// Native transport or file I/O failed, retaining its source.
-    Io(std::io::Error),
+    Io(
+        /// Original file or transport I/O error.
+        std::io::Error,
+    ),
+    /// Native WebSocket upgrade failure retained without formatting a new buffer.
+    #[cfg(feature = "websocket")]
+    WebSocketUpgrade(
+        /// Native error returned by the upgrade path.
+        axum::Error,
+    ),
     /// Native multipart decoding failed.
-    Multipart(axum::extract::multipart::MultipartError),
+    Multipart(
+        /// Native multipart decoder error.
+        axum::extract::multipart::MultipartError,
+    ),
     /// Native multipart extraction rejected the request.
-    MultipartRejection(String),
+    MultipartRejection(
+        /// Diagnostic from rejecting multipart extraction.
+        String,
+    ),
     /// A compatible form shares its typed failed parse without cloning the error payload.
-    SharedInput(Arc<ServerError>),
+    SharedInput(
+        /// Shared error from the compatible form parse.
+        Arc<Self>,
+    ),
     /// A core codec retained its structured issue path.
-    Schema(effect::SchemaIssue),
+    Schema(
+        /// Structured issue retaining the codec path.
+        effect::SchemaIssue,
+    ),
     /// Configuration descriptions were inconsistent before serving.
-    Configuration(String),
+    Configuration(
+        /// Owned diagnostic describing the configuration conflict.
+        String,
+    ),
+    /// Fixed configuration diagnostics retain static storage and the same
+    /// category without constructing an owned message buffer.
+    StaticConfiguration(
+        /// Static diagnostic text describing the configuration conflict.
+        &'static str,
+    ),
 }
 impl std::fmt::Display for ServerError {
     /// Render safe category/context without request payloads or secret values.
@@ -73,12 +128,15 @@ impl std::fmt::Display for ServerError {
             Self::Provider(error) => write!(f, "prepared provider refused: {error:?}"),
             Self::Transport(defect) => write!(f, "native transport: {}", defect.message()),
             Self::Io(error) => write!(f, "native I/O: {error}"),
+            #[cfg(feature = "websocket")]
+            Self::WebSocketUpgrade(error) => write!(f, "invalid {error}"),
             Self::Multipart(_) | Self::MultipartRejection(_) => {
                 f.write_str("invalid multipart body")
             }
             Self::Schema(_) => f.write_str("body codec rejected input"),
             Self::SharedInput(error) => write!(f, "{error}"),
             Self::Configuration(name) => write!(f, "invalid server configuration: {name}"),
+            Self::StaticConfiguration(name) => write!(f, "invalid server configuration: {name}"),
         }
     }
 }
@@ -86,7 +144,10 @@ impl std::error::Error for ServerError {}
 
 /// A positive total body bound, measured in encoded bytes before decoding.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct BodyLimit(NonZeroUsize);
+pub struct BodyLimit(
+    /// Strictly positive encoded byte limit.
+    NonZeroUsize,
+);
 impl BodyLimit {
     /// Select the maximum encoded body bytes; zero is not a valid resource bound.
     #[must_use]
@@ -157,14 +218,23 @@ impl<A: 'static> Scalar<A> {
         }
     }
     /// Decode one value, retaining its native typed failure.
+    ///
+    /// # Errors
+    ///
+    /// Propagates the selected scalar decoder's typed failure.
     pub fn decode(&self, value: &str) -> Result<A, ServerError> {
         (self.decode)(value)
     }
     /// Encode a borrowed value without payload copies.
+    ///
+    /// # Errors
+    ///
+    /// Propagates the selected scalar encoder's typed failure.
     pub fn encode(&self, value: &A) -> Result<String, ServerError> {
         (self.encode)(value)
     }
     /// Refine decoded values and reverse-link inputs with the same predicate.
+    #[must_use]
     pub fn refine(
         self,
         name: impl Into<Arc<str>>,
@@ -199,7 +269,7 @@ impl<A: 'static> Scalar<A> {
 pub enum FieldSource {
     /// URL query pairs decoded with strict percent/UTF-8 validation.
     Query,
-    /// Raw repeated header values, preserving native HeaderMap cardinality.
+    /// Raw repeated header values, preserving native `HeaderMap` cardinality.
     Header,
     /// Parsed Cookie header values.
     Cookie,
@@ -233,11 +303,21 @@ impl<A: 'static> Field<A> {
         }
     }
     /// Extract exactly one value; duplicates are errors rather than arbitrary selection.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Missing` for genuine absence, or propagates source decoding,
+    /// field-bound, duplicate-value or scalar-codec failure.
     pub fn required(&self, request: &Request, form: Option<&FormData>) -> Result<A, ServerError> {
         self.optional(request, form)?
             .ok_or_else(|| ServerError::Missing(self.name.to_string()))
     }
     /// Extract zero or one value; malformed and duplicate values are never absence.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Duplicate` for multiple values, or propagates source decoding,
+    /// field-bound or scalar-codec failure. Only genuine absence returns `None`.
     pub fn optional(
         &self,
         request: &Request,
@@ -253,6 +333,10 @@ impl<A: 'static> Field<A> {
             .transpose()
     }
     /// Decode all declared repetitions in source order.
+    ///
+    /// # Errors
+    ///
+    /// Propagates source decoding, field-bound or scalar-codec errors.
     pub fn many(&self, request: &Request, form: Option<&FormData>) -> Result<Vec<A>, ServerError> {
         self.values(request, form)?
             .iter()
@@ -260,6 +344,11 @@ impl<A: 'static> Field<A> {
             .collect()
     }
     /// Require a nonempty repeated field while retaining decode failures.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Missing` for an empty field, or propagates source decoding,
+    /// field-bound or scalar-codec failure.
     pub fn nonempty(
         &self,
         request: &Request,
@@ -273,6 +362,11 @@ impl<A: 'static> Field<A> {
         }
     }
     /// Apply a fresh default only for genuine absence.
+    ///
+    /// # Errors
+    ///
+    /// Propagates source, duplicate, bound or scalar-codec failure. The default
+    /// is invoked only for genuine absence; its encoded value is validated too.
     pub fn with_default(
         &self,
         request: &Request,
@@ -284,6 +378,11 @@ impl<A: 'static> Field<A> {
         Ok(value)
     }
     /// Presence-only flags still reject duplicates and values other than empty/true/false.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Duplicate` for repeated flags, `Invalid` for a value other than
+    /// empty/true/false, or a source decoding/field-bound error.
     pub fn flag(&self, request: &Request, form: Option<&FormData>) -> Result<bool, ServerError> {
         let values = self.values(request, form)?;
         match values.as_slice() {
@@ -361,6 +460,11 @@ pub struct FormPolicy {
 }
 impl FormPolicy {
     /// Worst-case physical backing for prepared decoded bytes and their sorted field records.
+    ///
+    /// # Errors
+    ///
+    /// Returns layout or arithmetic errors if the selected form capacities
+    /// cannot be represented.
     pub fn prepared_storage_bytes(self) -> Result<effect::memory::Bytes, MemoryError> {
         prepared_form::storage_bytes(self)
     }
@@ -416,64 +520,105 @@ pub struct ByteFormData {
 enum FormReadPolicy {
     /// UTF-8 text representation with its own bounds.
     Text {
+        /// Input byte and decoded field limits for the text representation.
         policy: FormPolicy,
+        /// Whether raw semicolons are rejected as ambiguous form separators.
         reject_raw_semicolons: bool,
     },
     /// Byte-preserving representation with byte/count bounds.
     Bytes {
+        /// Input byte and decoded field limits for opaque byte fields.
         policy: ByteFormPolicy,
+        /// Whether raw semicolons are rejected before byte-pair decoding.
         reject_raw_semicolons: bool,
     },
     /// Byte-preserving fields with retained syntax diagnostics.
     PartialBytes {
+        /// Input byte and decoded field limits used during partial decoding.
         policy: ByteFormPolicy,
+        /// Optional bound on the number of encoded input segments examined.
         segment_limit: Option<NonZeroUsize>,
     },
     /// Multipart fields with shared memory accounting.
     AccountedMultipartFields {
+        /// Request and part limits for accounted multipart parsing.
         policy: MultipartPolicy,
+        /// Maximum distinct field names accepted into the result.
         fields: NonZeroUsize,
+        /// Bounds for repeated values and decoded field bytes.
         values: ByteFieldBounds,
+        /// Native file-memory setting passed to the multipart parser.
         file_memory: usize,
     },
     /// Multipart field collection with explicit streaming and field bounds.
     MultipartFields {
+        /// Request and part limits while streaming multipart data.
         policy: MultipartPolicy,
+        /// Maximum distinct field names admitted into the result.
         fields: NonZeroUsize,
+        /// Bounds applied to each set of repeated values.
         values: ByteFieldBounds,
     },
 }
 /// One parsed form representation kept in the shared claim cell.
 enum ParsedFormData {
     /// UTF-8 text fields.
-    Text(Arc<FormData>),
-    /// UTF-8 fields in admitted byte backing, with optional public FormData projection.
+    Text(
+        /// Owned text fields retaining the acknowledged parse.
+        Arc<FormData>,
+    ),
+    /// UTF-8 fields in admitted byte backing, with optional public `FormData` projection.
     PreparedText {
+        /// Borrowable UTF-8 form entries held in the admitted byte buffer.
         form: PreparedForm,
+        /// Memoized owned projection populated only when an owned form is requested.
         materialized: Option<Arc<FormData>>,
     },
     /// Byte-preserving fields.
-    Bytes(Arc<ByteFormData>),
+    Bytes(
+        /// Owned decoded field values retaining arbitrary bytes.
+        Arc<ByteFormData>,
+    ),
     /// Byte fields and a retained syntax diagnostic.
-    PartialBytes(Arc<BytePairsOutcome>),
+    PartialBytes(
+        /// Decoded fields and the first preserved syntax diagnostic.
+        Arc<BytePairsOutcome>,
+    ),
     /// Successfully collected multipart fields.
-    MultipartFields(Arc<ByteFormData>),
+    MultipartFields(
+        /// Owned collection of decoded multipart field values.
+        Arc<ByteFormData>,
+    ),
 }
+/// Selected text-form representation returned by the shared input path.
 enum TextFormRead {
-    Ordinary(Arc<FormData>),
-    Prepared(PreparedForm),
+    /// Text fields with ordinary owned storage.
+    Ordinary(
+        /// Owned text-form projection.
+        Arc<FormData>,
+    ),
+    /// Text fields in their prepared byte buffer.
+    Prepared(
+        /// Regional prepared form with shared byte ownership.
+        PreparedForm,
+    ),
 }
 /// Body claim state moves the native Body exactly once; compatible parses share a cell.
 enum BodyState {
     /// An unread native body is available for one claim.
-    Unread(Option<Body>),
+    Unread(
+        /// Native body awaiting its single ownership transfer.
+        Option<Body>,
+    ),
     /// A native/bytes/text/JSON/multipart decoder owns it.
     Exclusive,
     /// Native routing temporarily owns the unread body; it returns at endpoint extraction.
     Routing,
     /// Same-representation form reads share one acknowledged parse.
     Form {
+        /// Policy identity that subsequent readers must match.
         policy: FormReadPolicy,
+        /// Ordinary shared parse cell, or missing when the prepared base owns the cell.
         result: Option<Arc<tokio::sync::Mutex<ParsedForm>>>,
     },
 }
@@ -485,32 +630,77 @@ struct ParsedForm {
     result: Option<Result<ParsedFormData, Arc<ServerError>>>,
 }
 /// Shared body and extension storage for a prepared base request.
-pub(crate) struct RequestBase {
+pub struct RequestBase {
+    /// Native extensions shared across request snapshots.
     extensions: Mutex<Extensions>,
+    /// Single native body claim state shared across snapshots.
     body: Mutex<BodyState>,
+    /// Prepared cell for the one acknowledged form parse.
     form: tokio::sync::Mutex<ParsedForm>,
+    /// Endpoint byte leases shared across prepared request snapshots.
     endpoint_bytes: Mutex<Option<crate::prepared_endpoint::EndpointByteLeases>>,
 }
-#[derive(Clone)]
+/// Storage selection for the native extensions shared by one request.
 enum RequestExtensions {
-    Ordinary(Arc<Mutex<Extensions>>),
-    Prepared(crate::prepared_request_storage::BaseLoan),
+    /// Ordinary shared extension map.
+    Ordinary(
+        /// Native extension map and its synchronization gate.
+        Arc<Mutex<Extensions>>,
+    ),
+    /// Extension map in the prepared request base.
+    Prepared(
+        /// Retained regional base owning the extension map.
+        crate::prepared_request_storage::BaseLoan,
+    ),
 }
 impl RequestExtensions {
-    fn lock(&self) -> std::sync::LockResult<std::sync::MutexGuard<'_, Extensions>> {
-        match self { Self::Ordinary(value) => value.lock(), Self::Prepared(value) => value.extensions.lock() }
-    }
-}
-#[derive(Clone)]
-enum RequestBody {
-    Ordinary(Arc<Mutex<BodyState>>),
-    Prepared(crate::prepared_request_storage::BaseLoan),
-}
-impl RequestBody {
-    fn lock(&self) -> std::sync::LockResult<std::sync::MutexGuard<'_, BodyState>> {
-        match self { Self::Ordinary(value) => value.lock(), Self::Prepared(value) => value.body.lock() }
+    /// Retains the current extension owner without copying native extension contents.
+    fn try_clone(&self) -> Result<Self, MemoryError> {
+        match self {
+            Self::Ordinary(value) => Ok(Self::Ordinary(Arc::clone(value))),
+            Self::Prepared(value) => Ok(Self::Prepared(value.try_clone()?)),
+        }
     }
 
+    /// Locks the shared native extension map from its selected owner.
+    fn lock(&self) -> std::sync::LockResult<std::sync::MutexGuard<'_, Extensions>> {
+        match self {
+            Self::Ordinary(value) => value.lock(),
+            Self::Prepared(value) => value.extensions.lock(),
+        }
+    }
+}
+/// Storage selection for the one request body claim.
+enum RequestBody {
+    /// Ordinary shared body state.
+    Ordinary(
+        /// Body claim state and its synchronization gate.
+        Arc<Mutex<BodyState>>,
+    ),
+    /// Body state in the prepared request base.
+    Prepared(
+        /// Retained regional base owning the single body claim.
+        crate::prepared_request_storage::BaseLoan,
+    ),
+}
+impl RequestBody {
+    /// Retains the same shared body claim without duplicating the body.
+    fn try_clone(&self) -> Result<Self, MemoryError> {
+        match self {
+            Self::Ordinary(value) => Ok(Self::Ordinary(Arc::clone(value))),
+            Self::Prepared(value) => Ok(Self::Prepared(value.try_clone()?)),
+        }
+    }
+
+    /// Locks the selected body state for a checked ownership transition.
+    fn lock(&self) -> std::sync::LockResult<std::sync::MutexGuard<'_, BodyState>> {
+        match self {
+            Self::Ordinary(value) => value.lock(),
+            Self::Prepared(value) => value.body.lock(),
+        }
+    }
+
+    /// Attempts to lock the selected body state without blocking.
     fn try_lock(&self) -> std::sync::TryLockResult<std::sync::MutexGuard<'_, BodyState>> {
         match self {
             Self::Ordinary(value) => value.try_lock(),
@@ -518,12 +708,23 @@ impl RequestBody {
         }
     }
 }
+/// Access to the single cached form parse for compatible readers.
 enum FormCell<'a> {
-    Ordinary(Arc<tokio::sync::Mutex<ParsedForm>>),
-    Prepared(&'a tokio::sync::Mutex<ParsedForm>),
+    /// Shared ownership of an ordinary cached parse.
+    Ordinary(
+        /// Owned compatible parse cell.
+        Arc<tokio::sync::Mutex<ParsedForm>>,
+    ),
+    /// Borrowed parse cell in the prepared request base.
+    Prepared(
+        /// Cell whose lifetime is tied to the retained base.
+        &'a tokio::sync::Mutex<ParsedForm>,
+    ),
 }
 impl std::ops::Deref for FormCell<'_> {
+    /// The asynchronous parse cell shared by compatible form readers.
     type Target = tokio::sync::Mutex<ParsedForm>;
+    /// Borrows the selected form cell without moving body or parse state.
     fn deref(&self) -> &Self::Target {
         match self {
             Self::Ordinary(cell) => cell,
@@ -532,9 +733,10 @@ impl std::ops::Deref for FormCell<'_> {
     }
 }
 impl RequestBody {
+    /// Returns the ordinary parse cell or borrows the prepared base's cell.
     fn form_cell<'a>(
         &'a self,
-        result: &Option<Arc<tokio::sync::Mutex<ParsedForm>>>,
+        result: Option<&Arc<tokio::sync::Mutex<ParsedForm>>>,
     ) -> Option<FormCell<'a>> {
         match (self, result) {
             (_, Some(cell)) => Some(FormCell::Ordinary(cell.clone())),
@@ -544,29 +746,80 @@ impl RequestBody {
     }
 }
 
+// Rebuilt snapshots share the base extension owner. Copy only native head
+// fields so discarded extension copies cannot capture additional owners.
+/// Copies routing metadata without cloning the request's separate extension owner.
+fn copy_native_head(parts: &http::request::Parts) -> http::request::Parts {
+    let (mut head, ()) = http::Request::new(()).into_parts();
+    head.method = parts.method.clone();
+    head.uri = parts.uri.clone();
+    head.version = parts.version;
+    head.headers = parts.headers.clone();
+    head
+}
+
 /// Native request metadata and checked body owner shared by one request only.
-pub(crate) struct RequestState {
+pub struct RequestState {
+    /// Native head observed at this routing or endpoint snapshot.
     parts: http::request::Parts,
+    /// Shared extensions retained independently of the native head.
     extensions: RequestExtensions,
+    /// Shared body state preserving the single body claim.
     body: RequestBody,
+    /// Request cancellation capability retained with this snapshot.
     cancellation: Cancellation,
+    /// Endpoint byte leases installed specifically for this snapshot.
     endpoint_bytes: Mutex<Option<crate::prepared_endpoint::EndpointByteLeases>>,
 }
-#[derive(Clone)]
+/// Ownership selection for each request's shared state snapshot.
 enum RequestOwner {
-    Ordinary(Arc<RequestState>),
-    Prepared { snapshot: crate::prepared_request_storage::SnapshotLoan, pool: Arc<crate::PreparedRequestStoragePool> },
+    /// Ordinary shared snapshot state.
+    Ordinary(
+        /// Shared owner of the current request snapshot.
+        Arc<RequestState>,
+    ),
+    /// Prepared snapshot and its owning pool.
+    Prepared {
+        /// Published snapshot record retained in prepared storage.
+        snapshot: crate::prepared_request_storage::SnapshotLoan,
+        /// Storage pool retained for future snapshots of the same request.
+        pool: crate::PreparedRequestStorageOwner,
+    },
 }
 impl std::ops::Deref for RequestOwner {
+    /// The native metadata and shared ownership state of this snapshot.
     type Target = RequestState;
-    fn deref(&self) -> &RequestState { match self { Self::Ordinary(value) => value, Self::Prepared { snapshot, .. } => snapshot } }
+    /// Borrows the snapshot from its ordinary or prepared owner.
+    fn deref(&self) -> &RequestState {
+        match self {
+            Self::Ordinary(value) => value,
+            Self::Prepared { snapshot, .. } => snapshot,
+        }
+    }
 }
 /// Fresh request state; cloning shares metadata and its single body claim.
-#[derive(Clone)]
 pub struct Request {
+    /// Selected owner of this request's metadata and shared body claim.
     state: RequestOwner,
 }
 impl Request {
+    ///
+    /// # Errors
+    ///
+    /// Returns the checked prepared snapshot or storage-pool ownership refusal.
+    /// The original admitted request remains unchanged.
+    pub fn try_clone(&self) -> Result<Self, MemoryError> {
+        let state = match &self.state {
+            RequestOwner::Ordinary(value) => RequestOwner::Ordinary(Arc::clone(value)),
+            RequestOwner::Prepared { snapshot, pool } => RequestOwner::Prepared {
+                snapshot: snapshot.try_clone()?,
+                pool: pool.try_clone()?,
+            },
+        };
+        Ok(Self { state })
+    }
+
+    /// Publishes a native request into its admitted base and snapshot reservations.
     fn from_reserved_native(
         request: http::Request<Body>,
         cancellation: Cancellation,
@@ -577,21 +830,35 @@ impl Request {
         }
         let (mut parts, body) = request.into_parts();
         let extensions = std::mem::take(&mut parts.extensions);
-        let base = reservation.base.publish(RequestBase {
-            extensions: Mutex::new(extensions),
-            body: Mutex::new(BodyState::Unread(Some(body))),
-            form: tokio::sync::Mutex::new(ParsedForm { body: None, result: None }),
-            endpoint_bytes: Mutex::new(None),
-        }).map_err(|_| effect::memory::MemoryError::ConstructionUnbound)?;
+        let base = reservation
+            .base
+            .publish(RequestBase {
+                extensions: Mutex::new(extensions),
+                body: Mutex::new(BodyState::Unread(Some(body))),
+                form: tokio::sync::Mutex::new(ParsedForm {
+                    body: None,
+                    result: None,
+                }),
+                endpoint_bytes: Mutex::new(None),
+            })
+            .map_err(|_| effect::memory::MemoryError::ConstructionUnbound)?;
         let state = RequestState {
             parts,
-            extensions: RequestExtensions::Prepared(base.clone()),
+            extensions: RequestExtensions::Prepared(base.try_clone()?),
             body: RequestBody::Prepared(base),
             cancellation,
             endpoint_bytes: Mutex::new(None),
         };
-        let snapshot = reservation.snapshot.publish(state).map_err(|_| effect::memory::MemoryError::ConstructionUnbound)?;
-        Ok(Self { state: RequestOwner::Prepared { snapshot, pool: reservation.pool } })
+        let snapshot = reservation
+            .snapshot
+            .publish(state)
+            .map_err(|_| effect::memory::MemoryError::ConstructionUnbound)?;
+        Ok(Self {
+            state: RequestOwner::Prepared {
+                snapshot,
+                pool: reservation.pool,
+            },
+        })
     }
     /// Construct from native input using finite pre-reserved request and snapshot storage.
     /// Native HTTP containers and the supplied cancellation retain their own backing.
@@ -599,52 +866,37 @@ impl Request {
     /// shares its original body and extensions; a new request uses `pool`.
     /// On refusal, this consumes and drops the unadmitted native request and
     /// cancellation after rolling back physical reservations, before body reads.
+    ///
+    /// # Errors
+    ///
+    /// Returns selected root/snapshot admission or retained metadata ownership
+    /// refusal, including an unsupported existing routing-snapshot contract.
     pub fn try_from_native_in(
         request: http::Request<Body>,
         cancellation: Cancellation,
-        pool: &Arc<crate::PreparedRequestStoragePool>,
+        pool: &crate::PreparedRequestStorageOwner,
     ) -> Result<Self, effect::memory::MemoryError> {
         if let Some(shared) = request.extensions().get::<RoutingSnapshot>() {
-            let original = match &shared.0.state {
-                RequestOwner::Prepared { pool, .. } => Arc::clone(pool),
-                RequestOwner::Ordinary(_) => return Err(effect::memory::MemoryError::UnsupportedRunContract),
+            let original = match &shared.0.as_ref().map_err(|error| *error)?.state {
+                RequestOwner::Prepared { pool, .. } => pool.try_clone()?,
+                RequestOwner::Ordinary(_) => {
+                    return Err(effect::memory::MemoryError::UnsupportedRunContract);
+                }
             };
             let vacancy = original.reserve_snapshot()?;
             let (mut parts, body) = request.into_parts();
-            let shared = parts.extensions.remove::<RoutingSnapshot>().ok_or(effect::memory::MemoryError::ConstructionUnbound)?;
+            let shared = parts
+                .extensions
+                .remove::<RoutingSnapshot>()
+                .ok_or(effect::memory::MemoryError::ConstructionUnbound)?;
             let extensions = std::mem::take(&mut parts.extensions);
-            let request = shared.0.publish_parts(parts, vacancy, original)?;
-            request.state.extensions.lock().unwrap_or_else(std::sync::PoisonError::into_inner).extend(extensions);
-            let mut state = request.state.body.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-            if matches!(*state, BodyState::Routing) { *state = BodyState::Unread(Some(body)); }
-            drop(state);
-            return Ok(request);
-        }
-        let reservation = pool.reserve_request()?;
-        Self::from_reserved_native(request, cancellation, reservation)
-    }
-    fn publish_parts(&self, mut parts: http::request::Parts, vacancy: crate::prepared_request_storage::SnapshotVacancy, pool: Arc<crate::PreparedRequestStoragePool>) -> Result<Self, effect::memory::MemoryError> {
-        parts.extensions = Extensions::new();
-        let state = RequestState { parts, extensions: self.state.extensions.clone(), body: self.state.body.clone(), cancellation: self.state.cancellation.clone(), endpoint_bytes: Mutex::new(None) };
-        let snapshot = vacancy.publish(state).map_err(|_| effect::memory::MemoryError::ConstructionUnbound)?;
-        Ok(Self { state: RequestOwner::Prepared { snapshot, pool } })
-    }
-    fn try_with_parts(&self, parts: &http::request::Parts) -> Result<Self, effect::memory::MemoryError> {
-        let RequestOwner::Prepared { pool, .. } = &self.state else { return Err(effect::memory::MemoryError::UnsupportedRunContract); };
-        let vacancy = pool.reserve_snapshot()?;
-        self.publish_parts(parts.clone(), vacancy, Arc::clone(pool))
-    }
-    /// Transfer an axum request into a fresh owner; no body or extension payload is cloned.
-    pub fn from_native(request: http::Request<Body>, cancellation: Cancellation) -> Self {
-        let (mut parts, body) = request.into_parts();
-        if let Some(shared) = parts.extensions.remove::<RoutingSnapshot>() {
-            let request = shared.0.with_parts(parts.clone());
+            let request = shared.0?.publish_parts(parts, vacancy, original)?;
             request
                 .state
                 .extensions
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .extend(std::mem::take(&mut parts.extensions));
+                .extend(extensions);
             let mut state = request
                 .state
                 .body
@@ -654,10 +906,77 @@ impl Request {
                 *state = BodyState::Unread(Some(body));
             }
             drop(state);
-            return request;
+            return Ok(request);
+        }
+        let reservation = pool.reserve_request()?;
+        Self::from_reserved_native(request, cancellation, reservation)
+    }
+    /// Publishes a fresh head while retaining the existing body, extensions, and cancellation.
+    fn publish_parts(
+        &self,
+        mut parts: http::request::Parts,
+        vacancy: crate::prepared_request_storage::SnapshotVacancy,
+        pool: crate::PreparedRequestStorageOwner,
+    ) -> Result<Self, effect::memory::MemoryError> {
+        parts.extensions = Extensions::new();
+        let state = RequestState {
+            parts,
+            extensions: self.state.extensions.try_clone()?,
+            body: self.state.body.try_clone()?,
+            cancellation: self.state.cancellation.try_clone()?,
+            endpoint_bytes: Mutex::new(None),
+        };
+        let snapshot = vacancy
+            .publish(state)
+            .map_err(|_| effect::memory::MemoryError::ConstructionUnbound)?;
+        Ok(Self {
+            state: RequestOwner::Prepared { snapshot, pool },
+        })
+    }
+    /// Builds a head snapshot using ordinary storage or a new prepared slot.
+    fn try_with_parts(
+        &self,
+        parts: &http::request::Parts,
+    ) -> Result<Self, effect::memory::MemoryError> {
+        let RequestOwner::Prepared { pool, .. } = &self.state else {
+            return self.with_parts(copy_native_head(parts));
+        };
+        let vacancy = pool.reserve_snapshot()?;
+        self.publish_parts(copy_native_head(parts), vacancy, pool.try_clone()?)
+    }
+    /// Transfer an axum request into a fresh owner; no body or extension payload is cloned.
+    ///
+    /// # Errors
+    ///
+    /// Propagates a retained routing snapshot's ownership or metadata-publication
+    /// refusal. Native requests without such a snapshot use their ordinary owner.
+    pub fn from_native(
+        request: http::Request<Body>,
+        cancellation: Cancellation,
+    ) -> Result<Self, MemoryError> {
+        let (mut parts, body) = request.into_parts();
+        if let Some(shared) = parts.extensions.remove::<RoutingSnapshot>() {
+            let extensions = std::mem::take(&mut parts.extensions);
+            let request = shared.0?.with_parts(parts)?;
+            request
+                .state
+                .extensions
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .extend(extensions);
+            let mut state = request
+                .state
+                .body
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if matches!(*state, BodyState::Routing) {
+                *state = BodyState::Unread(Some(body));
+            }
+            drop(state);
+            return Ok(request);
         }
         let extensions = std::mem::take(&mut parts.extensions);
-        Self {
+        Ok(Self {
             state: RequestOwner::Ordinary(Arc::new(RequestState {
                 parts,
                 extensions: RequestExtensions::Ordinary(Arc::new(Mutex::new(extensions))),
@@ -665,20 +984,24 @@ impl Request {
                 cancellation,
                 endpoint_bytes: Mutex::new(None),
             })),
-        }
+        })
     }
     /// Rebuild only immutable native metadata while sharing the exact body/extension owner.
-    fn with_parts(&self, mut parts: http::request::Parts) -> Self {
+    fn with_parts(&self, mut parts: http::request::Parts) -> Result<Self, MemoryError> {
+        if let RequestOwner::Prepared { pool, .. } = &self.state {
+            let vacancy = pool.reserve_snapshot()?;
+            return self.publish_parts(parts, vacancy, pool.try_clone()?);
+        }
         parts.extensions = Extensions::new();
-        Self {
+        Ok(Self {
             state: RequestOwner::Ordinary(Arc::new(RequestState {
                 parts,
-                extensions: self.state.extensions.clone(),
-                body: self.state.body.clone(),
-                cancellation: self.state.cancellation.clone(),
+                extensions: self.state.extensions.try_clone()?,
+                body: self.state.body.try_clone()?,
+                cancellation: self.state.cancellation.try_clone()?,
                 endpoint_bytes: Mutex::new(None),
             })),
-        }
+        })
     }
     /// Borrow the original method without cloning request parts.
     #[must_use]
@@ -725,11 +1048,19 @@ impl Request {
     }
     /// Install a request extension only if its type has no existing value.
     /// A losing publisher gets its original value back after the lock is released.
+    ///
+    /// # Errors
+    ///
+    /// Returns the original value if an extension of the same type is already
+    /// present, leaving the original extension intact.
     pub fn try_insert_extension<T: Clone + Send + Sync + 'static>(
         &self,
         value: T,
     ) -> Result<(), T> {
-        let mut extensions = self.state.extensions.lock()
+        let mut extensions = self
+            .state
+            .extensions
+            .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if extensions.get::<T>().is_some() {
             return Err(value);
@@ -740,17 +1071,32 @@ impl Request {
         Ok(())
     }
     /// Decode a native structured header, distinguishing absence from malformed syntax.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Invalid` if the native structured-header decoder rejects the
+    /// field; an absent header returns `None`.
     pub fn typed_header<H: Header>(&self) -> Result<Option<H>, ServerError> {
         self.headers()
             .typed_try_get::<H>()
             .map_err(|_| ServerError::Invalid(H::name().to_string()))
     }
     /// Decode a singleton structured field, rejecting duplicate wire occurrences explicitly.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Duplicate` for multiple wire occurrences, or propagates the
+    /// structured-header decoding error.
     pub fn singleton_header<H: Header>(&self) -> Result<Option<H>, ServerError> {
         if self.headers().get_all(H::name()).iter().count() > 1 {
             return Err(ServerError::Duplicate(H::name().to_string()));
         }
         self.typed_header::<H>()
+    }
+    /// Validate singleton MIME syntax, then borrow its existing wire representation.
+    pub(crate) fn validated_content_type(&self) -> Result<Option<&HeaderValue>, ServerError> {
+        self.singleton_header::<headers::ContentType>()?;
+        Ok(self.headers().get(http::header::CONTENT_TYPE))
     }
     /// Atomically claim the native body. The receiving future owns it through completion.
     fn claim(&self) -> Result<Body, ServerError> {
@@ -763,6 +1109,7 @@ impl Request {
             BodyState::Unread(body) => {
                 let body = body.take().ok_or(ServerError::BodyClaimed)?;
                 *state = BodyState::Exclusive;
+                drop(state);
                 Ok(body)
             }
             BodyState::Exclusive | BodyState::Routing | BodyState::Form { .. } => {
@@ -771,16 +1118,29 @@ impl Request {
         }
     }
     /// Read finite encoded bytes under the selected bound, with exclusive ownership.
+    ///
+    /// # Errors
+    ///
+    /// Returns body-ownership conflict, selected body-limit, native transport
+    /// or admitted memory refusal. The body is not claimed a second time.
     pub async fn read_bytes(&self, limit: BodyLimit) -> Result<Bytes, ServerError> {
         match self.read_admitted_body(self.claim()?, limit).await? {
             AdmittedBody::Ordinary(bytes) => Ok(bytes),
             AdmittedBody::Prepared(view) => Ok(Bytes::from_owner(view)),
         }
     }
-    pub(crate) fn install_endpoint_bytes(&self, leases: crate::prepared_endpoint::EndpointByteLeases) {
-        *self.state.endpoint_bytes.lock().unwrap_or_else(std::sync::PoisonError::into_inner) =
-            Some(leases);
+    /// Installs admitted endpoint buffers on this request snapshot.
+    pub(crate) fn install_endpoint_bytes(
+        &self,
+        leases: crate::prepared_endpoint::EndpointByteLeases,
+    ) {
+        *self
+            .state
+            .endpoint_bytes
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(leases);
     }
+    /// Installs admitted endpoint buffers on the prepared base shared by its snapshots.
     pub(crate) fn install_shared_endpoint_bytes(
         &self,
         leases: crate::prepared_endpoint::EndpointByteLeases,
@@ -788,23 +1148,33 @@ impl Request {
         let RequestBody::Prepared(base) = &self.state.body else {
             return Err(MemoryError::UnsupportedRunContract);
         };
-        *base.endpoint_bytes.lock().unwrap_or_else(std::sync::PoisonError::into_inner) =
-            Some(leases);
+        *base
+            .endpoint_bytes
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(leases);
         Ok(())
     }
+    /// Takes the selected byte lease once, preferring the current snapshot over its base.
     fn take_endpoint_bytes(
         &self,
-        select: impl Fn(&mut crate::prepared_endpoint::EndpointByteLeases) -> &mut Option<crate::prepared_endpoint::AdmittedByteLease>,
+        select: impl Fn(
+            &mut crate::prepared_endpoint::EndpointByteLeases,
+        ) -> &mut Option<crate::prepared_endpoint::AdmittedByteLease>,
     ) -> Result<Option<BufferLease<'static>>, ServerError> {
         {
-            let mut leases = self.state.endpoint_bytes.lock()
+            let mut leases = self
+                .state
+                .endpoint_bytes
+                .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             if let Some(lease) = leases.as_mut().and_then(|leases| select(leases).as_mut()) {
                 return lease.0.take().map(Some).ok_or(ServerError::BodyClaimed);
             }
         }
         if let RequestBody::Prepared(base) = &self.state.body {
-            let mut leases = base.endpoint_bytes.lock()
+            let mut leases = base
+                .endpoint_bytes
+                .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             if let Some(lease) = leases.as_mut().and_then(|leases| select(leases).as_mut()) {
                 return lease.0.take().map(Some).ok_or(ServerError::BodyClaimed);
@@ -814,37 +1184,64 @@ impl Request {
     }
     /// Read the native body once into its preadmitted physical buffer.
     /// The returned view holds the actual backing independently of this request.
+    ///
+    /// # Errors
+    ///
+    /// Returns `BodyClaimed` if the admitted body buffer or native body was
+    /// already consumed, `UnsupportedRunContract` if no prepared body destination
+    /// is selected, or the selected byte-limit, native transport or memory failure.
     pub async fn read_prepared_bytes(&self) -> Result<BufferView<'static>, ServerError> {
         self.read_prepared_bytes_with_optional_limit(None).await
     }
 
     /// Read into the admitted body slot with the caller's additional logical limit.
+    ///
+    /// # Errors
+    ///
+    /// Returns `BodyClaimed` if the admitted body buffer or native body was
+    /// already consumed, `UnsupportedRunContract` if no prepared body destination
+    /// is selected, or the selected byte-limit, native transport or memory failure.
     pub async fn read_prepared_bytes_limited(
         &self,
         limit: BodyLimit,
     ) -> Result<BufferView<'static>, ServerError> {
-        self.read_prepared_bytes_with_optional_limit(Some(limit)).await
+        self.read_prepared_bytes_with_optional_limit(Some(limit))
+            .await
     }
 
+    /// Reads the claimed body into an admitted buffer under the selected or physical limit.
     async fn read_prepared_bytes_with_optional_limit(
         &self,
         limit: Option<BodyLimit>,
     ) -> Result<BufferView<'static>, ServerError> {
-        let buffer = self.take_endpoint_bytes(|leases| &mut leases.body)?
+        let buffer = self
+            .take_endpoint_bytes(|leases| &mut leases.body)?
             .ok_or(ServerError::Memory(MemoryError::UnsupportedRunContract))?;
-        let limit = limit.map_or_else(|| buffer.capacity().get(), |limit| limit.bytes());
+        let limit = limit.map_or_else(|| buffer.capacity().get(), BodyLimit::bytes);
         read_prepared_bounded(self.claim()?, buffer, limit).await
     }
-    async fn read_admitted_body(&self, body: Body, limit: BodyLimit) -> Result<AdmittedBody, ServerError> {
+    /// Reads one body into admitted byte storage when selected, or the ordinary bounded collector.
+    async fn read_admitted_body(
+        &self,
+        body: Body,
+        limit: BodyLimit,
+    ) -> Result<AdmittedBody, ServerError> {
         match self.take_endpoint_bytes(|leases| &mut leases.body)? {
             Some(buffer) => {
                 let limit = limit.bytes().min(buffer.capacity().get());
-                read_prepared_bounded(body, buffer, limit).await.map(AdmittedBody::Prepared)
+                read_prepared_bounded(body, buffer, limit)
+                    .await
+                    .map(AdmittedBody::Prepared)
             }
             None => read_bounded(body, limit).await.map(AdmittedBody::Ordinary),
         }
     }
     /// Take the selected fixed byte destination for explicit decoding into it.
+    ///
+    /// # Errors
+    ///
+    /// Returns `BodyClaimed` if the selected decoded slot was already taken,
+    /// or a memory `UnsupportedRunContract` error if no decoded slot is selected.
     pub fn take_prepared_decoded_buffer(&self) -> Result<BufferLease<'static>, ServerError> {
         self.take_endpoint_bytes(|leases| &mut leases.decoded)?
             .ok_or(ServerError::Memory(MemoryError::UnsupportedRunContract))
@@ -866,20 +1263,42 @@ impl Request {
     ///     Ok(reply! { lease(view, media); })
     /// }
     /// ```
+    ///
+    /// # Errors
+    ///
+    /// Returns `BodyClaimed` if the selected output slot was already taken,
+    /// or a memory `UnsupportedRunContract` error if no output slot is selected.
     pub fn take_prepared_output_buffer(&self) -> Result<BufferLease<'static>, ServerError> {
         self.take_endpoint_bytes(|leases| &mut leases.output)?
             .ok_or(ServerError::Memory(MemoryError::UnsupportedRunContract))
     }
     /// Take the selected generated-header slot, independently of the body output.
-    pub fn take_prepared_response_header_buffer(&self) -> Result<Option<BufferLease<'static>>, ServerError> {
+    ///
+    /// # Errors
+    ///
+    /// Returns `BodyClaimed` if the selected header slot was already taken.
+    /// No selected header slot is genuine absence and returns `None`.
+    pub fn take_prepared_response_header_buffer(
+        &self,
+    ) -> Result<Option<BufferLease<'static>>, ServerError> {
         self.take_endpoint_bytes(|leases| &mut leases.response_headers)
     }
     /// Decode strict UTF-8; replacement characters are not inserted for malformed bytes.
+    ///
+    /// # Errors
+    ///
+    /// Propagates body admission/read failure or returns `Invalid` for malformed
+    /// UTF-8. No replacement text is produced.
     pub async fn read_text(&self, limit: BodyLimit) -> Result<String, ServerError> {
         String::from_utf8(self.read_bytes(limit).await?.to_vec())
             .map_err(|_| ServerError::Invalid("UTF-8 body".into()))
     }
     /// Read strict bounded JSON directly through the core codec parser.
+    ///
+    /// # Errors
+    ///
+    /// Propagates body admission/read failure, strict JSON parser-policy refusal
+    /// or the declared codec's schema failure.
     pub async fn read_json<A: Send + 'static>(
         &self,
         limit: BodyLimit,
@@ -891,6 +1310,11 @@ impl Request {
             .map_err(ServerError::Schema)
     }
     /// Share one compatible URL-encoded parse; incompatible and exclusive claims fail explicitly.
+    ///
+    /// # Errors
+    ///
+    /// Returns incompatible form-policy/body ownership, MIME, selected bounds,
+    /// transport or memory failures, or a typed form parsing failure.
     pub async fn read_form(&self, policy: FormPolicy) -> Result<Arc<FormData>, ServerError> {
         self.read_form_with(policy, false).await
     }
@@ -901,6 +1325,12 @@ impl Request {
     /// percent-encoded `%3B` remains a value byte. Bounds, sharing and typed errors
     /// are otherwise the same as [`Self::read_form`]. A snapshot is shared only with
     /// reads that select the same separator behavior and policy.
+    ///
+    /// # Errors
+    ///
+    /// Returns incompatible form-policy/body ownership, MIME, selected bounds,
+    /// transport or memory failures, or a typed form parsing failure. Unencoded semicolons are
+    /// rejected before percent decoding.
     pub async fn read_form_rejecting_raw_semicolons(
         &self,
         policy: FormPolicy,
@@ -913,6 +1343,11 @@ impl Request {
     /// A raw `;` is an ordinary value byte in this read. Bounds are the supplied
     /// byte/count policy, and a snapshot is shared only with reads selecting the same
     /// representation, separator behavior and policy.
+    ///
+    /// # Errors
+    ///
+    /// Returns incompatible form-policy/body ownership, MIME, selected bounds,
+    /// transport or memory failures, or a typed form parsing failure.
     pub async fn read_byte_form(
         &self,
         policy: ByteFormPolicy,
@@ -925,6 +1360,12 @@ impl Request {
     /// A raw `;` anywhere in an encoded field is refused before decoding; a
     /// percent-encoded `%3B` remains a value byte. Bounds, sharing and typed errors
     /// are otherwise the same as [`Self::read_byte_form`].
+    ///
+    /// # Errors
+    ///
+    /// Returns incompatible form-policy/body ownership, MIME, selected bounds,
+    /// transport or memory failures, or a typed form parsing failure. Unencoded semicolons are
+    /// rejected before percent decoding.
     pub async fn read_byte_form_rejecting_raw_semicolons(
         &self,
         policy: ByteFormPolicy,
@@ -936,6 +1377,12 @@ impl Request {
     ///
     /// This representation has its own compatibility identity. Transport and limit
     /// errors remain terminal errors rather than syntax diagnostics.
+    ///
+    /// # Errors
+    ///
+    /// Returns incompatible form-policy/body ownership, MIME, selected body
+    /// limit, transport or memory failure. Field syntax diagnostics remain in the
+    /// returned partial-form outcome alongside successfully parsed fields.
     pub async fn read_partial_byte_form(
         &self,
         policy: ByteFormPolicy,
@@ -945,6 +1392,12 @@ impl Request {
     }
 
     /// Read a partial byte form with an optional encoded-segment limit.
+    ///
+    /// # Errors
+    ///
+    /// Returns incompatible form-policy/body ownership, MIME, selected body
+    /// limit, transport or memory failure. Field syntax diagnostics remain in the
+    /// returned partial-form outcome alongside successfully parsed fields.
     pub async fn read_partial_byte_form_with_segment_limit(
         &self,
         policy: ByteFormPolicy,
@@ -1011,7 +1464,7 @@ impl Request {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             match &*state {
-                BodyState::Form { result, .. } => self.state.body.form_cell(result)?,
+                BodyState::Form { result, .. } => self.state.body.form_cell(result.as_ref())?,
                 BodyState::Unread(_) | BodyState::Exclusive | BodyState::Routing => return None,
             }
         };
@@ -1043,12 +1496,18 @@ impl Request {
             }
             ParsedFormData::PartialBytes(data) => data.values.clone(),
         };
+        drop(parsed);
         Some(ByteFormData { values })
     }
 
     /// Borrow acknowledged body fields in their stored order without reparsing
     /// or copying. An absent or failed parse yields `false`. A busy owner yields
     /// a memory refusal. The visitor must not access the form it is borrowing.
+    ///
+    /// # Errors
+    ///
+    /// Returns a memory refusal if the completed form owner is busy, or
+    /// propagates the visitor's error without continuing visitation.
     pub fn visit_completed_form_fields(
         &self,
         mut visit: impl FnMut(&[u8], &[u8]) -> Result<(), ServerError>,
@@ -1059,16 +1518,22 @@ impl Request {
             let state = match self.state.body.try_lock() {
                 Ok(state) => state,
                 Err(TryLockError::Poisoned(error)) => error.into_inner(),
-                Err(TryLockError::WouldBlock) => return Err(ServerError::Memory(MemoryError::Busy)),
+                Err(TryLockError::WouldBlock) => {
+                    return Err(ServerError::Memory(MemoryError::Busy));
+                }
             };
             match &*state {
-                BodyState::Form { result, .. } => self.state.body.form_cell(result),
+                BodyState::Form { result, .. } => self.state.body.form_cell(result.as_ref()),
                 BodyState::Unread(_) | BodyState::Exclusive | BodyState::Routing => None,
             }
         };
         let Some(cell) = cell else { return Ok(false) };
-        let parsed = cell.try_lock().map_err(|_| ServerError::Memory(MemoryError::Busy))?;
-        let Some(Ok(form)) = parsed.result.as_ref() else { return Ok(false) };
+        let parsed = cell
+            .try_lock()
+            .map_err(|_| ServerError::Memory(MemoryError::Busy))?;
+        let Some(Ok(form)) = parsed.result.as_ref() else {
+            return Ok(false);
+        };
         let mut visit_bytes = |pairs: &BytePairs| {
             pairs.iter().try_for_each(|(name, values)| {
                 values.iter().try_for_each(|value| visit(name, value))
@@ -1076,14 +1541,19 @@ impl Request {
         };
         match form {
             ParsedFormData::Text(data) => data.values.iter().try_for_each(|(name, values)| {
-                values.iter().try_for_each(|value| visit(name.as_bytes(), value.as_bytes()))
+                values
+                    .iter()
+                    .try_for_each(|value| visit(name.as_bytes(), value.as_bytes()))
             }),
-            ParsedFormData::PreparedText { form, .. } => form.pairs().try_for_each(|(name, value)| {
-                visit(name.as_bytes(), value.as_bytes())
-            }),
-            ParsedFormData::Bytes(data) | ParsedFormData::MultipartFields(data) => visit_bytes(&data.values),
+            ParsedFormData::PreparedText { form, .. } => form
+                .pairs()
+                .try_for_each(|(name, value)| visit(name.as_bytes(), value.as_bytes())),
+            ParsedFormData::Bytes(data) | ParsedFormData::MultipartFields(data) => {
+                visit_bytes(&data.values)
+            }
             ParsedFormData::PartialBytes(data) => visit_bytes(&data.values),
         }?;
+        drop(parsed);
         Ok(true)
     }
 
@@ -1110,7 +1580,7 @@ impl Request {
                         segment_limit,
                     }) =>
                 {
-                    self.state.body.form_cell(result)?
+                    self.state.body.form_cell(result.as_ref())?
                 }
                 BodyState::Unread(_)
                 | BodyState::Exclusive
@@ -1127,6 +1597,11 @@ impl Request {
     /// File parts are drained under the streaming policy, not published or stored.
     /// No fields are published when parsing or a selected bound fails. Query values
     /// are not included. This representation is incompatible with other form reads.
+    ///
+    /// # Errors
+    ///
+    /// Returns body/form ownership or policy conflict, MIME/parser, selected
+    /// field/part limits, transport or admitted memory failure.
     pub async fn read_multipart_fields(
         &self,
         policy: MultipartPolicy,
@@ -1157,6 +1632,12 @@ impl Request {
     ///
     /// File content is drained, not retained; its memory allowance is accounted
     /// separately from the caller's encoded-body and part bounds.
+    ///
+    /// # Errors
+    ///
+    /// Returns body/form ownership or policy conflict, MIME/parser, selected
+    /// field/part limits, transport or admitted memory failure. File payloads also obey
+    /// the explicit file-memory bound.
     pub async fn read_accounted_multipart_fields(
         &self,
         policy: MultipartPolicy,
@@ -1194,6 +1675,12 @@ impl Request {
 
     /// Consume an accounted multipart body into a caller-admitted field destination.
     /// Files are drained under the same accounting as the owned field collector.
+    ///
+    /// # Errors
+    ///
+    /// Returns body/form ownership or policy conflict, MIME/parser, selected
+    /// field/part limits, transport or admitted memory failure. Propagates destination
+    /// callback failures while processing admitted fields.
     pub async fn read_accounted_multipart_into<T: MultipartFieldDestination>(
         &self,
         policy: MultipartPolicy,
@@ -1238,7 +1725,7 @@ impl Request {
                         values,
                     }) =>
                 {
-                    self.state.body.form_cell(result)?
+                    self.state.body.form_cell(result.as_ref())?
                 }
                 BodyState::Unread(_)
                 | BodyState::Exclusive
@@ -1250,6 +1737,7 @@ impl Request {
         parsed.result.as_ref().map(shared_multipart_fields)
     }
 
+    /// Claims the body for one form policy or borrows an existing compatible parse.
     fn claim_form(&self, policy: FormReadPolicy) -> Result<FormCell<'_>, ServerError> {
         let mut state = self
             .state
@@ -1263,11 +1751,16 @@ impl Request {
                         .form
                         .try_lock()
                         .map_err(|_| ServerError::Memory(MemoryError::Busy))?;
-                    parsed.body = Some(body.take().ok_or(ServerError::BodyClaimed)?);
+                    let retired = parsed
+                        .body
+                        .replace(body.take().ok_or(ServerError::BodyClaimed)?);
                     *state = BodyState::Form {
                         policy,
                         result: None,
                     };
+                    drop(parsed);
+                    drop(state);
+                    drop(retired);
                     Ok(FormCell::Prepared(&base.form))
                 } else {
                     let body = body.take().ok_or(ServerError::BodyClaimed)?;
@@ -1279,6 +1772,7 @@ impl Request {
                         policy,
                         result: Some(result.clone()),
                     };
+                    drop(state);
                     Ok(FormCell::Ordinary(result))
                 }
             }
@@ -1288,7 +1782,7 @@ impl Request {
             } if *existing == policy => self
                 .state
                 .body
-                .form_cell(result)
+                .form_cell(result.as_ref())
                 .ok_or(ServerError::Memory(MemoryError::ConstructionUnbound)),
             BodyState::Form { .. } => Err(ServerError::FormPolicyConflict),
             BodyState::Exclusive | BodyState::Routing => Err(ServerError::BodyClaimed),
@@ -1298,6 +1792,12 @@ impl Request {
     /// Validate the complete compatible form, then borrow a single decoded value.
     /// Repetitions are rejected before the reader runs. With a selected decoded
     /// slot, this shares a prepared snapshot with later compatible form readers.
+    ///
+    /// # Errors
+    ///
+    /// Propagates form policy/read/schema or duplicate field errors, checked
+    /// prepared-view retention refusal, or the supplied reader's error. The reader
+    /// receives `None` only for genuine field absence.
     pub async fn with_form_value<A>(
         &self,
         policy: FormPolicy,
@@ -1327,7 +1827,11 @@ impl Request {
         };
         match snapshot {
             TextFormRead::Ordinary(form) => {
-                match form.values.get(name).map(Vec::as_slice).unwrap_or(&[]) {
+                match form
+                    .values
+                    .get(name)
+                    .map_or_else(<&[_]>::default, Vec::as_slice)
+                {
                     [] => read(None),
                     [value] => read(Some(value)),
                     _ => Err(ServerError::Duplicate(name.to_owned())),
@@ -1346,6 +1850,7 @@ impl Request {
         }
     }
 
+    /// Reads or reuses text form data under the selected separator policy.
     async fn read_form_with(
         &self,
         policy: FormPolicy,
@@ -1361,6 +1866,7 @@ impl Request {
         shared_text(parsed.result.as_mut().ok_or(ServerError::Disconnected)?)
     }
 
+    /// Runs the one text parse and caches its result in the shared cell.
     async fn parse_text_form(
         &self,
         parsed: &mut ParsedForm,
@@ -1407,6 +1913,7 @@ impl Request {
         Ok(())
     }
 
+    /// Reads or reuses byte-preserving fields under the selected separator policy.
     async fn read_byte_form_with(
         &self,
         policy: ByteFormPolicy,
@@ -1440,6 +1947,11 @@ impl Request {
     }
 
     /// Move a bounded multipart parser to an owned callback; parts borrow it and cannot escape.
+    ///
+    /// # Errors
+    ///
+    /// Returns body ownership, MIME/boundary or multipart admission failure,
+    /// or propagates the selected multipart consumer's error.
     pub async fn with_multipart<A, F>(
         &self,
         policy: MultipartPolicy,
@@ -1465,6 +1977,11 @@ impl Request {
         .await
     }
     /// Explicit native body escape; the callback owns the consumed body in this awaited future.
+    ///
+    /// # Errors
+    ///
+    /// Returns `BodyClaimed` if the native body cannot be claimed exclusively,
+    /// or propagates the selected body consumer's error.
     pub async fn with_native_body<A, F>(
         &self,
         use_body: impl FnOnce(Body) -> F,
@@ -1476,9 +1993,23 @@ impl Request {
     }
 }
 /// Shared checked body/metadata bridge across native router ownership transfer.
-#[derive(Clone)]
-struct RoutingSnapshot(Request);
+struct RoutingSnapshot(
+    /// Retained routing request or checked ownership failure to forward.
+    Result<Request, MemoryError>,
+);
+impl Clone for RoutingSnapshot {
+    /// Retains the checked request or preserves its existing publication failure.
+    fn clone(&self) -> Self {
+        Self(
+            self.0
+                .as_ref()
+                .map_err(|error| *error)
+                .and_then(Request::try_clone),
+        )
+    }
+}
 /// Mutable native metadata before actual axum matching, sharing one checked body owner.
+///
 /// Taking a body decoder here is explicit: compatible forms remain cached for endpoints;
 /// other decoders claim the body and downstream incompatible reads fail honestly.
 pub struct RoutingRequest {
@@ -1486,84 +2017,155 @@ pub struct RoutingRequest {
     parts: http::request::Parts,
     /// Original encoded body stays single-owned rather than buffered for routing.
     request: Request,
+    /// Preadmitted snapshot that can be consumed for the first routing stage.
     initial_snapshot: Option<crate::prepared_request_storage::SnapshotVacancy>,
 }
 /// An admitted metadata snapshot for a checked routing stage.
-pub struct RoutingSnapshotReservation(pub(crate) Option<crate::prepared_request_storage::SnapshotVacancy>);
+pub struct RoutingSnapshotReservation(
+    /// Optional prepared slot reserved for the next routing metadata publication.
+    pub(crate) Option<crate::prepared_request_storage::SnapshotVacancy>,
+);
 impl RoutingSnapshotReservation {
     /// Publish the stage's current metadata, including edits made since admission.
+    ///
+    /// # Errors
+    ///
+    /// Returns the selected snapshot/control ownership refusal if the current
+    /// routing metadata cannot be published as an admitted request.
     pub fn publish(self, routing: &RoutingRequest) -> Result<Request, MemoryError> {
-        match self.0 {
-            Some(vacancy) => routing.request_with_vacancy(vacancy),
-            None => Ok(routing.request()),
-        }
+        self.0.map_or_else(
+            || routing.request(),
+            |vacancy| routing.request_with_vacancy(vacancy),
+        )
     }
 }
 impl RoutingRequest {
-    pub(crate) fn from_reserved_native(native: http::Request<Body>, cancellation: Cancellation, reservation: crate::prepared_request_storage::PreparedRequestStorageReservation, initial_snapshot: crate::prepared_request_storage::SnapshotVacancy) -> Result<Self, effect::memory::MemoryError> {
+    /// Creates the routing owner from a native head and preadmitted request storage.
+    pub(crate) fn from_reserved_native(
+        native: http::Request<Body>,
+        cancellation: Cancellation,
+        reservation: crate::prepared_request_storage::PreparedRequestStorageReservation,
+        initial_snapshot: crate::prepared_request_storage::SnapshotVacancy,
+    ) -> Result<Self, effect::memory::MemoryError> {
         let request = Request::from_reserved_native(native, cancellation, reservation)?;
         let parts = request.state.parts.clone();
-        Ok(Self { parts, request, initial_snapshot: Some(initial_snapshot) })
+        Ok(Self {
+            parts,
+            request,
+            initial_snapshot: Some(initial_snapshot),
+        })
     }
+    /// Publishes current routing head metadata into the initial reserved snapshot when present.
     pub(crate) fn take_initial_request(&mut self) -> Result<Request, effect::memory::MemoryError> {
-        let vacancy = self.initial_snapshot.take().ok_or(effect::memory::MemoryError::ConstructionUnbound)?;
+        let vacancy = self
+            .initial_snapshot
+            .take()
+            .ok_or(effect::memory::MemoryError::ConstructionUnbound)?;
         self.request_with_vacancy(vacancy)
     }
     /// Create a pre-routing owner using caller-selected finite request storage.
     /// On refusal, the unadmitted native request and cancellation are consumed
     /// and physical reservations are returned before the error is returned.
-    pub fn try_from_native_in(native: http::Request<Body>, cancellation: Cancellation, pool: &Arc<crate::PreparedRequestStoragePool>) -> Result<Self, effect::memory::MemoryError> {
+    ///
+    /// # Errors
+    ///
+    /// Propagates selected request-base/snapshot admission and metadata-owner
+    /// refusals before returning the routing owner.
+    pub fn try_from_native_in(
+        native: http::Request<Body>,
+        cancellation: Cancellation,
+        pool: &crate::PreparedRequestStorageOwner,
+    ) -> Result<Self, effect::memory::MemoryError> {
         let request = Request::try_from_native_in(native, cancellation, pool)?;
         let parts = request.state.parts.clone();
-        Ok(Self { parts, request, initial_snapshot: None })
+        Ok(Self {
+            parts,
+            request,
+            initial_snapshot: None,
+        })
     }
-    pub(crate) fn reserve_snapshot(&self) -> Result<crate::prepared_request_storage::SnapshotVacancy, effect::memory::MemoryError> {
+    /// Reserves the next routing snapshot when the request uses prepared storage.
+    pub(crate) fn reserve_snapshot(
+        &self,
+    ) -> Result<crate::prepared_request_storage::SnapshotVacancy, effect::memory::MemoryError> {
         match &self.request.state {
             RequestOwner::Prepared { pool, .. } => pool.reserve_snapshot(),
             RequestOwner::Ordinary(_) => Err(effect::memory::MemoryError::UnsupportedRunContract),
         }
     }
-    pub(crate) fn request_with_vacancy(&self, vacancy: crate::prepared_request_storage::SnapshotVacancy) -> Result<Request, effect::memory::MemoryError> {
-        let RequestOwner::Prepared { pool, .. } = &self.request.state else { return Err(effect::memory::MemoryError::UnsupportedRunContract); };
-        self.request.publish_parts(self.parts.clone(), vacancy, Arc::clone(pool))
+    /// Publishes a routing head into a caller-supplied prepared snapshot slot.
+    pub(crate) fn request_with_vacancy(
+        &self,
+        vacancy: crate::prepared_request_storage::SnapshotVacancy,
+    ) -> Result<Request, effect::memory::MemoryError> {
+        let RequestOwner::Prepared { pool, .. } = &self.request.state else {
+            return Err(effect::memory::MemoryError::UnsupportedRunContract);
+        };
+        self.request
+            .publish_parts(copy_native_head(&self.parts), vacancy, pool.try_clone()?)
     }
     /// Retain a fresh metadata snapshot with the same actual body and extensions.
+    ///
+    /// # Errors
+    ///
+    /// Returns checked request/storage ownership or metadata snapshot admission
+    /// refusal. The original routing request remains unchanged.
     pub fn try_request(&self) -> Result<Request, effect::memory::MemoryError> {
         self.request.try_with_parts(&self.parts)
     }
     /// Create a pre-routing owner without reading or copying body bytes.
-    pub(crate) fn from_native(native: http::Request<Body>, cancellation: Cancellation) -> Self {
-        let request = Request::from_native(native, cancellation);
+    pub(crate) fn from_native(
+        native: http::Request<Body>,
+        cancellation: Cancellation,
+    ) -> Result<Self, MemoryError> {
+        let request = Request::from_native(native, cancellation)?;
         let parts = request.state.parts.clone();
-        Self { parts, request, initial_snapshot: None }
+        Ok(Self {
+            parts,
+            request,
+            initial_snapshot: None,
+        })
     }
-    pub(crate) fn cancellation(&self) -> &Cancellation { self.request.cancellation() }
+    /// Borrows the cancellation capability from the shared request.
+    pub(crate) fn cancellation(&self) -> &Cancellation {
+        self.request.cancellation()
+    }
     /// Borrow mutable native metadata. Method/URI changes affect the actual native router.
     /// Insert service metadata through `request().insert_extension` to share it with selected R.
-    pub fn parts_mut(&mut self) -> &mut http::request::Parts {
+    pub const fn parts_mut(&mut self) -> &mut http::request::Parts {
         &mut self.parts
     }
     /// Borrow current native routing metadata without exposing a second body.
-    pub fn parts(&self) -> &http::request::Parts {
+    pub const fn parts(&self) -> &http::request::Parts {
         &self.parts
     }
     /// Share a metadata snapshot and the same checked body/extension owner for typed inputs.
     /// Metadata-only snapshots copy native head fields; encoded payload bytes are never cloned.
-    pub fn request(&self) -> Request {
-        self.request.with_parts(self.parts.clone())
+    ///
+    /// # Errors
+    ///
+    /// Returns checked request/storage ownership or metadata snapshot admission
+    /// refusal. The original routing request remains unchanged.
+    pub fn request(&self) -> Result<Request, MemoryError> {
+        self.try_request()
     }
     /// Transfer unread bytes to native routing once; compatible parsed forms remain shared.
-    pub(crate) fn into_native(self) -> http::Request<Body> {
-        let request = self.request();
-        self.into_native_with_request(request)
+    pub(crate) fn into_native(self) -> Result<http::Request<Body>, MemoryError> {
+        let request = self.request()?;
+        Ok(self.into_native_with_request(request))
     }
     #[allow(clippy::result_large_err)] // Preserve the complete routing owner on physical refusal.
-    pub(crate) fn into_native_with_vacancy(self, vacancy: crate::prepared_request_storage::SnapshotVacancy) -> Result<http::Request<Body>, (effect::memory::MemoryError, Self)> {
+    /// Transfers to native routing using a reserved snapshot, preserving the original owner on refusal.
+    pub(crate) fn into_native_with_vacancy(
+        self,
+        vacancy: crate::prepared_request_storage::SnapshotVacancy,
+    ) -> Result<http::Request<Body>, (effect::memory::MemoryError, Self)> {
         match self.request_with_vacancy(vacancy) {
             Ok(request) => Ok(self.into_native_with_request(request)),
             Err(error) => Err((error, self)),
         }
     }
+    /// Transfers the unread body, when available, and attaches the checked snapshot to native routing.
     fn into_native_with_request(mut self, request: Request) -> http::Request<Body> {
         let body = {
             let mut state = request
@@ -1588,7 +2190,7 @@ impl RoutingRequest {
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .clone(),
         );
-        self.parts.extensions.insert(RoutingSnapshot(request));
+        self.parts.extensions.insert(RoutingSnapshot(Ok(request)));
         http::Request::from_parts(self.parts, body)
     }
 }
@@ -1656,7 +2258,7 @@ pub struct RequestInput<A: Send + 'static, E: Send + 'static, R: Send + Sync + '
 impl<A: Send + 'static, E: Send + 'static, R: Send + Sync + 'static> RequestInput<A, E, R> {
     /// Describe a selected native reader without invoking it.
     #[must_use]
-    pub fn new(effect: Effect<A, E, R>) -> Self {
+    pub const fn new(effect: Effect<A, E, R>) -> Self {
         Self { effect }
     }
     /// Compose this input through the existing interpreter.
@@ -1752,6 +2354,11 @@ pub struct MultipartPart<'a> {
 impl MultipartReader {
     /// Await one part, then drain any unread remainder under the same byte bound.
     /// The higher-ranked callback cannot return a native part or a borrowed upload stream.
+    ///
+    /// # Errors
+    ///
+    /// Returns native multipart parse, part-count/header/body-limit or consumer
+    /// failure. End of input is successful absence and returns `None`.
     pub async fn next<A>(
         &mut self,
         consume: impl for<'a> FnOnce(
@@ -1813,10 +2420,20 @@ impl MultipartPart<'_> {
         self.reader.file_name()
     }
     /// Pull one bounded chunk; awaiting consumer work preserves upload backpressure.
+    ///
+    /// # Errors
+    ///
+    /// Propagates native part-read, selected byte-limit or transport failure.
+    /// End of this part returns `None`.
     pub async fn chunk(&mut self) -> Result<Option<Bytes>, ServerError> {
         self.reader.chunk().await
     }
     /// Decode a finite field with an independent text-byte limit and strict UTF-8.
+    ///
+    /// # Errors
+    ///
+    /// Propagates part-read failure, returns `Limit` for an oversized text field
+    /// or `Invalid` for malformed UTF-8. No replacement text is fabricated.
     pub async fn text(&mut self) -> Result<String, ServerError> {
         let mut bytes = Vec::new();
         while let Some(chunk) = self.chunk().await? {
@@ -1828,6 +2445,7 @@ impl MultipartPart<'_> {
         String::from_utf8(bytes).map_err(|_| ServerError::Invalid("multipart UTF-8".into()))
     }
 }
+/// Collects named multipart fields using shared memory accounting and byte limits.
 async fn collect_accounted_multipart_fields(
     body: Body,
     headers: &HeaderMap,
@@ -1844,42 +2462,77 @@ async fn collect_accounted_multipart_fields(
         pending_value: Vec::new(),
     };
     collect_accounted_multipart_into(
-        body, headers, policy, bounds.bytes, file_memory, &mut destination,
-    ).await?;
-    Ok(ByteFormData { values: destination.values })
+        body,
+        headers,
+        policy,
+        bounds.bytes,
+        file_memory,
+        &mut destination,
+    )
+    .await?;
+    Ok(ByteFormData {
+        values: destination.values,
+    })
 }
 
 /// A bounded destination for one accounted multipart field at a time.
 pub trait MultipartFieldDestination: Send {
     /// Begin a non-file field with a nonempty name.
+    ///
+    /// # Errors
+    ///
+    /// Returns the destination's typed refusal to start the selected named field,
+    /// including its configured count or name limits.
     fn begin_field(&mut self, name: &[u8]) -> Result<(), ServerError>;
     /// Append raw bytes of the current field.
+    ///
+    /// # Errors
+    ///
+    /// Returns the destination's typed refusal to append these bytes, including
+    /// its configured per-field or aggregate capacity.
     fn append_field(&mut self, bytes: &[u8]) -> Result<(), ServerError>;
     /// Complete the current field and check aggregate limits.
+    ///
+    /// # Errors
+    ///
+    /// Returns the destination's typed field-finalization or aggregate-limit
+    /// validation error.
     fn finish_field(&mut self) -> Result<(), ServerError>;
 }
 
+/// Owned destination collecting multipart fields and checking their aggregate bounds.
 struct OwnedMultipartFields {
+    /// Maximum number of distinct names allowed in the result.
     fields: NonZeroUsize,
+    /// Bounds enforced across the repeated values of a completed field.
     bounds: ByteFieldBounds,
+    /// Acknowledged field values grouped by their original wire names.
     values: BytePairs,
+    /// Name currently awaiting field finalization.
     pending_name: Vec<u8>,
+    /// Accumulated bytes of the field currently being received.
     pending_value: Vec<u8>,
 }
 
 impl MultipartFieldDestination for OwnedMultipartFields {
+    /// Stores the name for the next multipart field.
     fn begin_field(&mut self, name: &[u8]) -> Result<(), ServerError> {
         self.pending_name = name.to_vec();
         Ok(())
     }
 
+    /// Appends data to the field's pending bytes.
     fn append_field(&mut self, bytes: &[u8]) -> Result<(), ServerError> {
         self.pending_value.extend_from_slice(bytes);
         Ok(())
     }
 
+    /// Publishes the completed field and applies repetition and distinct-name bounds.
     fn finish_field(&mut self) -> Result<(), ServerError> {
-        let entries = self.values.entry(std::mem::take(&mut self.pending_name)).or_default();
+        let entries = self
+            .values
+            .entry(std::mem::take(&mut self.pending_name))
+            .or_default();
         entries.push(std::mem::take(&mut self.pending_value));
         self.bounds.check(entries)?;
         if self.values.len() > self.fields.get() {
@@ -1889,6 +2542,7 @@ impl MultipartFieldDestination for OwnedMultipartFields {
     }
 }
 
+/// Streams accounted multipart input into the selected field destination.
 async fn collect_accounted_multipart_into<T: MultipartFieldDestination>(
     body: Body,
     headers: &HeaderMap,
@@ -1922,7 +2576,7 @@ async fn collect_accounted_multipart_into<T: MultipartFieldDestination>(
         let mut header_memory = 400u128;
         for name in part.headers().keys() {
             header_memory += name.as_str().len() as u128 + 200;
-            for value in part.headers().get_all(name).iter() {
+            for value in &part.headers().get_all(name) {
                 header_bytes = header_bytes
                     .saturating_add(name.as_str().len())
                     .saturating_add(value.as_bytes().len());
@@ -1978,6 +2632,7 @@ async fn collect_accounted_multipart_into<T: MultipartFieldDestination>(
     Ok(())
 }
 
+/// Collects named multipart values under request, part, and field bounds.
 async fn collect_multipart_fields(
     body: Body,
     headers: &HeaderMap,
@@ -2032,11 +2687,21 @@ async fn collect_multipart_fields(
     Ok(ByteFormData { values: collected })
 }
 
+/// Bounded body bytes retained by ordinary ownership or prepared backing.
 enum AdmittedBody {
-    Ordinary(Bytes),
-    Prepared(BufferView<'static>),
+    /// Owned native collected bytes.
+    Ordinary(
+        /// Native byte buffer with shared ownership.
+        Bytes,
+    ),
+    /// Encoded input held in prepared backing.
+    Prepared(
+        /// Regional view retaining the admitted input buffer.
+        BufferView<'static>,
+    ),
 }
 impl AsRef<[u8]> for AdmittedBody {
+    /// Borrows encoded body bytes from the selected backing.
     fn as_ref(&self) -> &[u8] {
         match self {
             Self::Ordinary(bytes) => bytes.as_ref(),
@@ -2045,18 +2710,22 @@ impl AsRef<[u8]> for AdmittedBody {
     }
 }
 
+/// Collects native frames into the admitted buffer within the configured byte limit.
 async fn read_prepared_bounded(
     mut body: Body,
     mut buffer: BufferLease<'static>,
     limit: usize,
 ) -> Result<BufferView<'static>, ServerError> {
     while let Some(frame) = body.frame().await {
-        let frame = frame.map_err(|error| ServerError::Transport(effect::Defect::new(error.to_string())))?;
+        let frame = frame
+            .map_err(|error| ServerError::Transport(effect::Defect::new(error.to_string())))?;
         if let Some(bytes) = frame.data_ref() {
             if bytes.len() > limit.saturating_sub(buffer.len()) {
                 return Err(ServerError::Limit("body bytes".into()));
             }
-            buffer.extend_from_slice(bytes).map_err(ServerError::Memory)?;
+            buffer
+                .extend_from_slice(bytes)
+                .map_err(ServerError::Memory)?;
         }
     }
     Ok(BufferView::new(buffer.share()))
@@ -2067,7 +2736,7 @@ async fn read_bounded(body: Body, limit: BodyLimit) -> Result<Bytes, ServerError
     Limited::new(body, limit.bytes())
         .collect()
         .await
-        .map(|value| value.to_bytes())
+        .map(http_body_util::Collected::to_bytes)
         .map_err(|error| {
             if error.is::<http_body_util::LengthLimitError>() {
                 ServerError::Limit("body bytes".into())
@@ -2082,6 +2751,11 @@ async fn read_bounded(body: Body, limit: BodyLimit) -> Result<Bytes, ServerError
 /// semicolon stays data. A malformed percent escape is an error, while valid
 /// non-text decoded bytes are retained. `+` decodes to a space, keys and values are
 /// not trimmed, and repeated values keep wire order.
+///
+/// # Errors
+///
+/// Returns malformed percent-encoding or, when requested, an unencoded
+/// semicolon separator error. Field bytes are not interpreted as UTF-8.
 pub fn decode_url_encoded_pairs(
     encoded: &[u8],
     reject_raw_semicolons: bool,
@@ -2133,6 +2807,7 @@ pub fn decode_url_encoded_pairs_partial(encoded: &[u8]) -> BytePairsOutcome {
     outcome
 }
 
+/// Visits nonempty URL-encoded field pairs in wire order.
 fn visit_url_encoded_component_pairs(
     encoded: &[u8],
     reject_raw_semicolons: bool,
@@ -2151,20 +2826,25 @@ fn visit_url_encoded_component_pairs(
     Ok(())
 }
 
+/// Splits a field at its first equals sign, using an empty value if absent.
 fn split_form_segment(segment: &[u8]) -> (&[u8], &[u8]) {
-    match segment.iter().position(|byte| *byte == b'=') {
-        Some(index) => {
+    segment
+        .iter()
+        .position(|byte| *byte == b'=')
+        .map_or((segment, &[]), |index| {
             // position is inside this same byte slice; the tail contains '='.
             let (key, tail) = segment.split_at(index);
             let (_, value) = tail.split_at(1);
             (key, value)
-        }
-        None => (segment, &[]),
-    }
+        })
 }
 
+/// Decodes one form component into an owned byte buffer.
 fn decode_url_encoded_component(raw: &[u8]) -> Result<Vec<u8>, ServerError> {
-    let mut decoded = Vec::with_capacity(raw.len());
+    let mut decoded = Vec::new();
+    decoded
+        .try_reserve_exact(raw.len())
+        .map_err(|_| ServerError::Memory(MemoryError::CollectionReservationFailed))?;
     visit_decoded_component(raw, |byte| {
         decoded.push(byte);
         Ok(())
@@ -2174,6 +2854,11 @@ fn decode_url_encoded_component(raw: &[u8]) -> Result<Vec<u8>, ServerError> {
 
 /// Append one byte-valued URL-encoded component to prepared output.
 /// A malformed escape or a capacity failure restores the original prefix.
+///
+/// # Errors
+///
+/// Returns malformed percent-encoding or destination buffer capacity refusal.
+/// The original buffer prefix is restored on error or unwind.
 pub fn append_decoded_url_encoded_component(
     raw: &[u8],
     output: &mut effect::memory::Buffer<'_>,
@@ -2181,12 +2866,15 @@ pub fn append_decoded_url_encoded_component(
     let start = output.len();
     let mut output = std::mem::DropGuard::new(output, move |output| output.truncate(start));
     visit_decoded_component(raw, |byte| {
-        output.extend_from_slice(&[byte]).map_err(ServerError::Memory)
+        output
+            .extend_from_slice(&[byte])
+            .map_err(ServerError::Memory)
     })?;
     let _ = std::mem::DropGuard::dismiss(output);
     Ok(())
 }
 
+/// Streams decoded form bytes to the caller while validating percent escapes.
 fn visit_decoded_component(
     raw: &[u8],
     mut emit: impl FnMut(u8) -> Result<(), ServerError>,
@@ -2221,6 +2909,7 @@ fn visit_decoded_component(
     Ok(())
 }
 
+/// Decodes text pairs and preserves each name's repeated-value order.
 fn decode_text_pairs(
     encoded: &[u8],
     reject_raw_semicolons: bool,
@@ -2235,12 +2924,14 @@ fn decode_text_pairs(
     Ok(fields)
 }
 
+/// Decodes one URL-encoded component and checks its UTF-8 representation.
 fn decode_text_component(raw: &[u8]) -> Result<String, ServerError> {
     String::from_utf8(decode_url_encoded_component(raw)?)
         .map_err(|_| ServerError::Invalid("form UTF-8".into()))
 }
 
-fn hex_digit(byte: u8) -> Option<u8> {
+/// Converts an ASCII hexadecimal digit to its numeric value.
+const fn hex_digit(byte: u8) -> Option<u8> {
     match byte {
         b'0'..=b'9' => Some(byte - b'0'),
         b'a'..=b'f' => Some(byte - b'a' + 10),
@@ -2249,6 +2940,7 @@ fn hex_digit(byte: u8) -> Option<u8> {
     }
 }
 
+/// Retains the cached text representation and materializes prepared text on demand.
 fn shared_text(
     result: &mut Result<ParsedFormData, Arc<ServerError>>,
 ) -> Result<Arc<FormData>, ServerError> {
@@ -2276,6 +2968,7 @@ fn shared_text(
     }
 }
 
+/// Retains the cached byte-preserving representation after a policy check.
 fn shared_bytes(
     result: &Result<ParsedFormData, Arc<ServerError>>,
 ) -> Result<Arc<ByteFormData>, ServerError> {
@@ -2291,6 +2984,7 @@ fn shared_bytes(
     }
 }
 
+/// Retains cached byte pairs and their optional partial parse diagnostic.
 fn shared_partial_bytes(
     result: &Result<ParsedFormData, Arc<ServerError>>,
 ) -> Result<Arc<BytePairsOutcome>, ServerError> {
@@ -2306,6 +3000,7 @@ fn shared_partial_bytes(
     }
 }
 
+/// Retains cached multipart fields after a representation check.
 fn shared_multipart_fields(
     result: &Result<ParsedFormData, Arc<ServerError>>,
 ) -> Result<Arc<ByteFormData>, ServerError> {
@@ -2332,33 +3027,33 @@ where
         let on_error = Arc::new(on_error);
         let effect = effect! {
         bind;
-        program: service! { env: |env: &R| env.request().clone(), },
+        program: service! { env: |env: &R| env.request().try_clone(), },
         body: move |request| {
                    let read = read.clone();
                    let map = on_error.clone();
+                   let request = match request { Ok(request) => request, Err(error) => return effect_from_result! { once; result: Err(map(ServerError::Memory(error))), } };
                    let expected = media.to_str().ok().map(|value| {
                        value
                            .split(';')
                            .next()
                            .unwrap_or("")
                            .trim()
-                           .to_ascii_lowercase()
                    });
                    let actual = request
-                       .singleton_header::<headers::ContentType>()
+                       .validated_content_type()
                        .map(|value| {
                            value.map(|value| {
                                value
-                                   .to_string()
+                                   .to_str()
+                                   .unwrap_or("")
                                    .split(';')
                                    .next()
                                    .unwrap_or("")
                                    .trim()
-                                   .to_ascii_lowercase()
                            })
                        });
                    match (expected, actual) {
-                       (Some(expected), Ok(Some(actual))) if expected == actual => read(request),
+                       (Some(expected), Ok(Some(actual))) if expected.eq_ignore_ascii_case(actual) => read(request),
                        (_, Err(error)) => effect_from_result! { once; result: Err(map(error)), },
                        _ => effect_from_result! {
                            once; result: Err(map(ServerError::Invalid("unsupported content type".into()))),
@@ -2452,11 +3147,12 @@ where
         let empty = Arc::new(empty);
         Self::new(effect! {
         bind;
-        program: service! { env: |env: &R| env.request().clone(), },
+        program: service! { env: |env: &R| env.request().try_clone(), },
         body: move |request| {
                        let codec = codec.clone();
                        let map = map.clone();
                        let empty = empty.clone();
+                       let request = match request { Ok(request) => request, Err(error) => return effect_from_result! { once; result: Err(map(ServerError::Memory(error))), } };
                        effect_try_future! {
                            once; body: move |_| async move {
                                let bytes = request.read_bytes(limit).await?;
@@ -2464,9 +3160,9 @@ where
                                    Ok(empty())
                                } else {
                                    let media = request
-                                       .singleton_header::<headers::ContentType>()?
+                                       .validated_content_type()?
                                        .ok_or_else(|| ServerError::Missing("Content-Type".into()))?;
-                                   if !media.to_string().split(';').next().is_some_and(|base| {
+                                   if !media.to_str().ok().and_then(|media| media.split(';').next()).is_some_and(|base| {
                                        base.trim().eq_ignore_ascii_case("application/json")
                                    }) {
                                        return Err(ServerError::Invalid(

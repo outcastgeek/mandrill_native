@@ -9,7 +9,7 @@ use crate::reactivity::{PreparedInvalidationError, PreparedInvalidationRegistry}
 use crate::stream::{PreparedChunkPool, PreparedChunkValues};
 use std::alloc::Layout;
 use std::num::{NonZeroU64, NonZeroUsize};
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, Mutex, MutexGuard, Weak};
 
 /// Physical capacities for the selected atom graph and its retained outputs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -36,6 +36,8 @@ type Observations = FixedVector<'static, Observed>;
 
 impl PreparedAtomRegistryCapacity {
     /// Regional inline records and actual graph/snapshot working sets.
+    /// # Errors
+    /// Returns layout or arithmetic overflow errors for unrepresentable graph, work or snapshot capacities.
     pub fn storage_bytes(self) -> Result<Bytes, MemoryError> {
         let nodes = layout::<NodeRecord>(self.atoms.get())?;
         let edges = layout::<Edge>(self.edges.get())?;
@@ -108,7 +110,8 @@ pub struct PreparedAtomOwner {
 
 impl PreparedAtomOwner {
     #[must_use]
-    pub fn id(&self) -> &AtomId {
+    /// Borrow the atom identity retained by this prepared registration.
+    pub const fn id(&self) -> &AtomId {
         &self.id
     }
 }
@@ -155,7 +158,7 @@ impl PreparedGraph {
         self.next_stamp = stamp.get().checked_add(1).and_then(NonZeroU64::new);
     }
 
-    fn ensure_live(&self) -> Result<(), AtomRegistryError> {
+    const fn ensure_live(&self) -> Result<(), AtomRegistryError> {
         if self.disposed {
             Err(AtomRegistryError::Disposed)
         } else {
@@ -267,8 +270,11 @@ fn remember<T>(values: &mut FixedVector<'static, T>, value: T) -> Result<(), Mem
 /// Validation, graph storage and notification refusal retain their own typed detail.
 #[derive(Debug)]
 pub enum PreparedAtomRegistryError {
+    /// Atom registration or dependency validation failed.
     Registry(AtomRegistryError),
+    /// Prepared graph storage or retained-owner admission failed.
     Memory(MemoryError),
+    /// Publishing the committed graph invalidation failed.
     Invalidation(PreparedInvalidationError),
 }
 
@@ -302,6 +308,8 @@ pub struct PreparedAtomRegistry {
 
 impl PreparedAtomRegistry {
     /// Provision the actual node/edge table, traversal space, evaluations and snapshots.
+    /// # Errors
+    /// Returns invalid demand or actual regional storage and pool preparation errors.
     pub fn prepare(
         memory: &PreparedMemory<'static>,
         region: RegionId,
@@ -341,6 +349,7 @@ impl PreparedAtomRegistry {
     }
 
     #[must_use]
+    /// Borrow the invalidation registry selected for this prepared atom graph.
     pub fn invalidations(&self) -> &PreparedInvalidationRegistry {
         &self.invalidations
     }
@@ -364,6 +373,8 @@ impl PreparedAtomRegistry {
     }
 
     /// Publish a fresh generation only after node capacity and identity size have been checked.
+    /// # Errors
+    /// Returns disposed, duplicate, identity-width, generation or node-capacity refusal before registering the owner.
     pub fn register(
         &self,
         id: AtomId,
@@ -397,6 +408,7 @@ impl PreparedAtomRegistry {
             suffix.rotate_right(1);
         }
         graph.advance_stamp(stamp);
+        drop(graph);
         Ok(PreparedAtomOwner {
             graph: Arc::downgrade(&self.graph),
             id,
@@ -406,6 +418,8 @@ impl PreparedAtomRegistry {
 
     /// Replace outgoing dependency edges after validating the whole proposed set.
     /// Caller iteration runs outside the graph gate.
+    /// # Errors
+    /// Returns owner, dependency, cycle or actual workspace/edge capacity refusal before installing the proposed edges.
     pub fn replace_dependencies(
         &self,
         owner: &PreparedAtomOwner,
@@ -430,10 +444,13 @@ impl PreparedAtomRegistry {
         }
         graph.validate_edges(&owner.id, work.proposed.as_slice(), &mut work.walk)?;
         graph.install_edges(&owner.id, work.proposed.as_slice());
+        drop(graph);
         Ok(())
     }
 
     /// Retain a stable copy of one dependency set in a reusable snapshot slot.
+    /// # Errors
+    /// Returns owner validation or actual snapshot-slot admission errors.
     pub fn dependencies_of(
         &self,
         owner: &PreparedAtomOwner,
@@ -453,10 +470,13 @@ impl PreparedAtomRegistry {
         {
             snapshot.push_reserved(edge.dependency.clone());
         }
+        drop(graph);
         Ok(snapshot)
     }
 
     /// Admit observation storage before beginning a new derived generation.
+    /// # Errors
+    /// Returns owner, derived-kind, generation or evaluation-slot refusal before starting the generation.
     pub fn begin_evaluation(
         &self,
         owner: &PreparedAtomOwner,
@@ -477,6 +497,7 @@ impl PreparedAtomRegistry {
         node.evaluation = Some(generation);
         node.invalidated = false;
         graph.advance_stamp(generation);
+        drop(graph);
         Ok(PreparedAtomEvaluation {
             owner: owner.clone(),
             generation,
@@ -485,6 +506,8 @@ impl PreparedAtomRegistry {
     }
 
     /// Capture the first observed version before reading a dependency value.
+    /// # Errors
+    /// Returns owner validation or observation capacity refusal before recording a new dependency.
     pub fn observe(
         &self,
         evaluation: &mut PreparedAtomEvaluation,
@@ -505,6 +528,7 @@ impl PreparedAtomRegistry {
         {
             remember(&mut evaluation.observed, (dependency.id.clone(), version))?;
         }
+        drop(graph);
         Ok(())
     }
 
@@ -525,6 +549,8 @@ impl PreparedAtomRegistry {
 
     /// Compare the generation and observations, then publish the selected edge transition.
     /// A raced evaluation installs tracked edges, marks itself invalidated and returns false.
+    /// # Errors
+    /// Returns graph validation, generation, capacity or invalidation publication errors; stale evaluations return `Ok(false)`.
     pub fn commit_evaluation(
         &self,
         evaluation: PreparedAtomEvaluation,
@@ -535,6 +561,8 @@ impl PreparedAtomRegistry {
     /// Publish a current failure or other terminal outcome while preserving
     /// the previously installed dependencies. Observations from the failed
     /// evaluation are returned with its slot.
+    /// # Errors
+    /// Returns graph validation, generation, capacity or invalidation publication errors; stale evaluations return `Ok(false)`.
     pub fn commit_evaluation_without_dependencies(
         &self,
         evaluation: PreparedAtomEvaluation,
@@ -544,15 +572,27 @@ impl PreparedAtomRegistry {
 
     fn commit_evaluation_with(
         &self,
-        evaluation: PreparedAtomEvaluation,
+        evaluation: impl std::borrow::Borrow<PreparedAtomEvaluation>,
         install_dependencies: bool,
     ) -> Result<bool, PreparedAtomRegistryError> {
+        let evaluation: &PreparedAtomEvaluation = std::borrow::Borrow::borrow(&evaluation);
         self.check_owner(&evaluation.owner)?;
+        self.commit_evaluation_locked(
+            self.graph
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+            evaluation,
+            install_dependencies,
+        )
+    }
+
+    fn commit_evaluation_locked(
+        &self,
+        mut graph: MutexGuard<'_, PreparedGraph>,
+        evaluation: &PreparedAtomEvaluation,
+        install_dependencies: bool,
+    ) -> Result<bool, PreparedAtomRegistryError> {
         let id = &evaluation.owner.id;
-        let mut graph = self
-            .graph
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
         graph.ensure_live()?;
         let node = graph
             .node(id)
@@ -613,13 +653,24 @@ impl PreparedAtomRegistry {
     }
 
     /// Advance one owner and mark all transitive dependents after reserving fanout.
+    /// # Errors
+    /// Returns owner, generation, workspace or invalidation publication refusal before committing the change.
     pub fn changed(&self, owner: &PreparedAtomOwner) -> Result<(), PreparedAtomRegistryError> {
         self.check_owner(owner)?;
+        self.changed_locked(
+            self.graph
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+            owner,
+        )
+    }
+
+    fn changed_locked(
+        &self,
+        mut graph: MutexGuard<'_, PreparedGraph>,
+        owner: &PreparedAtomOwner,
+    ) -> Result<(), PreparedAtomRegistryError> {
         let id = &owner.id;
-        let mut graph = self
-            .graph
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
         graph.owned(owner)?;
         let stamp = graph.stamp(id)?;
         let mut work = Workspace(self.operations.try_checkout()?);
@@ -636,13 +687,24 @@ impl PreparedAtomRegistry {
     }
 
     /// Remove only this live registration, preserving replacement owners and notification order.
+    /// # Errors
+    /// Returns owner, graph, workspace or invalidation publication errors; an absent or replaced owner returns `Ok(false)`.
     pub fn remove(&self, owner: &PreparedAtomOwner) -> Result<bool, PreparedAtomRegistryError> {
         self.check_owner(owner)?;
+        self.remove_locked(
+            self.graph
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+            owner,
+        )
+    }
+
+    fn remove_locked(
+        &self,
+        mut graph: MutexGuard<'_, PreparedGraph>,
+        owner: &PreparedAtomOwner,
+    ) -> Result<bool, PreparedAtomRegistryError> {
         let id = &owner.id;
-        let mut graph = self
-            .graph
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
         graph.ensure_live()?;
         let Ok(position) = graph.position(id) else {
             return Ok(false);
@@ -660,14 +722,18 @@ impl PreparedAtomRegistry {
                 graph
                     .edges
                     .retain(|edge| &edge.dependency != id && &edge.dependent != id);
-                drop(graph.nodes.remove_at(position));
+                let retired = graph.nodes.remove_at(position);
                 drop(graph);
+                drop(retired);
             },
         )?;
         Ok(true)
     }
 
     /// Stop new graph work and settle selected invalidation delivery outside the graph gate.
+    /// # Errors
+    /// Returns a missing-shutdown-scratch `ConstructionUnbound` invariant error after disposing the graph.
+    /// Concurrent invalidation shutdown is accepted; repeated graph disposal returns `Ok(false)`.
     pub fn dispose(&self, mode: PubSubShutdown) -> Result<bool, PreparedAtomRegistryError> {
         {
             let mut graph = self

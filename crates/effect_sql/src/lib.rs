@@ -1,4 +1,4 @@
-//! Composable SQL Effects over this workspace's native SQLx/Turso provider.
+//! Composable SQL Effects over this workspace's native `SQLx`/Turso provider.
 //!
 //! `SqlClient` is inert shared configuration. Each lazy operation obtains a fresh
 //! pool lease; transactions/savepoints retain one exclusive owner through ordered
@@ -6,10 +6,19 @@
 //! transactions. Tokio is the local provider's reactor, selected by the application;
 //! this crate creates no runtime and core Effect remains provider-neutral.
 //!
+//! Start with [`SqlClient::query`] for decoded reads and prepare its staging,
+//! output, and diagnostic backing with [`PreparedSqlQueryMemory::prepare`].
+//! Use [`SqlClient::query_into_rows_atomic`] for a bounded read in a
+//! transaction, or [`SqlClient::transaction`] to compose operations on a
+//! shared [`SqlTransaction`].
+//! The `cafe_orders` example prepares memory at startup and uses both a
+//! transaction and bounded reads. Run it with
+//! `DATABASE_URL=turso::memory: cargo +1.100.0 run -p effect-sql --features turso,macros --example cafe_orders`.
+//!
 //! Construct moved statements inside an Effect body, or supply a fresh statement
 //! factory to reusable client operations. `Sql::execute/query/first` and explicit
 //! `*_once` APIs and owned `StatementSource` inputs transfer a payload once; a second execution reports consumption
-//! rather than cloning business data. SQLx's checked macros/offline metadata remain
+//! rather than cloning business data. `SQLx`'s checked macros/offline metadata remain
 //! available through the re-exported native facade. Dynamic DSL statements retain
 //! typed binding/identifier validation and native SQL execution diagnostics.
 //!
@@ -32,8 +41,29 @@
 //! let owned = output.finish();
 //! for row in owned.iter() { /* use row */ }
 //! ```
-//! Demand excludes allocator rounding/overhead and any caller-owned outer Arc.
+//! Demand excludes allocator rounding/overhead and any caller-owned outer `Arc`.
 //! This storage alone does not prepare query, decoder or native driver backing.
+//! Row programs require explicit startup storage:
+//! `row! { capacity(memory, region, simultaneous_runs, execution); /* body */ }` returns
+//! `Result<RowDecoder<_, _>, MemoryError>`. The concrete pending future, driver,
+//! completion slot and retained owner are admitted before the factory runs;
+//! exhausted run capacity produces `RowError::Memory(NoSlot)`. Derived
+//! `row_decoder(&memory, region, simultaneous_runs, &execution)` has the same contract.
+//! `execution` is an explicit `PreparedScopedExecution<RowError>` prepared from
+//! the caller's scope pool and independent run-frame pools; run slots do not
+//! choose finalizer or cleanup limits. Retain decoders through checked `try_clone()`.
+//! Regional resource rows accept ordinary `ResourceBinding` and preserve its
+//! checked `ResourceValue` output. `binding_future; storage: ...` admits the
+//! concrete cleanup future and release controls before acquisition. Prepared
+//! binding companions retain their separate prepared-value output contract.
+//! Program decoding retains its native row in a checked regional frame and uses
+//! the caller-supplied `PreparedScopedExecution` for scope and interpreter frames.
+//! Borrowed projections run through the current context without a row-owner
+//! allocation. Codec internals, owned column names and returned-value pointees
+//! remain separate from decoder carrier storage.
+//! Captured borrowed projections use `row! { project: callback, memory: memory,
+//! region: region, }` and one checked regional owner. Noncapturing projections
+//! use a function pointer and need no dynamic descriptor storage.
 //! A `RowDecoder::pure` (including `row! { project: ... }`) also exposes its
 //! original synchronous borrowed projection through `decode_ref`; effectful
 //! row programs do not acquire that witness. The caller owns panic/context
@@ -70,7 +100,7 @@
 //! let decoder = effect_sql::row! {
 //!     project_with_env: |row: &effect_sql::sqlx::TursoRow, env: &Services| {
 //!         let name: &str = row.try_get(0).map_err(|source| effect_sql::RowError::Native {
-//!             column: "[0]".into(), source,
+//!             column: effect_sql::ColumnKey::Ordinal(0), source,
 //!         })?;
 //!         let mut bytes = env.names.checkout().map_err(effect_sql::RowError::Memory)?;
 //!         bytes.clear();
@@ -80,28 +110,36 @@
 //! };
 //! ```
 //! The result owns that region-backed slot. The native input row, startup
-//! service/control metadata and any caller-owned Arc remain separate.
+//! service/control metadata and any caller-owned `Arc` remain separate.
 
 extern crate self as effect_sql;
 
 /// Typed callback blocks using this facade's existing Effect dependency.
 pub use effect::{
-    EffectEnvironment,
-    codec, effect_all, effect_all_concurrent, effect_blocking, effect_cpu, effect_die, effect_fail,
-    effect_finalizer, effect_for_each, effect_for_each_concurrent, effect_from_option, effect_from_result,
-    effect_future, effect_map, effect_map_error, effect_on_interrupt, effect_permit,
-    effect_provide_some, effect_provided, effect_race, effect_recover, effect_ref, effect_repeat,
-    effect_resource, effect_retry, effect_sandbox, effect_schema_parse, effect_scope,
-    effect_scope_acquire, effect_socket, effect_stream_for_each, effect_sync, effect_timeout,
-    effect_try_blocking, effect_try_cpu, effect_try_future, effect_try_sync,
-    effect_uninterruptible, effect_using, effect_with_layer, layer, pool, request_resolver,
-    schedule, sink, weak_cache,
+    EffectEnvironment, codec, effect_all, effect_all_concurrent, effect_blocking, effect_cpu,
+    effect_die, effect_fail, effect_finalizer, effect_for_each, effect_for_each_concurrent,
+    effect_from_option, effect_from_result, effect_future, effect_map, effect_map_error,
+    effect_on_interrupt, effect_permit, effect_provide_some, effect_provided, effect_race,
+    effect_recover, effect_ref, effect_repeat, effect_resource, effect_retry, effect_sandbox,
+    effect_schema_parse, effect_scope, effect_scope_acquire, effect_socket, effect_stream_for_each,
+    effect_sync, effect_timeout, effect_try_blocking, effect_try_cpu, effect_try_future,
+    effect_try_sync, effect_uninterruptible, effect_using, effect_with_layer, layer, pool,
+    request_resolver, schedule, sink, weak_cache,
 };
 
 #[cfg(feature = "turso")]
+/// SQL client effects and row/batch execution orchestration.
 mod client;
+/// Retained column keys and allocation-conscious row lookup.
+mod column_identity;
+
+#[cfg(feature = "aws-lc-allocator")]
+/// Native allocator hooks that route supported provider allocations through prepared memory.
+pub mod native_allocator;
 #[cfg(feature = "turso")]
-fn try_prepared_lock<T>(mutex: &std::sync::Mutex<T>) -> Result<std::sync::MutexGuard<'_, T>, effect::memory::MemoryError> {
+fn try_prepared_lock<T>(
+    mutex: &std::sync::Mutex<T>,
+) -> Result<std::sync::MutexGuard<'_, T>, effect::memory::MemoryError> {
     match mutex.try_lock() {
         Ok(guard) => Ok(guard),
         Err(std::sync::TryLockError::Poisoned(error)) => Ok(error.into_inner()),
@@ -109,28 +147,43 @@ fn try_prepared_lock<T>(mutex: &std::sync::Mutex<T>) -> Result<std::sync::MutexG
     }
 }
 #[cfg(feature = "turso")]
+/// Typed SQL failures and conversion into effect exits.
 mod error;
 #[cfg(feature = "turso")]
+/// Connection/session ownership, cursor execution, and transaction cleanup beneath SQL effects.
 pub mod kernel;
 #[cfg(feature = "turso")]
+/// Migration catalogs, journals, and maintenance authority.
 mod migration;
 #[cfg(feature = "turso")]
+/// Fixed prepared statement batches and materialization ownership.
 mod prepared_batch;
 #[cfg(feature = "turso")]
+/// Fixed result storage and native cursor row lanes.
 mod prepared_rows;
+/// Staged ordinary-query execution and decoded result ownership.
+mod query;
+pub use query::{
+    PreparedSqlQueryCapacity, PreparedSqlQueryMemory, PreparedSqlQueryRows,
+    PreparedSqlQueryRowsIntoIter,
+};
 #[cfg(feature = "turso")]
+/// Prepared SQL text, bindings, and materialization backing.
 mod prepared_statement;
 #[cfg(feature = "turso")]
+/// Row decoder projections and scoped row programs.
 mod row;
 #[cfg(feature = "turso")]
+/// Trusted syntax, identifier quoting, and owned native bindings.
 mod statement;
 #[cfg(feature = "turso")]
+/// SQL operation metadata that excludes statement and binding payloads.
 mod telemetry;
 
 #[cfg(feature = "turso")]
 pub use client::{
-    BatchResult, HasSqlClient, PreparedSqlBatchEffect, PreparedSqlBytesKind, PreparedSqlFrameDemand, Sql, SqlClient,
-    SqlSession, SqlTransaction, StatementSource, sql_with,
+    BatchResult, HasSqlClient, PreparedSqlBatchEffect, PreparedSqlBytesKind,
+    PreparedSqlFrameDemand, Sql, SqlClient, SqlSession, SqlTransaction, StatementSource, sql_with,
 };
 #[cfg(feature = "turso")]
 pub use error::{MigrationPhase, RowError, SqlError, SqlStartupError};
@@ -170,21 +223,17 @@ pub use statement::{
     Identifier, MutationBuilder, SqlPredicate, SqlStatement, StatementBuilder, TrustedSql,
 };
 #[cfg(feature = "turso")]
-pub use telemetry::{SqlCompletion, SqlObservation, SqlOperation, observe};
+pub use telemetry::{SqlBusinessCompletion, SqlCompletion, SqlObservation, SqlOperation, observe};
 
-/// Native SQLx facade retaining checked macros, Type/Decode and direct executor interoperation.
+/// Native `SQLx` facade retaining checked macros, Type/Decode and direct executor interoperation.
 #[cfg(feature = "turso")]
 pub use sqlx;
 
-/// Construct a reusable native row program with scoped column reads and Effect validation.
-/// `row! { project: callback }` adapts an extracted borrowed native row projection.
-#[cfg(feature = "turso")]
-pub use effect_macros::{EffectSqlRow, row};
 /// Build an inert statement with text/identifier/fragment/where/param operations.
 /// Returns Result; literals are trusted syntax and values always use native bindings.
 #[cfg(feature = "turso")]
 pub use effect_macros::sql;
-/// Build a checked nonempty INSERT with repeated value(column, native_value) entries.
+/// Build a checked nonempty INSERT with repeated value(column, `native_value`) entries.
 #[cfg(feature = "turso")]
 pub use effect_macros::sql_insert;
 /// Build a checked nonempty UPDATE with set entries and exactly one typed where predicate.
@@ -193,6 +242,10 @@ pub use effect_macros::sql_update;
 /// Project a SQL Effect with select/handle/project and explicit optional error mapping.
 #[cfg(feature = "turso")]
 pub use effect_macros::sql_with;
+/// Construct a reusable native row program with scoped column reads and Effect validation.
+/// `row! { project: callback }` adapts an extracted borrowed native row projection.
+#[cfg(feature = "turso")]
+pub use effect_macros::{EffectSqlRow, row};
 
 /// Narrow expansion surface resolved through renamed effect-sql dependencies.
 #[doc(hidden)]
@@ -200,10 +253,10 @@ pub mod __private {
     #[cfg(feature = "turso")]
     /// Row operations are scoped to the row-program carrier constructed by D05.
     pub use crate::{choice_text, column, native_column, optional_column, refine, validate};
-    #[cfg(feature = "turso")]
-    pub use sqlx::TursoConnection;
     /// Existing interpreter and macro lowering; never a separate SQL runtime.
     pub use effect;
+    #[cfg(feature = "turso")]
+    pub use sqlx::TursoConnection;
 }
 
 /// Inferred statement ownership markers; no runtime values or authority are carried.

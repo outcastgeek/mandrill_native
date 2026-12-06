@@ -49,6 +49,9 @@ impl PersistedQueueName {
     ///
     /// # Returns
     /// Type: `Result<Self, PersistedQueueDefinitionError>`.
+    ///
+    /// # Errors
+    /// Returns `PersistedQueueDefinitionError::EmptyName` for an empty queue name.
     pub fn new(name: impl Into<Arc<str>>) -> Result<Self, PersistedQueueDefinitionError> {
         let name = name.into();
         if name.trim().is_empty() {
@@ -68,7 +71,7 @@ impl PersistedQueueName {
     }
 }
 
-/// Construction from a canonical StableKey preserves its domain, namespace
+/// Construction from a canonical `StableKey` preserves its domain, namespace
 /// and segment boundaries. The store treats the resulting bytes opaquely.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct QueueMessageId(Arc<[u8]>);
@@ -99,6 +102,9 @@ impl QueueMessageId {
     ///
     /// # Returns
     /// Type: `Result<Self, KeyError>`.
+    ///
+    /// # Errors
+    /// Returns the stable-key validation error for invalid encoded identity bytes.
     pub fn from_encoded<D: KeyDomain>(encoded: Arc<[u8]>) -> Result<Self, KeyError> {
         StableKey::<D>::from_encoded(encoded).map(Self::from_key)
     }
@@ -125,6 +131,9 @@ impl QueueOwner {
     ///
     /// # Returns
     /// Type: `Result<Self, PersistedQueueDefinitionError>`.
+    ///
+    /// # Errors
+    /// Returns `PersistedQueueDefinitionError::EmptyOwner` for an empty queue owner.
     pub fn new(value: impl Into<Arc<str>>) -> Result<Self, PersistedQueueDefinitionError> {
         let value = value.into();
         if value.trim().is_empty() {
@@ -145,6 +154,7 @@ impl QueueOwner {
 }
 
 /// Retention begins at acknowledgement, never while work is unfinished.
+///
 /// A zero retention is an explicit choice to allow immediate ID reuse after
 /// acknowledgement. Dead letters remain until explicitly requeued or removed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -179,7 +189,7 @@ impl QueueOffer {
     ///
     /// # Returns
     /// Type: `Self`.
-    pub fn new(
+    pub const fn new(
         queue: PersistedQueueName,
         id: QueueMessageId,
         payload: Arc<[u8]>,
@@ -202,7 +212,7 @@ impl QueueOffer {
     ///
     /// # Returns
     /// Type: `&PersistedQueueName`.
-    pub fn queue(&self) -> &PersistedQueueName {
+    pub const fn queue(&self) -> &PersistedQueueName {
         &self.queue
     }
     #[must_use]
@@ -210,7 +220,7 @@ impl QueueOffer {
     ///
     /// # Returns
     /// Type: `&QueueMessageId`.
-    pub fn id(&self) -> &QueueMessageId {
+    pub const fn id(&self) -> &QueueMessageId {
         &self.id
     }
     #[must_use]
@@ -316,6 +326,9 @@ impl QueueClaimOptions {
     ///
     /// # Returns
     /// Type: `Result<Self, PersistedQueueDefinitionError>`.
+    ///
+    /// # Errors
+    /// Returns `PersistedQueueDefinitionError::LeaseNotAfterClaim` unless the lease ends strictly after the claim time.
     pub fn new(
         owner: QueueOwner,
         now: UtcMillis,
@@ -338,7 +351,7 @@ impl QueueClaimOptions {
     ///
     /// # Returns
     /// Type: `&QueueOwner`.
-    pub fn owner(&self) -> &QueueOwner {
+    pub const fn owner(&self) -> &QueueOwner {
         &self.owner
     }
     #[must_use]
@@ -383,7 +396,7 @@ impl QueueClaimToken {
     ///
     /// # Returns
     /// Type: `Self`.
-    pub fn new(
+    pub const fn new(
         queue: PersistedQueueName,
         id: QueueMessageId,
         owner: QueueOwner,
@@ -402,7 +415,7 @@ impl QueueClaimToken {
     ///
     /// # Returns
     /// Type: `&PersistedQueueName`.
-    pub fn queue(&self) -> &PersistedQueueName {
+    pub const fn queue(&self) -> &PersistedQueueName {
         &self.queue
     }
     #[must_use]
@@ -410,7 +423,7 @@ impl QueueClaimToken {
     ///
     /// # Returns
     /// Type: `&QueueMessageId`.
-    pub fn id(&self) -> &QueueMessageId {
+    pub const fn id(&self) -> &QueueMessageId {
         &self.id
     }
     #[must_use]
@@ -418,7 +431,7 @@ impl QueueClaimToken {
     ///
     /// # Returns
     /// Type: `&QueueOwner`.
-    pub fn owner(&self) -> &QueueOwner {
+    pub const fn owner(&self) -> &QueueOwner {
         &self.owner
     }
     #[must_use]
@@ -456,9 +469,9 @@ pub enum QueueDeadLetterReason {
     /// The stored payload failed integrity or schema validation.
     CorruptPayload,
     /// The handler was rejected before ownership transfer. Contains `Arc<str>`.
-    HandlerRejected(Arc<str>),
+    HandlerRejected(/** Rejection detail retained with the dead-letter record. */ Arc<str>),
     /// Classify this operation as administrative work. Contains `Arc<str>`.
-    Administrative(Arc<str>),
+    Administrative(/** Administrative reason retained with the dead-letter record. */ Arc<str>),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -537,6 +550,9 @@ impl QueueRetry {
     ///
     /// # Returns
     /// Type: `Result<Self, PersistedQueueDefinitionError>`.
+    ///
+    /// # Errors
+    /// Returns `PersistedQueueDefinitionError::RetryBeforeSettlement` if retry availability precedes settlement.
     pub fn new(
         now: UtcMillis,
         available_at: UtcMillis,
@@ -569,7 +585,7 @@ pub enum QueueSettlementAction {
         at: UtcMillis,
     },
     /// The operation must be retried under its declared policy. Carries `QueueRetry`.
-    Retry(QueueRetry),
+    Retry(/** Settlement time and next availability bound for the retry. */ QueueRetry),
     /// The message is retained for inspection after delivery exhaustion.
     DeadLetter {
         /// Instant at which this transition occurred. Type: `UtcMillis`.
@@ -628,6 +644,9 @@ impl QueueRequeue {
     ///
     /// # Returns
     /// Type: `Result<Self, PersistedQueueDefinitionError>`.
+    ///
+    /// # Errors
+    /// Returns `PersistedQueueDefinitionError::RetryBeforeSettlement` if retry availability precedes settlement.
     pub fn new(
         now: UtcMillis,
         available_at: UtcMillis,
@@ -687,7 +706,9 @@ pub struct QueueScan {
 }
 
 /// Providers must atomically accept/deduplicate, claim/fence, settle and
-/// requeue each named message. Claims are ordered by availability and offer
+/// requeue each named message.
+///
+/// Claims are ordered by availability and offer
 /// sequence. A handler side effect before acknowledgement can run again.
 /// A failed mutation acknowledgement is uncertain to a remote caller.
 pub trait PersistedQueueStore: Send + Sync + 'static {
@@ -812,13 +833,13 @@ pub enum QueueOperation {
 /// - `Backend`: Backend-specific error or provider type.
 pub enum PersistedQueueError<Backend> {
     /// The value cannot be represented in the selected encoding. Retains the `BinaryError` detail.
-    Encoding(BinaryError),
+    Encoding(/** Encoding failure raised while preparing the queue payload. */ BinaryError),
     /// The supplied queue does not match the required or recorded value.
     WrongQueue,
     /// An owned input was already consumed.
     InputConsumed,
     /// The selected backing provider failed. Retains the `Backend` detail.
-    Backend(Backend),
+    Backend(/** Failure returned by the selected persistence provider. */ Backend),
     /// The operation may have committed before acknowledgement was lost.
     Uncertain {
         /// Registered operation associated with this value. Type: `QueueOperation`.
@@ -848,9 +869,9 @@ pub enum QueueClaimError {
     /// The supplied queue does not match the required or recorded value.
     WrongQueue,
     /// The identity failed validation. Carries `KeyError`.
-    InvalidIdentity(KeyError),
+    InvalidIdentity(/** Reason the encoded queue identity failed validation. */ KeyError),
     /// Decoding the stored or transported value failed. Retains the `BinaryError` detail.
-    Decode(BinaryError),
+    Decode(/** Decoder failure for the stored record. */ BinaryError),
 }
 
 /// A fenced queue claim whose payload has been decoded to its application type.
@@ -958,6 +979,9 @@ impl<P: Send + 'static, D: KeyDomain> PersistedQueue<P, D> {
     ///
     /// # Returns
     /// Type: `Result<DecodedQueueClaim<P>, QueueDecodeFailure>`.
+    ///
+    /// # Errors
+    /// Returns the selected queue, stable-key, or payload decoding failure while retaining the original claim for explicit settlement.
     pub fn decode_claim(
         &self,
         claim: QueueClaim,
@@ -1037,7 +1061,7 @@ impl<P: Send + 'static, D: KeyDomain> PersistedQueue<P, D> {
                 ))
             }, on_error: PersistedQueueError::Encoding, };
             effect! {
-                           let __dsl_program = __dsl_program.clone(); let offer = __dsl_program.clone()?; {
+                           let __dsl_program = __dsl_program.clone(); let offer = __dsl_program?; {
                        let queue = offer.queue().clone();
                        let id = offer.id().clone();
                        let offer = std::sync::Mutex::new(Some(offer));
@@ -1102,7 +1126,7 @@ impl<P: Send + 'static, D: KeyDomain> PersistedQueue<P, D> {
                 effect_provide_some! {
                     program: effect_map_error! {
                     program: store
-                    .claim(name.clone(), options.clone()), map: move |source| PersistedQueueError::Uncertain {
+                    .claim(name.clone(), options), map: move |source| PersistedQueueError::Uncertain {
                         operation: QueueOperation::Claim,
                         queue: name_for_error.clone(),
                         id: None,
@@ -1144,7 +1168,7 @@ impl<P: Send + 'static, D: KeyDomain> PersistedQueue<P, D> {
                 effect_provide_some! {
                     program: effect_map_error! {
                     program: store
-                    .inspect(name.clone(), QueueMessageId::from_key(id.clone())), map: PersistedQueueError::Backend, }, project: |_: &R| (), }
+                    .inspect(name.clone(), QueueMessageId::from_key(id)), map: PersistedQueueError::Backend, }, project: |_: &R| (), }
             }? }
         }
     }
@@ -1335,7 +1359,7 @@ impl<P: Send + 'static, D: KeyDomain> PersistedQueue<P, D> {
                     program: effect_map_error! {
                     program: store
                     .cleanup(queue.clone(), now), map: {
-                        let queue = queue.clone();
+                        let queue = queue;
                         move |source| PersistedQueueError::Uncertain {
                             operation: QueueOperation::Cleanup,
                             queue: queue.clone(),
@@ -1354,7 +1378,7 @@ pub enum QueueStoreCapacity {
     /// No explicit capacity bound is imposed.
     Unbounded,
     /// The supplied positive capacity bound is enforced. Contains `NonZeroUsize`.
-    Bounded(NonZeroUsize),
+    Bounded(/** Maximum number of records retained by the store. */ NonZeroUsize),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1371,7 +1395,7 @@ pub enum MemoryQueueStoreError {
     /// The stored state violates the queue’s transition invariants.
     InconsistentState,
     /// The selected time conversion or clock operation failed. Retains the `TimeError` detail.
-    Time(TimeError),
+    Time(/** Clock or time conversion error encountered by a store operation. */ TimeError),
 }
 
 impl std::fmt::Display for MemoryQueueStoreError {

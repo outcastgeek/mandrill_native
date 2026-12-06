@@ -23,11 +23,15 @@ mod portable;
 #[path = "support/suspended.rs"]
 mod suspension;
 #[path = "support/task_cases.rs"]
+/// Independent task and worker provider used by native job integration tests.
 pub mod tasks;
 
 #[test]
-fn external_cpu_blocking_and_async_workflows_compose_with_scoped_children() {
-    block_on(portable::job_cases());
+/// Verify external CPU, blocking, and async jobs compose under scoped child ownership.
+fn external_cpu_blocking_and_async_workflows_compose_with_scoped_children()
+-> Result<(), Box<dyn std::error::Error>> {
+    block_on(portable::job_cases())?;
+    Ok(())
 }
 
 #[derive(Clone, Copy)]
@@ -131,12 +135,12 @@ struct Environment {
     cancellation: Cancellation,
 }
 impl Environment {
-    fn new(mode: Mode) -> Self {
-        Self {
+    fn new(mode: Mode) -> Result<Self, effect::memory::MemoryError> {
+        Ok(Self {
             cpu: Arc::new(Workers::new(mode)),
             blocking: Arc::new(Workers::new(mode)),
-            cancellation: Cancellation::new(),
-        }
+            cancellation: Cancellation::try_new()?,
+        })
     }
     fn finish(&self) {
         self.cpu.finish();
@@ -222,9 +226,10 @@ impl Gate {
 }
 
 #[test]
+/// Verify CPU and blocking jobs transfer fresh non-`Clone`, non-`Sync` results from independent workers.
 fn cpu_and_blocking_move_fresh_non_clone_non_sync_results_on_independent_workers()
 -> Result<(), String> {
-    let env = Arc::new(Environment::new(Mode::Threads));
+    let env = Arc::new(Environment::new(Mode::Threads).map_err(|error| error.to_string())?);
     let caller = std::thread::current().id();
     let program: Effect<Data, Data, Environment> = effect! {
         let data = effect_cpu! { body: move |_| {
@@ -244,9 +249,10 @@ fn cpu_and_blocking_move_fresh_non_clone_non_sync_results_on_independent_workers
 }
 
 #[test]
+/// Verify job admission resolves the current CPU and blocking providers independently and lazily.
 fn admission_resolves_the_current_cpu_and_blocking_capabilities_separately_and_lazily()
 -> Result<(), String> {
-    let env = Arc::new(Environment::new(Mode::Queued));
+    let env = Arc::new(Environment::new(Mode::Queued).map_err(|error| error.to_string())?);
     let cpu: Effect<Data, Data, Environment> = effect_cpu! { body: |_| Data(Cell::new(1)), };
     let blocking: Effect<Data, Data, Environment> =
         effect_blocking! { body: |_| Data(Cell::new(2)), };
@@ -258,12 +264,11 @@ fn admission_resolves_the_current_cpu_and_blocking_capabilities_separately_and_l
     suspension::suspended(second.as_mut());
     assert_eq!(env.cpu.count(), 1);
     assert_eq!(env.blocking.count(), 1);
-    let job = env.cpu.take()?;
+    let mut job = env.cpu.take()?;
     assert!(!job.is_cancelled()); // The pending future still owns admission.
-    let job = match job.cancel_before_start() {
-        Err(job) => job,
-        Ok(_) => return Err("pending future no longer owns admission".to_owned()),
-    };
+    if job.cancel_before_start().is_some() {
+        return Err("pending future no longer owns admission".to_owned());
+    }
     assert!(job.run().is_ok());
     assert!(env.blocking.take()?.run().is_ok());
     assert_eq!(block_on(first), Exit::Success(Data(Cell::new(1))));
@@ -272,13 +277,15 @@ fn admission_resolves_the_current_cpu_and_blocking_capabilities_separately_and_l
 }
 
 #[test]
-fn owned_callbacks_consume_input_without_clone_or_sync_and_precancellation_retains_them() {
-    let env = Arc::new(Environment::new(Mode::Threads));
+/// Verify owned callbacks move inputs once and precancellation preserves unclaimed captures.
+fn owned_callbacks_consume_input_without_clone_or_sync_and_precancellation_retains_them()
+-> Result<(), Box<dyn std::error::Error>> {
+    let env = Arc::new(Environment::new(Mode::Threads)?);
     let _ = env.cancellation.request();
     let input = Data(Cell::new(3));
     let program: Effect<Data, Data, Environment> = effect_cpu! { once; body: move |_| input, };
     assert_eq!(block_on(program.run_cancellable(env)), Exit::Interrupted);
-    let fresh = Arc::new(Environment::new(Mode::Threads));
+    let fresh = Arc::new(Environment::new(Mode::Threads)?);
     assert_eq!(
         block_on(program.run(Arc::clone(&fresh))),
         Exit::Success(Data(Cell::new(3)))
@@ -288,11 +295,14 @@ fn owned_callbacks_consume_input_without_clone_or_sync_and_precancellation_retai
         Exit::Die(Defect::from(LibraryDefect::JobCallbackConsumed))
     );
     fresh.finish();
+    Ok(())
 }
 
 #[test]
-fn expected_errors_and_owned_error_mapping_move_on_the_selected_worker() {
-    let env = Arc::new(Environment::new(Mode::Threads));
+/// Verify domain errors and their owned mapping execute on the selected job worker.
+fn expected_errors_and_owned_error_mapping_move_on_the_selected_worker()
+-> Result<(), Box<dyn std::error::Error>> {
+    let env = Arc::new(Environment::new(Mode::Threads)?);
     let caller = std::thread::current().id();
     let cpu: Effect<Data, Data, Environment> = effect_try_cpu! { body: |_| Err(Data(Cell::new(5))), on_error: move |error: Data| {
         assert_ne!(std::thread::current().id(), caller);
@@ -326,12 +336,103 @@ fn expected_errors_and_owned_error_mapping_move_on_the_selected_worker() {
         Exit::Fail(Data(Cell::new(8)))
     );
     env.finish();
+    Ok(())
 }
 
 #[test]
+/// Verify stored job admission refuses before capture claim and admitted jobs settle on selected workers.
+fn stored_jobs_refuse_before_claiming_then_settle_on_selected_workers()
+-> Result<(), Box<dyn std::error::Error>> {
+    use effect::memory::{Bytes, MemoryError, MemoryPlan, Partition, RegionId, RunFrames};
+    use std::alloc::Layout;
+
+    let region = RegionId::named("stored-job-test");
+    let bytes = Bytes::new(1024 * 1024);
+    let memory = MemoryPlan::new(
+        bytes,
+        &[Partition {
+            id: region,
+            capacity: bytes,
+        }],
+    )?
+    .metadata(region)?
+    .alignment(64)?
+    .prepare()?;
+    let layout = Layout::from_size_align(4096, 64)?;
+    let recipes = memory.frames(region, 4, layout)?;
+    let storage = effect! { construction; pool: &recipes, on_capacity: std::convert::identity, }?;
+    let limited = memory.frames(region, 8, layout)?;
+    let work = memory.frames(region, 24, layout)?;
+    let cleanup = memory.frames(region, 2, layout)?;
+    let frames = RunFrames::new(work.try_clone()?, cleanup.try_clone()?)?
+        .with_cancellation(&memory, region, 2, 8)?
+        .with_child_cancellation(&memory, region, 1, 8)?;
+    let cancellation = frames.reserve_cancellation()?;
+    let env = Arc::new(Environment {
+        cancellation,
+        ..Environment::new(Mode::Queued)?
+    });
+    let _memory = memory.seal();
+    let caller = std::thread::current().id();
+    for (workers, other, program) in [
+        (&env.blocking, &env.cpu, {
+            let input = Data(Cell::new(9));
+            effect_try_blocking! { once; storage: &storage, body: move |_| {
+                assert_ne!(std::thread::current().id(), caller);
+                Ok::<_, MemoryError>(input)
+            }, }
+        }),
+        (&env.cpu, &env.blocking, {
+            let input = Data(Cell::new(9));
+            effect_try_cpu! { once; storage: &storage, body: move |_| {
+                assert_ne!(std::thread::current().id(), caller);
+                Err::<Data, _>(input)
+            }, on_error: move |input: Data| {
+                assert_ne!(std::thread::current().id(), caller);
+                assert_eq!(input.0.get(), 9);
+                MemoryError::MissingRuntimeStorage
+            }, }
+        }),
+    ] {
+        let count = workers.count();
+        let other_count = other.count();
+        let limited_frames = RunFrames::new(limited.try_clone()?, cleanup.try_clone()?)?;
+        let refused =
+            block_on(program.run_cancellable_with_frames(Arc::clone(&env), limited_frames));
+        assert!(matches!(refused, Exit::Fail(MemoryError::NoSlot)));
+        assert_eq!(workers.count(), count);
+        assert_eq!(limited.active(), 0);
+
+        let mut future = std::pin::pin!(
+            program.run_cancellable_with_frames(Arc::clone(&env), frames.try_clone()?)
+        );
+        suspension::suspended(future.as_mut());
+        assert_eq!(workers.count(), count + 1);
+        assert_eq!(other.count(), other_count);
+        let job = workers.take()?;
+        std::thread::spawn(move || assert!(job.run().is_ok()))
+            .join()
+            .expect("worker joined");
+        let result = block_on(future.as_mut());
+        if Arc::ptr_eq(workers, &env.cpu) {
+            assert!(matches!(
+                result,
+                Exit::Fail(MemoryError::MissingRuntimeStorage)
+            ));
+        } else {
+            assert!(matches!(result, Exit::Success(Data(value)) if value.get() == 9));
+        }
+        assert_eq!(work.active(), 0);
+    }
+    assert_eq!(recipes.active(), 0);
+    Ok(())
+}
+
+#[test]
+/// Verify queued cancellation retires captures before interruption without executing the callback.
 fn queued_cancellation_retires_captures_before_interruption_without_starting_user_work()
 -> Result<(), String> {
-    let env = Arc::new(Environment::new(Mode::Queued));
+    let env = Arc::new(Environment::new(Mode::Queued).map_err(|error| error.to_string())?);
     let calls = Arc::new(AtomicUsize::new(0));
     let called = Arc::clone(&calls);
     let drops = Arc::new(AtomicUsize::new(0));
@@ -345,9 +446,9 @@ fn queued_cancellation_retires_captures_before_interruption_without_starting_use
     suspension::suspended(future.as_mut());
     let _ = env.cancellation.request();
     suspension::suspended(future.as_mut()); // Cancellation still awaits ownership settlement.
-    let job = env.cpu.take()?;
+    let mut job = env.cpu.take()?;
     assert!(job.is_cancelled());
-    assert!(matches!(job.cancel_before_start(), Ok(Ok(()))));
+    assert!(matches!(job.cancel_before_start(), Some(Ok(()))));
     assert_eq!(drops.load(Ordering::SeqCst), 1);
     assert_eq!(block_on(future), Exit::Interrupted);
     assert_eq!(calls.load(Ordering::SeqCst), 0);
@@ -355,9 +456,11 @@ fn queued_cancellation_retires_captures_before_interruption_without_starting_use
 }
 
 #[test]
-fn running_cancellation_waits_for_callback_and_finalization_before_publication() {
-    let env = Arc::new(Environment::new(Mode::Threads));
-    let entered = Cancellation::new();
+/// Verify running cancellation waits for callback settlement and finalization before publishing.
+fn running_cancellation_waits_for_callback_and_finalization_before_publication()
+-> Result<(), Box<dyn std::error::Error>> {
+    let env = Arc::new(Environment::new(Mode::Threads)?);
+    let entered = Cancellation::try_new()?;
     let reached = entered.clone();
     let gate = Arc::new(Gate::new());
     let blocked = Arc::clone(&gate);
@@ -383,22 +486,29 @@ fn running_cancellation_waits_for_callback_and_finalization_before_publication()
     gate.open();
     assert_eq!(block_on(future), Exit::Interrupted);
     env.finish();
+    Ok(())
 }
 
 #[test]
+/// Verify waiter abandonment cancels only its job and allows queued captures to retire.
 fn abandoned_waiter_requests_only_its_job_token_and_queued_work_can_retire() -> Result<(), String> {
-    let env = Arc::new(Environment::new(Mode::Queued));
+    let env = Arc::new(Environment::new(Mode::Queued).map_err(|error| error.to_string())?);
     let program: Effect<(), (), Environment> = effect_cpu! { body: |_| std::panic::resume_unwind(Box::new("fixture contract was violated")), };
     let mut future = Box::pin(program.run_cancellable(Arc::clone(&env)));
     suspension::suspended(future.as_mut());
     drop(future);
     assert!(!env.cancellation.is_requested());
-    assert!(matches!(env.cpu.take()?.cancel_before_start(), Ok(Ok(()))));
+    assert!(matches!(
+        env.cpu.take()?.cancel_before_start(),
+        Some(Ok(()))
+    ));
     Ok(())
 }
 
 #[test]
-fn rejection_accepted_loss_and_submission_panic_are_distinct_defects() {
+/// Verify rejection, accepted-work loss, and submission panic retain distinct defect identities.
+fn rejection_accepted_loss_and_submission_panic_are_distinct_defects()
+-> Result<(), Box<dyn std::error::Error>> {
     for (mode, kind) in [
         (
             Mode::Reject,
@@ -410,7 +520,7 @@ fn rejection_accepted_loss_and_submission_panic_are_distinct_defects() {
         ),
         (Mode::Panic, DefectKind::CallbackPanic),
     ] {
-        let env = Arc::new(Environment::new(mode));
+        let env = Arc::new(Environment::new(mode)?);
         let cpu: Effect<(), (), Environment> = effect_cpu! { body: |_| std::panic::resume_unwind(Box::new("fixture contract was violated")), };
         let blocking: Effect<(), (), Environment> = effect_blocking! { body: |_| {
             std::panic::resume_unwind(Box::new("fixture contract was violated"))
@@ -422,6 +532,7 @@ fn rejection_accepted_loss_and_submission_panic_are_distinct_defects() {
             assert!(matches!(outcome, Exit::Die(ref defect) if defect.kind() == kind));
         }
     }
+    Ok(())
 }
 
 struct PanicDrop;
@@ -432,10 +543,11 @@ impl Drop for PanicDrop {
 }
 
 #[test]
+/// Verify capture destruction failures preserve the primary outcome and cleanup failures.
 fn lost_or_cancelled_capture_destruction_failure_preserves_primary_and_cleanup()
 -> Result<(), String> {
     for mode in [Mode::Queued, Mode::Lose, Mode::Reject] {
-        let env = Arc::new(Environment::new(mode));
+        let env = Arc::new(Environment::new(mode).map_err(|error| error.to_string())?);
         let capture = PanicDrop;
         let program: Effect<(), (), Environment> =
             effect_cpu! { once; body: move |_| drop(capture), };
@@ -482,8 +594,10 @@ fn lost_or_cancelled_capture_destruction_failure_preserves_primary_and_cleanup()
 }
 
 #[test]
-fn callback_and_error_mapper_panics_settle_without_escaping_worker_threads() {
-    let env = Arc::new(Environment::new(Mode::Threads));
+/// Verify callback and error-mapper panics settle as defects within their worker.
+fn callback_and_error_mapper_panics_settle_without_escaping_worker_threads()
+-> Result<(), Box<dyn std::error::Error>> {
+    let env = Arc::new(Environment::new(Mode::Threads)?);
     let cpu: Effect<(), (), Environment> = effect_cpu! { body: |_| std::panic::resume_unwind(Box::new("intentional CPU callback panic")), };
     let blocking: Effect<(), (), Environment> = effect_try_blocking! { body: |_| Err(()), on_error: |_| std::panic::resume_unwind(Box::new("intentional mapping panic")), };
     for result in [
@@ -495,13 +609,15 @@ fn callback_and_error_mapper_panics_settle_without_escaping_worker_threads() {
         );
     }
     env.finish();
+    Ok(())
 }
 
 #[test]
+/// Verify projected CPU capability retains the active cancellation token.
 fn projected_cpu_provider_preserves_active_cancellation_instead_of_replacing_it()
 -> Result<(), String> {
-    let root = Arc::new(Environment::new(Mode::Queued));
-    let subtree = Arc::new(Environment::new(Mode::Queued));
+    let root = Arc::new(Environment::new(Mode::Queued).map_err(|error| error.to_string())?);
+    let subtree = Arc::new(Environment::new(Mode::Queued).map_err(|error| error.to_string())?);
     let _ = subtree.cancellation.request(); // Must not override the root run's active token.
     let program: Effect<Data, Data, Environment> = effect_cpu! { body: |cancel| {
         assert!(!cancel.is_requested());
@@ -525,21 +641,28 @@ fn projected_cpu_provider_preserves_active_cancellation_instead_of_replacing_it(
     let _ = root.cancellation.request();
     assert!(matches!(
         subtree.cpu.take()?.cancel_before_start(),
-        Ok(Ok(()))
+        Some(Ok(()))
     ));
     assert_eq!(block_on(future), Exit::Interrupted);
     Ok(())
 }
 
 #[test]
-fn scope_closure_cancels_and_joins_a_running_cpu_job_through_its_child() {
-    let env = Arc::new(Environment::new(Mode::Threads));
+/// Verify closing a scope cancels and joins its running CPU child job.
+fn scope_closure_cancels_and_joins_a_running_cpu_job_through_its_child()
+-> Result<(), Box<dyn std::error::Error>> {
+    let env = Arc::new(Environment::new(Mode::Threads)?);
     let gate = Arc::new(Gate::new());
     let blocked = Arc::clone(&gate);
-    let entered = Cancellation::new();
+    let entered = Cancellation::try_new()?;
     let tokens = Arc::new(Mutex::new(None::<Cancellation>));
     let recorded = Arc::clone(&tokens);
+    let memory = portable::scope_memory::ScopeMemory::<Data>::prepare_parallel(1, 2).unwrap();
+    let storage = memory
+        .construction(|error| panic!("job scope storage refused: {error:?}"))
+        .unwrap();
     let program: Effect<(), Data, Environment> = effect_scope! {
+    storage: &storage, execution: &memory.execution,
     body: move |scope| {
             let blocked = Arc::clone(&blocked);
             let reached = entered.clone();
@@ -569,7 +692,8 @@ fn scope_closure_cancels_and_joins_a_running_cpu_job_through_its_child() {
      }
         },
     };
-    let mut future = Box::pin(program.run(Arc::clone(&env)));
+    let mut future =
+        Box::pin(program.run_with_frames(Arc::clone(&env), memory.frames.try_clone().unwrap()));
     drive::until(future.as_mut(), || {
         tokens
             .lock()
@@ -581,17 +705,20 @@ fn scope_closure_cancels_and_joins_a_running_cpu_job_through_its_child() {
     gate.open();
     assert_eq!(block_on(future), Exit::Success(()));
     env.finish();
+    Ok(())
 }
 
 #[test]
-fn accepted_running_work_retains_environment_after_its_waiter_is_abandoned() {
-    let env = Arc::new(Environment::new(Mode::Threads));
+/// Verify accepted running work retains its environment after waiter abandonment.
+fn accepted_running_work_retains_environment_after_its_waiter_is_abandoned()
+-> Result<(), Box<dyn std::error::Error>> {
+    let env = Arc::new(Environment::new(Mode::Threads)?);
     let weak = Arc::downgrade(&env);
     let observed = weak.clone();
     let workers = Arc::clone(&env.cpu);
     let gate = Arc::new(Gate::new());
     let blocked = Arc::clone(&gate);
-    let entered = Cancellation::new();
+    let entered = Cancellation::try_new()?;
     let reached = entered.clone();
     let program: Effect<Data, Data, Environment> = effect_cpu! { once; body: move |cancel| {
         let _ = reached.request();
@@ -609,15 +736,17 @@ fn accepted_running_work_retains_environment_after_its_waiter_is_abandoned() {
     gate.open();
     workers.finish();
     assert!(weak.upgrade().is_none());
+    Ok(())
 }
 
 #[test]
+/// Verify an unobserved result destructor panic returns to the provider without escaping the worker.
 fn an_unobserved_result_destructor_unwind_is_returned_to_the_provider_without_escaping_worker()
 -> Result<(), String> {
-    let env = Arc::new(Environment::new(Mode::Queued));
+    let env = Arc::new(Environment::new(Mode::Queued).map_err(|error| error.to_string())?);
     let gate = Arc::new(Gate::new());
     let blocked = Arc::clone(&gate);
-    let entered = Cancellation::new();
+    let entered = Cancellation::try_new().map_err(|error| error.to_string())?;
     let reached = entered.clone();
     let program: Effect<PanicDrop, (), Environment> = effect_cpu! { once; body: move |_| {
         let _ = reached.request();
@@ -650,12 +779,13 @@ impl std::task::Wake for PanicWake {
 }
 
 #[test]
+/// Verify notification panic preserves committed completion and stays contained during job retirement.
 fn notification_unwind_keeps_committed_completion_and_does_not_escape_job_drop()
 -> Result<(), String> {
     use std::future::Future;
     for run in [true, false] {
         // Exercise both executed work and accepted ownership loss.
-        let env = Arc::new(Environment::new(Mode::Queued));
+        let env = Arc::new(Environment::new(Mode::Queued).map_err(|error| error.to_string())?);
         let program: Effect<Data, Data, Environment> =
             effect_cpu! { body: |_| Data(Cell::new(2)), };
         let mut future = Box::pin(program.run(Arc::clone(&env)));
@@ -697,6 +827,7 @@ impl HasBlockingExecutor for BrokenAccess {
 }
 
 #[test]
+/// Verify accessor panic retires unstarted captures and reports a defect without invoking user jobs.
 fn accessor_panics_drop_unstarted_captures_and_settle_as_defects_without_calling_user_jobs() {
     let drops = Arc::new(AtomicUsize::new(0));
     let calls = Arc::new(AtomicUsize::new(0));

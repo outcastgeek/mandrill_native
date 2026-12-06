@@ -1,9 +1,12 @@
+//! Emptystate markup, configuration, and rendering helpers.
+
 #![allow(non_snake_case)]
 
 use crate::components::{ComponentInfo, shared};
 use maud::{Markup, html};
 use std::collections::BTreeMap;
 
+/// Registry entries identifying the renderers exported by this module.
 pub const COMPONENTS: &[ComponentInfo] = &[
     ComponentInfo {
         family: "unstyled",
@@ -32,26 +35,42 @@ pub const COMPONENTS: &[ComponentInfo] = &[
     },
 ];
 
+/// Token selecting variant inline (`inline`).
 pub const VARIANT_INLINE: &str = "inline";
+/// Token selecting variant full page (`fullpage`).
 pub const VARIANT_FULL_PAGE: &str = "fullpage";
+/// Token selecting variant card (`card`).
 pub const VARIANT_CARD: &str = "card";
 
 #[derive(Clone, Debug)]
+/// Configuration for rendering empty state markup.
 pub struct EmptyStateProps {
+    /// Visual variant token used to choose colors and emphasis.
     pub variant: &'static str,
+    /// Icon used when rendering this component.
     pub icon: String,
+    /// Optional icon content; `None` leaves this content or override unset.
     pub icon_content: Option<Markup>,
+    /// Additional CSS classes for the icon element.
     pub icon_class: String,
+    /// Title used when rendering this component.
     pub title: String,
+    /// Description used when rendering this component.
     pub description: String,
+    /// Displayed action label.
     pub action_label: String,
+    /// Navigation destination for the action link.
     pub action_href: String,
+    /// Action on click used when rendering this component.
     pub action_on_click: String,
+    /// Additional CSS classes merged into the rendered element's class list.
     pub class: String,
+    /// Additional named HTML attributes available to the renderer.
     pub attributes: BTreeMap<String, String>,
 }
 
 impl Default for EmptyStateProps {
+    /// Creates the initial property values used by this component.
     fn default() -> Self {
         Self {
             variant: VARIANT_INLINE,
@@ -71,12 +90,14 @@ impl Default for EmptyStateProps {
 
 impl EmptyStateProps {
     #[must_use]
+    /// Sets `variant` and returns the updated properties. Visual variant token used to choose colors and emphasis.
     pub const fn with_variant(mut self, variant: &'static str) -> Self {
         self.variant = variant;
         self
     }
 
     #[must_use]
+    /// Sets `icon`, `icon_content` and returns the updated properties.
     pub fn with_icon(mut self, icon: impl Into<String>) -> Self {
         self.icon = icon.into();
         self.icon_content = None;
@@ -84,30 +105,35 @@ impl EmptyStateProps {
     }
 
     #[must_use]
+    /// Sets `icon_content` and returns the updated properties.
     pub fn with_icon_content(mut self, icon: Markup) -> Self {
         self.icon_content = Some(icon);
         self
     }
 
     #[must_use]
+    /// Sets `icon_class` and returns the updated properties.
     pub fn with_icon_class(mut self, class: impl Into<String>) -> Self {
         self.icon_class = class.into();
         self
     }
 
     #[must_use]
+    /// Sets `title` and returns the updated properties.
     pub fn with_title(mut self, title: impl Into<String>) -> Self {
         self.title = title.into();
         self
     }
 
     #[must_use]
+    /// Sets `description` and returns the updated properties.
     pub fn with_description(mut self, description: impl Into<String>) -> Self {
         self.description = description.into();
         self
     }
 
     #[must_use]
+    /// Sets `action_label`, `action_href` and returns the updated properties.
     pub fn with_action(mut self, label: impl Into<String>, href: impl Into<String>) -> Self {
         self.action_label = label.into();
         self.action_href = href.into();
@@ -115,6 +141,7 @@ impl EmptyStateProps {
     }
 
     #[must_use]
+    /// Sets `action_label`, `action_on_click` and returns the updated properties.
     pub fn with_action_on_click(
         mut self,
         label: impl Into<String>,
@@ -126,18 +153,21 @@ impl EmptyStateProps {
     }
 
     #[must_use]
+    /// Sets `class` and returns the updated properties. Additional CSS classes merged into the rendered element's class list.
     pub fn with_class(mut self, class: impl Into<String>) -> Self {
         self.class = class.into();
         self
     }
 
     #[must_use]
+    /// Adds or replaces one named attribute and returns the updated properties.
     pub fn with_attribute(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
         self.attributes.insert(name.into(), value.into());
         self
     }
 
     #[must_use]
+    /// Computes classes from `variant`, `class`.
     pub fn build_classes(&self) -> String {
         let variant_class = match self.variant {
             VARIANT_FULL_PAGE => "min-h-[400px] py-12 px-6",
@@ -152,12 +182,14 @@ impl EmptyStateProps {
     }
 
     #[must_use]
+    /// Builds attributes from component configuration and supplied attribute values.
     pub fn build_attributes(&self) -> BTreeMap<String, String> {
         self.attributes.clone()
     }
 }
 
 #[must_use]
+/// Computes empty state icon class for the selected configuration.
 pub fn empty_state_icon_class(props: &EmptyStateProps) -> String {
     if props.icon_class.is_empty() {
         "w-16 h-16 rounded-full bg-muted/50 flex items-center justify-center mb-4".to_string()
@@ -166,6 +198,7 @@ pub fn empty_state_icon_class(props: &EmptyStateProps) -> String {
     }
 }
 
+/// Computes mail icon for the component's markup or client-side bindings.
 fn mail_icon(class: &str) -> Markup {
     html! {
         svg class=(shared::build_classes(&["w-8 h-8", class])) fill="none" stroke="currentColor" viewBox="0 0 24 24" aria-hidden="true" {
@@ -175,6 +208,7 @@ fn mail_icon(class: &str) -> Markup {
     }
 }
 
+/// Computes search icon for the component's markup or client-side bindings.
 fn search_icon(class: &str) -> Markup {
     html! {
         svg class=(shared::build_classes(&["w-8 h-8", class])) fill="none" stroke="currentColor" viewBox="0 0 24 24" aria-hidden="true" {
@@ -184,6 +218,7 @@ fn search_icon(class: &str) -> Markup {
     }
 }
 
+/// Computes bar chart icon for the component's markup or client-side bindings.
 fn bar_chart_icon(class: &str) -> Markup {
     html! {
         svg class=(shared::build_classes(&["w-8 h-8", class])) fill="none" stroke="currentColor" viewBox="0 0 24 24" aria-hidden="true" {
@@ -194,7 +229,9 @@ fn bar_chart_icon(class: &str) -> Markup {
 }
 
 #[must_use]
-pub fn EmptyState(props: &EmptyStateProps, children: Markup) -> Markup {
+/// Renders empty state markup.
+pub fn EmptyState(props: &EmptyStateProps, children: impl std::borrow::Borrow<Markup>) -> Markup {
+    let children = children.borrow();
     let attrs = props.build_attributes();
     html! {
         div
@@ -238,6 +275,7 @@ pub fn EmptyState(props: &EmptyStateProps, children: Markup) -> Markup {
 }
 
 #[must_use]
+/// Renders simple empty state markup.
 pub fn SimpleEmptyState(
     icon: impl Into<String>,
     title: impl Into<String>,
@@ -255,6 +293,7 @@ pub fn SimpleEmptyState(
 }
 
 #[must_use]
+/// Renders empty state with action markup.
 pub fn EmptyStateWithAction(
     icon: impl Into<String>,
     title: impl Into<String>,
@@ -275,6 +314,7 @@ pub fn EmptyStateWithAction(
 }
 
 #[must_use]
+/// Renders no data empty state markup. Selects the `VARIANT_INLINE` visual variant.
 pub fn NoDataEmptyState(message: impl Into<String>, class: impl Into<String>) -> Markup {
     EmptyState(
         &EmptyStateProps::default()
@@ -288,6 +328,7 @@ pub fn NoDataEmptyState(message: impl Into<String>, class: impl Into<String>) ->
 }
 
 #[must_use]
+/// Renders no results empty state markup. Selects the `VARIANT_INLINE` visual variant.
 pub fn NoResultsEmptyState(query: impl Into<String>, class: impl Into<String>) -> Markup {
     let query = query.into();
     let description = if query.is_empty() {
@@ -309,10 +350,12 @@ pub fn NoResultsEmptyState(query: impl Into<String>, class: impl Into<String>) -
 }
 
 #[cfg(test)]
+/// Rendering and property contract checks for this module.
 mod tests {
     use super::*;
 
     #[test]
+    /// Verifies default props and helpers match go defaults.
     fn default_props_and_helpers_match_go_defaults() {
         let props = EmptyStateProps::default();
         assert_eq!(props.variant, VARIANT_INLINE);
@@ -329,6 +372,7 @@ mod tests {
     }
 
     #[test]
+    /// Verifies helper methods cover variants custom icon class actions and attrs.
     fn helper_methods_cover_variants_custom_icon_class_actions_and_attrs() {
         for (variant, expected) in [
             (VARIANT_INLINE, "py-8 px-4"),
@@ -369,6 +413,7 @@ mod tests {
     }
 
     #[test]
+    /// Verifies empty state renders icon title description action children and escaping.
     fn empty_state_renders_icon_title_description_action_children_and_escaping() {
         let html = EmptyState(
             &EmptyStateProps::default()
@@ -404,6 +449,7 @@ mod tests {
     }
 
     #[test]
+    /// Verifies convenience empty states render expected variants.
     fn convenience_empty_states_render_expected_variants() {
         assert!(
             SimpleEmptyState("!", "Title", "Desc", "extra")

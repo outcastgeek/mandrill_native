@@ -102,11 +102,17 @@ pub enum CspSource {
     /// Explicit CSP strict-dynamic keyword.
     StrictDynamic,
     /// Validated native scheme/host/hash/sandbox/reporting token.
-    Native(CspToken),
+    Native(
+        /// Token backed by the native CSP representation.
+        CspToken,
+    ),
 }
 impl CspSource {
     /// Validate one native token. Keywords/nonces use their typed variants so
     /// `none` cannot evade exclusion checks. No whitespace/semicolon is accepted.
+    ///
+    /// # Errors
+    /// Returns a configuration error if the native source is empty, contains prohibited syntax, or cannot form a header value.
     pub fn native(value: impl Into<Arc<str>>) -> Result<Self, WebError> {
         let value = value.into();
         if value.is_empty()
@@ -139,6 +145,9 @@ pub struct CspSources {
 }
 impl CspSources {
     /// Validate a source list before native serving. Empty lists are reserved for flags.
+    ///
+    /// # Errors
+    /// Returns a configuration error if the exclusive `none` source is combined with other sources.
     pub fn new(values: Vec<CspSource>) -> Result<Self, WebError> {
         if values.len() > 1 && values.contains(&CspSource::None) {
             return Err(WebError::Configuration("exclusive CSP none".into()));
@@ -179,6 +188,7 @@ impl CspSources {
 pub struct ResponseNonce(NonceStorage);
 
 #[derive(Clone)]
+/// Validated nonce text or an inline hexadecimal nonce representation.
 enum NonceStorage {
     Shared(Arc<str>),
     Hex([u8; 32]),
@@ -191,6 +201,9 @@ impl std::fmt::Debug for ResponseNonce {
 }
 impl ResponseNonce {
     /// Accept CSP base64/base64url characters and trailing padding only.
+    ///
+    /// # Errors
+    /// Returns a configuration error for empty or invalid base64/base64url characters or excessive trailing padding.
     pub fn new(value: impl Into<Arc<str>>) -> Result<Self, WebError> {
         let value = value.into();
         let unpadded = value.trim_end_matches('=');
@@ -207,6 +220,9 @@ impl ResponseNonce {
 
     /// Store an ASCII hexadecimal nonce in fixed inline storage. Callers
     /// supply the same entropy they would for a shared nonce string.
+    ///
+    /// # Errors
+    /// Returns a configuration error if any supplied byte is not an ASCII hexadecimal digit.
     pub fn from_hex_bytes(value: [u8; 32]) -> Result<Self, WebError> {
         if value.iter().all(u8::is_ascii_hexdigit) {
             Ok(Self(NonceStorage::Hex(value)))
@@ -233,12 +249,15 @@ pub struct Csp {
 }
 impl Csp {
     /// Start an explicitly empty policy; applications add their intended directives.
-    pub fn new() -> Self {
+    pub const fn new() -> Self {
         Self {
             directives: BTreeMap::new(),
         }
     }
     /// Insert a directive once. Replacing an existing directive must be explicit.
+    ///
+    /// # Errors
+    /// Returns a configuration error for duplicate directives or incompatible directive/source combinations.
     pub fn directive(
         mut self,
         directive: CspDirective,
@@ -251,6 +270,9 @@ impl Csp {
         Ok(self)
     }
     /// Replace a complete directive explicitly, including replacement of `none`.
+    ///
+    /// # Errors
+    /// Returns a configuration error for an incompatible directive/source combination.
     pub fn replace(
         mut self,
         directive: CspDirective,
@@ -261,6 +283,9 @@ impl Csp {
         Ok(self)
     }
     /// Append sources without changing exclusivity or flag semantics.
+    ///
+    /// # Errors
+    /// Returns a configuration error for incompatible directive/source combinations or combining `none` with other sources.
     pub fn append(
         mut self,
         directive: CspDirective,
@@ -270,12 +295,12 @@ impl Csp {
         let mut combined = self
             .directives
             .get(&directive)
-            .map(|s| s.values.to_vec())
-            .unwrap_or_default();
+            .map_or_default(|s| s.values.to_vec());
         combined.extend(sources.values.iter().cloned());
         let combined = CspSources::new(combined)?;
         Self::check(directive, &combined)?;
         self.directives.insert(directive, combined);
+        drop(sources);
         Ok(self)
     }
     /// Validate directive/value compatibility, including nonce-bearing directives.
@@ -299,15 +324,20 @@ impl Csp {
             .any(|s| s.values.contains(&CspSource::Nonce))
     }
     /// Bind a validated nonce at response time; missing required nonce is typed failure.
+    ///
+    /// # Errors
+    /// Returns a configuration error if a required nonce is absent or the rendered policy is not a valid header value.
     pub fn header(&self, nonce: Option<&ResponseNonce>) -> Result<HeaderValue, WebError> {
         let mut output = String::new();
         self.write_header(nonce, |text| {
             output.push_str(text);
             Ok(())
         })?;
-        HeaderValue::from_str(&output).map_err(|_| WebError::Configuration("CSP header".into()))
+        HeaderValue::try_from(output).map_err(|_| WebError::Configuration("CSP header".into()))
     }
 
+    /// Render the validated policy into an admitted buffer and transfer its byte
+    /// owner to the native header value. Missing nonce and capacity errors propagate.
     pub(crate) fn header_prepared(
         &self,
         nonce: Option<&ResponseNonce>,
@@ -323,6 +353,8 @@ impl Csp {
             .map_err(|_| WebError::Configuration("CSP header".into()))
     }
 
+    /// Append directives and sources in their configured order. A nonce source
+    /// requires the response nonce before its quoted value can be completed.
     fn write_header(
         &self,
         nonce: Option<&ResponseNonce>,
@@ -366,6 +398,9 @@ impl Default for Csp {
 /// string policy or unchecked conversion is accepted by the security DSL.
 pub trait IntoCsp {
     /// Retain runtime validation while composing nested macro descriptions.
+    ///
+    /// # Errors
+    /// Returns the selected CSP configuration failure; an already validated policy succeeds unchanged.
     fn into_csp(self) -> Result<Csp, WebError>;
 }
 impl IntoCsp for Csp {

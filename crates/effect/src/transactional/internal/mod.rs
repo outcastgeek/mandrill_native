@@ -1,5 +1,7 @@
 //! Private transactional commit mechanics.
 
-pub(crate) mod journal;
+/// Optimistic read and write journals and domain commit state.
+pub mod journal;
 mod records;
-pub(crate) mod value;
+/// Ordinary and prepared erased transactional value ownership.
+pub mod value;

@@ -5,13 +5,17 @@
 //! acceptance is not delivery completion or a job execution engine. Every adapter
 //! is fenced to the selected account-store configuration.
 
+/// Optional physical private-record buffers and concrete bounded codec dispatch.
 mod prepared;
 
 pub use prepared::{PreparedRecordCodec, PreparedRecordMemory, RecordWriter};
 
 use super::SqlxIdentityStore;
 use crate::{effect_future, effect_uninterruptible};
-use effect::{Effect, memory::MemoryError};
+use effect::{
+    Effect,
+    memory::{MemoryError, MetadataLock},
+};
 use effect_sql::{NativeOperation, SqlError, kernel::NativeTransactionReservation, sql};
 pub(super) use prepared::RecordBuffer;
 use prepared::{PayloadBinding, PreparedCodec};
@@ -74,14 +78,20 @@ pub struct RecordPolicy {
 }
 /// Bind the selected byte ceiling before returning stored payload cells. Oversize
 /// corrupt payloads become NULL/decode failure instead of allocating their bytes.
-#[expect(clippy::result_large_err, reason = "retains owned SQL diagnostics without an extra heap allocation")]
+#[expect(
+    clippy::result_large_err,
+    reason = "retains owned SQL diagnostics without an extra heap allocation"
+)]
 fn max_bytes_sql(policy: RecordPolicy) -> Result<i64, SqlError> {
     i64::try_from(policy.max_bytes.get())
         .map_err(|_| SqlError::Binding(Box::new(RecordError::Bound)))
 }
 /// Preserve native expiry precision and reject instants outside SQLite's integer
 /// nanosecond representation instead of silently truncating or changing expiry.
-#[expect(clippy::result_large_err, reason = "retains owned SQL diagnostics without an extra heap allocation")]
+#[expect(
+    clippy::result_large_err,
+    reason = "retains owned SQL diagnostics without an extra heap allocation"
+)]
 fn utc_nanos(value: OffsetDateTime) -> Result<i64, RecordError> {
     i64::try_from(value.unix_timestamp_nanos()).map_err(|_| RecordError::Bound)
 }
@@ -92,10 +102,16 @@ pub trait RecordCodec<A>: Send + Sync + 'static {
     /// Stable version identifying this private record representation.
     fn version(&self) -> NonZeroU16;
     /// Encode by borrow into the provider's necessary owned byte representation.
-    #[expect(clippy::result_large_err, reason = "retains owned SQL diagnostics without an extra heap allocation")]
+    #[expect(
+        clippy::result_large_err,
+        reason = "retains owned SQL diagnostics without an extra heap allocation"
+    )]
     fn encode(&self, value: &A) -> Result<Vec<u8>, RecordError>;
     /// Validate and decode exactly the selected acknowledged version.
-    #[expect(clippy::result_large_err, reason = "retains owned SQL diagnostics without an extra heap allocation")]
+    #[expect(
+        clippy::result_large_err,
+        reason = "retains owned SQL diagnostics without an extra heap allocation"
+    )]
     fn decode(&self, version: NonZeroU16, bytes: &[u8]) -> Result<A, RecordError>;
 }
 
@@ -111,9 +127,9 @@ pub enum RecordError {
     /// Expected revision did not match or the record is missing.
     Conflict,
     /// Codec rejected the private representation with a safe application reason.
-    Codec(String),
+    Codec(#[doc = "Safe application-selected private-codec rejection reason."] String),
     /// Native SQL primary/cleanup/commit uncertainty tree; do not blindly retry.
-    Sql(SqlError),
+    Sql(#[doc = "Complete original SQL outcome including cleanup and acknowledgment uncertainty."] SqlError),
 }
 impl std::fmt::Display for RecordError {
     /// Safe category display excludes record bytes, keys and SQL diagnostics.
@@ -181,8 +197,12 @@ pub struct RecordPage<A> {
     pub next: Option<Uuid>,
 }
 
+/// Preadmitted record buffer and optional native transaction-operation reservation.
+/// Both remain owned until encoding and transaction handoff have completed.
 pub(super) struct RecordWriteAdmission<'a> {
+    /// Optional preadmitted private record staging retained through this operation.
     buffer: Option<RecordBuffer>,
+    /// Prepared transaction-operation reservation paired with the record write.
     transaction: Option<NativeTransactionReservation<'a>>,
 }
 
@@ -191,6 +211,7 @@ impl<'a> RecordWriteAdmission<'a> {
         clippy::result_large_err,
         reason = "preserves the established typed record ABI"
     )]
+    /// Reserve transaction-operation backing when this write uses prepared record bytes.
     fn reserve(
         backend: &'a SqlxIdentityStore,
         buffer: Option<RecordBuffer>,
@@ -216,7 +237,8 @@ pub struct SqlRecordAdapter<A, C> {
     policy: RecordPolicy,
     /// Typed codec generation shared without copying record payloads.
     codec: Arc<C>,
-    prepared: Option<Arc<PreparedCodec<A, C>>>,
+    /// Optional selected physical record-memory owner and concrete codec callbacks.
+    prepared: Option<PreparedCodec<A, C>>,
     /// Application payload remains statically typed; it is not retained in the handle.
     value: PhantomData<fn() -> A>,
 }
@@ -259,16 +281,18 @@ impl<A: Send + 'static, C: RecordCodec<A>> SqlRecordAdapter<A, C> {
     where
         C: PreparedRecordCodec<A>,
     {
-        self.prepared = Some(Arc::new(PreparedCodec::new(memory, self.policy)?));
+        self.prepared = Some(PreparedCodec::new(memory, self.policy)?);
         Ok(self)
     }
+    /// Borrow the optional codec callbacks and pool selected for this adapter.
     fn prepared_codec(&self) -> Option<&PreparedCodec<A, C>> {
-        self.prepared.as_deref()
+        self.prepared.as_ref()
     }
     #[expect(
         clippy::result_large_err,
         reason = "preserves the established typed record ABI"
     )]
+    /// Reserve optional prepared record staging, mapping backing refusal to the record bound error.
     pub(super) fn reserve_buffer(&self) -> Result<Option<RecordBuffer>, RecordError> {
         prepared::reserve(self.prepared_codec()).map_err(|_| RecordError::Bound)
     }
@@ -276,6 +300,7 @@ impl<A: Send + 'static, C: RecordCodec<A>> SqlRecordAdapter<A, C> {
         clippy::result_large_err,
         reason = "preserves the established typed record ABI"
     )]
+    /// Reserve the record bytes before transaction-operation capacity for one write.
     pub(super) fn reserve_write(&self) -> Result<RecordWriteAdmission<'_>, RecordError> {
         self.reserve_write_with(self.reserve_buffer()?)
     }
@@ -283,6 +308,7 @@ impl<A: Send + 'static, C: RecordCodec<A>> SqlRecordAdapter<A, C> {
         clippy::result_large_err,
         reason = "preserves the established typed record ABI"
     )]
+    /// Pair an existing record-buffer reservation with this backend's transaction admission.
     pub(super) fn reserve_write_with(
         &self,
         buffer: Option<RecordBuffer>,
@@ -293,6 +319,8 @@ impl<A: Send + 'static, C: RecordCodec<A>> SqlRecordAdapter<A, C> {
         clippy::result_large_err,
         reason = "preserves the established typed record ABI"
     )]
+    /// Reject oversized caller payloads before prepared write execution; ordinary
+    /// encoding retains its existing later size check.
     pub(super) fn check_selected_size(&self, bytes: usize) -> Result<(), RecordError> {
         if self.prepared.is_some() && bytes > self.policy.max_bytes.get() {
             return Err(RecordError::Bound);
@@ -310,7 +338,10 @@ impl<A: Send + 'static, C: RecordCodec<A>> SqlRecordAdapter<A, C> {
         self.category
     }
     /// Read current unexpired state; storage/codec errors are never absent state.
-    #[expect(clippy::result_large_err, reason = "retains owned SQL diagnostics without an extra heap allocation")]
+    #[expect(
+        clippy::result_large_err,
+        reason = "retains owned SQL diagnostics without an extra heap allocation"
+    )]
     pub async fn find(
         &self,
         owner: &str,
@@ -324,6 +355,8 @@ impl<A: Send + 'static, C: RecordCodec<A>> SqlRecordAdapter<A, C> {
         clippy::result_large_err,
         reason = "preserves the established typed record ABI"
     )]
+    /// Read one current owner-scoped record using the caller's admitted decode staging.
+    /// Expired rows are absent; SQL and decoding failures retain their error channels.
     pub(super) async fn find_reserved(
         &self,
         owner: &str,
@@ -341,11 +374,15 @@ impl<A: Send + 'static, C: RecordCodec<A>> SqlRecordAdapter<A, C> {
             id: Uuid,
             /// Caller-selected UTC value for expiry.
             now: OffsetDateTime,
+            /// Optional preadmitted private record staging retained through this operation.
             buffer: Option<&'a mut RecordBuffer>,
         }
         impl<A: Send + 'static, C: RecordCodec<A>> NativeOperation<Option<Record<A>>> for Find<'_, A, C> {
             /// Decode owned native cells under the kernel lease, retaining typed failures.
-            #[expect(clippy::result_large_err, reason = "retains owned SQL diagnostics without an extra heap allocation")]
+            #[expect(
+                clippy::result_large_err,
+                reason = "retains owned SQL diagnostics without an extra heap allocation"
+            )]
             async fn run<'a>(
                 self,
                 connection: &'a mut sqlx::TursoConnection,
@@ -374,7 +411,10 @@ impl<A: Send + 'static, C: RecordCodec<A>> SqlRecordAdapter<A, C> {
     }
     /// Create a fresh record atomically; uniqueness/commit uncertainty propagate.
     /// This returns the committed revision only after native settlement.
-    #[expect(clippy::result_large_err, reason = "retains owned SQL diagnostics without an extra heap allocation")]
+    #[expect(
+        clippy::result_large_err,
+        reason = "retains owned SQL diagnostics without an extra heap allocation"
+    )]
     pub async fn create(
         &self,
         owner: &str,
@@ -395,7 +435,10 @@ impl<A: Send + 'static, C: RecordCodec<A>> SqlRecordAdapter<A, C> {
     }
     /// Replace exactly the expected revision. This does not imply a caller's
     /// surrounding account/session workflow is a single SQL transaction.
-    #[expect(clippy::result_large_err, reason = "retains owned SQL diagnostics without an extra heap allocation")]
+    #[expect(
+        clippy::result_large_err,
+        reason = "retains owned SQL diagnostics without an extra heap allocation"
+    )]
     pub async fn replace(
         &self,
         owner: &str,
@@ -417,7 +460,10 @@ impl<A: Send + 'static, C: RecordCodec<A>> SqlRecordAdapter<A, C> {
     }
     /// Acknowledge acceptance while returning the original moved payload for an
     /// explicitly selected application transport/job callback; no Clone is needed.
-    #[expect(clippy::result_large_err, reason = "retains owned SQL diagnostics without an extra heap allocation")]
+    #[expect(
+        clippy::result_large_err,
+        reason = "retains owned SQL diagnostics without an extra heap allocation"
+    )]
     pub async fn create_returned(
         &self,
         owner: &str,
@@ -437,7 +483,10 @@ impl<A: Send + 'static, C: RecordCodec<A>> SqlRecordAdapter<A, C> {
     }
     /// Create one expiring record under a caller-selected live owner quota. Cleanup,
     /// quota check and insertion share one acknowledged transaction across clients.
-    #[expect(clippy::result_large_err, reason = "retains owned SQL diagnostics without an extra heap allocation")]
+    #[expect(
+        clippy::result_large_err,
+        reason = "retains owned SQL diagnostics without an extra heap allocation"
+    )]
     pub async fn create_bounded(
         &self,
         owner: &str,
@@ -544,15 +593,24 @@ impl<A: Send + 'static, C: RecordCodec<A>> SqlRecordAdapter<A, C> {
             capacity,
         };
         let result = match admission.transaction {
-            Some(transaction) => sql! { run_transaction_operation; reservation: transaction, operation: operation, }.await,
-            None => sql! { transaction_operation; kernel: self.backend.kernel, operation: operation, }.await,
+            Some(transaction) => {
+                sql! { run_transaction_operation; reservation: transaction, operation: operation, }
+                    .await
+            }
+            None => {
+                sql! { transaction_operation; kernel: self.backend.kernel, operation: operation, }
+                    .await
+            }
         };
         let revision = result.map_err(record_sql_error)?;
         Ok((revision, value))
     }
     /// Consume one matching purpose/owner-bound unexpired record at one durable
     /// linearization point. The record ID supplied by the selected protocol binds purpose.
-    #[expect(clippy::result_large_err, reason = "retains owned SQL diagnostics without an extra heap allocation")]
+    #[expect(
+        clippy::result_large_err,
+        reason = "retains owned SQL diagnostics without an extra heap allocation"
+    )]
     pub async fn take(
         &self,
         owner: &str,
@@ -564,7 +622,10 @@ impl<A: Send + 'static, C: RecordCodec<A>> SqlRecordAdapter<A, C> {
     }
     /// Consume an explicitly expiring protocol record. A null persisted expiry is
     /// corruption, never a permanent challenge; validation occurs before delete.
-    #[expect(clippy::result_large_err, reason = "retains owned SQL diagnostics without an extra heap allocation")]
+    #[expect(
+        clippy::result_large_err,
+        reason = "retains owned SQL diagnostics without an extra heap allocation"
+    )]
     pub async fn take_expiring(
         &self,
         owner: &str,
@@ -575,7 +636,10 @@ impl<A: Send + 'static, C: RecordCodec<A>> SqlRecordAdapter<A, C> {
         self.take_inner(owner, id, expected, now, true).await
     }
     /// Share the same durable consume path while retaining the protocol expiry rule.
-    #[expect(clippy::result_large_err, reason = "retains owned SQL diagnostics without an extra heap allocation")]
+    #[expect(
+        clippy::result_large_err,
+        reason = "retains owned SQL diagnostics without an extra heap allocation"
+    )]
     async fn take_inner(
         &self,
         owner: &str,
@@ -598,6 +662,7 @@ impl<A: Send + 'static, C: RecordCodec<A>> SqlRecordAdapter<A, C> {
             now: OffsetDateTime,
             /// Protocol consumption requires a persisted finite expiry.
             require_expiry: bool,
+            /// Optional preadmitted private record staging retained through this operation.
             buffer: Option<&'a mut RecordBuffer>,
         }
         impl<A: Send + 'static, C: RecordCodec<A>> NativeOperation<Option<Record<A>>> for Take<'_, A, C> {
@@ -644,7 +709,10 @@ impl<A: Send + 'static, C: RecordCodec<A>> SqlRecordAdapter<A, C> {
     }
     /// Revoke/remove exactly the expected record revision; failed acknowledgment
     /// cannot establish logout, delivery cancellation or completed deletion.
-    #[expect(clippy::result_large_err, reason = "retains owned SQL diagnostics without an extra heap allocation")]
+    #[expect(
+        clippy::result_large_err,
+        reason = "retains owned SQL diagnostics without an extra heap allocation"
+    )]
     pub async fn remove(&self, owner: &str, id: Uuid, expected: Uuid) -> Result<bool, RecordError> {
         /// Borrowed conditional deletion shares the same native transaction semantics.
         struct Remove<'a> {
@@ -680,7 +748,10 @@ impl<A: Send + 'static, C: RecordCodec<A>> SqlRecordAdapter<A, C> {
         .map_err(Into::into)
     }
     /// Read one finite page; no transaction or request is retained by its consumer.
-    #[expect(clippy::result_large_err, reason = "retains owned SQL diagnostics without an extra heap allocation")]
+    #[expect(
+        clippy::result_large_err,
+        reason = "retains owned SQL diagnostics without an extra heap allocation"
+    )]
     pub async fn page(
         &self,
         owner: &str,
@@ -703,11 +774,15 @@ impl<A: Send + 'static, C: RecordCodec<A>> SqlRecordAdapter<A, C> {
             limit: NonZeroU16,
             /// Explicit native UTC instant for expiry filtering.
             now: OffsetDateTime,
+            /// Optional preadmitted private record staging retained through this operation.
             buffer: Option<&'a mut RecordBuffer>,
         }
         impl<A: Send + 'static, C: RecordCodec<A>> NativeOperation<RecordPage<A>> for Page<'_, A, C> {
             /// Decode only one finite native page and release the lease before returning it.
-            #[expect(clippy::result_large_err, reason = "retains owned SQL diagnostics without an extra heap allocation")]
+            #[expect(
+                clippy::result_large_err,
+                reason = "retains owned SQL diagnostics without an extra heap allocation"
+            )]
             async fn run<'a>(
                 self,
                 c: &'a mut sqlx::TursoConnection,
@@ -747,14 +822,17 @@ impl<A: Send + 'static, C: RecordCodec<A>> SqlRecordAdapter<A, C> {
         .map_err(record_sql_error)
     }
     /// Decode native SQL cells and validate both codec version and policy bound.
-    #[expect(clippy::result_large_err, reason = "retains owned SQL diagnostics without an extra heap allocation")]
+    #[expect(
+        clippy::result_large_err,
+        reason = "retains owned SQL diagnostics without an extra heap allocation"
+    )]
     fn decode(
         &self,
         row: sqlx::TursoRow,
         buffer: Option<&mut RecordBuffer>,
     ) -> Result<Record<A>, RecordError> {
-        let id: String = row.try_get("record_id").map_err(|_| RecordError::Corrupt)?;
-        let revision: String = row.try_get("revision").map_err(|_| RecordError::Corrupt)?;
+        let id: &str = row.try_get("record_id").map_err(|_| RecordError::Corrupt)?;
+        let revision: &str = row.try_get("revision").map_err(|_| RecordError::Corrupt)?;
         let version: i64 = row
             .try_get("codec_version")
             .map_err(|_| RecordError::Corrupt)?;
@@ -767,8 +845,8 @@ impl<A: Send + 'static, C: RecordCodec<A>> SqlRecordAdapter<A, C> {
             .and_then(NonZeroU16::new)
             .ok_or(RecordError::Corrupt)?;
         Ok(Record {
-            id: Uuid::parse_str(&id).map_err(|_| RecordError::Corrupt)?,
-            revision: Uuid::parse_str(&revision).map_err(|_| RecordError::Corrupt)?,
+            id: Uuid::parse_str(id).map_err(|_| RecordError::Corrupt)?,
+            revision: Uuid::parse_str(revision).map_err(|_| RecordError::Corrupt)?,
             expires_at: expires_at
                 .map(|value| OffsetDateTime::from_unix_timestamp_nanos(i128::from(value)))
                 .transpose()
@@ -791,8 +869,6 @@ impl<A: Send + 'static, C: RecordCodec<A>> SqlRecordAdapter<A, C> {
         now: impl Fn(&R) -> OffsetDateTime + Send + Sync + 'static,
     ) -> Effect<Option<Record<A>>, RecordError, R> {
         let adapter = self.clone();
-        let owner = Arc::new(owner);
-        let now = Arc::new(now);
         effect_uninterruptible! {
             program: effect_future! {
             exit_with_context; body: move |env: Arc<R>, _| {
@@ -817,14 +893,11 @@ impl<A: Send + 'static, C: RecordCodec<A>> SqlRecordAdapter<A, C> {
         value: A,
     ) -> Effect<Uuid, RecordError, R> {
         let adapter = self.clone();
-        let pending = std::sync::Mutex::new(Some((owner, value)));
+        let pending = MetadataLock::new(Some((owner, value)));
         effect_uninterruptible! {
             program: effect_future! {
             exit_with_context; body: move |_: Arc<R>, _| {
-            let candidate = pending
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .take();
+            let candidate = pending.with(Option::take);
             let adapter = adapter.clone();
             async move {
                 match candidate {
@@ -893,7 +966,8 @@ pub struct SqlAuditAdapter<A, C> {
     backend: SqlxIdentityStore,
     /// Application-owned codec retained once; no untyped event interpretation.
     codec: Arc<C>,
-    prepared: Option<Arc<PreparedCodec<A, C>>>,
+    /// Optional selected physical record-memory owner and concrete codec callbacks.
+    prepared: Option<PreparedCodec<A, C>>,
     /// Explicit encoded byte/page bounds.
     policy: RecordPolicy,
     /// Payload type remains static without retained active values.
@@ -931,16 +1005,18 @@ impl<A: Send + 'static, C: RecordCodec<A>> SqlAuditAdapter<A, C> {
     where
         C: PreparedRecordCodec<A>,
     {
-        self.prepared = Some(Arc::new(PreparedCodec::new(memory, self.policy)?));
+        self.prepared = Some(PreparedCodec::new(memory, self.policy)?);
         Ok(self)
     }
+    /// Borrow the optional codec callbacks and pool selected for this adapter.
     fn prepared_codec(&self) -> Option<&PreparedCodec<A, C>> {
-        self.prepared.as_deref()
+        self.prepared.as_ref()
     }
     #[expect(
         clippy::result_large_err,
         reason = "preserves the established typed record ABI"
     )]
+    /// Reserve audit record staging before codec or SQL work, preserving typed bound refusal.
     fn reserve_buffer(&self) -> Result<Option<RecordBuffer>, RecordError> {
         prepared::reserve(self.prepared_codec()).map_err(|_| RecordError::Bound)
     }
@@ -951,7 +1027,10 @@ impl<A: Send + 'static, C: RecordCodec<A>> SqlAuditAdapter<A, C> {
     }
     /// Append exactly one moved event and return its acknowledged sequence. Lost
     /// acknowledgment is inspected by event ID instead of blindly retried.
-    #[expect(clippy::result_large_err, reason = "retains owned SQL diagnostics without an extra heap allocation")]
+    #[expect(
+        clippy::result_large_err,
+        reason = "retains owned SQL diagnostics without an extra heap allocation"
+    )]
     pub async fn append(&self, owner: &str, event_id: Uuid, value: A) -> Result<i64, RecordError> {
         let admission = RecordWriteAdmission::reserve(&self.backend, self.reserve_buffer()?)?;
         let mut payload = prepared::encode(
@@ -990,14 +1069,23 @@ impl<A: Send + 'static, C: RecordCodec<A>> SqlAuditAdapter<A, C> {
             payload: payload.binding(),
         };
         let result = match admission.transaction {
-            Some(transaction) => sql! { run_transaction_operation; reservation: transaction, operation: operation, }.await,
-            None => sql! { transaction_operation; kernel: self.backend.kernel, operation: operation, }.await,
+            Some(transaction) => {
+                sql! { run_transaction_operation; reservation: transaction, operation: operation, }
+                    .await
+            }
+            None => {
+                sql! { transaction_operation; kernel: self.backend.kernel, operation: operation, }
+                    .await
+            }
         };
         result.map_err(Into::into)
     }
     /// Incrementally read a finite page for application authority checks before each
     /// emitted record. This store method alone does not establish operator permission.
-    #[expect(clippy::result_large_err, reason = "retains owned SQL diagnostics without an extra heap allocation")]
+    #[expect(
+        clippy::result_large_err,
+        reason = "retains owned SQL diagnostics without an extra heap allocation"
+    )]
     pub async fn page(
         &self,
         owner: &str,
@@ -1017,11 +1105,15 @@ impl<A: Send + 'static, C: RecordCodec<A>> SqlAuditAdapter<A, C> {
             after: i64,
             /// Explicit finite query limit with one continuation lookahead.
             limit: u16,
+            /// Optional preadmitted private record staging retained through this operation.
             buffer: Option<&'a mut RecordBuffer>,
         }
         impl<A: Send + 'static, C: RecordCodec<A>> NativeOperation<AuditPage<A>> for Read<'_, A, C> {
             /// Consume native cells under the lease; no native row escapes into Effect.
-            #[expect(clippy::result_large_err, reason = "retains owned SQL diagnostics without an extra heap allocation")]
+            #[expect(
+                clippy::result_large_err,
+                reason = "retains owned SQL diagnostics without an extra heap allocation"
+            )]
             async fn run<'a>(
                 self,
                 c: &'a mut sqlx::TursoConnection,

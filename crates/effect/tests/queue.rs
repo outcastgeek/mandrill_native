@@ -1,3 +1,5 @@
+#[path = "support/scope_memory.rs"]
+mod scope_memory;
 use effect::{effect, effect_future, effect_map, effect_resource, effect_scope};
 extern crate effect as fx;
 
@@ -20,21 +22,27 @@ mod portable;
 #[path = "support/suspended.rs"]
 mod suspension;
 #[path = "support/task_cases.rs"]
+/// Independent task provider and scope backing used by queue integration tests.
 pub mod tasks;
 
 #[test]
-fn external_queue_workflows_move_payloads_and_compose_with_scoped_children() {
-    block_on(portable::queue_cases());
+/// Exercises ownership-preserving queue transfers and scoped children through the public workflow API.
+fn external_queue_workflows_move_payloads_and_compose_with_scoped_children()
+-> Result<(), Box<dyn std::error::Error>> {
+    block_on(portable::queue_cases())?;
+    Ok(())
 }
 
 // The same finite deadlock-detection deadline as existing lifecycle regressions.
 const DEADLOCK_DEADLINE: Duration = Duration::from_secs(5);
 
+/// Constructs a queue capacity with the given number of buffered slots.
 fn bounded(capacity: usize) -> QueueCapacity {
     assert!(capacity > 0, "positive capacity required");
     QueueCapacity::Bounded(NonZeroUsize::MIN.saturating_add(capacity - 1))
 }
 
+/// Extracts the successful queue value or reports the exit as a fixture error.
 fn success<A>(outcome: Exit<A, QueueError>) -> Result<A, String> {
     match outcome {
         Exit::Success(value) => Ok(value),
@@ -44,6 +52,7 @@ fn success<A>(outcome: Exit<A, QueueError>) -> Result<A, String> {
     }
 }
 
+/// Executes a queue effect with its selected environment and test frames.
 fn run<A: Send + 'static, R: Send + Sync + 'static>(
     program: Effect<A, QueueError, R>,
     env: Arc<R>,
@@ -70,26 +79,31 @@ enum Marker {
 #[derive(Debug, PartialEq, Eq)]
 struct Payload(Cell<Marker>); // Neither Clone nor Sync.
 
+/// Creates a tracked payload carrying the marker used to distinguish transfers.
 fn payload(marker: Marker) -> Payload {
     Payload(Cell::new(marker))
 }
+/// Offers the marked payload and requires the offer to complete successfully.
 fn offer(queue: &AsyncQueue<Payload>, marker: Marker) {
     assert_eq!(
         block_on(queue.offer(payload(marker)).run(Arc::new(()))),
         Exit::Success(())
     );
 }
+/// Takes the next payload and checks its marker against the expected transfer.
 fn take(queue: &AsyncQueue<Payload>, marker: Marker) {
     assert_eq!(
         block_on(queue.take().run(Arc::new(()))),
         Exit::Success(payload(marker))
     );
 }
+/// Reads the queue's buffered item count through the effect API.
 fn size<A: Send + 'static>(queue: &AsyncQueue<A>) -> Result<usize, String> {
     success(block_on(queue.size().run(Arc::new(()))))
 }
 
 #[test]
+/// Checks that unbounded storage moves non-cloneable values in order and reports only buffered items.
 fn unbounded_queue_moves_non_clone_values_in_fifo_order_and_reports_only_buffered_size()
 -> Result<(), String> {
     let queue = AsyncQueue::new(QueueCapacity::Unbounded);
@@ -106,6 +120,7 @@ fn unbounded_queue_moves_non_clone_values_in_fifo_order_and_reports_only_buffere
 }
 
 #[test]
+/// Checks that freeing bounded capacity admits waiting offers in arrival order.
 fn bounded_queue_applies_backpressure_and_refills_from_pending_offers_in_fifo_order()
 -> Result<(), String> {
     let queue = AsyncQueue::new(bounded(1)); // One real buffer slot exercises every refill.
@@ -126,6 +141,7 @@ fn bounded_queue_applies_backpressure_and_refills_from_pending_offers_in_fifo_or
 }
 
 #[test]
+/// Checks that rendezvous offers wait for a taker and serve takers in arrival order.
 fn rendezvous_requires_a_peer_and_preserves_waiting_taker_order() -> Result<(), String> {
     let queue = AsyncQueue::new(QueueCapacity::Rendezvous);
     let mut first_offer = Box::pin(queue.offer(payload(Marker::First)).run(Arc::new(())));
@@ -145,9 +161,11 @@ fn rendezvous_requires_a_peer_and_preserves_waiting_taker_order() -> Result<(), 
 }
 
 #[test]
-fn requested_offer_is_removed_before_a_peer_can_match_it_even_when_its_driver_is_unpolled() {
+/// Checks that a taker skips a cancellation-requested offer even before the offer's driver polls again.
+fn requested_offer_is_removed_before_a_peer_can_match_it_even_when_its_driver_is_unpolled()
+-> Result<(), Box<dyn std::error::Error>> {
     let queue = AsyncQueue::new(QueueCapacity::Rendezvous);
-    let cancellation = Arc::new(Cancellation::new());
+    let cancellation = Arc::new(Cancellation::try_new()?);
     let mut cancelled = Box::pin(
         queue
             .offer(payload(Marker::First))
@@ -160,12 +178,15 @@ fn requested_offer_is_removed_before_a_peer_can_match_it_even_when_its_driver_is
     assert_eq!(block_on(cancelled), Exit::Interrupted);
     offer(&queue, Marker::Second);
     assert_eq!(block_on(waiting), Exit::Success(payload(Marker::Second)));
+    Ok(())
 }
 
 #[test]
-fn requested_taker_is_skipped_before_a_peer_can_commit_to_it() {
+/// Checks that an offer skips a cancellation-requested taker before committing a transfer.
+fn requested_taker_is_skipped_before_a_peer_can_commit_to_it()
+-> Result<(), Box<dyn std::error::Error>> {
     let queue = AsyncQueue::new(QueueCapacity::Rendezvous);
-    let cancellation = Arc::new(Cancellation::new());
+    let cancellation = Arc::new(Cancellation::try_new()?);
     let mut cancelled = Box::pin(queue.take().run_cancellable(Arc::clone(&cancellation)));
     let mut survivor = Box::pin(queue.take().run(Arc::new(())));
     suspension::suspended(cancelled.as_mut());
@@ -174,13 +195,16 @@ fn requested_taker_is_skipped_before_a_peer_can_commit_to_it() {
     offer(&queue, Marker::Second);
     assert_eq!(block_on(cancelled), Exit::Interrupted);
     assert_eq!(block_on(survivor), Exit::Success(payload(Marker::Second)));
+    Ok(())
 }
 
 #[test]
-fn cancelling_a_middle_offer_preserves_fifo_refill_and_other_waiters() {
+/// Checks that removing a middle offer leaves the other waiters in their original refill order.
+fn cancelling_a_middle_offer_preserves_fifo_refill_and_other_waiters()
+-> Result<(), Box<dyn std::error::Error>> {
     let queue = AsyncQueue::new(bounded(1));
     offer(&queue, Marker::First);
-    let cancellation = Arc::new(Cancellation::new());
+    let cancellation = Arc::new(Cancellation::try_new()?);
     let mut second = Box::pin(queue.offer(payload(Marker::Second)).run(Arc::new(())));
     let mut middle = Box::pin(
         queue
@@ -198,9 +222,11 @@ fn cancelling_a_middle_offer_preserves_fifo_refill_and_other_waiters() {
     take(&queue, Marker::Second);
     assert_eq!(block_on(fourth), Exit::Success(()));
     take(&queue, Marker::Fourth);
+    Ok(())
 }
 
 #[test]
+/// Checks that dropping a pending waiter removes only its own node.
 fn dropping_pending_offers_and_takers_removes_only_those_waiting_nodes() {
     let queue = AsyncQueue::new(QueueCapacity::Rendezvous);
     let mut abandoned = Box::pin(queue.offer(payload(Marker::First)).run(Arc::new(())));
@@ -216,6 +242,7 @@ fn dropping_pending_offers_and_takers_removes_only_those_waiting_nodes() {
 }
 
 #[test]
+/// Checks that dropping an old offer guard cannot remove a newer waiter from its reused slot.
 fn stale_committed_offer_guard_cannot_remove_a_new_waiter_reusing_its_slot() {
     let queue = AsyncQueue::new(bounded(1));
     offer(&queue, Marker::First);
@@ -231,6 +258,7 @@ fn stale_committed_offer_guard_cannot_remove_a_new_waiter_reusing_its_slot() {
 }
 
 #[test]
+/// Checks that dropping an old take guard cannot remove a newer waiter from its reused slot.
 fn stale_committed_taker_guard_cannot_remove_a_new_waiter_reusing_its_slot() {
     let queue = AsyncQueue::new(QueueCapacity::Rendezvous);
     let mut committed = Box::pin(queue.take().run(Arc::new(())));
@@ -244,10 +272,12 @@ fn stale_committed_taker_guard_cannot_remove_a_new_waiter_reusing_its_slot() {
 }
 
 #[test]
-fn cancellation_after_commit_does_not_undo_buffer_or_rendezvous_transfers() {
+/// Checks that cancellation cannot retract an already committed buffered or rendezvous transfer.
+fn cancellation_after_commit_does_not_undo_buffer_or_rendezvous_transfers()
+-> Result<(), Box<dyn std::error::Error>> {
     let queue = AsyncQueue::new(bounded(1));
     offer(&queue, Marker::First);
-    let cancellation = Arc::new(Cancellation::new());
+    let cancellation = Arc::new(Cancellation::try_new()?);
     let mut incoming = Box::pin(
         queue
             .offer(payload(Marker::Second))
@@ -260,7 +290,7 @@ fn cancellation_after_commit_does_not_undo_buffer_or_rendezvous_transfers() {
     take(&queue, Marker::Second); // Its committed buffer value persists.
 
     let queue = AsyncQueue::new(QueueCapacity::Rendezvous);
-    let cancellation = Arc::new(Cancellation::new());
+    let cancellation = Arc::new(Cancellation::try_new()?);
     let mut taker = Box::pin(queue.take().run_cancellable(Arc::clone(&cancellation)));
     suspension::suspended(taker.as_mut());
     offer(&queue, Marker::First);
@@ -270,9 +300,11 @@ fn cancellation_after_commit_does_not_undo_buffer_or_rendezvous_transfers() {
     suspension::suspended(next.as_mut());
     offer(&queue, Marker::Second);
     assert_eq!(block_on(next), Exit::Success(payload(Marker::Second)));
+    Ok(())
 }
 
 #[test]
+/// Checks that drain shutdown keeps committed items and rejects both waiting and new offers.
 fn shutdown_drain_retains_only_committed_buffer_and_rejects_pending_and_future_offers()
 -> Result<(), String> {
     let queue = AsyncQueue::new(bounded(2)); // The exact two-buffer-value source drain case.
@@ -300,6 +332,7 @@ fn shutdown_drain_retains_only_committed_buffer_and_rejects_pending_and_future_o
 }
 
 #[test]
+/// Checks that discard shutdown releases buffered values and wakes takers, including after drain shutdown.
 fn shutdown_discards_buffer_wakes_all_takers_and_can_discard_after_an_earlier_drain()
 -> Result<(), String> {
     let queue = AsyncQueue::new(bounded(2));
@@ -343,6 +376,7 @@ fn shutdown_discards_buffer_wakes_all_takers_and_can_discard_after_an_earlier_dr
 }
 
 #[test]
+/// Checks that queue and offer descriptions remain reusable and do not invoke factories when cancelled before execution.
 fn queue_construction_and_offer_factories_are_lazy_reusable_and_precancel_safe()
 -> Result<(), String> {
     let make: Effect<AsyncQueue<Payload>, QueueError> = AsyncQueue::make(QueueCapacity::Unbounded);
@@ -355,7 +389,7 @@ fn queue_construction_and_offer_factories_are_lazy_reusable_and_precancel_safe()
         payload(Marker::First)
     });
     assert_eq!(calls.load(Ordering::SeqCst), 0);
-    let cancelled = Arc::new(Cancellation::new());
+    let cancelled = Arc::new(Cancellation::try_new().map_err(|error| error.to_string())?);
     assert!(cancelled.request());
     assert_eq!(
         block_on(offering.clone().run_cancellable(cancelled)),
@@ -363,11 +397,15 @@ fn queue_construction_and_offer_factories_are_lazy_reusable_and_precancel_safe()
     );
     assert_eq!(calls.load(Ordering::SeqCst), 0);
     assert_eq!(
-        block_on(offering.clone().run(Arc::new(Cancellation::new()))),
+        block_on(offering.clone().run(Arc::new(
+            Cancellation::try_new().map_err(|error| error.to_string())?
+        ))),
         Exit::Success(())
     );
     assert_eq!(
-        block_on(offering.run(Arc::new(Cancellation::new()))),
+        block_on(offering.run(Arc::new(
+            Cancellation::try_new().map_err(|error| error.to_string())?
+        ))),
         Exit::Success(())
     );
     assert_eq!(calls.load(Ordering::SeqCst), 2);
@@ -377,18 +415,20 @@ fn queue_construction_and_offer_factories_are_lazy_reusable_and_precancel_safe()
     take(&first, Marker::First);
 
     let candidate = first.offer(payload(Marker::Second));
-    let cancelled = Arc::new(Cancellation::new());
+    let cancelled = Arc::new(Cancellation::try_new().map_err(|error| error.to_string())?);
     assert!(cancelled.request());
     assert_eq!(
         block_on(candidate.clone().run_cancellable(cancelled)),
         Exit::Interrupted
     );
     assert_eq!(
-        block_on(candidate.clone().run(Arc::new(Cancellation::new()))),
+        block_on(candidate.clone().run(Arc::new(
+            Cancellation::try_new().map_err(|error| error.to_string())?
+        ))),
         Exit::Success(())
     );
     assert!(
-        matches!(block_on(candidate.run(Arc::new(Cancellation::new()))), Exit::Die(defect)
+        matches!(block_on(candidate.run(Arc::new(Cancellation::try_new().map_err(|error| error.to_string())?))), Exit::Die(defect)
         if defect.kind() == DefectKind::Library(LibraryDefect::QueueOfferConsumed))
     );
     take(&first, Marker::Second);
@@ -396,6 +436,7 @@ fn queue_construction_and_offer_factories_are_lazy_reusable_and_precancel_safe()
 }
 
 #[test]
+/// Checks that the queue accepts another transfer after an offer factory panics.
 fn panicking_offer_factory_leaves_queue_usable() -> Result<(), String> {
     let queue: AsyncQueue<Payload> = AsyncQueue::new(QueueCapacity::Unbounded);
     assert!(
@@ -430,6 +471,7 @@ impl Wake for InspectWake {
 }
 
 #[test]
+/// Checks that transfer notifications release the admission gate before reentrant queue inspection.
 fn transfer_notifications_can_reenter_queue_inspection_without_holding_admission_gate()
 -> Result<(), String> {
     let queue = AsyncQueue::new(QueueCapacity::Rendezvous);
@@ -485,12 +527,13 @@ impl Drop for ReleaseGate {
 }
 
 #[test]
+/// Checks that shutdown publishes waiter notifications before dropping discarded payloads outside the gate.
 fn shutdown_notifies_waiters_and_releases_the_gate_before_discarded_payload_destruction()
 -> Result<(), String> {
     struct Value {
         _gate: Option<DropGate>,
     }
-    let entered = Cancellation::new();
+    let entered = Cancellation::try_new().map_err(|error| error.to_string())?;
     let released = Arc::new((Mutex::new(false), Condvar::new()));
     let release = ReleaseGate(Arc::clone(&released));
     let queue = AsyncQueue::new(bounded(1));
@@ -539,6 +582,7 @@ impl Drop for PanicDrop {
 }
 
 #[test]
+/// Checks that every discard defect survives after shutdown publishes closed state and waiter failures.
 fn shutdown_preserves_every_discard_defect_after_committing_closed_state_and_waiter_failures()
 -> Result<(), String> {
     let queue = AsyncQueue::new(bounded(1));
@@ -568,6 +612,7 @@ fn shutdown_preserves_every_discard_defect_after_committing_closed_state_and_wai
 }
 
 #[test]
+/// Checks that clone-backed offers can run more than once and capacity conversion works in a constant.
 fn explicit_cloned_offers_are_reusable_and_capacity_conversion_is_const_evaluated() {
     const UNBOUNDED: QueueCapacity = QueueCapacity::from_limit(None);
     const RENDEZVOUS: QueueCapacity = QueueCapacity::from_limit(Some(0)); // Language-defined absence of capacity.
@@ -603,6 +648,7 @@ impl Wake for FlagWake {
 }
 
 #[test]
+/// Checks that shutdown invokes the registered wake path for every offer and take driver.
 fn shutdown_actually_wakes_every_registered_offer_and_take_driver() {
     const WAITERS: usize = 32; // Explicit targeted notification workload for both waiting lists.
     let offers = AsyncQueue::new(QueueCapacity::Rendezvous);
@@ -656,14 +702,16 @@ fn shutdown_actually_wakes_every_registered_offer_and_take_driver() {
 }
 
 #[test]
-fn earlier_pending_cancellation_remains_interrupted_through_shutdown_and_raw_release_reason() {
+/// Checks that shutdown and waiter release retain an interruption requested earlier.
+fn earlier_pending_cancellation_remains_interrupted_through_shutdown_and_raw_release_reason()
+-> Result<(), Box<dyn std::error::Error>> {
     enum Waiting {
         Offer,
         Take,
     }
     for waiting in [Waiting::Offer, Waiting::Take] {
         let queue = AsyncQueue::new(QueueCapacity::Rendezvous);
-        let cancellation = Arc::new(Cancellation::new());
+        let cancellation = Arc::new(Cancellation::try_new()?);
         let interrupted = Arc::new(AtomicBool::new(false));
         let observed = Arc::clone(&interrupted);
         let pending: Effect<(), QueueError, Cancellation> = match waiting {
@@ -687,6 +735,7 @@ fn earlier_pending_cancellation_remains_interrupted_through_shutdown_and_raw_rel
         assert_eq!(block_on(pending), Exit::Interrupted);
         assert!(interrupted.load(Ordering::SeqCst));
     }
+    Ok(())
 }
 
 struct CountWake(AtomicUsize);
@@ -699,6 +748,7 @@ impl Wake for CountWake {
     }
 }
 
+/// Polls until the driver finishes or reaches its native waiting point.
 fn advance_to_completion_or_native_wait<F: Future + ?Sized>(
     mut future: std::pin::Pin<&mut F>,
 ) -> Option<F::Output> {
@@ -719,12 +769,14 @@ fn advance_to_completion_or_native_wait<F: Future + ?Sized>(
 }
 
 #[test]
-fn matching_racing_cancellation_either_commits_once_or_leaves_the_offer_for_a_new_taker() {
+/// Checks that a take racing cancellation either commits exactly once or leaves the offer available to another taker.
+fn matching_racing_cancellation_either_commits_once_or_leaves_the_offer_for_a_new_taker()
+-> Result<(), Box<dyn std::error::Error>> {
     const ATTEMPTS: usize = 32; // Finite coverage of both cancellation/commit gate orders.
     const PARTICIPANTS: usize = 2; // Actual cancellation thread and matching worker.
     for _ in 0..ATTEMPTS {
         let queue = AsyncQueue::new(QueueCapacity::Rendezvous);
-        let cancellation = Arc::new(Cancellation::new());
+        let cancellation = Arc::new(Cancellation::try_new()?);
         let mut original = Box::pin(queue.take().run_cancellable(Arc::clone(&cancellation)));
         suspension::suspended(original.as_mut());
         let barrier = Arc::new(Barrier::new(PARTICIPANTS));
@@ -762,6 +814,7 @@ fn matching_racing_cancellation_either_commits_once_or_leaves_the_offer_for_a_ne
         }
         assert_eq!(block_on(original), Exit::Interrupted);
     }
+    Ok(())
 }
 
 struct SuspendedTasks {
@@ -794,21 +847,27 @@ impl effect::HasTaskSpawner for SuspendedTasks {
 }
 
 #[test]
+/// Checks that scope cleanup joins a child whose queue offer has reached the blocked state.
 fn scope_closure_cancels_and_joins_a_child_actually_blocked_on_queue_offer() -> Result<(), String> {
     let env = Arc::new(SuspendedTasks {
-        entered: Cancellation::new(),
+        entered: Cancellation::try_new().map_err(|error| error.to_string())?,
         worker: Mutex::new(None),
     });
     let entered = env.entered.clone();
     let queue = AsyncQueue::new(QueueCapacity::Rendezvous);
     let offered = queue.clone();
+    let funding =
+        scope_memory::ScopeMemory::prepare_parallel(8, 4).expect("fixture scope authority");
+    let storage = funding
+        .construction(|error| panic!("fixture storage exhausted: {error}"))
+        .expect("fixture construction");
     let program = effect_scope! {
+        storage: &storage, execution: &funding.execution,
     body: move |scope| {
             let entered = entered.clone();
             effect! {
      bind;
-     program: scope
-                .fork(offered.offer(payload(Marker::First))),
+     program: effect_scope! { fork; scope: scope, program: offered.offer(payload(Marker::First)), },
      body: move |_fiber| {
                     let entered = entered.clone();
                     effect_future! { body: move |_| {
@@ -819,7 +878,17 @@ fn scope_closure_cancels_and_joins_a_child_actually_blocked_on_queue_offer() -> 
      }
         },
     };
-    assert_eq!(run(program, Arc::clone(&env))?, Exit::Success(()));
+    let (send, receive) = mpsc::channel();
+    let run_env = Arc::clone(&env);
+    let driver = std::thread::spawn(move || {
+        let result = block_on(program.run_with_frames(run_env, funding.frames));
+        assert!(send.send(result).is_ok());
+    });
+    let outcome = receive
+        .recv_timeout(DEADLOCK_DEADLINE)
+        .map_err(|error| error.to_string())?;
+    assert!(driver.join().is_ok());
+    assert_eq!(outcome, Exit::Success(()));
     let worker = env
         .worker
         .lock()

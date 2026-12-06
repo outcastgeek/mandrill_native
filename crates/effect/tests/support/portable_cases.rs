@@ -8,11 +8,22 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::task::Poll;
 
-#[derive(Default)]
+use super::tasks::scope_memory::ScopeMemory;
+
+/// Portable workflow environment with an explicit offset and cancellation capability.
 pub struct Environment {
+    /// Value added to the native result by the shared workflow.
     pub offset: usize,
+    /// Cancellation token selected independently for this fixture environment.
     pub cancellation: Cancellation,
 }
+impl Environment {
+    /// Create the zero-offset environment with a fresh cancellation token.
+    pub fn try_default() -> Result<Self, fx::memory::MemoryError> {
+        Ok(Self { offset: 0, cancellation: Cancellation::try_new()? })
+    }
+}
+
 
 impl HasCancellation for Environment {
     fn cancellation(&self) -> &Cancellation {
@@ -20,6 +31,7 @@ impl HasCancellation for Environment {
     }
 }
 
+/// Construct the shared environment-access and native-suspension workflow.
 pub fn workflow() -> Effect<String, String, Environment> {
     effect! {
         let offset = service! { env: |env: &Environment| env.offset, }?;
@@ -34,11 +46,14 @@ pub fn workflow() -> Effect<String, String, Environment> {
     }
 }
 
-pub async fn portable_cases() {
+/// Verify portable outcome and resource scenarios using the supplied process backing.
+pub async fn portable_cases(backing: &'static fx::memory::RegionAllocator<'static>) -> Result<(), fx::memory::MemoryError> {
+    let memory = ScopeMemory::<String>::prepare_in(8, 4, true, backing).unwrap();
+    let storage = memory.construction(|error| format!("portable scope storage: {error:?}")).unwrap();
     let program = workflow();
     let env = Arc::new(Environment {
         offset: 3,
-        ..Environment::default()
+        ..Environment::try_default()?
     });
     assert_eq!(
         program.run(Arc::clone(&env)).await,
@@ -62,8 +77,10 @@ pub async fn portable_cases() {
     );
     let releases = Arc::new(AtomicUsize::new(0));
     let witness = Arc::clone(&releases);
+    let access_storage = storage.try_clone().unwrap();
     let resource_program: Effect<usize, String, Environment> = effect! {
         let witness = Arc::clone(&witness);
+        let access_storage = access_storage.try_clone().unwrap();
         let resource = effect_resource! { binding; acquire: effect_sync! { body: || String::from("owned"), }, release: move |value, _reason| {
             let witness = Arc::clone(&witness);
             effect_resource! { release_future; body: move |masked| async move {
@@ -72,22 +89,25 @@ pub async fn portable_cases() {
                 let _ = witness.fetch_add(1, Ordering::SeqCst);
             }, }
         }, }?;
-        let length = resource.access(String::len)?;
+        let length = resource.access(&access_storage, String::len)?;
         length
     };
     let env = Arc::new(Environment {
         offset: 3,
-        ..Environment::default()
+        ..Environment::try_default()?
     });
-    let (driver, observer) = resource_program.owned_run_cancellable(env);
+    let (driver, observer) = memory.owned_cancellable(&resource_program, env);
     driver.await;
     assert_eq!(observer.await, Exit::Success(5));
     assert_eq!(releases.load(Ordering::SeqCst), 1);
 
     let count = Arc::new(AtomicUsize::new(0));
     let witness = Arc::clone(&count);
-    let scoped: Effect<usize, String, Environment> = effect_scope! { body: move |scope| {
+    let access_storage = storage.try_clone().unwrap();
+    let scoped: Effect<usize, String, Environment> = effect_scope! {
+        storage: &storage, execution: &memory.execution, body: move |scope| {
         let witness = Arc::clone(&witness);
+        let access_storage = access_storage.try_clone().unwrap();
         let acquired = effect_scope_acquire! { scope: scope, acquire: effect_sync! { body: || String::from("portable"), }, release: move |value| {
             let witness = Arc::clone(&witness);
             effect_resource! { release_future; body: move |masked| async move {
@@ -98,15 +118,16 @@ pub async fn portable_cases() {
         }, };
         effect! {
             let acquired = acquired.clone();
+            let access_storage = access_storage.try_clone().unwrap();
             let handle = acquired?;
-            let size = handle.access(String::len)?;
+            let size = handle.access(&access_storage, String::len)?;
             if size > 0 { effect_sync! { body: move || size, }? } else { 0 }
         }
     }, };
-    let env = Arc::new(Environment::default());
+    let env = Arc::new(Environment::try_default()?);
     for _ in 0..2 {
         assert_eq!(
-            scoped.run_cancellable(Arc::clone(&env)).await,
+            scoped.run_cancellable_with_frames(Arc::clone(&env), memory.frames.try_clone().unwrap()).await,
             Exit::Success(8)
         );
     }
@@ -114,12 +135,14 @@ pub async fn portable_cases() {
 
     // Every host exposes the same typed failure for an escaped scoped handle;
     // diagnostic text is not a matching contract or a substitute identity.
-    let escaped: Effect<ResourceValue<String>, String> = effect_scope! { body: |scope| {
+    let unit_storage = memory.construction(|error| format!("portable scope storage: {error:?}")).unwrap();
+    let escaped: Effect<ResourceValue<String>, String> = effect_scope! {
+        storage: &unit_storage, execution: &memory.execution, body: |scope| {
         effect_scope_acquire! { scope: scope, acquire: effect_sync! { body: String::new, }, release: |value| {
             effect_resource! { release_sync; body: move || drop(value), }
         }, }
     }, };
-    let actual = escaped.run(Arc::new(())).await;
+    let actual = escaped.run_with_frames(Arc::new(()), memory.frames.try_clone().unwrap()).await;
     assert!(matches!(actual, Exit::Success(_)));
     if let Exit::Success(handle) = actual {
         let failure = handle.with(String::len);
@@ -135,6 +158,8 @@ pub async fn portable_cases() {
             assert_ne!(defect, Defect::new(defect.message()));
         }
     }
+    Ok(())
 }
 
+/// Require at compile time that the supplied workflow future is transferable between threads.
 pub fn assert_send_future(_: impl Future + Send) {}

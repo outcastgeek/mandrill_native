@@ -4,14 +4,18 @@
 //! HTML. Media picker/panel rendering and request parsing belong to later media
 //! owners and use these values without redefining them.
 
-use std::sync::Arc;
 use crate::commands::InputBytes;
+use std::sync::Arc;
 
+type MediaSurfaceNormalizer = Arc<dyn Fn(&[u8]) -> InputBytes + Send + Sync + 'static>;
+
+/// Media surface query and state values shared by media workflows.
 mod helpers;
 pub use self::helpers::{
-    build_media_attachment_manager_from_request, media_create_fragment_path,
-    media_fragment_path, media_picker_fragment_path, media_query_from_request,
-    media_surface_is_inline, parse_media_surface_request, resolve_media_surface_mounts,
+    MediaAttachmentManagerOptions, MediaFragmentTarget,
+    build_media_attachment_manager_from_request, media_create_fragment_path, media_fragment_path,
+    media_picker_fragment_path, media_query_from_request, media_surface_is_inline,
+    parse_media_surface_request, resolve_media_surface_mounts,
 };
 
 use crate::attachments::MediaSurfaceMounts;
@@ -71,14 +75,14 @@ pub struct MediaSurfaceRequest {
 #[derive(Clone, Default)]
 pub struct MediaSurfaceOptions {
     /// Optional scope normalizer.
-    pub normalize_scope: Option<Arc<dyn Fn(&[u8]) -> InputBytes + Send + Sync + 'static>>,
+    pub normalize_scope: Option<MediaSurfaceNormalizer>,
     /// Optional role normalizer.
-    pub normalize_role: Option<Arc<dyn Fn(&[u8]) -> InputBytes + Send + Sync + 'static>>,
+    pub normalize_role: Option<MediaSurfaceNormalizer>,
 }
 
 /// Resolves the surface mounts for one scope.
-pub type MountsResolver =
-    Arc<dyn Fn(&[u8]) -> MediaSurfaceMounts + Send + Sync + 'static>;
+pub type MountsResolver = Arc<dyn Fn(&[u8]) -> MediaSurfaceMounts + Send + Sync + 'static>;
 
+/// Native Datastar replies carrying Maud-authored fragments.
 mod patch;
-pub use patch::{MediaPatch,media_datastar_request,write_media_patch,write_media_patches};
+pub use patch::{MediaPatch, media_datastar_request, write_media_patch, write_media_patches};

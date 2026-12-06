@@ -13,7 +13,7 @@
 use crate::internal::runtime::prepared_graph::{
     PreparedCancellationControl, PreparedCancellationProbe,
 };
-use crate::internal::waiting::{Position, Waiting};
+use crate::internal::waiting::{Position, PreparedWaiting};
 use crate::memory::{
     Bytes, FixedVector, MemoryError, PreparedMemory, RegionId, SharedSlot, SlotLease, SlotPool,
     prepared_notification,
@@ -22,6 +22,7 @@ use crate::{
     Exit, PreparedCancellation, PreparedCancellationSignalWait, PreparedCleanupConfig,
     PreparedPanicPool, PreparedPanicReservation, QueueCapacity, QueueError,
 };
+use std::mem::{ManuallyDrop, MaybeUninit};
 use std::ops::Deref;
 use std::sync::Mutex;
 
@@ -37,35 +38,66 @@ pub struct PreparedQueueCapacity {
 }
 /// An owned payload retaining its actual prepared cell until destruction.
 pub struct PreparedQueueItem<T: Send + 'static> {
-    cell: SlotLease<'static, Option<T>>,
+    /// Unique payload slot released after its initialized item retires.
+    cell: ManuallyDrop<SlotLease<'static, MaybeUninit<T>>>,
 }
 impl<T: Send + 'static> PreparedQueueItem<T> {
+    /// Initializes a reserved cell and transfers it to the item.
+    fn new(mut cell: SlotLease<'static, MaybeUninit<T>>, value: T) -> Self {
+        cell.write(value);
+        Self {
+            cell: ManuallyDrop::new(cell),
+        }
+    }
+
     /// Move out the uniquely owned value and return its now-empty prepared cell.
     #[must_use]
-    #[allow(clippy::expect_used)] // Only a filled cell can create an item.
-    pub fn into_inner(mut self) -> T {
-        self.cell.take().expect("live prepared queue item")
+    pub fn into_inner(self) -> T {
+        let mut item = ManuallyDrop::new(self);
+        // SAFETY: new initialized this unique cell exactly once. Suppressing
+        // the item destructor transfers its sole lease and value exactly once.
+        let cell = unsafe { ManuallyDrop::take(&mut item.cell) };
+        // SAFETY: the value remains initialized until this unique read.
+        let value = unsafe { cell.assume_init_read() };
+        drop(cell);
+        value
     }
 }
 impl<T: Send + 'static> Deref for PreparedQueueItem<T> {
+    /// Initialized payload retained by the queue item.
     type Target = T;
-    #[allow(clippy::expect_used)] // Only a filled payload cell can construct an item.
+    /// Borrows the payload for the life of its unique owner.
     fn deref(&self) -> &T {
-        self.cell.as_ref().expect("live prepared queue item")
+        // SAFETY: only new constructs an item, after initializing its unique
+        // lease; consuming reads require ownership and cannot overlap this borrow.
+        unsafe { self.cell.assume_init_ref() }
     }
 }
 impl<T: Send + 'static> Drop for PreparedQueueItem<T> {
+    /// Destroys the payload before returning the physical cell, even on unwind.
     fn drop(&mut self) {
-        let value = self.cell.take();
-        drop(value);
+        // SAFETY: this destructor takes the item's one initialized lease once;
+        // its ManuallyDrop field will not run another lease destructor.
+        let cell = unsafe { ManuallyDrop::take(&mut self.cell) };
+        // SAFETY: new initialized the value and no consuming read has occurred.
+        let value = unsafe { cell.assume_init_read() };
+        let mut failures = crate::defect::CleanupUnwinds::new();
+        failures.capture(|| drop(value));
+        failures.capture(|| drop(cell));
+        failures.finish();
     }
 }
+/// Cancellation check retained alongside an admitted waiting entry.
 enum Probe {
-    Context(PreparedCancellationProbe),
-    Standalone(PreparedCancellation),
+    /// Consults a prepared execution context.
+    Context(/** Probe tied to the selected prepared execution. */ PreparedCancellationProbe),
+    /// Consults a standalone prepared cancellation source.
+    Standalone(/** Explicit prepared cancellation token. */ PreparedCancellation),
+    /// Always treats the operation as active.
     Uncancelled,
 }
 impl Probe {
+    /// Checks the selected source for a cancellation request.
     fn is_requested(&self) -> bool {
         match self {
             Self::Context(probe) => probe.is_requested(),
@@ -74,15 +106,22 @@ impl Probe {
         }
     }
 }
+/// Cancellation state and wake registration owned by a pending operation.
 enum CancellationControl {
-    Context(PreparedCancellationControl),
+    /// Uses the prepared context's cancellation state and observer.
+    Context(/** Prepared control retaining its wake registration. */ PreparedCancellationControl),
+    /// Skips registration and never requests interruption.
     Uncancelled,
+    /// Retains a standalone token and its admitted observer.
     Standalone {
+        /// Observer reserved before publication of the waiting entry.
         wait: PreparedCancellationSignalWait,
+        /// Source whose persistent request bit is checked.
         token: PreparedCancellation,
     },
 }
 impl CancellationControl {
+    /// Checks for interruption under the selected cancellation policy.
     fn is_requested(&self) -> bool {
         match self {
             Self::Context(control) => control.is_requested(),
@@ -90,6 +129,7 @@ impl CancellationControl {
             Self::Uncancelled => false,
         }
     }
+    /// Registers the poller's waker with the selected notification.
     fn poll(&mut self, cx: &mut std::task::Context<'_>) {
         match self {
             Self::Context(control) => {
@@ -102,29 +142,54 @@ impl CancellationControl {
         }
     }
 }
+/// Shared completion cell for one admitted operation.
 struct Control<O: Send + 'static> {
+    /// Owned outcome transferred at most once to the operation.
     outcome: Mutex<Option<Exit<O, QueueError>>>,
+    /// Event signaled after completing the operation.
     changed: prepared_notification::Event,
 }
+/// Counted slot retaining an operation's completion record.
+type ControlSlot<O> = SharedSlot<'static, Control<O>>;
+/// Retains a completion record with explicit last-owner cleanup.
 struct ControlOwner<O: Send + 'static> {
-    slot: Option<SharedSlot<'static, Control<O>>>,
+    /// Counted control slot whose retirement handler drains any leftover outcome.
+    slot: std::mem::DropGuard<ControlSlot<O>, fn(ControlSlot<O>)>,
+}
+/// Destroys an unclaimed outcome before returning its last slot owner.
+fn retire_control<O: Send + 'static>(slot: ControlSlot<O>) {
+    if let Some(lease) = slot.into_last() {
+        let outcome = lease
+            .outcome
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        let mut failures = crate::defect::CleanupUnwinds::new();
+        failures.capture(|| drop(outcome));
+        failures.capture(|| drop(lease));
+        failures.finish();
+    }
 }
 impl<O: Send + 'static> ControlOwner<O> {
+    /// Retains another counted owner of this completion record.
     fn try_clone(&self) -> Result<Self, MemoryError> {
-        Ok(Self {
-            slot: Some(self.slot.as_ref().ok_or(MemoryError::Closed)?.try_clone()?),
-        })
+        Ok(Self::new(self.slot.try_clone()?))
     }
-    #[allow(clippy::expect_used)] // A live control authority always retains its slot.
-    fn control(&self) -> &Control<O> {
-        self.slot.as_deref().expect("live queue control")
-    }
-    fn same(&self, other: &Self) -> bool {
-        match (&self.slot, &other.slot) {
-            (Some(a), Some(b)) => a.same_slot(b),
-            _ => false,
+    /// Attaches the last-owner retirement handler to a shared control slot.
+    fn new(slot: ControlSlot<O>) -> Self {
+        Self {
+            slot: std::mem::DropGuard::new(slot, retire_control::<O> as fn(ControlSlot<O>)),
         }
     }
+    /// Borrows the shared completion record.
+    fn control(&self) -> &Control<O> {
+        &self.slot
+    }
+    /// Compares the physical identity and generation of the controls.
+    fn same(&self, other: &Self) -> bool {
+        self.slot.same_slot(&other.slot)
+    }
+    /// Takes the published outcome out of the control.
     fn take(&self) -> Option<Exit<O, QueueError>> {
         self.control()
             .outcome
@@ -132,253 +197,310 @@ impl<O: Send + 'static> ControlOwner<O> {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .take()
     }
+    /// Publishes an outcome after removing the unique waiting entry.
     fn set(&self, outcome: Exit<O, QueueError>) {
         let mut current = self
             .control()
             .outcome
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        // A control is checked out empty and its unique Waiting entry is
+        // A control is checked out empty and its unique PreparedWaiting entry is
         // removed before this single completion; no second writer exists.
         debug_assert!(current.is_none());
         *current = Some(outcome);
     }
 }
-impl<O: Send + 'static> Drop for ControlOwner<O> {
-    fn drop(&mut self) {
-        if let Some(lease) = self.slot.take().and_then(SharedSlot::into_last) {
-            let outcome = lease
-                .outcome
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .take();
-            drop(outcome);
-            drop(lease);
-        }
-    }
-}
+/// Producer waiting to transfer an initialized item.
 struct Offer<T: Send + 'static> {
+    /// Payload retained until delivery, buffering, or deferred discard.
     item: PreparedQueueItem<T>,
+    /// Control completed when the queue removes the offer.
     control: ControlOwner<()>,
+    /// Cancellation check used before accepting the offer.
     probe: Probe,
 }
+/// Consumer waiting for an initialized item.
 struct Taker<T: Send + 'static> {
+    /// Control receiving the take result.
     control: ControlOwner<PreparedQueueItem<T>>,
+    /// Cancellation check used before matching a producer.
     probe: Probe,
 }
+/// Logical queue state protected by the queue gate.
 struct State<T: Send + 'static> {
+    /// Buffering policy applied within the selected physical limits.
     capacity: QueueCapacity,
+    /// Retained items in delivery order.
     buffer: FixedVector<'static, PreparedQueueItem<T>>,
-    offers: Waiting<Offer<T>>,
-    takers: Waiting<Taker<T>>,
+    /// Admitted producer entries in FIFO order.
+    offers: PreparedWaiting<Offer<T>>,
+    /// Admitted consumer entries in FIFO order.
+    takers: PreparedWaiting<Taker<T>>,
+    /// Whether shutdown has stopped admission of offers.
     closed: bool,
 }
 // Each notification carries the removed entry's original probe so its final
 // context/node retirement cannot occur under the queue gate.
+/// Deferred completion notification retaining the removed entry's cancellation owner.
 enum Notify<T: Send + 'static> {
-    Offer(ControlOwner<()>, Probe),
-    Take(ControlOwner<PreparedQueueItem<T>>, Probe),
+    /// Wake work for a completed offer.
+    Offer(/** Control whose completion notification is pending. */ ControlOwner<()>, /** Probe retired after notification. */ Probe),
+    /// Wake work for a completed take.
+    Take(/** Control owning the completed take result. */ ControlOwner<PreparedQueueItem<T>>, /** Probe retired after notification. */ Probe),
 }
+/// Bounded work admitted before queue mutation or cleanup.
 struct Scratch<T: Send + 'static> {
+    /// Controls and probes awaiting notification and retirement outside the gate.
     notify: FixedVector<'static, Notify<T>>,
+    /// Items awaiting destruction outside the gate.
     discard: FixedVector<'static, PreparedQueueItem<T>>,
+    /// Backing for independently caught wake and destruction panics.
     panics: FixedVector<'static, PreparedPanicReservation>,
+    /// Captured cleanup defects to append to the exit.
     defects: FixedVector<'static, crate::Defect>,
+    /// Whether a cleanup phase ran without a reserved diagnostic slot.
+    diagnostics_exhausted: bool,
 }
+/// Owns a scratch lease and drains its contents before returning it.
 struct ScratchOwner<T: Send + 'static> {
-    slot: Option<SlotLease<'static, Scratch<T>>>,
+    /// Unique backing for the deferred-work batch.
+    slot: ManuallyDrop<SlotLease<'static, Scratch<T>>>,
 }
+/// One scratch entry selected for retirement.
 enum ScratchDrop<T: Send + 'static> {
-    Notify(Notify<T>),
-    Item(PreparedQueueItem<T>),
-    Panic(PreparedPanicReservation),
-    Defect(crate::Defect),
+    /// Retires notification ownership without delivering another wake.
+    Notify(/** Deferred notification and its control and probe owners. */ Notify<T>),
+    /// Retires an undelivered payload.
+    Item(/** Prepared payload waiting to be discarded. */ PreparedQueueItem<T>),
+    /// Returns an unused panic reservation.
+    Panic(/** Reserved slot for a panic diagnostic. */ PreparedPanicReservation),
+    /// Retires a captured cleanup defect.
+    Defect(/** Captured failure from a deferred phase. */ crate::Defect),
 }
-struct ContinueScratch<'a, T: Send + 'static> {
-    owner: &'a mut ScratchOwner<T>,
-    armed: bool,
-}
-struct ContinuePhase<'a, T: Send + 'static> {
-    owner: &'a mut ScratchOwner<T>,
-    armed: bool,
-}
-impl<T: Send + 'static> Drop for ContinuePhase<'_, T> {
-    fn drop(&mut self) {
-        if self.armed {
-            self.owner.clear_phase();
+/// Retires one entry while retaining any resulting unwind.
+fn retire_scratch_entry<T: Send + 'static>(
+    entry: ScratchDrop<T>,
+    failures: &mut crate::defect::CleanupUnwinds,
+) {
+    match entry {
+        ScratchDrop::Notify(Notify::Offer(control, probe)) => {
+            failures.capture(|| drop(control));
+            failures.capture(|| drop(probe));
         }
-    }
-}
-impl<T: Send + 'static> Drop for ContinueScratch<'_, T> {
-    fn drop(&mut self) {
-        if self.armed {
-            self.owner.clear();
+        ScratchDrop::Notify(Notify::Take(control, probe)) => {
+            failures.capture(|| drop(control));
+            failures.capture(|| drop(probe));
         }
+        ScratchDrop::Item(value) => failures.capture(|| drop(value)),
+        ScratchDrop::Panic(value) => failures.capture(|| drop(value)),
+        ScratchDrop::Defect(value) => failures.capture(|| drop(value)),
     }
 }
 impl<T: Send + 'static> ScratchOwner<T> {
-    #[allow(clippy::expect_used)] // An admitted operation retains its scratch lease until retirement.
+    /// Wraps a scratch slot for ordered retirement.
+    const fn new(slot: SlotLease<'static, Scratch<T>>) -> Self {
+        Self {
+            slot: ManuallyDrop::new(slot),
+        }
+    }
+    /// Borrows the admitted scratch exclusively.
     fn get_mut(&mut self) -> &mut Scratch<T> {
-        self.slot.as_deref_mut().expect("live queue scratch")
+        &mut self.slot
     }
-    fn clear_phase(&mut self) {
+    /// Clears completed-phase work while keeping panic backing reusable.
+    fn clear_phase(&mut self, failures: &mut crate::defect::CleanupUnwinds) {
         loop {
-            let next = self.slot.as_mut().and_then(|slot| {
-                slot.notify
-                    .remove_first()
-                    .map(ScratchDrop::Notify)
-                    .or_else(|| slot.discard.remove_first().map(ScratchDrop::Item))
-                    .or_else(|| slot.defects.remove_first().map(ScratchDrop::Defect))
-            });
+            let slot = &mut *self.slot;
+            let next = slot
+                .notify
+                .remove_first()
+                .map(ScratchDrop::Notify)
+                .or_else(|| slot.discard.remove_first().map(ScratchDrop::Item))
+                .or_else(|| slot.defects.remove_first().map(ScratchDrop::Defect));
             let Some(next) = next else { break };
-            let mut continuation = ContinuePhase {
-                owner: self,
-                armed: true,
-            };
-            match next {
-                ScratchDrop::Notify(value) => drop(value),
-                ScratchDrop::Item(value) => drop(value),
-                ScratchDrop::Defect(value) => drop(value),
-                ScratchDrop::Panic(value) => drop(value),
-            }
-            continuation.armed = false;
+            retire_scratch_entry(next, failures);
         }
-    }
-    fn clear(&mut self) {
-        loop {
-            let next = self.slot.as_mut().and_then(|slot| {
-                slot.notify
-                    .remove_first()
-                    .map(ScratchDrop::Notify)
-                    .or_else(|| slot.discard.remove_first().map(ScratchDrop::Item))
-                    .or_else(|| slot.panics.remove_first().map(ScratchDrop::Panic))
-                    .or_else(|| slot.defects.remove_first().map(ScratchDrop::Defect))
-            });
-            let Some(next) = next else { break };
-            let mut continuation = ContinueScratch {
-                owner: self,
-                armed: true,
-            };
-            match next {
-                ScratchDrop::Notify(value) => drop(value),
-                ScratchDrop::Item(value) => drop(value),
-                ScratchDrop::Panic(value) => drop(value),
-                ScratchDrop::Defect(value) => drop(value),
-            }
-            continuation.armed = false;
-        }
-        drop(self.slot.take());
+        self.slot.diagnostics_exhausted = false;
     }
 }
 impl<T: Send + 'static> Drop for ScratchOwner<T> {
+    /// Drains all retained work and returns scratch even if cleanup unwinds.
     fn drop(&mut self) {
-        self.clear();
+        let mut failures = crate::defect::CleanupUnwinds::new();
+        loop {
+            let slot = &mut *self.slot;
+            let next = slot
+                .notify
+                .remove_first()
+                .map(ScratchDrop::Notify)
+                .or_else(|| slot.discard.remove_first().map(ScratchDrop::Item))
+                .or_else(|| slot.panics.remove_first().map(ScratchDrop::Panic))
+                .or_else(|| slot.defects.remove_first().map(ScratchDrop::Defect));
+            let Some(next) = next else { break };
+            retire_scratch_entry(next, &mut failures);
+        }
+        self.slot.diagnostics_exhausted = false;
+        // SAFETY: this destructor runs once, after draining all phases. The
+        // mandatory lease is taken exactly once and its field cannot drop again.
+        let slot = unsafe { ManuallyDrop::take(&mut self.slot) };
+        failures.capture(|| drop(slot));
+        failures.finish();
     }
 }
+/// Independent admission retained for shutdown and any later discard.
 struct Shutdown<T: Send + 'static> {
-    scratch: SlotLease<'static, Scratch<T>>,
+    /// Scratch lease available to a shutdown phase.
+    scratch: ScratchOwner<T>,
+    /// Reserved cleanup carrier for the next shutdown phase.
     cleanup: crate::CleanupFailures<QueueError>,
+    /// Separate cleanup carrier for a subsequent discard.
     spare: Option<crate::CleanupFailures<QueueError>>,
 }
+/// Admitted operation scratch and cleanup ownership.
 struct Resources<T: Send + 'static> {
+    /// Scratch used to retire changes outside the queue gate.
     scratch: ScratchOwner<T>,
+    /// Cleanup carrier available to aggregate defects.
     cleanup: Option<crate::CleanupFailures<QueueError>>,
 }
 // Keeps the independently preadmitted shutdown batch owned across callbacks
 // and restores it on unwind, without holding either queue or shutdown gate.
+/// Keeps shutdown admission owned across callbacks and restores it on unwind.
 struct ShutdownGuard<'a, T: Send + 'static> {
+    /// Queue gate consulted before restoring shutdown admission.
     state: &'a Mutex<State<T>>,
+    /// Cell receiving reusable shutdown backing.
     owner: &'a Mutex<Option<Shutdown<T>>>,
+    /// Active phase backing to retire or restore on drop.
     resources: Option<Resources<T>>,
+    /// Separate cleanup carrier for a later shutdown phase.
     spare: Option<crate::CleanupFailures<QueueError>>,
+    /// Whether remaining queue state still requires admitted shutdown backing.
     retain: bool,
 }
 impl<T: Send + 'static> Drop for ShutdownGuard<'_, T> {
+    /// Retires phase work and restores reusable backing before resuming an unwind.
     fn drop(&mut self) {
-        let Some(mut resources) = self.resources.take() else {
-            return;
-        };
-        resources.scratch.clear_phase();
-        let Some(cleanup) = resources.cleanup.take().or_else(|| self.spare.take()) else {
-            return;
-        };
-        let state = self
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if !self.retain || (state.closed && state.buffer.is_empty()) {
-            drop(state);
-            return;
+        let mut failures = crate::defect::CleanupUnwinds::new();
+        if let Some(mut resources) = self.resources.take() {
+            // Hold any phase panic until the reusable batch is restored and
+            // both gates are released, including every early-refusal case.
+            resources.scratch.clear_phase(&mut failures);
+            let Resources { scratch, cleanup } = resources;
+            let mut scratch = Some(scratch);
+            let mut cleanup = cleanup.or_else(|| self.spare.take());
+            let mut replaced = None;
+            {
+                let state = self
+                    .state
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if self.retain && !(state.closed && state.buffer.is_empty()) {
+                    match (scratch.take(), cleanup.take()) {
+                        (Some(scratch), Some(cleanup)) => {
+                            let batch = Shutdown {
+                                scratch,
+                                cleanup,
+                                spare: self.spare.take(),
+                            };
+                            replaced = self
+                                .owner
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                .replace(batch);
+                        }
+                        (retained_scratch, retained_cleanup) => {
+                            scratch = retained_scratch;
+                            cleanup = retained_cleanup;
+                        }
+                    }
+                }
+            }
+            failures.capture(|| drop(replaced));
+            failures.capture(|| drop(cleanup));
+            failures.capture(|| drop(scratch));
         }
-        if let Some(scratch) = resources.scratch.slot.take() {
-            let batch = Shutdown {
-                scratch,
-                cleanup,
-                spare: self.spare.take(),
-            };
-            *self
-                .owner
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(batch);
-        }
-        drop(state);
+        let spare = self.spare.take();
+        failures.capture(|| drop(spare));
+        failures.finish();
     }
 }
+/// Drains deferred notifications and payload destruction outside the queue gate.
 struct ChangeDrain<'a, T: Send + 'static> {
+    /// Backing for deferred work and diagnostics.
     scratch: &'a mut Scratch<T>,
+    /// Whether dropping the drain must complete outstanding actions.
     active: bool,
 }
 impl<T: Send + 'static> ChangeDrain<'_, T> {
-    #[allow(clippy::expect_used)] // Admission reserves the proven maximum for this complete operation.
+    /// Runs a cleanup action and captures its panic in the selected inventory.
+    fn capture(&mut self, action: impl FnOnce()) {
+        let panic = self.scratch.panics.remove_first();
+        if panic.is_none() {
+            self.scratch.diagnostics_exhausted = true;
+        }
+        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(action)) {
+            Ok(()) => {
+                if let Some(panic) = panic {
+                    self.scratch.panics.push_reserved(panic);
+                }
+            }
+            Err(payload) => {
+                if let Some(panic) = panic {
+                    self.scratch.defects.push_reserved(panic.capture(payload));
+                } else {
+                    crate::defect::retire_panic_payload(payload);
+                }
+            }
+        }
+    }
+    /// Delivers notifications and retires their owners before discarding payloads.
     fn run(&mut self) {
         while let Some(notification) = self.scratch.notify.remove_first() {
-            let panic = self
-                .scratch
-                .panics
-                .remove_first()
-                .expect("preadmitted notification diagnostic");
-            let result =
-                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match notification {
-                    Notify::Offer(control, probe) => {
-                        control.control().changed.notify_all();
-                        drop(probe);
-                        drop(control);
-                    }
-                    Notify::Take(control, probe) => {
-                        control.control().changed.notify_all();
-                        drop(probe);
-                        drop(control);
-                    }
-                }));
-            match result {
-                Ok(()) => self.scratch.panics.push_reserved(panic),
-                Err(payload) => self.scratch.defects.push_reserved(panic.capture(payload)),
+            // Controls each provision one listener, so notification unwind
+            // cannot wake a second listener. Keep both retirement owners
+            // outside that wake closure and capture their drops separately.
+            match notification {
+                Notify::Offer(control, probe) => {
+                    self.capture(|| control.control().changed.notify_all());
+                    self.capture(|| drop(probe));
+                    self.capture(|| drop(control));
+                }
+                Notify::Take(control, probe) => {
+                    self.capture(|| control.control().changed.notify_all());
+                    self.capture(|| drop(probe));
+                    self.capture(|| drop(control));
+                }
             }
         }
         while let Some(item) = self.scratch.discard.remove_first() {
-            let panic = self
-                .scratch
-                .panics
-                .remove_first()
-                .expect("preadmitted item diagnostic");
-            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(item)));
-            match result {
-                Ok(()) => self.scratch.panics.push_reserved(panic),
-                Err(payload) => self.scratch.defects.push_reserved(panic.capture(payload)),
-            }
+            self.capture(|| drop(item));
         }
         self.active = false;
     }
 }
 impl<T: Send + 'static> Drop for ChangeDrain<'_, T> {
+    /// Completes pending deferred actions if the drain exits early.
     fn drop(&mut self) {
         if self.active {
             self.run();
         }
     }
 }
+/// Transfers cleanup defects and reports diagnostic exhaustion.
+fn append_change_defects<T: Send + 'static, B>(
+    scratch: &mut Scratch<T>,
+    accumulator: &mut crate::PreparedCleanupAccumulator<B, QueueError>,
+) {
+    while let Some(defect) = scratch.defects.remove_first() {
+        accumulator.append_cleanup(Exit::Die(defect));
+    }
+    if std::mem::take(&mut scratch.diagnostics_exhausted) {
+        accumulator.append_cleanup(Exit::Die(MemoryError::UnsupportedRunContract.into()));
+    }
+}
 impl<T: Send + 'static> Resources<T> {
-    #[allow(clippy::expect_used, clippy::unreachable)] // Complete admission and W05 rejoin preserve the reserved cleanup owner.
+    /// Drains deferred changes and combines cleanup defects with the operation outcome.
     fn finish<B>(&mut self, outcome: Exit<B, QueueError>) -> Exit<B, QueueError> {
         let scratch = self.scratch.get_mut();
         ChangeDrain {
@@ -386,39 +508,38 @@ impl<T: Send + 'static> Resources<T> {
             active: true,
         }
         .run();
-        if scratch.defects.is_empty() {
+        if scratch.defects.is_empty() && !scratch.diagnostics_exhausted {
             return outcome;
         }
         match outcome {
             Exit::Success(value) => {
                 if std::mem::needs_drop::<B>() {
-                    let panic = scratch
-                        .panics
-                        .remove_first()
-                        .expect("preadmitted successful-value diagnostic");
-                    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(value))) {
-                        Ok(()) => scratch.panics.push_reserved(panic),
-                        Err(payload) => scratch.defects.push_reserved(panic.capture(payload)),
+                    ChangeDrain {
+                        scratch,
+                        active: false,
                     }
+                    .capture(|| drop(value));
                 } else {
                     drop(value);
                 }
                 let spare = self.cleanup.take();
                 let mut accumulator =
                     match crate::PreparedCleanupAccumulator::rejoin(Exit::Success(()), spare) {
-                        Ok(value) => value,
-                        Err(_) => unreachable!("admitted cleanup owner"),
+                        Ok(accumulator) => accumulator,
+                        Err((_, spare)) => {
+                            self.cleanup = spare;
+                            return Exit::Die(MemoryError::UnsupportedRunContract.into());
+                        }
                     };
-                while let Some(defect) = scratch.defects.remove_first() {
-                    accumulator.append_cleanup(Exit::Die(defect));
-                }
+                append_change_defects(scratch, &mut accumulator);
                 let (result, spare) = accumulator.into_parts();
                 self.cleanup = spare;
                 match result {
+                    Exit::Success(()) => Exit::Die(MemoryError::UnsupportedRunContract.into()),
+                    Exit::Fail(error) => Exit::Fail(error),
+                    Exit::Die(defect) => Exit::Die(defect),
+                    Exit::Interrupted => Exit::Interrupted,
                     Exit::FinalizationFailed(details) => Exit::FinalizationFailed(details),
-                    Exit::Success(()) | Exit::Fail(_) | Exit::Die(_) | Exit::Interrupted => {
-                        unreachable!("nonempty cleanup failures")
-                    }
                 }
             }
             other @ (Exit::Fail(_)
@@ -428,32 +549,76 @@ impl<T: Send + 'static> Resources<T> {
                 let spare = self.cleanup.take();
                 let mut accumulator = match crate::PreparedCleanupAccumulator::rejoin(other, spare)
                 {
-                    Ok(value) => value,
-                    Err(_) => unreachable!("admitted cleanup owner"),
+                    Ok(accumulator) => accumulator,
+                    Err((original, spare)) => {
+                        self.cleanup = spare;
+                        match crate::PreparedCleanupAccumulator::rejoin(original, None) {
+                            Ok(accumulator) => accumulator,
+                            Err((original, _)) => {
+                                let primary = match original {
+                                    Exit::FinalizationFailed(details) => {
+                                        return Exit::FinalizationFailed(details);
+                                    }
+                                    Exit::Fail(error) => crate::PrimaryOutcome::Failed(error),
+                                    Exit::Die(defect) => crate::PrimaryOutcome::Defected(defect),
+                                    Exit::Interrupted => crate::PrimaryOutcome::WasInterrupted,
+                                    Exit::Success(value) => {
+                                        ChangeDrain {
+                                            scratch,
+                                            active: false,
+                                        }
+                                        .capture(|| drop(value));
+                                        return Exit::Die(
+                                            MemoryError::UnsupportedRunContract.into(),
+                                        );
+                                    }
+                                };
+                                return Exit::FinalizationFailed(crate::Finalization {
+                                    primary,
+                                    first: crate::CleanupFailure::ReleaseDefect(
+                                        MemoryError::UnsupportedRunContract.into(),
+                                    ),
+                                    rest: crate::CleanupFailures::new(),
+                                });
+                            }
+                        }
+                    }
                 };
-                while let Some(defect) = scratch.defects.remove_first() {
-                    accumulator.append_cleanup(Exit::Die(defect));
-                }
+                append_change_defects(scratch, &mut accumulator);
                 let (result, spare) = accumulator.into_parts();
-                self.cleanup = spare;
+                if self.cleanup.is_none() {
+                    self.cleanup = spare;
+                }
                 result
             }
         }
     }
 }
+/// Shared queue metadata and separate prepared admission inventories.
 struct QueueState<T: Send + 'static> {
+    /// Gate protecting logical state, buffered payloads, and waiting entries.
     state: Mutex<State<T>>,
-    payloads: SlotPool<'static, Option<T>>,
+    /// Payload inventory shared with escaped items.
+    payloads: SlotPool<'static, MaybeUninit<T>>,
+    /// Completion control inventory for offers.
     offers: SlotPool<'static, Control<()>>,
+    /// Completion control inventory for takes.
     takers: SlotPool<'static, Control<PreparedQueueItem<T>>>,
     // Serialize checkout's pre-gate owner clone, including failed admissions.
+    /// Gate serializing taker control checkout and initial owner retention.
     taker_admission: Mutex<()>,
+    /// Independent scratch inventory for admitted operations.
     scratch: SlotPool<'static, Scratch<T>>,
+    /// Independent shutdown backing and reusable cleanup carrier.
     shutdown: Mutex<Option<Shutdown<T>>>,
+    /// Selected policy and storage for cleanup outcomes.
     cleanup: PreparedCleanupConfig<QueueError>,
+    /// Pool supplying panic diagnostic reservations.
     panics: PreparedPanicPool,
+    /// Limits for payload, producer, and consumer admission.
     capacity: PreparedQueueCapacity,
 }
+/// Listener plus operation and waiting-entry owners for a prepared take.
 type ReservedTaker<T> = (
     prepared_notification::Registration,
     ControlOwner<PreparedQueueItem<T>>,
@@ -461,31 +626,62 @@ type ReservedTaker<T> = (
 );
 /// Prepared FIFO with explicit physical operation and payload limits.
 pub struct PreparedQueue<T: Send + 'static> {
+    /// Counted owner retaining the queue and its inventories.
     state: SharedSlot<'static, QueueState<T>>,
+}
+#[repr(transparent)]
+/// Retains an affine offer factory until invocation or drop.
+struct PendingOfferFactory<F>(/** Pending factory consumed at most once. */ Option<F>);
+impl<F> Drop for PendingOfferFactory<F> {
+    /// Retires a factory that the offer did not invoke.
+    fn drop(&mut self) {
+        let factory = self.0.take();
+        let mut failures = crate::defect::CleanupUnwinds::new();
+        failures.capture(|| drop(factory));
+        failures.finish();
+    }
 }
 /// A preadmitted offer. The candidate factory is consumed only when first polled.
 pub struct PreparedQueueOffer<T: Send + 'static, F: Send + 'static> {
+    /// Completion registration consulted before waiting.
     listener: Option<prepared_notification::Registration>,
+    /// Completion control retained by the offer future.
     control: ControlOwner<()>,
+    /// Queue in which the operation can register or withdraw.
     queue: PreparedQueue<T>,
+    /// Control owner reserved for transfer to the waiting entry.
     entry: Option<ControlOwner<()>>,
+    /// Cancellation check reserved for the waiting entry.
     probe: Option<Probe>,
+    /// Observer and cancellation check owned by the future.
     cancellation: CancellationControl,
-    payload: Option<SlotLease<'static, Option<T>>>,
-    factory: Option<F>,
+    /// Payload cell reserved before evaluating the factory.
+    payload: Option<SlotLease<'static, MaybeUninit<T>>>,
+    /// Factory consumed on first polling after checking cancellation.
+    factory: PendingOfferFactory<F>,
+    /// Adapter mapping factory output into a value or defect.
     apply: fn(F) -> Result<T, crate::Defect>,
+    /// Position of the offer when registered.
     position: Option<Position>,
+    /// Admitted scratch and cleanup for publication or withdrawal.
     resources: Resources<T>,
+    /// Whether the future has transferred its terminal outcome.
     done: bool,
 }
 /// Physical native offer backing held before the candidate factory is supplied.
 #[doc(hidden)]
 pub struct PreparedQueueOfferReservation<T: Send + 'static> {
+    /// Listener registered against the reserved completion control.
     listener: prepared_notification::Registration,
+    /// Control retained by the eventual offer future.
     control: ControlOwner<()>,
+    /// Second control owner reserved for the eventual waiting entry.
     entry: ControlOwner<()>,
-    payload: SlotLease<'static, Option<T>>,
+    /// Uninitialized payload cell reserved before factory installation.
+    payload: SlotLease<'static, MaybeUninit<T>>,
+    /// Queue whose inventories back the offer.
     queue: PreparedQueue<T>,
+    /// Scratch and cleanup reserved before the factory is supplied.
     resources: Resources<T>,
 }
 impl<T: Send + 'static> PreparedQueueOfferReservation<T> {
@@ -500,7 +696,7 @@ impl<T: Send + 'static> PreparedQueueOfferReservation<T> {
             probe: Some(Probe::Uncancelled),
             cancellation: CancellationControl::Uncancelled,
             payload: Some(self.payload),
-            factory: Some(factory),
+            factory: PendingOfferFactory(Some(factory)),
             apply: |factory: F| Ok(factory()),
             position: None,
             resources: self.resources,
@@ -510,29 +706,43 @@ impl<T: Send + 'static> PreparedQueueOfferReservation<T> {
 }
 /// A preadmitted take retaining its result's actual payload cell.
 pub struct PreparedQueueTake<T: Send + 'static> {
+    /// Completion registration retained while the take can wait.
     listener: Option<prepared_notification::Registration>,
+    /// Control owning an accepted item until claimed.
     control: ControlOwner<PreparedQueueItem<T>>,
+    /// Queue supporting registration and cancellation withdrawal.
     queue: PreparedQueue<T>,
+    /// Second control owner available to the waiting entry.
     entry: Option<ControlOwner<PreparedQueueItem<T>>>,
+    /// Cancellation check retained with a queued take.
     probe: Option<Probe>,
+    /// Cancellation observer owned by the future.
     cancellation: CancellationControl,
+    /// Position of the admitted waiting entry.
     position: Option<Position>,
+    /// Scratch and cleanup for completion or withdrawal.
     resources: Resources<T>,
+    /// Whether the take has attempted initial admission.
     started: bool,
+    /// Whether the future has transferred a terminal outcome.
     done: bool,
 }
 /// A native receiver retaining its actual listener, control and cleanup backing
 /// across successful pulls. Dropping it withdraws any pending take.
 #[doc(hidden)]
 pub struct PreparedQueueReceiver<T: Send + 'static> {
+    /// Native take future reused across pulls.
     take: PreparedQueueTake<T>,
+    /// Whether the receiver may reuse its prepared backing.
     rearm: bool,
+    /// Whether the receiver has reached its terminal state.
     terminal: bool,
 }
 // Neither future exposes a structurally pinned field. T remains in its stable
 // prepared payload cell and the affine factory may be moved before invocation.
 impl<T: Send + 'static, F: Send + 'static> Unpin for PreparedQueueOffer<T, F> {}
 impl<T: Send + 'static> Unpin for PreparedQueueTake<T> {}
+/// Admits a control, its listener, and the waiting entry's counted owner.
 fn reserve_control<O: Send + 'static>(
     pool: &SlotPool<'static, Control<O>>,
 ) -> Result<
@@ -545,9 +755,7 @@ fn reserve_control<O: Send + 'static>(
 > {
     let lease = pool.checkout()?;
     let listener = lease.changed.listen()?;
-    let owner = ControlOwner {
-        slot: Some(lease.share()),
-    };
+    let owner = ControlOwner::new(lease.share());
     let entry = owner.try_clone()?;
     Ok((listener, owner, entry))
 }
@@ -559,16 +767,38 @@ pub struct PreparedQueueDemand {
     pub region_bytes: Bytes,
     /// Physical buffer entries for the selected logical policy.
     pub buffer_slots: usize,
-    /// Preadmitted diagnostic authorities per offer, including its factory.
+    /// Three phases per removed taker, plus four for own withdrawal/payload retirement.
+    /// This also covers a factory panic, which terminates before queue changes.
     pub offer_panic_slots: usize,
-    /// Preadmitted diagnostic authorities per take.
+    /// Four phases per removed producer, plus three for own withdrawal.
+    /// A returned-item destructor replaces that withdrawal on the ready path.
     pub take_panic_slots: usize,
-    /// Independently held diagnostic authorities for shutdown.
+    /// Four phases per producer, three per taker, and one per buffered item.
+    /// Drain retains the buffered-item margin for a later Discard.
     pub shutdown_panic_slots: usize,
     /// Separate cleanup buffers for a failing Drain followed by a failing Discard.
     pub shutdown_cleanup_buffers: usize,
 }
+/// Computes the offer diagnostic bound for the configured takers.
+fn offer_diagnostics(takers: usize) -> Result<usize, MemoryError> {
+    // Three phases per removed taker, then an own withdrawal's three phases
+    // and payload discard. A factory panic terminates before these changes.
+    takers
+        .checked_mul(3)
+        .and_then(|n| n.checked_add(4))
+        .ok_or(MemoryError::ArithmeticOverflow)
+}
+/// Computes the take diagnostic bound for the configured producers.
+fn take_diagnostics(producers: usize) -> Result<usize, MemoryError> {
+    // Three phases plus one discarded payload per removed offer, followed by
+    // either own withdrawal's three phases or one returned-item destructor.
+    producers
+        .checked_mul(4)
+        .and_then(|n| n.checked_add(3))
+        .ok_or(MemoryError::ArithmeticOverflow)
+}
 impl<T: Send + 'static> PreparedQueue<T> {
+    /// Serializes the initial retention of a prepared take control.
     fn reserve_taker(&self) -> Result<ReservedTaker<T>, MemoryError> {
         let gate = self
             .state
@@ -582,10 +812,9 @@ impl<T: Send + 'static> PreparedQueue<T> {
         drop(gate);
         result
     }
+    /// Reserves scratch, diagnostics, and cleanup before admission.
     fn reserve_resources(&self, panic_count: usize) -> Result<Resources<T>, MemoryError> {
-        let mut scratch = ScratchOwner {
-            slot: Some(self.state.scratch.checkout()?),
-        };
+        let mut scratch = ScratchOwner::new(self.state.scratch.checkout()?);
         for _ in 0..panic_count {
             scratch
                 .get_mut()
@@ -599,10 +828,21 @@ impl<T: Send + 'static> PreparedQueue<T> {
         })
     }
     /// Compute actual inline/pool demand. Allocator headers and T-owned pointees are additional.
+    ///
+    /// # Errors
+    /// Returns arithmetic overflow, invalid backing layout, or unsupported physical alias demand before preparing the queue.
     pub fn demand(
         logical: QueueCapacity,
         capacity: PreparedQueueCapacity,
     ) -> Result<PreparedQueueDemand, MemoryError> {
+        /// Computes checked inline storage for an array of the record type.
+        fn array<T>(count: usize) -> Result<Bytes, MemoryError> {
+            Ok(Bytes::new(
+                std::alloc::Layout::array::<T>(count)
+                    .map_err(|_| MemoryError::InvalidLayout)?
+                    .size(),
+            ))
+        }
         // Taker-pool handles are private: at most two per physical taker,
         // plus the total physically provisioned notification scratch entries
         // (including one removed into a drain local per scratch), plus the
@@ -627,31 +867,22 @@ impl<T: Send + 'static> PreparedQueue<T> {
         if aliases >= isize::MAX as usize {
             return Err(MemoryError::OwnerLimit);
         }
-        fn array<T>(count: usize) -> Result<Bytes, MemoryError> {
-            Ok(Bytes::new(
-                std::alloc::Layout::array::<T>(count)
-                    .map_err(|_| MemoryError::InvalidLayout)?
-                    .size(),
-            ))
-        }
         let buffer_slots = match logical {
             QueueCapacity::Unbounded => capacity.payloads,
             QueueCapacity::Bounded(limit) => capacity.payloads.min(limit.get()),
             QueueCapacity::Rendezvous => 0,
         };
-        let offer_panic_slots = capacity
-            .takers
-            .checked_add(2)
-            .ok_or(MemoryError::ArithmeticOverflow)?;
-        let take_panic_slots = capacity
-            .producers
-            .checked_mul(2)
-            .and_then(|n| n.checked_add(1))
-            .ok_or(MemoryError::ArithmeticOverflow)?;
+        let offer_panic_slots = offer_diagnostics(capacity.takers)?;
+        let take_panic_slots = take_diagnostics(capacity.producers)?;
         let shutdown_panic_slots = capacity
             .producers
-            .checked_mul(2)
-            .and_then(|n| n.checked_add(capacity.takers))
+            .checked_mul(4)
+            .and_then(|n| {
+                capacity
+                    .takers
+                    .checked_mul(3)
+                    .and_then(|t| n.checked_add(t))
+            })
             .and_then(|n| n.checked_add(buffer_slots))
             .ok_or(MemoryError::ArithmeticOverflow)?;
         let operations = capacity
@@ -676,14 +907,18 @@ impl<T: Send + 'static> PreparedQueue<T> {
             .checked_add(array::<crate::Defect>(panic_slots)?)?
             .checked_mul(scratch_count)?;
         let region_bytes = SlotPool::<QueueState<T>>::storage_bytes(1)?
-            .checked_add(SlotPool::<Option<T>>::storage_bytes(capacity.payloads)?)?
+            .checked_add(SlotPool::<MaybeUninit<T>>::storage_bytes(
+                capacity.payloads,
+            )?)?
             .checked_add(SlotPool::<Control<()>>::storage_bytes(capacity.producers)?)?
             .checked_add(SlotPool::<Control<PreparedQueueItem<T>>>::storage_bytes(
                 capacity.takers,
             )?)?
             .checked_add(prepared_notification::Event::storage_bytes(1)?.checked_mul(operations)?)?
-            .checked_add(Waiting::<Offer<T>>::payload_bytes(capacity.producers)?)?
-            .checked_add(Waiting::<Taker<T>>::payload_bytes(capacity.takers)?)?
+            .checked_add(PreparedWaiting::<Offer<T>>::payload_bytes(
+                capacity.producers,
+            )?)?
+            .checked_add(PreparedWaiting::<Taker<T>>::payload_bytes(capacity.takers)?)?
             .checked_add(array::<PreparedQueueItem<T>>(buffer_slots)?)?
             .checked_add(SlotPool::<Scratch<T>>::storage_bytes(scratch_count)?)?
             .checked_add(scratch_arrays)?;
@@ -697,6 +932,9 @@ impl<T: Send + 'static> PreparedQueue<T> {
         })
     }
     /// Prepare real payload, waiter, scratch and independent shutdown backing.
+    ///
+    /// # Errors
+    /// Returns the actual demand, regional storage, cleanup, panic-slot, or ownership admission refusal before accepting queue operations.
     pub fn prepare(
         memory: &PreparedMemory<'static>,
         region: RegionId,
@@ -731,6 +969,7 @@ impl<T: Send + 'static> PreparedQueue<T> {
                     discard: FixedVector::prepare(memory.allocator(region)?, discard)?,
                     panics: FixedVector::prepare(memory.allocator(region)?, panic_slots)?,
                     defects: FixedVector::prepare(memory.allocator(region)?, panic_slots)?,
+                    diagnostics_exhausted: false,
                 })
             },
         )?;
@@ -740,7 +979,7 @@ impl<T: Send + 'static> PreparedQueue<T> {
         }
         let shutdown_cleanup = cleanup.reserve_failures()?;
         let shutdown_spare = cleanup.reserve_failures()?;
-        let payloads = memory.slots(region, capacity.payloads, |_| Ok(None))?;
+        let payloads = memory.slots(region, capacity.payloads, |_| Ok(MaybeUninit::uninit()))?;
         let offers = memory.slots(region, capacity.producers, |_| {
             Ok(Control {
                 outcome: Mutex::new(None),
@@ -756,8 +995,8 @@ impl<T: Send + 'static> PreparedQueue<T> {
         let state = State {
             capacity: logical,
             buffer: FixedVector::prepare(memory.allocator(region)?, demand.buffer_slots)?,
-            offers: Waiting::prepare(memory, region, capacity.producers)?,
-            takers: Waiting::prepare(memory, region, capacity.takers)?,
+            offers: PreparedWaiting::prepare(memory, region, capacity.producers)?,
+            takers: PreparedWaiting::prepare(memory, region, capacity.takers)?,
             closed: false,
         };
         let mut record = Some(QueueState {
@@ -768,7 +1007,7 @@ impl<T: Send + 'static> PreparedQueue<T> {
             taker_admission: Mutex::new(()),
             scratch,
             shutdown: Mutex::new(Some(Shutdown {
-                scratch: shutdown_scratch,
+                scratch: ScratchOwner::new(shutdown_scratch),
                 cleanup: shutdown_cleanup,
                 spare: Some(shutdown_spare),
             })),
@@ -782,6 +1021,9 @@ impl<T: Send + 'static> PreparedQueue<T> {
         })
     }
     /// Retain the same queue without allocating.
+    ///
+    /// # Errors
+    /// Returns the actual memory refusal if queue ownership cannot be retained.
     pub fn try_clone(&self) -> Result<Self, MemoryError> {
         Ok(Self {
             state: self.state.try_clone()?,
@@ -815,12 +1057,7 @@ impl<T: Send + 'static> PreparedQueue<T> {
         let payload = self.state.payloads.checkout()?;
         let (listener, control, entry) = reserve_control(&self.state.offers)?;
         let queue = self.try_clone()?;
-        let count = self
-            .state
-            .capacity
-            .takers
-            .checked_add(2)
-            .ok_or(MemoryError::ArithmeticOverflow)?;
+        let count = offer_diagnostics(self.state.capacity.takers)?;
         let resources = self.reserve_resources(count)?;
         Ok(PreparedQueueOfferReservation {
             listener,
@@ -836,13 +1073,7 @@ impl<T: Send + 'static> PreparedQueue<T> {
     pub fn take_native(&self) -> Result<PreparedQueueTake<T>, MemoryError> {
         let (listener, control, entry) = self.reserve_taker()?;
         let queue = self.try_clone()?;
-        let count = self
-            .state
-            .capacity
-            .producers
-            .checked_mul(2)
-            .and_then(|n| n.checked_add(1))
-            .ok_or(MemoryError::ArithmeticOverflow)?;
+        let count = take_diagnostics(self.state.capacity.producers)?;
         let resources = self.reserve_resources(count)?;
         Ok(PreparedQueueTake {
             listener: Some(listener),
@@ -868,6 +1099,9 @@ impl<T: Send + 'static> PreparedQueue<T> {
     }
     /// Admit an affine offer under the native context before invoking `factory`.
     #[allow(clippy::result_large_err, clippy::type_complexity)]
+    ///
+    /// # Errors
+    /// Returns actual producer, payload, listener, cleanup, panic-slot, cancellation, or ownership admission refusal with the original context and uninvoked factory.
     pub fn offer_with_context<E: Send + 'static, F: FnOnce() -> T + Send + 'static>(
         &self,
         context: crate::internal::runtime::prepared_graph::FutureContext<E>,
@@ -884,6 +1118,9 @@ impl<T: Send + 'static> PreparedQueue<T> {
     }
     /// Admit a candidate whose environment access may return an existing defect.
     #[allow(clippy::result_large_err, clippy::type_complexity)]
+    ///
+    /// # Errors
+    /// Returns actual producer, payload, listener, cleanup, panic-slot, cancellation, or ownership admission refusal with the original context and uninvoked factory.
     pub fn offer_try_with_context<
         E: Send + 'static,
         F: FnOnce() -> Result<T, crate::Defect> + Send + 'static,
@@ -902,6 +1139,7 @@ impl<T: Send + 'static> PreparedQueue<T> {
         self.offer_context_inner(context, factory, |factory| factory())
     }
     #[allow(clippy::result_large_err, clippy::type_complexity)]
+    /// Admits a prepared offer with cancellation ownership selected by the context.
     fn offer_context_inner<E: Send + 'static, F: Send + 'static>(
         &self,
         context: crate::internal::runtime::prepared_graph::FutureContext<E>,
@@ -920,13 +1158,8 @@ impl<T: Send + 'static> PreparedQueue<T> {
             let payload = self.state.payloads.checkout()?;
             let (listener, control, entry) = reserve_control(&self.state.offers)?;
             let queue = self.try_clone()?;
-            let resources = self.reserve_resources(
-                self.state
-                    .capacity
-                    .takers
-                    .checked_add(2)
-                    .ok_or(MemoryError::ArithmeticOverflow)?,
-            )?;
+            let resources =
+                self.reserve_resources(offer_diagnostics(self.state.capacity.takers)?)?;
             Ok::<_, MemoryError>((probe, payload, listener, control, entry, queue, resources))
         })();
         match admitted {
@@ -939,7 +1172,7 @@ impl<T: Send + 'static> PreparedQueue<T> {
                     probe: Some(Probe::Context(probe)),
                     cancellation: CancellationControl::Context(context.into_cancellation_control()),
                     payload: Some(payload),
-                    factory: Some(factory),
+                    factory: PendingOfferFactory(Some(factory)),
                     apply,
                     position: None,
                     resources,
@@ -951,6 +1184,9 @@ impl<T: Send + 'static> PreparedQueue<T> {
     }
     /// Admit an affine offer using a standalone prepared cancellation token.
     #[allow(clippy::result_large_err)]
+    ///
+    /// # Errors
+    /// Returns actual prepared producer, payload, listener, cancellation, or ownership refusal together with the original uninvoked factory.
     pub fn offer_with<F: FnOnce() -> T + Send + 'static>(
         &self,
         token: &PreparedCancellation,
@@ -963,13 +1199,8 @@ impl<T: Send + 'static> PreparedQueue<T> {
             let payload = self.state.payloads.checkout()?;
             let (listener, control, entry) = reserve_control(&self.state.offers)?;
             let queue = self.try_clone()?;
-            let resources = self.reserve_resources(
-                self.state
-                    .capacity
-                    .takers
-                    .checked_add(2)
-                    .ok_or(MemoryError::ArithmeticOverflow)?,
-            )?;
+            let resources =
+                self.reserve_resources(offer_diagnostics(self.state.capacity.takers)?)?;
             Ok::<_, MemoryError>((
                 probe,
                 cancellation,
@@ -992,7 +1223,7 @@ impl<T: Send + 'static> PreparedQueue<T> {
                     probe: Some(Probe::Standalone(probe)),
                     cancellation: CancellationControl::Standalone { wait, token },
                     payload: Some(payload),
-                    factory: Some(factory),
+                    factory: PendingOfferFactory(Some(factory)),
                     apply: |factory: F| Ok(factory()),
                     position: None,
                     resources,
@@ -1004,6 +1235,9 @@ impl<T: Send + 'static> PreparedQueue<T> {
     }
     /// Admit a take under the native context before starting the operation.
     #[allow(clippy::result_large_err)]
+    ///
+    /// # Errors
+    /// Returns actual taker, listener, cleanup, cancellation, or ownership admission refusal together with the original context.
     pub fn take_with_context<E: Send + 'static>(
         &self,
         context: crate::internal::runtime::prepared_graph::FutureContext<E>,
@@ -1018,13 +1252,7 @@ impl<T: Send + 'static> PreparedQueue<T> {
             let probe = context.try_probe()?;
             let (listener, control, entry) = self.reserve_taker()?;
             let queue = self.try_clone()?;
-            let count = self
-                .state
-                .capacity
-                .producers
-                .checked_mul(2)
-                .and_then(|n| n.checked_add(1))
-                .ok_or(MemoryError::ArithmeticOverflow)?;
+            let count = take_diagnostics(self.state.capacity.producers)?;
             let resources = self.reserve_resources(count)?;
             Ok::<_, MemoryError>((probe, listener, control, entry, queue, resources))
         })();
@@ -1045,19 +1273,16 @@ impl<T: Send + 'static> PreparedQueue<T> {
         }
     }
     /// Admit a take using a standalone prepared cancellation token.
+    ///
+    /// # Errors
+    /// Returns actual prepared taker, listener, cleanup, cancellation, or ownership admission refusal before starting the take.
     pub fn take(&self, token: &PreparedCancellation) -> Result<PreparedQueueTake<T>, MemoryError> {
         let probe = token.try_clone()?;
         let cancellation = token.try_clone()?;
         let wait = token.cancelled()?;
         let (listener, control, entry) = self.reserve_taker()?;
         let queue = self.try_clone()?;
-        let count = self
-            .state
-            .capacity
-            .producers
-            .checked_mul(2)
-            .and_then(|n| n.checked_add(1))
-            .ok_or(MemoryError::ArithmeticOverflow)?;
+        let count = take_diagnostics(self.state.capacity.producers)?;
         let resources = self.reserve_resources(count)?;
         Ok(PreparedQueueTake {
             listener: Some(listener),
@@ -1077,15 +1302,7 @@ impl<T: Send + 'static> PreparedQueue<T> {
     }
 }
 
-// Every entry owns one physically admitted control slot, hence a waiter list
-// cannot reach its prepared capacity while another admitted entry is outside it.
-#[allow(clippy::unreachable)]
-fn insert_waiter<V>(list: &mut Waiting<V>, value: V) -> Position {
-    match list.try_push_back(value) {
-        Ok(position) => position,
-        Err(_) => unreachable!("preadmitted queue control bounds waiter count"),
-    }
-}
+/// Completes a removed offer unsuccessfully and defers payload destruction.
 fn fail_offer<T: Send + 'static>(
     entry: Offer<T>,
     scratch: &mut Scratch<T>,
@@ -1100,6 +1317,7 @@ fn fail_offer<T: Send + 'static>(
     scratch.notify.push_reserved(Notify::Offer(control, probe));
     scratch.discard.push_reserved(item);
 }
+/// Publishes a take result before queuing its notification.
 fn complete_taker<T: Send + 'static>(
     entry: Taker<T>,
     scratch: &mut Scratch<T>,
@@ -1110,6 +1328,7 @@ fn complete_taker<T: Send + 'static>(
         .notify
         .push_reserved(Notify::Take(entry.control, entry.probe));
 }
+/// Removes cancelled offers and returns the oldest active offer.
 fn live_offer<T: Send + 'static>(
     state: &mut State<T>,
     scratch: &mut Scratch<T>,
@@ -1123,6 +1342,7 @@ fn live_offer<T: Send + 'static>(
     }
     None
 }
+/// Completes a producer successfully and transfers its payload to delivery.
 fn complete_offer<T: Send + 'static>(
     entry: Offer<T>,
     scratch: &mut Scratch<T>,
@@ -1136,18 +1356,23 @@ fn complete_offer<T: Send + 'static>(
     scratch.notify.push_reserved(Notify::Offer(control, probe));
     item
 }
-fn permits_buffer(capacity: QueueCapacity, len: usize) -> bool {
+/// Checks whether the logical policy permits another buffered item.
+const fn permits_buffer(capacity: QueueCapacity, len: usize) -> bool {
     match capacity {
         QueueCapacity::Rendezvous => false,
         QueueCapacity::Bounded(max) => len < max.get(),
         QueueCapacity::Unbounded => true,
     }
 }
+/// Outcome of initial admission before polling a waiting entry.
 enum Admission<B> {
-    Ready(Exit<B, QueueError>),
-    Pending(Position),
+    /// Operation completed during admission.
+    Ready(/** Complete exit returned by admission. */ Exit<B, QueueError>),
+    /// Operation registered and awaiting completion or withdrawal.
+    Pending(/** Position identifying the waiting operation. */ Position),
 }
 impl<T: Send + 'static> PreparedQueue<T> {
+    /// Attempts immediate delivery or registers the offer in FIFO order.
     fn admit_offer(
         &self,
         item: PreparedQueueItem<T>,
@@ -1169,8 +1394,12 @@ impl<T: Send + 'static> PreparedQueue<T> {
             };
             scratch.discard.push_reserved(item);
             drop(state);
-            drop(probe);
-            drop(entry);
+            let mut cleanup = ChangeDrain {
+                scratch,
+                active: false,
+            };
+            cleanup.capture(|| drop(probe));
+            cleanup.capture(|| drop(entry));
             return Admission::Ready(exit);
         }
         while let Some(taker) = state.takers.pop_front() {
@@ -1180,29 +1409,54 @@ impl<T: Send + 'static> PreparedQueue<T> {
                 complete_taker(taker, scratch, Exit::Success(item));
                 // This control is not a registered waiter and must not wake.
                 drop(state);
-                drop(probe);
-                drop(entry);
+                let mut cleanup = ChangeDrain {
+                    scratch,
+                    active: false,
+                };
+                cleanup.capture(|| drop(probe));
+                cleanup.capture(|| drop(entry));
                 return Admission::Ready(Exit::Success(()));
             }
         }
         if permits_buffer(state.capacity, state.buffer.len()) {
             state.buffer.push_reserved(item);
             drop(state);
-            drop(probe);
-            drop(entry);
+            let mut cleanup = ChangeDrain {
+                scratch,
+                active: false,
+            };
+            cleanup.capture(|| drop(probe));
+            cleanup.capture(|| drop(entry));
             Admission::Ready(Exit::Success(()))
         } else {
-            Admission::Pending(insert_waiter(
-                &mut state.offers,
-                Offer {
-                    item,
-                    control: entry,
-                    probe,
-                },
-            ))
+            match state.offers.try_push_back(Offer {
+                item,
+                control: entry,
+                probe,
+            }) {
+                Ok(position) => Admission::Pending(position),
+                Err((
+                    error,
+                    Offer {
+                        item,
+                        control,
+                        probe,
+                    },
+                )) => {
+                    drop(state);
+                    let mut cleanup = ChangeDrain {
+                        scratch,
+                        active: false,
+                    };
+                    cleanup.capture(|| drop(item));
+                    cleanup.capture(|| drop(control));
+                    cleanup.capture(|| drop(probe));
+                    Admission::Ready(Exit::Die(error.into()))
+                }
+            }
         }
     }
-    #[allow(clippy::unreachable)] // Each non-pending branch constructs an outcome.
+    /// Attempts immediate delivery or registers the take in FIFO order.
     fn admit_take(
         &self,
         entry: ControlOwner<PreparedQueueItem<T>>,
@@ -1215,7 +1469,7 @@ impl<T: Send + 'static> PreparedQueue<T> {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let outcome = if probe.is_requested() {
-            Some(Exit::Interrupted)
+            Exit::Interrupted
         } else if let Some(item) = state.buffer.remove_first() {
             if !state.closed
                 && let Some(offer) = live_offer(&mut state, scratch)
@@ -1223,24 +1477,34 @@ impl<T: Send + 'static> PreparedQueue<T> {
                 let replacement = complete_offer(offer, scratch);
                 state.buffer.push_reserved(replacement);
             }
-            Some(Exit::Success(item))
+            Exit::Success(item)
         } else if !state.closed {
             if let Some(offer) = live_offer(&mut state, scratch) {
-                Some(Exit::Success(complete_offer(offer, scratch)))
+                Exit::Success(complete_offer(offer, scratch))
             } else {
-                return Admission::Pending(insert_waiter(
-                    &mut state.takers,
-                    Taker {
-                        control: entry,
-                        probe,
-                    },
-                ));
+                return match state.takers.try_push_back(Taker {
+                    control: entry,
+                    probe,
+                }) {
+                    Ok(position) => Admission::Pending(position),
+                    Err((error, Taker { control, probe })) => {
+                        drop(state);
+                        let mut cleanup = ChangeDrain {
+                            scratch,
+                            active: false,
+                        };
+                        cleanup.capture(|| drop(control));
+                        cleanup.capture(|| drop(probe));
+                        Admission::Ready(Exit::Die(error.into()))
+                    }
+                };
             }
         } else {
-            Some(Exit::Fail(QueueError::Shutdown))
+            Exit::Fail(QueueError::Shutdown)
         };
         let drained = state.closed && state.buffer.is_empty();
         drop(state);
+        let mut failures = crate::defect::CleanupUnwinds::new();
         if drained {
             let retired = self
                 .state
@@ -1254,20 +1518,21 @@ impl<T: Send + 'static> PreparedQueue<T> {
                 spare,
             }) = retired
             {
-                drop(ScratchOwner {
-                    slot: Some(scratch),
-                });
-                drop(cleanup);
-                drop(spare);
+                failures.capture(|| drop(scratch));
+                failures.capture(|| drop(cleanup));
+                failures.capture(|| drop(spare));
             }
         }
-        drop(probe);
-        drop(entry);
-        match outcome {
-            Some(value) => Admission::Ready(value),
-            None => unreachable!("take admission produces an outcome"),
-        }
+        let mut cleanup = ChangeDrain {
+            scratch,
+            active: false,
+        };
+        failures.capture(|| cleanup.capture(|| drop(probe)));
+        failures.capture(|| cleanup.capture(|| drop(entry)));
+        failures.finish();
+        Admission::Ready(outcome)
     }
+    /// Withdraws a matching offer and completes it as interrupted.
     fn withdraw_offer(
         &self,
         position: Position,
@@ -1286,6 +1551,7 @@ impl<T: Send + 'static> PreparedQueue<T> {
             fail_offer(entry, scratch, Exit::Interrupted);
         }
     }
+    /// Withdraws a matching take and completes it as interrupted.
     fn withdraw_take(
         &self,
         position: Position,
@@ -1306,26 +1572,50 @@ impl<T: Send + 'static> PreparedQueue<T> {
     }
 }
 
+/// Withdraws any remaining registration and finishes its detached outcome.
+fn finish_detached_offer<T: Send + 'static, F: Send + 'static>(
+    this: &mut PreparedQueueOffer<T, F>,
+) -> Exit<(), QueueError> {
+    if let Some(position) = this.position.take() {
+        this.queue
+            .withdraw_offer(position, &this.control, this.resources.scratch.get_mut());
+    }
+    this.done = true;
+    let outcome = this
+        .control
+        .take()
+        .unwrap_or_else(|| Exit::Die(MemoryError::ConstructionUnbound.into()));
+    this.resources.finish(outcome)
+}
 impl<T: Send + 'static, F: Send + 'static> std::future::Future for PreparedQueueOffer<T, F> {
+    /// Terminal offer exit after queue cleanup.
     type Output = Exit<(), QueueError>;
-    #[allow(clippy::expect_used)] // Every option is taken once, under the future's unique poll authority.
+    /// Evaluates the factory once and waits for the offer outcome.
     fn poll(
         mut self: std::pin::Pin<&mut Self>,
         cx: &mut std::task::Context<'_>,
     ) -> std::task::Poll<Self::Output> {
         let this = &mut *self;
-        if let Some(factory) = this.factory.take() {
+        let Some(listener) = this.listener.as_ref() else {
+            return std::task::Poll::Ready(finish_detached_offer(this));
+        };
+        if let Some(factory) = this.factory.0.take() {
             if this.cancellation.is_requested() {
                 this.done = true;
                 return std::task::Poll::Ready(this.resources.finish(Exit::Interrupted));
             }
-            let panic = this
-                .resources
-                .scratch
-                .get_mut()
-                .panics
-                .remove_first()
-                .expect("admitted factory diagnostic");
+            let (Some(cell), Some(entry), Some(probe), Some(panic)) = (
+                this.payload.take(),
+                this.entry.take(),
+                this.probe.take(),
+                this.resources.scratch.get_mut().panics.remove_first(),
+            ) else {
+                this.done = true;
+                return std::task::Poll::Ready(
+                    this.resources
+                        .finish(Exit::Die(MemoryError::ConstructionUnbound.into())),
+                );
+            };
             let value = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 (this.apply)(factory)
             })) {
@@ -1345,11 +1635,7 @@ impl<T: Send + 'static, F: Send + 'static> std::future::Future for PreparedQueue
                     );
                 }
             };
-            let mut cell = this.payload.take().expect("admitted payload");
-            *cell = Some(value);
-            let item = PreparedQueueItem { cell };
-            let entry = this.entry.take().expect("admitted offer entry");
-            let probe = this.probe.take().expect("admitted offer probe");
+            let item = PreparedQueueItem::new(cell, value);
             match this
                 .queue
                 .admit_offer(item, entry, probe, this.resources.scratch.get_mut())
@@ -1370,15 +1656,18 @@ impl<T: Send + 'static, F: Send + 'static> std::future::Future for PreparedQueue
                         this.position = None;
                         this.done = true;
                         let committed = this.control.take();
-                        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                            drop(committed)
-                        }));
+                        if let Err(payload) =
+                            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                drop(committed);
+                            }))
+                        {
+                            crate::defect::retire_panic_payload(payload);
+                        }
                         return std::task::Poll::Ready(this.resources.finish(result));
                     }
                 }
             }
         }
-        let listener = this.listener.as_ref().expect("admitted listener");
         listener.reset();
         let _ = listener.poll(cx);
         this.cancellation.poll(cx);
@@ -1404,17 +1693,35 @@ impl<T: Send + 'static, F: Send + 'static> std::future::Future for PreparedQueue
     }
 }
 impl<T: Send + 'static> std::future::Future for PreparedQueueTake<T> {
+    /// Terminal take exit carrying the prepared item on success.
     type Output = Exit<PreparedQueueItem<T>, QueueError>;
-    #[allow(clippy::expect_used, clippy::unreachable)] // Options belong to a unique admitted future; cleanup failure cannot become success.
+    /// Admits the take once, then observes completion or cancellation.
     fn poll(
         mut self: std::pin::Pin<&mut Self>,
         cx: &mut std::task::Context<'_>,
     ) -> std::task::Poll<Self::Output> {
         let this = &mut *self;
+        let Some(listener) = this.listener.as_ref() else {
+            if let Some(position) = this.position.take() {
+                this.queue
+                    .withdraw_take(position, &this.control, this.resources.scratch.get_mut());
+            }
+            this.done = true;
+            let outcome = this
+                .control
+                .take()
+                .unwrap_or_else(|| Exit::Die(MemoryError::ConstructionUnbound.into()));
+            return std::task::Poll::Ready(this.resources.finish(outcome));
+        };
         if !this.started {
             this.started = true;
-            let entry = this.entry.take().expect("admitted take entry");
-            let probe = this.probe.take().expect("admitted take probe");
+            let (Some(entry), Some(probe)) = (this.entry.take(), this.probe.take()) else {
+                this.done = true;
+                return std::task::Poll::Ready(
+                    this.resources
+                        .finish(Exit::Die(MemoryError::ConstructionUnbound.into())),
+                );
+            };
             match this
                 .queue
                 .admit_take(entry, probe, this.resources.scratch.get_mut())
@@ -1435,11 +1742,17 @@ impl<T: Send + 'static> std::future::Future for PreparedQueueTake<T> {
                         this.position = None;
                         this.done = true;
                         let committed = this.control.take();
-                        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                            drop(committed)
-                        }));
+                        if let Err(payload) =
+                            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                drop(committed);
+                            }))
+                        {
+                            crate::defect::retire_panic_payload(payload);
+                        }
                         return std::task::Poll::Ready(match this.resources.finish(result) {
-                            Exit::Success(()) => unreachable!("cleanup failure remains a failure"),
+                            Exit::Success(()) => {
+                                Exit::Die(MemoryError::UnsupportedRunContract.into())
+                            }
                             Exit::Fail(error) => Exit::Fail(error),
                             Exit::Die(defect) => Exit::Die(defect),
                             Exit::Interrupted => Exit::Interrupted,
@@ -1449,7 +1762,6 @@ impl<T: Send + 'static> std::future::Future for PreparedQueueTake<T> {
                 }
             }
         }
-        let listener = this.listener.as_ref().expect("admitted listener");
         listener.reset();
         let _ = listener.poll(cx);
         this.cancellation.poll(cx);
@@ -1504,6 +1816,7 @@ impl<T: Send + 'static> PreparedQueueReceiver<T> {
     }
 }
 impl<T: Send + 'static, F: Send + 'static> Drop for PreparedQueueOffer<T, F> {
+    /// Withdraws a pending offer and retires any unclaimed completion.
     fn drop(&mut self) {
         if !self.done {
             if let Some(position) = self.position.take() {
@@ -1515,11 +1828,16 @@ impl<T: Send + 'static, F: Send + 'static> Drop for PreparedQueueOffer<T, F> {
                 drop(self.resources.finish(Exit::Success(())));
             }
             let outcome = self.control.take();
-            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(outcome)));
+            if let Err(payload) =
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(outcome)))
+            {
+                crate::defect::retire_panic_payload(payload);
+            }
         }
     }
 }
 impl<T: Send + 'static> Drop for PreparedQueueTake<T> {
+    /// Withdraws a pending take and retires any unclaimed item.
     fn drop(&mut self) {
         if !self.done {
             if let Some(position) = self.position.take() {
@@ -1528,7 +1846,11 @@ impl<T: Send + 'static> Drop for PreparedQueueTake<T> {
                 drop(self.resources.finish(Exit::Success(())));
             }
             let outcome = self.control.take();
-            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(outcome)));
+            if let Err(payload) =
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(outcome)))
+            {
+                crate::defect::retire_panic_payload(payload);
+            }
         }
     }
 }
@@ -1538,7 +1860,6 @@ impl<T: Send + 'static> PreparedQueue<T> {
     /// The independent shutdown backing is reacquired before any state change;
     /// escaped item cells retain their own physical pool slots.
     #[doc(hidden)]
-    #[allow(clippy::expect_used)] // Complete resources hold their exact reserved fields.
     pub fn rearm_quiescent(&mut self) -> Result<(), MemoryError> {
         if !self.state.is_unique() {
             return Err(MemoryError::Busy);
@@ -1594,22 +1915,25 @@ impl<T: Send + 'static> PreparedQueue<T> {
         {
             return Err(MemoryError::Busy);
         }
-        let cleanup = resources.cleanup.take().expect("reserved shutdown cleanup");
-        let scratch = resources
-            .scratch
-            .slot
-            .take()
-            .expect("reserved shutdown scratch");
+        let Some(cleanup) = resources.cleanup.take() else {
+            return Err(MemoryError::ConstructionUnbound);
+        };
+        let Resources { scratch, .. } = resources;
         *shutdown = Some(Shutdown {
             scratch,
             cleanup,
             spare: Some(spare),
         });
         state.closed = false;
+        drop(shutdown);
+        drop(state);
         Ok(())
     }
     /// Close admission and settle pending operations using independently reserved shutdown backing.
     /// Drain preserves committed buffered items for subsequent takes.
+    ///
+    /// # Errors
+    /// Returns actual independent shutdown backing or ownership admission refusal before changing queue state. Accepted cleanup failures remain in the returned exit.
     pub fn shutdown_now(
         &self,
         mode: crate::QueueShutdown,
@@ -1648,17 +1972,15 @@ impl<T: Send + 'static> PreparedQueue<T> {
             state: &self.state.state,
             owner: &self.state.shutdown,
             resources: Some(Resources {
-                scratch: ScratchOwner {
-                    slot: Some(reserved.scratch),
-                },
+                scratch: reserved.scratch,
                 cleanup: Some(reserved.cleanup),
             }),
             spare: reserved.spare,
             retain: true,
         };
-        #[allow(clippy::expect_used)]
-        // Guard owns resources until its destructor restores or retires them.
-        let resources = guard.resources.as_mut().expect("shutdown resources");
+        let Some(resources) = guard.resources.as_mut() else {
+            return Err(MemoryError::ConstructionUnbound);
+        };
         let mut state = self
             .state
             .state
@@ -1695,5 +2017,156 @@ impl<T: Send + 'static> PreparedQueue<T> {
         let outcome = resources.finish(Exit::Success(()));
         guard.retain = remaining;
         Ok(outcome)
+    }
+}
+
+#[cfg(test)]
+/// Tests panic capture and diagnostic exhaustion during deferred cleanup.
+mod drain_panic_tests {
+    use super::*;
+    use crate::memory::{MemoryPlan, Partition};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::task::{Context, Wake, Waker};
+
+    /// Wake fixture that records delivery and panics.
+    struct PanickingWake(/** Shared count of wake attempts. */ Arc<AtomicUsize>);
+    impl Wake for PanickingWake {
+        /// Records attempted delivery before raising the test panic.
+        fn wake(self: Arc<Self>) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            panic!("queue wake panic");
+        }
+    }
+    /// Payload fixture that records destruction and panics.
+    struct PanickingItem(/** Shared count of destructor executions. */ Arc<AtomicUsize>);
+    impl Drop for PanickingItem {
+        /// Records retirement before raising the test panic.
+        fn drop(&mut self) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            panic!("queue item drop panic");
+        }
+    }
+
+    #[test]
+    /// Checks that diagnostic exhaustion does not skip remaining actions.
+    fn change_drain_without_diagnostic_runs_remaining_actions_and_marks_exhaustion()
+    -> Result<(), MemoryError> {
+        let region = RegionId(0);
+        let bytes = Bytes::new(256 * 1024);
+        let partitions = [Partition {
+            id: region,
+            capacity: bytes,
+        }];
+        let memory = MemoryPlan::new(bytes, &partitions)?
+            .metadata(region)?
+            .prepare()?;
+        let mut scratch = Scratch::<u8> {
+            notify: FixedVector::prepare(memory.allocator(region)?, 1)?,
+            discard: FixedVector::prepare(memory.allocator(region)?, 1)?,
+            panics: FixedVector::prepare(memory.allocator(region)?, 1)?,
+            defects: FixedVector::prepare(memory.allocator(region)?, 1)?,
+            diagnostics_exhausted: false,
+        };
+        let actions = AtomicUsize::new(0);
+        let mut drain = ChangeDrain {
+            scratch: &mut scratch,
+            active: false,
+        };
+        drain.capture(|| std::panic::resume_unwind(Box::new("missing diagnostic callback panic")));
+        drain.capture(|| {
+            actions.fetch_add(1, Ordering::SeqCst);
+        });
+        drop(drain);
+        assert_eq!(actions.load(Ordering::SeqCst), 1);
+        assert!(scratch.diagnostics_exhausted);
+        assert!(scratch.defects.is_empty());
+        assert!(scratch.panics.is_empty());
+        assert!(scratch.notify.is_empty());
+        assert!(scratch.discard.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    /// Checks that wake and payload destruction panics are captured independently.
+    fn notification_wake_and_final_item_drop_panics_are_captured_independently()
+    -> Result<(), MemoryError> {
+        let region = RegionId(0);
+        let bytes = Bytes::new(256 * 1024);
+        let partitions = [Partition {
+            id: region,
+            capacity: bytes,
+        }];
+        let memory = MemoryPlan::new(bytes, &partitions)?
+            .metadata(region)?
+            .prepare()?;
+        let panics = crate::PreparedPanicPool::prepare(
+            &memory,
+            region,
+            crate::PreparedPanicConfig {
+                slots: 3,
+                bytes_per_message: Bytes::new(64),
+                overflow: crate::PanicMessageOverflow::Utf8Prefix,
+            },
+        )?;
+        let payloads = memory.slots(region, 1, |_| Ok(MaybeUninit::<PanickingItem>::uninit()))?;
+        let controls = memory.slots(region, 1, |_| {
+            Ok(Control {
+                outcome: Mutex::new(None::<Exit<PreparedQueueItem<PanickingItem>, QueueError>>),
+                changed: prepared_notification::Event::prepare(&memory, region, 1)?,
+            })
+        })?;
+        let wakes = Arc::new(AtomicUsize::new(0));
+        let drops = Arc::new(AtomicUsize::new(0));
+        let payload = payloads.checkout()?;
+        let control = ControlOwner::new(controls.checkout()?.share());
+        control.set(Exit::Success(PreparedQueueItem::new(
+            payload,
+            PanickingItem(Arc::clone(&drops)),
+        )));
+        let listener = control.control().changed.listen()?;
+        let waker = Waker::from(Arc::new(PanickingWake(Arc::clone(&wakes))));
+        assert!(listener.poll(&mut Context::from_waker(&waker)).is_pending());
+        let mut scratch = Scratch {
+            notify: FixedVector::prepare(memory.allocator(region)?, 1)?,
+            discard: FixedVector::prepare(memory.allocator(region)?, 1)?,
+            panics: FixedVector::prepare(memory.allocator(region)?, 3)?,
+            defects: FixedVector::prepare(memory.allocator(region)?, 3)?,
+            diagnostics_exhausted: false,
+        };
+        for _ in 0..3 {
+            scratch.panics.push_reserved(panics.try_reserve()?);
+        }
+        scratch
+            .notify
+            .push_reserved(Notify::Take(control, Probe::Uncancelled));
+        ChangeDrain {
+            scratch: &mut scratch,
+            active: true,
+        }
+        .run();
+        assert_eq!(wakes.load(Ordering::SeqCst), 1);
+        assert_eq!(drops.load(Ordering::SeqCst), 1);
+        assert_eq!(scratch.defects.len(), 2);
+        assert_eq!(
+            scratch
+                .defects
+                .as_slice()
+                .first()
+                .map(crate::Defect::message),
+            Some("queue wake panic")
+        );
+        assert_eq!(
+            scratch
+                .defects
+                .as_slice()
+                .get(1)
+                .map(crate::Defect::message),
+            Some("queue item drop panic")
+        );
+        assert!(scratch.notify.is_empty());
+        assert_eq!(controls.active(), 0);
+        assert_eq!(payloads.active(), 0);
+        Ok(())
     }
 }

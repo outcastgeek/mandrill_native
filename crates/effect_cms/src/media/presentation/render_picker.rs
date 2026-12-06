@@ -1,15 +1,33 @@
-use maud::{html,Markup};
+use super::render::{MediaRenderContext, attrs, get_form, hidden, media_button, post_form};
+use super::{
+    MediaPickerItemVM, MediaPickerPageVM, MediaPickerPaginationProps, MediaPickerRenderOptions,
+    js_string, media_picker_dismiss_action, media_picker_mount_clear_action,
+    media_picker_sort_value, media_scroll_lock_action, media_scroll_unlock_when_idle_action,
+};
+use maud::{Markup, html};
 use web_components::components::shared;
-use web_components::components::unstyled::{heading,emptystate,badge};
-use web_components::components::unstyled::{dialog,icons,input,select};
-use super::*;
-use super::render::{attrs,hidden,get_form,post_form,media_button,MediaRenderContext};
+use web_components::components::unstyled::{badge, emptystate, heading};
+use web_components::components::unstyled::{dialog, icons, input, select};
 
-pub fn media_picker(c:MediaRenderContext<'_>,p:&MediaPickerPageVM,o:&MediaPickerRenderOptions)->Markup {
-    let id=format!("{}-dialog",p.root_id);
-    let dismiss=format!("{}; {}",media_picker_dismiss_action("mediaPickerOpen",&p.root_id),media_picker_focus_fallback_action(&p.target_id,&p.role_default));
-    let payload=|| o.attachment_payload_inputs.as_ref().map(|f|f(&p.current_attachments)).unwrap_or_default();
-    let content=html! {
+#[must_use]
+/// Renders the modal picker with filters, selection controls and attachment submission.
+pub fn media_picker(
+    c: MediaRenderContext<'_>,
+    p: &MediaPickerPageVM,
+    o: &MediaPickerRenderOptions,
+) -> Markup {
+    let id = format!("{}-dialog", p.root_id);
+    let dismiss = format!(
+        "{}; {}",
+        media_picker_dismiss_action("mediaPickerOpen", &p.root_id),
+        media_picker_focus_fallback_action(&p.target_id, &p.role_default)
+    );
+    let payload = || {
+        o.attachment_payload_inputs
+            .as_ref()
+            .map_or_default(|f| f(&p.current_attachments))
+    };
+    let content = html! {
         div class="flex shrink-0 items-start justify-between gap-3 border-b border-border px-5 py-4" {
             div class="flex min-w-0 items-start gap-3" {
                 span class="mt-0.5 flex h-8 w-8 shrink-0 items-center justify-center rounded-md bg-primary/10 text-primary" {(icons::GridFourFilled(&icons::IconProps{class:"w-4 h-4".into(),..Default::default()}))}
@@ -40,7 +58,7 @@ pub fn media_picker(c:MediaRenderContext<'_>,p:&MediaPickerPageVM,o:&MediaPicker
                 @else {div class="media-ui-picker-grid" {@for item in &p.items {(media_picker_grid_card(p,item,o))}}}
             }
             div class="shrink-0 border-t border-border bg-card px-5 py-4" {div class="flex flex-wrap items-center justify-between gap-4" {
-                @if let Some(pagination)=&o.pagination {(pagination(MediaPickerPaginationProps{form_id:p.filter_form_id.clone(),page:p.page,page_size:p.page_size,total:p.total,pages:p.pages,item_count:p.items.len() as i64,previous_label:c.t("common.pagination.previous"),next_label:c.t("common.pagination.next"),class:"flex-1 flex flex-wrap items-center justify-between gap-4 min-w-0".into()}))}
+                @if let Some(pagination)=&o.pagination {(pagination(MediaPickerPaginationProps{form_id:p.filter_form_id.clone(),page:p.page,page_size:p.page_size,total:p.total,pages:p.pages,item_count:i64::try_from(p.items.len()).unwrap_or(i64::MAX),previous_label:c.t("common.pagination.previous"),next_label:c.t("common.pagination.next"),class:"flex-1 flex flex-wrap items-center justify-between gap-4 min-w-0".into()}))}
                 div class="flex flex-wrap items-center gap-2" {
                     (media_button(html!{(c.t("common.cancel"))},"button",shared::VARIANT_GHOST,"text-muted-foreground hover:bg-muted hover:text-foreground",attrs(&[("data-on:click",&dismiss)]),false))
                     (media_button(html!{(c.t("media.picker.attach_selected"))},"submit",shared::VARIANT_PRIMARY,"shadow-none",attrs(&[("form",&p.attach_form_id)]),false))
@@ -48,20 +66,60 @@ pub fn media_picker(c:MediaRenderContext<'_>,p:&MediaPickerPageVM,o:&MediaPicker
             }}
         }))
     };
-    html!{div data-signals=(&p.signals) data-on:load=(media_scroll_lock_action()) {
+    html! {div data-signals=(&p.signals) data-on:load=(media_scroll_lock_action()) {
         (dialog::Dialog(&dialog::DialogProps{id:id.clone(),open:true,signal:"mediaPickerOpen".into(),class:"media-ui-overlay z-[1000001]".into(),role:"dialog".into(),aria_label:c.t("media.picker.title"),..Default::default()},html!{
             (dialog::DialogOverlay(&dialog::DialogOverlayProps{dialog_id:id.clone(),class:"z-[1000002] bg-background/70 backdrop-blur-sm".into(),attributes:attrs(&[("style","z-index:1000002;"),("data-on:click",&dismiss)])}))
-            (dialog::DialogContent(&dialog::DialogContentProps{dialog_id:id.clone(),size:shared::SIZE_LG,disable_full_width:true,class:"media-ui-picker-dialog z-[1000003] flex flex-col overflow-hidden rounded-[0.95rem] border border-border bg-card p-0 shadow-xl".into(),attributes:attrs(&[("style","z-index:1000003;")]),..Default::default()},content))
+            (dialog::DialogContent(&dialog::DialogContentProps{dialog_id:id,size:shared::SIZE_LG,disable_full_width:true,class:"media-ui-picker-dialog z-[1000003] flex flex-col overflow-hidden rounded-[0.95rem] border border-border bg-card p-0 shadow-xl".into(),attributes:attrs(&[("style","z-index:1000003;")]),..Default::default()},content))
         }))
     }}
 }
-pub fn media_picker_hidden_fields(p:&MediaPickerPageVM)->Markup {html!{@for (k,v) in [("root_id",&p.root_id),("create_root_id",&p.create_root_id),("scope",&p.scope),("target",&p.target_id),("owner_form_id",&p.owner_form_id),("owner_content_id",&p.owner_content_id),("role",&p.role_default)] {(hidden(k,v))}}}
-pub fn media_picker_state_hidden_fields(p:&MediaPickerPageVM)->Markup {html!{(hidden("search",&p.search))(hidden("kind",&p.kind))(hidden("status",&p.status))(hidden("sort",&media_picker_sort_value(&p.sort)))}}
-fn media_picker_grid_card(p:&MediaPickerPageVM,item:&MediaPickerItemVM,o:&MediaPickerRenderOptions)->Markup {html!{label id=(format!("{}-choice-{}",p.root_id,item.id)) class=(&item.card_class) data-media-selected=(&item.selected_attr) data-media-card="true" {input class="sr-only peer" type=(&item.selection_type) name=(&item.selection_name) value=(&item.id) form=(&p.attach_form_id) checked[item.checked] disabled[item.disabled]; @if let Some(card)=&o.item_card {(card(item.clone()))} @else {div class="min-w-0 flex-1 space-y-1 px-2.5 py-2 pointer-events-none" {p class="truncate text-[0.72rem] font-medium leading-[1.05rem] text-foreground" {(item.title.trim())} p class="truncate text-[0.64rem] text-muted-foreground" {(item.meta.trim())}}}}}}
-pub fn media_picker_focus_fallback_action(section_id:&str,role:&str)->String {format!("queueMicrotask(() => {{ if (document.activeElement === document.body) {{ document.getElementById('{}')?.querySelector('[aria-controls=\"{}-body\"]')?.focus(); }} }})",js_string(section_id),if role.trim()=="hero"{"hero"}else{"additional"})}
-pub fn media_picker_return_focus(section_id:&str,role:&str)->Markup {let action=format!("queueMicrotask(() => {{ const target = document.querySelector('.media-ui-picker-dialog [data-media-picker-create]') || document.getElementById('{}')?.querySelector('[aria-controls=\"{}-body\"]'); target?.focus(); el.remove(); }}); {}",js_string(section_id),if role.trim()=="hero"{"hero"}else{"additional"},media_scroll_unlock_when_idle_action());html!{span hidden data-effect=(action) {}}}
+#[must_use]
+/// Carries the picker mount, target, owner and role through a form submission.
+pub fn media_picker_hidden_fields(p: &MediaPickerPageVM) -> Markup {
+    html! {@for (k,v) in [("root_id",&p.root_id),("create_root_id",&p.create_root_id),("scope",&p.scope),("target",&p.target_id),("owner_form_id",&p.owner_form_id),("owner_content_id",&p.owner_content_id),("role",&p.role_default)] {(hidden(k,v))}}
+}
+#[must_use]
+/// Carries the current search, kind, status and sort selections through a form submission.
+pub fn media_picker_state_hidden_fields(p: &MediaPickerPageVM) -> Markup {
+    html! {(hidden("search",&p.search))(hidden("kind",&p.kind))(hidden("status",&p.status))(hidden("sort",&media_picker_sort_value(&p.sort)))}
+}
+fn media_picker_grid_card(
+    p: &MediaPickerPageVM,
+    item: &MediaPickerItemVM,
+    o: &MediaPickerRenderOptions,
+) -> Markup {
+    html! {label id=(format!("{}-choice-{}",p.root_id,item.id)) class=(&item.card_class) data-media-selected=(&item.selected_attr) data-media-card="true" {input class="sr-only peer" type=(&item.selection_type) name=(&item.selection_name) value=(&item.id) form=(&p.attach_form_id) checked[item.checked] disabled[item.disabled]; @if let Some(card)=&o.item_card {(card(item.clone()))} @else {div class="min-w-0 flex-1 space-y-1 px-2.5 py-2 pointer-events-none" {p class="truncate text-[0.72rem] font-medium leading-[1.05rem] text-foreground" {(item.title.trim())} p class="truncate text-[0.64rem] text-muted-foreground" {(item.meta.trim())}}}}}
+}
+#[must_use]
+/// Queues focus on the matching attachment section when closing the picker leaves focus on the document body.
+pub fn media_picker_focus_fallback_action(section_id: &str, role: &str) -> String {
+    format!(
+        "queueMicrotask(() => {{ if (document.activeElement === document.body) {{ document.getElementById('{}')?.querySelector('[aria-controls=\"{}-body\"]')?.focus(); }} }})",
+        js_string(section_id),
+        if role.trim() == "hero" {
+            "hero"
+        } else {
+            "additional"
+        }
+    )
+}
+#[must_use]
+/// Renders a one-shot hook that restores focus to the picker or its originating attachment section.
+pub fn media_picker_return_focus(section_id: &str, role: &str) -> Markup {
+    let action = format!(
+        "queueMicrotask(() => {{ const target = document.querySelector('.media-ui-picker-dialog [data-media-picker-create]') || document.getElementById('{}')?.querySelector('[aria-controls=\"{}-body\"]'); target?.focus(); el.remove(); }}); {}",
+        js_string(section_id),
+        if role.trim() == "hero" {
+            "hero"
+        } else {
+            "additional"
+        },
+        media_scroll_unlock_when_idle_action()
+    );
+    html! {span hidden data-effect=(action) {}}
+}
 
-/// Picker-specific focus target; generic button styling remains owned by web_components.
+/// Picker-specific focus target; generic button styling remains owned by `web_components`.
 fn media_picker_create_button(c: MediaRenderContext<'_>) -> Markup {
     let props = web_components::components::unstyled::button::ButtonProps {
         button_type: "submit", variant: shared::VARIANT_OUTLINE, size: shared::SIZE_SM,

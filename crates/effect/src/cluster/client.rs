@@ -21,11 +21,11 @@ use std::sync::{Arc, Mutex};
 /// - `Backend`: Backend-specific error or provider type.
 pub enum ClusterClientError<Backend> {
     /// The request failed its declared schema validation. Retains the `SchemaIssue` detail.
-    RequestSchema(SchemaIssue),
+    RequestSchema(/** Diagnostic for the request that failed schema validation. */ SchemaIssue),
     /// The reply failed its declared schema validation. Retains the `SchemaIssue` detail.
-    ReplySchema(SchemaIssue),
+    ReplySchema(/** Diagnostic for the recorded reply that failed schema validation. */ SchemaIssue),
     /// RPC framing or envelope validation failed. Retains the `RpcWireError` detail.
-    Wire(RpcWireError),
+    Wire(/** Framing or envelope failure detected before typed handling. */ RpcWireError),
     /// The provider may have accepted the request before acknowledgement was
     /// lost. Reconcile by stable request ID before deciding to submit again.
     UncertainAcceptance {
@@ -35,7 +35,7 @@ pub enum ClusterClientError<Backend> {
         source: Backend,
     },
     /// The selected store rejected or failed the operation. Retains the `Backend` detail.
-    Store(Backend),
+    Store(/** Failure supplied by the message store backing this client. */ Backend),
     /// The required reply frame is missing.
     MissingReplyFrame,
     /// Unexpected additional reply frames were present.
@@ -64,10 +64,11 @@ pub enum ClusterPoll<A, E> {
         disposition: MessageDisposition,
     },
     /// The operation completed and its outcome is available. Carries `Result<A, E>`.
-    Completed(Result<A, E>),
+    Completed(/** Typed operation outcome decoded from the recorded reply. */ Result<A, E>),
 }
 
 /// A typed client for submitting addressed messages and observing recorded replies.
+///
 /// only records work; a separate owner/runner performs execution. Observer
 /// cancellation never changes the saved message's execution state.
 ///
@@ -214,7 +215,7 @@ where
                 kind: RpcEnvelopeKind::Request,
                 sequence: None,
                 payload,
-                metadata: Default::default(),
+                metadata: std::collections::BTreeMap::default(),
             }
             .encode(policy)
             .map_err(ClusterClientError::Wire)?
@@ -236,7 +237,7 @@ where
                 policy: acceptance,
             };
             let request = Mutex::new(Some(request));
-            let error_request = request_id.clone();
+            let error_request = request_id;
             let store = service! { env: |env: &R| env.cluster_message_store(), }?;
                 let request = request
                     .lock()
@@ -245,7 +246,7 @@ where
                 match request {
                     Some(request) => effect_provide_some! { program: effect_map_error! { program: store
                         .accept(request), map: {
-                            let error_request = error_request.clone();
+                            let error_request = error_request;
                             move |source| ClusterClientError::UncertainAcceptance {
                                 request: error_request.clone(),
                                 source,
@@ -301,9 +302,7 @@ where
                 },
                 project: |_: &R| (),
             }?;
-                        let result = if !observed.chunks.is_empty() {
-                            Err(ClusterClientError::UnexpectedChunks)
-                        } else {
+                        let result = if observed.chunks.is_empty() {
                             match observed.reply {
                                 Some(reply) => decode_reply(&operation, &call, &reply, policy)
                                     .map(ClusterPoll::Completed),
@@ -311,6 +310,8 @@ where
                                     disposition: observed.disposition,
                                 }),
                             }
+                        } else {
+                            Err(ClusterClientError::UnexpectedChunks)
                         };
             crate::effect_from_result! { once; result: result, }?
         }

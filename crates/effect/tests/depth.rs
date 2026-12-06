@@ -9,6 +9,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 #[path = "support/drive.rs"]
 mod drive;
 
+/// Builds a deferred recursive effect that returns the terminal fixture value at zero depth.
 fn recursion(remaining: usize) -> Effect<usize, ()> {
     {
         let __dsl_factory = move || {
@@ -24,6 +25,7 @@ fn recursion(remaining: usize) -> Effect<usize, ()> {
 
 thread_local! { static THREAD_GRAPH: std::cell::RefCell<Option<Effect<usize, ()>>> = const { std::cell::RefCell::new(None) }; }
 
+/// Constructs a deep chain of increments to exercise iterative bind execution.
 fn graph() -> Effect<usize, ()> {
     let mut program = effect_sync! { body: { let __dsl_value = 0; move || __dsl_value }, };
     for _ in 0..100_000 {
@@ -37,22 +39,23 @@ fn graph() -> Effect<usize, ()> {
 }
 
 #[test]
+/// Verify deep effect graphs execute in an isolated process without overflowing its stack.
 fn deep_graphs_in_subprocess() -> Result<(), Box<dyn std::error::Error>> {
     if std::env::var_os("EFFECT_DEPTH_CHILD").is_some() {
         // Match the existing 100,000-link continuation stress workload for
         // linked cancellation propagation and destruction, not runtime policy.
-        let root = Cancellation::new();
+        let root = Cancellation::try_new()?;
         let mut leaf = root.clone();
         for _ in 0..100_000 {
-            leaf = leaf.child();
+            leaf = leaf.try_child()?;
         }
         assert!(root.request());
         assert!(leaf.is_requested());
         drop(root);
         drop(leaf);
-        let mut unrequested = Cancellation::new();
+        let mut unrequested = Cancellation::try_new()?;
         for _ in 0..100_000 {
-            unrequested = unrequested.child();
+            unrequested = unrequested.try_child()?;
         }
         drop(unrequested);
 
@@ -64,7 +67,7 @@ fn deep_graphs_in_subprocess() -> Result<(), Box<dyn std::error::Error>> {
             block_on(recursion(100_000).run(Arc::new(()))),
             Exit::Success(42)
         );
-        let token = Cancellation::new();
+        let token = Cancellation::try_new()?;
         assert!(token.request());
         assert_eq!(
             block_on(
@@ -151,13 +154,81 @@ fn deep_graphs_in_subprocess() -> Result<(), Box<dyn std::error::Error>> {
         assert_eq!(released.load(Ordering::SeqCst), 10_000);
         drop(bracketed);
 
+        // Each of the simultaneously live scopes owns its registration,
+        // terminal publication and protected cleanup before the inner scope starts.
+        const SCOPE_DEPTH: usize = 10_000;
+        use effect::memory::{Bytes, MemoryPlan, Partition, RegionId, RunFrames};
+        let region = RegionId::named("deep-scope-fixture");
+        // Fund the distinct fixed payload layouts plus their per-cell backing
+        // charges and scope/cleanup/panic metadata for all live scopes.
+        let capacity = Bytes::new(1024 * 1024 * 1024);
+        let memory = MemoryPlan::new(
+            capacity,
+            &[Partition {
+                id: region,
+                capacity,
+            }],
+        )
+        .unwrap()
+        .metadata(region)
+        .unwrap()
+        .alignment(64)
+        .unwrap()
+        .prepare()
+        .unwrap();
+        let layout = std::alloc::Layout::from_size_align(2048, 64).unwrap();
+        let recipes = memory.frames(region, SCOPE_DEPTH * 6, layout).unwrap();
+        // Each live scope retains 25 work frames including its close bundle,
+        // context, continuation and finalizer controls. Fund an extra frame per
+        // scope plus root admission; bodies use 2 KiB interpreter transitions.
+        // Each finalizer also preadmits its protected cancellation state.
+        let frames = RunFrames::new(
+            memory
+                .frames(region, SCOPE_DEPTH * 26 + 16, layout)
+                .unwrap(),
+            memory.frames(region, SCOPE_DEPTH * 3, layout).unwrap(),
+        )
+        .unwrap()
+        .with_cancellation(&memory, region, SCOPE_DEPTH + 16, 16)
+        .unwrap();
+        let cleanup = effect::PreparedCleanupConfig::new(
+            effect::PreparedCleanupPool::<()>::prepare(&memory, region, SCOPE_DEPTH * 2 + 1, 1)
+                .unwrap(),
+            memory
+                .frames(
+                    region,
+                    SCOPE_DEPTH * 2 + 1,
+                    effect::PreparedCleanupPool::<()>::frame_layout(),
+                )
+                .unwrap(),
+        );
+        let panics = effect::PreparedPanicPool::prepare(
+            &memory,
+            region,
+            effect::PreparedPanicConfig {
+                slots: SCOPE_DEPTH * 2,
+                bytes_per_message: Bytes::new(128),
+                overflow: effect::PanicMessageOverflow::Utf8Prefix,
+            },
+        )
+        .unwrap();
+        let scopes = effect_scope! {
+            prepare_pool; memory: &memory, metadata: region, scopes: SCOPE_DEPTH,
+            limits: effect::PreparedScopeLimits { finalizers: 1, segments: 0 },
+            callbacks: memory.frames(region, SCOPE_DEPTH, layout).unwrap(), cleanup: cleanup, panic_diagnostics: panics,
+        }.unwrap();
+        let execution =
+            effect_scope! { prepare_execution; scopes: &scopes, frames: &frames, }.unwrap();
+        let storage = effect! { construction; pool: &recipes, on_capacity: |error| panic!("deep scope capacity: {error}"), }.unwrap();
+        let _sealed = memory.seal();
         let scoped_releases = Arc::new(AtomicUsize::new(0));
         let mut scoped: Effect<usize, ()> =
             effect_sync! { body: { let __dsl_value = 42; move || __dsl_value }, };
-        for _ in 0..10_000 {
+        for _ in 0..SCOPE_DEPTH {
             let inner = scoped;
             let witness = Arc::clone(&scoped_releases);
             scoped = effect_scope! {
+            storage: &storage, execution: &execution,
             body: move |scope| {
                             let witness = Arc::clone(&witness);
                             let registration = effect_finalizer! { release; scope: scope, release: move || {
@@ -175,8 +246,14 @@ fn deep_graphs_in_subprocess() -> Result<(), Box<dyn std::error::Error>> {
                         },
             };
         }
-        assert_eq!(block_on(scoped.run(Arc::new(()))), Exit::Success(42));
-        assert_eq!(scoped_releases.load(Ordering::SeqCst), 10_000);
+        assert_eq!(
+            block_on(scoped.run_with_frames(Arc::new(()), frames.try_clone().unwrap())),
+            Exit::Success(42),
+            "deep scope pools: recipes={:?}; runtime={:?}",
+            recipes.usage(),
+            frames.usage()
+        );
+        assert_eq!(scoped_releases.load(Ordering::SeqCst), SCOPE_DEPTH);
         drop(scoped);
 
         let iterations = Arc::new(AtomicUsize::new(0));
@@ -194,9 +271,9 @@ fn deep_graphs_in_subprocess() -> Result<(), Box<dyn std::error::Error>> {
         // This would monopolize a poll forever without cooperative handoff.
         // Keep the proof in this bounded subprocess so a regression is fatal
         // only to the child, rather than hanging the integration-test runner.
-        let token = Arc::new(Cancellation::new());
+        let token = Arc::new(Cancellation::try_new()?);
         let request = Arc::clone(&token);
-        let entered = Cancellation::new();
+        let entered = Cancellation::try_new()?;
         let witness = entered.clone();
         let forever: Effect<(), (), Cancellation> = effect! { while_loop; guard: || true, body: move || {
             let witness = witness.clone();

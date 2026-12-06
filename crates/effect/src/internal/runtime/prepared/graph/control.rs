@@ -1,10 +1,19 @@
 //! Concrete dynamic-description contracts; both exclusive branch shapes and all
 //! producer/terminal captures are physically reserved before a producer runs.
-use super::*;
+use super::{
+    AssertUnwindSafe, Bytes, Consume, Continuation, Demand, Description, Environment, Exit, Finish,
+    FramePool, FrameReservation, Invoke, Layout, MemoryError, Once, PhantomData, PreparedMemory,
+    PreparedRunContext, RegionId, Spec, Step, Transition, catch_unwind, output_origin_reserve,
+    output_origin_shape,
+};
+/// Lazy description factory invoked only when its admitted operation is dispatched.
 pub struct Defer<F, N> {
+    /// Callback that constructs the next concrete operation.
     factory: F,
+    /// Tracks type relationships without storing an additional value.
     marker: PhantomData<fn() -> N>,
 }
+/// Construct a lazy prepared factory description without invoking its callback.
 pub fn defer<F, N>(factory: F) -> Defer<F, N>
 where
     N: Description,
@@ -21,25 +30,37 @@ where
     F: FnOnce() -> N + Send + 'static,
 {
 }
+/// Reserved factory entry and child-description state for deferred execution.
 pub struct DeferredAdmission<F, N: Description, V: Send + 'static>
 where
     F: FnOnce() -> N + Send + 'static,
 {
+    /// Entry backing used when dispatch starts the operation.
     entry: FrameReservation<'static, DeferredEntry<F, N, V>>,
+    /// Admitted controls carried into the next execution phase.
     controls: DeferredControls<N, V>,
 }
+/// Admission and failure controls for invoking a deferred factory.
 struct DeferredControls<N: Description, V: Send + 'static> {
+    /// Continuation or linked record reached after this state.
     next: N::Admission<V>,
+    /// Reserved publication backing used when this phase fails.
     failed: FrameReservation<'static, Invoke<N::Value, N::Error>>,
+    /// Execution context retained across this operation.
     context: PreparedRunContext<V, N::Error>,
+    /// Optional reservation for a panic diagnostic from this operation.
     panic: Option<crate::PreparedPanicReservation>,
 }
+/// Owns the deferred factory until the evaluator invokes it.
 struct DeferredEntry<F, N: Description, V: Send + 'static>
 where
     F: FnOnce() -> N + Send + 'static,
 {
+    /// Callback that constructs the next concrete operation.
     factory: F,
+    /// Continuation that receives the completed operation outcome.
     finish: Finish<N::Value, N::Error>,
+    /// Admitted controls carried into the next execution phase.
     controls: DeferredControls<N, V>,
 }
 impl<F, N, V> Consume<(), Step> for DeferredEntry<F, N, V>
@@ -48,6 +69,7 @@ where
     F: FnOnce() -> N + Send + 'static,
     V: Send + 'static,
 {
+    /// Consume this retained state and perform its typed handoff.
     fn consume(self, (): ()) -> Step {
         let next = if self.controls.context.is_cancelled() {
             Err(Exit::Interrupted)
@@ -76,11 +98,17 @@ where
     N: Description,
     F: FnOnce() -> N + Send + 'static,
 {
+    /// Success value produced by this description.
     type Value = N::Value;
+    /// Expected failure type carried by this description.
     type Error = N::Error;
+    /// Environment required by this description.
     type Env = N::Env;
+    /// Per-invocation ownership reserved before dispatch.
     type Admission<V: Send + 'static> = DeferredAdmission<F, N, V>;
+    /// Reusable provisioned backing required by this description.
     type Storage = N::Storage;
+    /// Provision reusable backing for the selected invocation capacity.
     fn provision<V: Send + 'static>(
         memory: &PreparedMemory<'static>,
         region: RegionId,
@@ -91,9 +119,14 @@ where
         let _ = cleanup;
         N::provision::<V>(memory, region, capacity, frames, cleanup)
     }
-    fn storage_bytes<V: Send + 'static>(capacity: usize, layout: Layout) -> Result<Bytes, MemoryError> {
+    /// Compute the bytes needed for the selected backing capacity.
+    fn storage_bytes<V: Send + 'static>(
+        capacity: usize,
+        layout: Layout,
+    ) -> Result<Bytes, MemoryError> {
         N::storage_bytes::<V>(capacity, layout)
     }
+    /// Compute the concrete per-invocation storage demand for this description.
     fn shape<V: Send + 'static>() -> Result<Demand, MemoryError> {
         let demand: Result<Demand, MemoryError> = (|| {
             N::shape::<V>()?
@@ -103,9 +136,11 @@ where
         })();
         demand?.add(output_origin_shape::<Self::Env, V, Self::Error>())
     }
+    /// Count the finalizer entries needed from the enclosing scope.
     fn scope_finalizers() -> Result<usize, MemoryError> {
         N::scope_finalizers()
     }
+    /// Admit the operation using the enclosing scope and its cleanup context.
     fn reserve_scoped<V: Send + 'static>(
         frames: &FramePool<'static>,
         storage: &Self::Storage,
@@ -144,6 +179,7 @@ where
             Err(error) => Err(error),
         }
     }
+    /// Reserve the concrete backing needed to admit this operation.
     fn reserve<V: Send + 'static>(
         frames: &FramePool<'static>,
         storage: &Self::Storage,
@@ -173,6 +209,7 @@ where
             Err(error) => Err(error),
         }
     }
+    /// Start the description with its matching admission and result continuation.
     fn dispatch<V: Send + 'static>(
         self,
         admission: Self::Admission<V>,
@@ -188,14 +225,19 @@ where
         )))
     }
 }
+/// Typed choice between alternative concrete graph descriptions.
 pub enum Branch<L, R> {
-    Left(L),
-    Right(R),
+    /// Selected left-hand branch and its concrete description.
+    Left(#[doc = "Concrete description selected for the left branch."] L),
+    /// Selected right-hand branch and its concrete description.
+    Right(#[doc = "Concrete description selected for the right branch."] R),
 }
-pub fn branch_left<L, R>(left: L) -> Branch<L, R> {
+/// Construct the typed left branch without running its description.
+pub const fn branch_left<L, R>(left: L) -> Branch<L, R> {
     Branch::Left(left)
 }
-pub fn branch_right<L, R>(right: R) -> Branch<L, R> {
+/// Construct the typed right branch without running its description.
+pub const fn branch_right<L, R>(right: R) -> Branch<L, R> {
     Branch::Right(right)
 }
 impl<L, R> Description for Branch<L, R>
@@ -209,11 +251,17 @@ where
     L: Description,
     R: Description<Value = L::Value, Error = L::Error, Env = L::Env>,
 {
+    /// Success value produced by this description.
     type Value = L::Value;
+    /// Expected failure type carried by this description.
     type Error = L::Error;
+    /// Environment required by this description.
     type Env = L::Env;
+    /// Per-invocation ownership reserved before dispatch.
     type Admission<V: Send + 'static> = (L::Admission<V>, R::Admission<V>);
+    /// Reusable provisioned backing required by this description.
     type Storage = (L::Storage, R::Storage);
+    /// Provision reusable backing for the selected invocation capacity.
     fn provision<V: Send + 'static>(
         memory: &PreparedMemory<'static>,
         region: RegionId,
@@ -227,18 +275,26 @@ where
             R::provision::<V>(memory, region, capacity, frames, cleanup)?,
         ))
     }
-    fn storage_bytes<V: Send + 'static>(capacity: usize, layout: Layout) -> Result<Bytes, MemoryError> {
-        L::storage_bytes::<V>(capacity, layout)?.checked_add(R::storage_bytes::<V>(capacity, layout)?)
+    /// Compute the bytes needed for the selected backing capacity.
+    fn storage_bytes<V: Send + 'static>(
+        capacity: usize,
+        layout: Layout,
+    ) -> Result<Bytes, MemoryError> {
+        L::storage_bytes::<V>(capacity, layout)?
+            .checked_add(R::storage_bytes::<V>(capacity, layout)?)
     }
+    /// Compute the concrete per-invocation storage demand for this description.
     fn shape<V: Send + 'static>() -> Result<Demand, MemoryError> {
         let demand: Result<Demand, MemoryError> = (|| L::shape::<V>()?.add(R::shape::<V>()?))();
         demand?.add(output_origin_shape::<Self::Env, V, Self::Error>())
     }
+    /// Count the finalizer entries needed from the enclosing scope.
     fn scope_finalizers() -> Result<usize, MemoryError> {
         L::scope_finalizers()?
             .checked_add(R::scope_finalizers()?)
             .ok_or(MemoryError::ArithmeticOverflow)
     }
+    /// Admit the operation using the enclosing scope and its cleanup context.
     fn reserve_scoped<V: Send + 'static>(
         frames: &FramePool<'static>,
         storage: &Self::Storage,
@@ -279,6 +335,7 @@ where
             Err(error) => Err(error),
         }
     }
+    /// Reserve the concrete backing needed to admit this operation.
     fn reserve<V: Send + 'static>(
         frames: &FramePool<'static>,
         storage: &Self::Storage,
@@ -303,6 +360,7 @@ where
             Err(error) => Err(error),
         }
     }
+    /// Start the description with its matching admission and result continuation.
     fn dispatch<V: Send + 'static>(
         self,
         admission: Self::Admission<V>,

@@ -10,20 +10,35 @@ use std::sync::Arc;
 // These field names and tags define the interoperable RPC envelope format.
 // They are protocol vocabulary, not application-configured policies.
 pub(super) mod wire {
+    /// Envelope property carrying the stable operation identifier.
     pub const OPERATION: &str = "operation";
+    /// Envelope property carrying the operation wire version.
     pub const REVISION: &str = "revision";
+    /// Envelope property carrying the call correlation identity.
     pub const CALL: &str = "call";
+    /// Envelope property selecting the message role.
     pub const KIND: &str = "kind";
+    /// Envelope property containing the operation payload.
     pub const PAYLOAD: &str = "payload";
+    /// Envelope property containing application metadata fields.
     pub const METADATA: &str = "metadata";
+    /// Envelope property carrying ordered stream sequence information.
     pub const SEQUENCE: &str = "sequence";
+    /// Wire tag identifying an operation request.
     pub const REQUEST: &str = "request";
+    /// Wire tag identifying a successful unary result.
     pub const SUCCESS: &str = "success";
+    /// Wire tag identifying a declared domain failure.
     pub const DOMAIN_ERROR: &str = "domain_error";
+    /// Wire tag identifying one streaming result item.
     pub const STREAM_CHUNK: &str = "stream_chunk";
+    /// Wire tag identifying the terminal streaming result.
     pub const STREAM_END: &str = "stream_end";
+    /// Wire tag identifying an acknowledgement message.
     pub const ACKNOWLEDGE: &str = "acknowledge";
+    /// Wire tag identifying a cancellation message.
     pub const CANCEL: &str = "cancel";
+    /// Envelope properties required for every wire message.
     pub const REQUIRED_FIELDS: &[&str] = &[OPERATION, REVISION, CALL, KIND, PAYLOAD, METADATA];
 }
 
@@ -48,6 +63,9 @@ impl RpcCallId {
     ///
     /// # Returns
     /// Type: `Result<Self, RpcCallIdError>`.
+    ///
+    /// # Errors
+    /// Returns an empty-identity or invalid-character error for an unsupported call identifier.
     pub fn new(value: impl Into<Arc<str>>) -> Result<Self, RpcCallIdError> {
         let value = value.into();
         Self::validate(&value)?;
@@ -58,7 +76,7 @@ impl RpcCallId {
         if value.trim().is_empty() {
             return Err(RpcCallIdError::Empty);
         }
-        if value.chars().any(|character| character.is_control()) {
+        if value.chars().any(char::is_control) {
             return Err(RpcCallIdError::InvalidCharacter);
         }
         Ok(())
@@ -200,6 +218,9 @@ impl RpcEnvelope {
     ///
     /// # Returns
     /// Type: `Result<FrameParts, RpcWireError>`.
+    ///
+    /// # Errors
+    /// Returns sequence, envelope JSON, metadata, or frame-limit encoding failure.
     pub fn encode(self, policy: RpcEnvelopePolicy) -> Result<FrameParts, RpcWireError> {
         validate_sequence(self.kind, self.sequence)?;
         let mut metadata = serde_json::Map::new();
@@ -246,6 +267,9 @@ impl RpcEnvelope {
     ///
     /// # Returns
     /// Type: `Result<Self, RpcWireError>`.
+    ///
+    /// # Errors
+    /// Returns strict JSON, envelope shape, identity, version, kind, sequence, or metadata validation failure.
     pub fn decode(payload: &[u8], policy: RpcEnvelopePolicy) -> Result<Self, RpcWireError> {
         if payload.len() > policy.json.bytes.get() {
             return Err(RpcWireError::Json(SchemaIssue::new(
@@ -342,7 +366,7 @@ impl RpcEnvelope {
 ///
 /// # Returns
 /// Type: `Result<(), RpcWireError>`.
-pub(super) fn validate_sequence(
+pub(super) const fn validate_sequence(
     kind: RpcEnvelopeKind,
     sequence: Option<NonZeroU64>,
 ) -> Result<(), RpcWireError> {
@@ -392,6 +416,9 @@ impl RpcEnvelopeDecoder {
     /// Type: `Result<Vec<RpcEnvelope>, RpcWireFailure>`.
     // SchemaIssue retains prepared child storage; boxing the error would allocate.
     #[allow(clippy::result_large_err)]
+    ///
+    /// # Errors
+    /// Returns the actual frame or envelope decoding failure together with envelopes already completed from this input.
     pub fn push(&mut self, bytes: &[u8]) -> Result<Vec<RpcEnvelope>, RpcWireFailure> {
         if self.poisoned {
             return Err(RpcWireFailure {

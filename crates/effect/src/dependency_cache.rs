@@ -8,18 +8,20 @@ use crate::{
 use crate::{cache, effect, effect_die, effect_map, effect_map_error};
 use std::num::NonZeroUsize;
 use std::sync::Arc;
+/// Prepared dependency vectors, payload cells, and cache storage.
 mod prepared;
 pub use prepared::{
     PreparedDependencies, PreparedDependencyCache, PreparedDependencyPayloadIndex,
-    PreparedDependencyPolicy, PreparedDependencyPool, PreparedDependencyStorage, PreparedDependencyValue,
-    PreparedDependencyWriter,
+    PreparedDependencyPolicy, PreparedDependencyPool, PreparedDependencyStorage,
+    PreparedDependencyValue, PreparedDependencyWriter,
 };
+/// Application-defined dependency identity comparison retained by the cache.
 type Equal<A> = Arc<dyn Fn(&A, &A) -> bool + Send + Sync>;
 /// Loader failures and explicit admission or dependency-width rejections.
 #[derive(Debug, PartialEq, Eq)]
 pub enum DependencyCacheError<E> {
     /// The application loader failed with its original typed error.
-    Load(E),
+    Load(/** Original application loader error. */ E),
     /// A successful load or replacement supplied too many dependency identities.
     DependencyCapacity {
         /// Caller-supplied dependency count limit.
@@ -33,7 +35,7 @@ pub enum DependencyCacheError<E> {
         maximum: usize,
     },
     /// Selected physical cache metadata refused a reservation.
-    Memory(crate::memory::MemoryError),
+    Memory(/** Exact physical cache metadata refusal. */ crate::memory::MemoryError),
 }
 /// A shared loaded payload and the dependency identities used to invalidate it.
 pub struct DependencyValue<A: Send + 'static, D> {
@@ -91,19 +93,25 @@ pub struct DependencyCache<
     A: Send + 'static,
     E: Send + 'static,
 > {
+    /// Underlying keyed cache retaining values with their dependency identities.
     cache: Cache<K, DependencyValue<A, D>, DependencyCacheError<E>>,
+    /// Equality policy used during dependency invalidation.
     equal: Equal<D>,
+    /// Explicit bound on identities attached to one cached value.
     maximum_dependencies: NonZeroUsize,
 }
-impl<K: Send + Sync + 'static, D: Send + Sync + 'static, A: Send + 'static, E: Send + 'static> Clone
-    for DependencyCache<K, D, A, E>
+impl<K: Send + Sync + 'static, D: Send + Sync + 'static, A: Send + 'static, E: Send + 'static>
+    DependencyCache<K, D, A, E>
 {
-    fn clone(&self) -> Self {
-        Self {
-            cache: self.cache.clone(),
+    ///
+    /// # Errors
+    /// Returns a memory error if retaining the underlying cache ownership fails.
+    pub fn try_clone(&self) -> Result<Self, crate::memory::MemoryError> {
+        Ok(Self {
+            cache: self.cache.try_clone()?,
             equal: Arc::clone(&self.equal),
             maximum_dependencies: self.maximum_dependencies,
-        }
+        })
     }
 }
 impl<K: Send + Sync + 'static, D: Send + Sync + 'static, A: Send + 'static, E: Send + 'static>
@@ -144,6 +152,7 @@ impl<K: Send + Sync + 'static, D: Send + Sync + 'static, A: Send + 'static, E: S
         Self::make_with_policy(scope, policy, Some(index), load)
     }
 
+    /// Build the dependency loader with its explicit dependency-width and admission policies.
     fn make_with_policy<R: HasClock + HasTaskSpawner + Send + Sync + 'static>(
         scope: Scope<SharedValue<DependencyCacheError<E>>>,
         policy: DependencyCachePolicy<K, D, A, E>,
@@ -207,7 +216,9 @@ impl<K: Send + Sync + 'static, D: Send + Sync + 'static, A: Send + 'static, E: S
     }
 
     /// Select the same fixed storage for an active-coalescing cache with no retention.
-    pub fn make_coalescing_with_prepared_index<R: HasClock + HasTaskSpawner + Send + Sync + 'static>(
+    pub fn make_coalescing_with_prepared_index<
+        R: HasClock + HasTaskSpawner + Send + Sync + 'static,
+    >(
         scope: Scope<SharedValue<DependencyCacheError<E>>>,
         policy: DependencyCacheCoalescingPolicy<K, D>,
         index: PreparedDependencyCacheIndex<K, D, A, E>,
@@ -216,6 +227,7 @@ impl<K: Send + Sync + 'static, D: Send + Sync + 'static, A: Send + 'static, E: S
         Self::make_coalescing_with_policy(scope, policy, Some(index), load)
     }
 
+    /// Build a coalescing loader while preserving explicit dependency identity comparison.
     fn make_coalescing_with_policy<R: HasClock + HasTaskSpawner + Send + Sync + 'static>(
         scope: Scope<SharedValue<DependencyCacheError<E>>>,
         policy: DependencyCacheCoalescingPolicy<K, D>,
@@ -279,21 +291,22 @@ impl<K: Send + Sync + 'static, D: Send + Sync + 'static, A: Send + 'static, E: S
                     }
             }
         };
-        let cache = match index {
-            Some(index) => cache! {
+        let cache = if let Some(index) = index {
+            cache! {
                 scope: scope,
                 config: config,
                 options: options,
                 prepared_index: index,
                 on_capacity: DependencyCacheError::Memory,
                 load_shared: load,
-            },
-            None => cache! {
+            }
+        } else {
+            cache! {
                 scope: scope,
                 config: config,
                 options: options,
                 load_shared: load,
-            },
+            }
         };
         effect_map! { program: cache, map: move |cache| Self {
             cache,
@@ -311,14 +324,17 @@ impl<K: Send + Sync + 'static, D: Send + Sync + 'static, A: Send + 'static, E: S
         key: K,
     ) -> Effect<CacheLookup<A>, SharedValue<DependencyCacheError<E>>, R> {
         let lookup = self.cache.get_observed(key);
+        let errors = self.cache.memory_mapper();
         effect! {
+            let errors = errors.clone();
             let lookup = lookup.clone();
             let lookup = lookup?;
-            match lookup.value.with(|value| value.value.clone()) {
-                Ok(value) => CacheLookup {
+            match lookup.value.with(|value| value.value.try_clone()) {
+                Ok(Ok(value)) => CacheLookup {
                     value,
                     observation: lookup.observation,
                 },
+                Ok(Err(error)) => crate::effect! { from_exit_once; exit: errors.map(error).exit(), }?,
                 Err(defect) => effect_die! { defect: defect, }?,
             }
         }
@@ -341,14 +357,19 @@ impl<K: Send + Sync + 'static, D: Send + Sync + 'static, A: Send + 'static, E: S
         key: K,
     ) -> Effect<Option<SharedValue<A>>, SharedValue<DependencyCacheError<E>>, R> {
         let lookup = self.cache.try_get(key);
+        let errors = self.cache.memory_mapper();
         effect! {
+            let errors = errors.clone();
             let lookup = lookup.clone();
             let value = lookup?;
             match value
-                .map(|value| value.with(|value| value.value.clone()))
+                .map(|value| value.with(|value| value.value.try_clone()))
                 .transpose()
             {
-                Ok(value) => value,
+                Ok(value) => match value.transpose() {
+                    Ok(value) => value,
+                    Err(error) => crate::effect! { from_exit_once; exit: errors.map(error).exit(), }?,
+                },
                 Err(defect) => effect_die! { defect: defect, }?,
             }
         }
@@ -399,15 +420,15 @@ impl<K: Send + Sync + 'static, D: Send + Sync + 'static, A: Send + 'static, E: S
             if pending {
                 return true;
             }
-            match value {
-                None => true,
-                Some(value) => match value.with(|value| Arc::clone(&value.dependencies)) {
-                    Ok(dependencies) => dependencies
-                        .iter()
-                        .any(|candidate| equal(candidate, &dependency)),
-                    Err(_) => true,
-                },
-            }
+            value.is_none_or(|value| {
+                value
+                    .with(|value| Arc::clone(&value.dependencies))
+                    .map_or(true, |dependencies| {
+                        dependencies
+                            .iter()
+                            .any(|candidate| equal(candidate, &dependency))
+                    })
+            })
         })
     }
     /// Lazily remove all entries and settle their owned producer cleanup.

@@ -1,3 +1,5 @@
+//! Neomorphic skeleton markup built on the unstyled component contracts.
+
 #![allow(non_snake_case)]
 #![allow(clippy::needless_pass_by_value)]
 
@@ -11,6 +13,7 @@ pub use base::{
     SkeletonText,
 };
 
+/// Registry entries identifying the renderers exported by this module.
 pub const COMPONENTS: &[ComponentInfo] = &[
     ComponentInfo {
         family: "neomorphism",
@@ -60,6 +63,7 @@ pub const COMPONENTS: &[ComponentInfo] = &[
 ];
 
 #[must_use]
+/// Clones the base properties and merges component classes with the caller's classes.
 fn addNeomorphClasses(props: &SkeletonProps) -> SkeletonProps {
     let mut props = props.clone();
     props.class = shared::build_classes(&[props.class.as_str(), "skeleton-loader"]);
@@ -67,12 +71,14 @@ fn addNeomorphClasses(props: &SkeletonProps) -> SkeletonProps {
 }
 
 #[must_use]
+/// Renders `Skeleton` using the base markup with this family's styling applied.
 pub fn Skeleton(props: &SkeletonProps) -> Markup {
     let neo_props = addNeomorphClasses(props);
     base::Skeleton(&neo_props)
 }
 
 #[must_use]
+/// Renders neomorph card markup.
 pub fn NeomorphCard(animated: bool) -> Markup {
     html! {
         div class="neomorph-card p-6 space-y-4" role="status" aria-label="Loading" {
@@ -93,6 +99,7 @@ pub fn NeomorphCard(animated: bool) -> Markup {
 }
 
 #[must_use]
+/// Renders neomorph list markup.
 pub fn NeomorphList(items: i32, animated: bool) -> Markup {
     html! {
         div class="space-y-4" role="status" aria-label="Loading list" {
@@ -110,8 +117,10 @@ pub fn NeomorphList(items: i32, animated: bool) -> Markup {
 }
 
 #[cfg(test)]
+/// Rendering and property contract checks for this module.
 mod tests {
     use super::*;
+    /// Asserts no placeholder markers in rendered HTML, reporting the output on failure.
     fn assert_no_placeholder_markers(html: &str) {
         assert!(
             !html.contains("data-family="),
@@ -128,6 +137,7 @@ mod tests {
     }
 
     #[test]
+    /// Verifies registry matches neomorphism source components.
     fn registry_matches_neomorphism_source_components() {
         assert_eq!(COMPONENTS.len(), 9);
         assert!(
@@ -183,6 +193,7 @@ mod tests {
     }
 
     #[test]
+    /// Verifies wrapped components render unstyled html with neomorphism classes.
     fn wrapped_components_render_unstyled_html_with_neomorphism_classes() {
         let html = Skeleton(&SkeletonProps::default()).into_string();
         assert_no_placeholder_markers(&html);
@@ -196,6 +207,7 @@ mod tests {
     }
 
     #[test]
+    /// Verifies neomorphism only components render html without generated stub markers.
     fn neomorphism_only_components_render_html_without_generated_stub_markers() {
         let html = NeomorphCard(true).into_string();
         assert_no_placeholder_markers(&html);

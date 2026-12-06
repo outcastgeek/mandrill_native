@@ -19,14 +19,14 @@ use syn::{parenthesized, parse_quote};
 /// One inert named field, ordered call or explicit inline callback.
 enum Entry {
     /// Named typed configuration expression, including extracted callback functions.
-    Field(Ident, Expr),
+    Field(#[doc = "Configuration field name carrying its original span."] Ident, #[doc = "Selected typed configuration expression."] Expr),
     /// Ordered repeated call-shaped descriptor operation.
-    Call(Ident, Vec<Expr>),
+    Call(#[doc = "Descriptor operation name carrying its original span."] Ident, #[doc = "Native operation arguments in written order."] Vec<Expr>),
     /// Domain callback syntax without a colon; only effectful labels lower Effects.
-    Inline(Ident, ExprClosure),
+    Inline(#[doc = "Domain callback name selecting the lowering role."] Ident, #[doc = "Inline closure retained for domain-aware lowering."] ExprClosure),
 }
 /// Ordered syntax with original identifiers/spans preserved for diagnostics.
-struct Description(Vec<Entry>);
+struct Description(#[doc = "Descriptor entries in source evaluation order."] Vec<Entry>);
 impl Parse for Description {
     /// Parse mixed fields/calls/inline callbacks without interpreting application values.
     fn parse(input: ParseStream<'_>) -> syn::Result<Self> {
@@ -145,10 +145,10 @@ impl Fields {
                 format!("`{name}` requires a typed expression"),
             ));
         }
-        Ok(Expr::Verbatim(self.bind(name, quote!(#value))?))
+        Ok(Expr::Verbatim(self.bind(name, &quote!(#value))?))
     }
     /// Bind a lowered scalar or callback without executing its deferred body.
-    fn bind(&mut self, name: &str, value: TokenStream) -> syn::Result<TokenStream> {
+    fn bind(&mut self, name: &str, value: &TokenStream) -> syn::Result<TokenStream> {
         let position = self.positions.get(name).copied().ok_or_else(|| {
             syn::Error::new(Span::call_site(), format!("missing Web binding `{name}`"))
         })?;
@@ -241,7 +241,7 @@ fn callback(
         }
     }
     let (prefix, statements) = crate::context_expand::split_prefix(statements);
-    let body = crate::extension_support::effect_body_once(statements, path);
+    let body = crate::extension_support::effect_body_once(&statements, path);
     closure.capture = Some(parse_quote!(move));
     *closure.body = Expr::Verbatim(quote!({ #(#prefix)* #body }));
     Ok(quote!(#closure))
@@ -268,13 +268,13 @@ fn observer_callback(value: Expr, inline: bool, path: &TokenStream) -> syn::Resu
     };
     let (prefix, body) =
         crate::context_expand::split_prefix(std::mem::take(&mut block.block.stmts));
-    let body = crate::extension_support::effect_body_once(body, path);
+    let body = crate::extension_support::effect_body_once(&body, path);
     closure.capture = Some(parse_quote!(move));
     *closure.body = Expr::Verbatim(quote!({ #(#prefix)* #body }));
     Ok(quote!(#closure))
 }
 /// Inline equality/selection callbacks are pure typed native closures, not Effects.
-fn pure_callback(value: Expr, _: bool) -> TokenStream {
+fn pure_callback(value: &Expr, _: bool) -> TokenStream {
     quote!(#value)
 }
 /// D22 checked CSP, including literal exclusive-none and duplicate-directive diagnostics.
@@ -363,7 +363,7 @@ fn security(input: TokenStream, path: &TokenStream) -> syn::Result<TokenStream> 
                     "security policy requires a typed expression",
                 ));
             }
-            let value = fields.bind(name, quote!(#value))?;
+            let value = fields.bind(name, &quote!(#value))?;
             let name = Ident::new(name, Span::mixed_site());
             assignments.push(quote!(#policy.#name = Some(#value);));
         }
@@ -375,13 +375,13 @@ fn security(input: TokenStream, path: &TokenStream) -> syn::Result<TokenStream> 
                 "CSP requires a typed description",
             ));
         }
-        let value = fields.bind("csp", quote!(#value))?;
+        let value = fields.bind("csp", &quote!(#value))?;
         assignments.push(quote!(#policy.csp = Some(#path::csp::IntoCsp::into_csp(#value)?);));
     }
     for name in ["nonce", "authentication", "authorization", "antiforgery"] {
         if let Some((value, inline)) = fields.optional(name) {
             let callback = callback(value, inline, path, name != "nonce")?;
-            let callback = fields.bind(name, callback)?;
+            let callback = fields.bind(name, &callback)?;
             let name = Ident::new(name, Span::mixed_site());
             assignments.push(quote!(#policy.#name = Some(::std::sync::Arc::new(#callback));));
         }
@@ -423,7 +423,10 @@ fn read_through(
             let dependency = fields.take("dependency")?;
             quote!((#cache).invalidate_dependency(#dependency))
         } else {
-            return Err(syn::Error::new(Span::call_site(), "invalidation requires a dependency cache"));
+            return Err(syn::Error::new(
+                Span::call_site(),
+                "invalidation requires a dependency cache",
+            ));
         };
         return fields.finish(output);
     }
@@ -432,33 +435,48 @@ fn read_through(
     let retain = fields.expression("retain")?;
     let admission = fields.expression("admission")?;
     let prepared = match fields.optional("memory") {
-        Some((memory, false)) => Some((fields.bind("memory", quote!(#memory))?, fields.expression("refusals")?)),
-        Some((memory, true)) => return Err(syn::Error::new_spanned(memory, "memory expects a startup prepared value")),
+        Some((memory, false)) => Some((
+            fields.bind("memory", &quote!(#memory))?,
+            fields.expression("refusals")?,
+        )),
+        Some((memory, true)) => {
+            return Err(syn::Error::new_spanned(
+                memory,
+                "memory expects a startup prepared value",
+            ));
+        }
         None => None,
     };
     let (keys, keys_inline) = fields.take("keys")?;
-    let keys = pure_callback(keys, keys_inline);
-    let keys = fields.bind("keys", keys)?;
-    let dependency_selector = dependent.then(|| fields.optional("select_dependencies")).flatten();
+    let keys = pure_callback(&keys, keys_inline);
+    let keys = fields.bind("keys", &keys)?;
+    let dependency_selector = dependent
+        .then(|| fields.optional("select_dependencies"))
+        .flatten();
     let (loader, inline) = fields.take("loader")?;
-    let loader = callback(loader, inline, path, !dependent || prepared.is_none() || dependency_selector.is_some())?;
-    let loader = fields.bind("loader", loader)?;
+    let loader = callback(
+        loader,
+        inline,
+        path,
+        !dependent || prepared.is_none() || dependency_selector.is_some(),
+    )?;
+    let loader = fields.bind("loader", &loader)?;
     let (failures, inline) = fields.take("cache_failures")?;
-    let failures = pure_callback(failures, inline);
-    let failures = fields.bind("cache_failures", failures)?;
+    let failures = pure_callback(&failures, inline);
+    let failures = fields.bind("cache_failures", &failures)?;
     let projection = match fields.optional("project") {
-        Some((value, inline)) => Some(fields.bind("project", pure_callback(value, inline))?),
+        Some((value, inline)) => Some(fields.bind("project", &pure_callback(&value, inline))?),
         None => None,
     };
     let result = if dependent {
         let (dependencies, inline) = fields.take("dependencies")?;
-        let dependencies = pure_callback(dependencies, inline);
-        let dependencies = fields.bind("dependencies", dependencies)?;
+        let dependencies = pure_callback(&dependencies, inline);
+        let dependencies = fields.bind("dependencies", &dependencies)?;
         let maximum = fields.expression("maximum_dependencies")?;
         match (prepared, dependency_selector) {
             (None, Some((select, inline))) => {
-                let select = pure_callback(select, inline);
-                let select = fields.bind("select_dependencies", select)?;
+                let select = pure_callback(&select, inline);
+                let select = fields.bind("select_dependencies", &select)?;
                 quote!(#path::cache::DependentReadThrough::scoped_by(#scope, #retain, #admission, #maximum, (#keys, #dependencies, #failures), #loader, #select))
             }
             (None, None) => {
@@ -468,8 +486,8 @@ fn read_through(
                 quote!(#path::cache::DependentReadThrough::scoped_prepared(#scope, #retain, #admission, #maximum, (#keys, #dependencies, #failures), (#memory, #refusals), #loader))
             }
             (Some((memory, refusals)), Some((select, inline))) => {
-                let select = pure_callback(select, inline);
-                let select = fields.bind("select_dependencies", select)?;
+                let select = pure_callback(&select, inline);
+                let select = fields.bind("select_dependencies", &select)?;
                 quote!(#path::cache::DependentReadThrough::scoped_prepared_by(#scope, #retain, #admission, #maximum, (#keys, #dependencies, #failures), (#memory, #refusals), (#loader, #select)))
             }
         }
@@ -485,8 +503,8 @@ fn read_through(
     };
     Ok(quote!({ #(#bindings)* #result }))
 }
-/// D26 typed field tuples. Literal names are unique; M::Arguments enforces the
-/// complete field-value relationship while Message::bind validates dynamic names.
+/// D26 typed field tuples. Literal names are unique; `M::Arguments` enforces the
+/// complete field-value relationship while `Message::bind` validates dynamic names.
 fn message_arguments(input: TokenStream, path: &TokenStream) -> syn::Result<TokenStream> {
     let mut fields = Fields::parse(input)?;
     let message = fields.expression("message")?;
@@ -545,21 +563,27 @@ fn localization(input: TokenStream, path: &TokenStream) -> syn::Result<TokenStre
     let (select, inline) = fields.take("select_by")?;
     let select = callback(select, inline, path, true)?;
     let missing = fields.expression("missing")?;
-    let select = fields.bind("select_by", select)?;
-    let reload = match fields.optional("reload") {
-        Some((value, _)) => {
-            let value = fields.bind("reload", quote!(#value))?;
-            quote!(Some(#value))
-        }
-        None => quote!(None),
+    let select = fields.bind("select_by", &select)?;
+    let reload = if let Some((value, _)) = fields.optional("reload") {
+        let value = fields.bind("reload", &quote!(#value))?;
+        quote!(Some(#value))
+    } else {
+        quote!(None)
     };
     let constructor = match fields.optional("generations") {
         Some((generations, false)) => {
-            let generations = fields.bind("generations", quote!(#generations))?;
+            let generations = fields.bind("generations", &quote!(#generations))?;
             quote!(#path::localization::Localization::new_prepared(#catalogue, #cultures, #select, #missing, #reload, #generations))
         }
-        Some((generations, true)) => return Err(syn::Error::new_spanned(generations, "generations requires a prepared owner expression")),
-        None => quote!(#path::localization::Localization::new(#catalogue, #cultures, #select, #missing, #reload)),
+        Some((generations, true)) => {
+            return Err(syn::Error::new_spanned(
+                generations,
+                "generations requires a prepared owner expression",
+            ));
+        }
+        None => {
+            quote!(#path::localization::Localization::new(#catalogue, #cultures, #select, #missing, #reload))
+        }
     };
     let bindings = fields.finish()?;
     Ok(quote!({ #(#bindings)* #constructor }))
@@ -575,23 +599,26 @@ fn availability(input: TokenStream, path: &TokenStream) -> syn::Result<TokenStre
             "availability errors requires a typed injection callback",
         ));
     }
-    let errors = fields.bind("errors", quote!(#errors))?;
+    let errors = fields.bind("errors", &quote!(#errors))?;
+    let scopes = fields.expression("scopes")?;
     let deadline = fields.expression("deadline")?;
     let parallelism = fields.expression("parallelism")?;
-    let workspace = fields.optional("workspace").map(|(value, _)| fields.bind("workspace", quote!(#value))).transpose()?;
-    let traffic = match fields.optional("traffic_ready") {
-        Some((value, _)) => {
-            let value = fields.bind("traffic_ready", quote!(#value))?;
-            quote!(Some(#value))
-        }
-        None => quote!(None),
+    let workspace = fields
+        .optional("workspace")
+        .map(|(value, _)| fields.bind("workspace", &quote!(#value)))
+        .transpose()?;
+    let traffic = if let Some((value, _)) = fields.optional("traffic_ready") {
+        let value = fields.bind("traffic_ready", &quote!(#value))?;
+        quote!(Some(#value))
+    } else {
+        quote!(None)
     };
     let dashboard = match fields.optional("dashboard") {
-        Some((value, _)) => Some(fields.bind("dashboard", quote!(#value))?),
+        Some((value, _)) => Some(fields.bind("dashboard", &quote!(#value))?),
         None => None,
     };
     let prepared_output = match fields.optional("prepared_output") {
-        Some((value, false)) => Some(fields.bind("prepared_output", quote!(#value))?),
+        Some((value, false)) => Some(fields.bind("prepared_output", &quote!(#value))?),
         Some((_, true)) => {
             return Err(syn::Error::new(
                 Span::call_site(),
@@ -600,6 +627,31 @@ fn availability(input: TokenStream, path: &TokenStream) -> syn::Result<TokenStre
         }
         None => None,
     };
+    let probes = availability_probes(&mut fields, path)?;
+    let bindings = fields.finish()?;
+    let constructed = quote!(#path::availability::Availability::new(#scopes, #service, #errors, vec![#(#probes),*], #deadline, #parallelism, #traffic));
+    let result = match dashboard {
+        Some(dashboard) => {
+            quote!((#constructed).map(|availability| availability.with_dashboard(#dashboard)))
+        }
+        None => constructed,
+    };
+    let result = match prepared_output {
+        Some(output) => {
+            quote!((#result).map(|availability| availability.with_prepared_output(#output)))
+        }
+        None => result,
+    };
+    let result = match workspace {
+        Some(workspace) => {
+            quote!((#result).map(|availability| availability.with_prepared_workspace(#workspace)))
+        }
+        None => result,
+    };
+    Ok(quote!((|| { #(#bindings)* #result })()))
+}
+/// Bind ordered probes and validate their roles, identities, and readiness.
+fn availability_probes(fields: &mut Fields, path: &TokenStream) -> syn::Result<Vec<TokenStream>> {
     let mut probes = Vec::new();
     let mut ready = false;
     let mut literals = BTreeSet::new();
@@ -646,23 +698,7 @@ fn availability(input: TokenStream, path: &TokenStream) -> syn::Result<TokenStre
             "availability requires nonempty readiness",
         ));
     }
-    let bindings = fields.finish()?;
-    let constructed = quote!(#path::availability::Availability::new(#service, #errors, vec![#(#probes),*], #deadline, #parallelism, #traffic));
-    let result = match dashboard {
-        Some(dashboard) => {
-            quote!((#constructed).map(|availability| availability.with_dashboard(#dashboard)))
-        }
-        None => constructed,
-    };
-    let result = match prepared_output {
-        Some(output) => quote!((#result).map(|availability| availability.with_prepared_output(#output))),
-        None => result,
-    };
-    let result = match workspace {
-        Some(workspace) => quote!((#result).map(|availability| availability.with_prepared_workspace(#workspace))),
-        None => result,
-    };
-    Ok(quote!((|| { #(#bindings)* #result })()))
+    Ok(probes)
 }
 /// D20 complete root assembly. Static required fields are checked here while
 /// application/native policy validation/acquisition belongs to Web startup.
@@ -672,14 +708,14 @@ fn web(input: TokenStream, path: &TokenStream) -> syn::Result<TokenStream> {
     let errors = fields.expression("web_errors")?;
     let (startup, inline) = fields.take("startup")?;
     let startup = callback(startup, inline, path, true)?;
-    let startup = fields.bind("startup", startup)?;
+    let startup = fields.bind("startup", &startup)?;
     let (environment, inline) = fields.take("environment")?;
     let environment = callback(environment, inline, path, true)?;
-    let environment = fields.bind("environment", environment)?;
+    let environment = fields.bind("environment", &environment)?;
     let listen = fields.expression("listen")?;
     let protocols = fields.expression("protocols")?;
     let (routes, inline) = fields.take("routes")?;
-    let routes = fields.bind("routes", pure_callback(routes, inline))?;
+    let routes = fields.bind("routes", &pure_callback(&routes, inline))?;
     let memory = fields.optional("memory");
     let admission = fields.optional("admission");
     let byte_pools = fields.optional("byte_pools");
@@ -691,6 +727,52 @@ fn web(input: TokenStream, path: &TokenStream) -> syn::Result<TokenStream> {
         ));
     }
     let builder = Ident::new("__web_application", Span::mixed_site());
+    let mut methods = web_configuration_methods(&mut fields, path, &builder)?;
+    if let Some((value, inline)) = memory {
+        let memory = fields.bind("memory", &pure_callback(&value, inline))?;
+        methods.push(quote!(let #builder = #builder.with_memory(#memory);));
+    }
+    if let Some((value, inline)) = admission {
+        if inline {
+            return Err(syn::Error::new(
+                Span::call_site(),
+                "web admission requires an expression",
+            ));
+        }
+        let admission = fields.bind("admission", &quote!(#value))?;
+        methods.push(quote!(let #builder = #builder.with_admission(#admission);));
+    }
+    if let Some((value, inline)) = byte_pools {
+        if inline {
+            return Err(syn::Error::new(
+                Span::call_site(),
+                "web byte pools require an expression",
+            ));
+        }
+        let pools = fields.bind("byte_pools", &quote!(#value))?;
+        methods.push(quote!(let #builder = #builder.with_byte_pools(#pools);));
+    }
+    if let Some((value, inline)) = overload {
+        if inline {
+            return Err(syn::Error::new(
+                Span::call_site(),
+                "web overload requires an expression",
+            ));
+        }
+        let overload = fields.bind("overload", &quote!(#value))?;
+        methods.push(quote!(let #builder = #builder.with_overload(#overload);));
+    }
+    let bindings = fields.finish()?;
+    Ok(
+        quote!({ #(#bindings)* let #builder = #path::application::Web::new(#policy, #errors, #startup, #environment, #listen, #protocols, #routes); #(#methods)* #builder }),
+    )
+}
+/// Bind optional application configuration callbacks in their established order.
+fn web_configuration_methods(
+    fields: &mut Fields,
+    path: &TokenStream,
+    builder: &Ident,
+) -> syn::Result<Vec<TokenStream>> {
     let mut methods = Vec::new();
     for name in [
         "security",
@@ -716,52 +798,42 @@ fn web(input: TokenStream, path: &TokenStream) -> syn::Result<TokenStream> {
                     | "otel"
             ) {
                 if inline {
-                    pure_callback(value, true)
+                    pure_callback(&value, true)
                 } else {
                     quote!(#value)
                 }
             } else {
                 callback(value, inline, path, true)?
             };
-            let value = fields.bind(name, value)?;
+            let value = fields.bind(name, &value)?;
             let method = Ident::new(name, Span::mixed_site());
-            methods.push(quote!(let #builder = #builder.#method(#value);));
+            if name == "localization" {
+                let memory = fields.expression("localization_memory")?;
+                let storage = fields.expression("localization_storage")?;
+                methods.push(quote!(let #builder = #builder.#method(#value,#memory,#storage);));
+            } else {
+                methods.push(quote!(let #builder = #builder.#method(#value);));
+            }
         }
     }
-    if let Some((value, inline)) = memory {
-        let memory = fields.bind("memory", pure_callback(value, inline))?;
-        methods.push(quote!(let #builder = #builder.with_memory(#memory);));
-    }
-    if let Some((value, inline)) = admission {
-        if inline {
-            return Err(syn::Error::new(Span::call_site(), "web admission requires an expression"));
-        }
-        let admission = fields.bind("admission", quote!(#value))?;
-        methods.push(quote!(let #builder = #builder.with_admission(#admission);));
-    }
-    if let Some((value, inline)) = byte_pools {
-        if inline {
-            return Err(syn::Error::new(Span::call_site(), "web byte pools require an expression"));
-        }
-        let pools = fields.bind("byte_pools", quote!(#value))?;
-        methods.push(quote!(let #builder = #builder.with_byte_pools(#pools);));
-    }
-    if let Some((value, inline)) = overload {
-        if inline {
-            return Err(syn::Error::new(Span::call_site(), "web overload requires an expression"));
-        }
-        let overload = fields.bind("overload", quote!(#value))?;
-        methods.push(quote!(let #builder = #builder.with_overload(#overload);));
-    }
-    let bindings = fields.finish()?;
-    Ok(
-        quote!({ #(#bindings)* let #builder = #path::application::Web::new(#policy, #errors, #startup, #environment, #listen, #protocols, #routes); #(#methods)* #builder }),
-    )
+    Ok(methods)
 }
 /// Compose an existing Web definition with its original scoped host owner.
 fn web_operation(input: TokenStream, path: &TokenStream) -> syn::Result<TokenStream> {
     let input: crate::callback_expand::Input = syn::parse2(input)?;
-    let mode = input.mode(&["prepare", "with_host", "run", "clear_output_cache", "output_reply", "prepared_output_cache", "admit", "traffic_ready"], "")?;
+    let mode = input.mode(
+        &[
+            "prepare",
+            "with_host",
+            "run",
+            "clear_output_cache",
+            "output_reply",
+            "prepared_output_cache",
+            "admit",
+            "traffic_ready",
+        ],
+        "",
+    )?;
     let mut fields = input.fields;
     if mode == "prepared_output_cache" {
         use crate::domain_expand::BodyCategory;
@@ -816,9 +888,15 @@ fn web_operation(input: TokenStream, path: &TokenStream) -> syn::Result<TokenStr
                     __web_host(#body)
                 }))
             })?;
-            quote!(#source.with_host(#body))
+            let storage = fields.take("storage")?;
+            let execution = fields.take("execution")?;
+            quote!(#source.with_host(#storage, #execution, #body))
         }
-        "run" => quote!(#source.run()),
+        "run" => {
+            let storage = fields.take("storage")?;
+            let execution = fields.take("execution")?;
+            quote!(#source.run(#storage, #execution))
+        }
         "clear_output_cache" => quote!(#source.clear()),
         "output_reply" => quote!(#source.reply()),
         "traffic_ready" => quote!(#source.traffic_ready()),
@@ -835,10 +913,11 @@ fn web_operation(input: TokenStream, path: &TokenStream) -> syn::Result<TokenStr
 
 /// Existing shared dispatcher; runtime owners are always resolved through the
 /// consumer's actual renamed effect-server-web package dependency.
-pub(crate) fn expand(name: &str, input: TokenStream) -> syn::Result<TokenStream> {
+pub fn expand(name: &str, input: TokenStream) -> syn::Result<TokenStream> {
     let path = crate::extension_support::crate_path("effect-server-web")?;
     match name {
-        "web" if matches!(input.clone().into_iter().next(), Some(proc_macro2::TokenTree::Ident(mode))
+        "web"
+            if matches!(input.clone().into_iter().next(), Some(proc_macro2::TokenTree::Ident(mode))
             if matches!(mode.to_string().as_str(), "prepare" | "with_host" | "run" | "clear_output_cache" | "output_reply" | "prepared_output_cache" | "admit" | "traffic_ready")) =>
         {
             web_operation(input, &path)

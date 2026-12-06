@@ -3,21 +3,54 @@
 use super::{PreparedScope, PreparedScopeLimits, PreparedScopeOwner, capacity_outcome, failed};
 use crate::internal::runtime;
 use crate::memory::{FixedVector, FramePool, MemoryError, PreparedMemory, RegionId, SlotPool};
-use crate::scope::{FinalizerBatch, Inner, Phase, Registered, Scope, link::ScopeLink};
+use crate::scope::{FinalizerBatch, Inner, Phase, Scope, link::ScopeLink};
 use crate::{Effect, Exit};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
 /// Fixed reusable scope capacity for repeated/concurrent descriptions. Admission
 /// acquires actual row, root batch and owner handles before calling the body.
 pub struct PreparedScopePool<E: Send + 'static> {
+    /// Provisioned scope-state rows whose generations cannot be reused while retained.
     scopes: SlotPool<'static, Inner<E>>,
-    batches: SlotPool<'static, FixedVector<'static, Registered<E>>>,
+    /// Provisioned fixed-capacity batches used for root and detached suffix storage.
+    batches: SlotPool<'static, FixedVector<'static, crate::scope::Registration<E>>>,
+    /// Prepared callback frame pool selected for finalizer dispatch.
     callbacks: FramePool<'static>,
+    /// Per-scope root capacity and detached-segment allowance selected during preparation.
     limits: PreparedScopeLimits,
+    /// Pre-admitted cleanup configuration or accumulator retained for this operation.
     cleanup: Option<crate::PreparedCleanupConfig<E>>,
+    /// Optional prepared pool used to reserve raw panic diagnostics before callbacks run.
     panic_pool: Option<crate::PreparedPanicPool>,
 }
 impl<E: Send + 'static> PreparedScopePool<E> {
+    /// Checks out an optional diagnostic reservation from the explicitly selected panic pool.
+    pub(crate) fn reserve_panic(
+        &self,
+    ) -> Result<Option<crate::PreparedPanicReservation>, MemoryError> {
+        self.panic_pool
+            .as_ref()
+            .map(crate::PreparedPanicPool::try_reserve)
+            .transpose()
+    }
+
+    /// Borrows the selected cleanup configuration, refusing an unsupported or absent cleanup contract.
+    pub(crate) fn cleanup_config(&self) -> Result<&crate::PreparedCleanupConfig<E>, MemoryError> {
+        self.cleanup
+            .as_ref()
+            .ok_or(MemoryError::UnsupportedRunContract)
+    }
+    /// Returns the configured retained-entry bound used to admit cleanup accumulation.
+    pub(crate) fn cleanup_retained_entries(&self) -> Option<usize> {
+        self.cleanup
+            .as_ref()
+            .map(crate::PreparedCleanupConfig::retained_entries)
+    }
+    ///
+    /// # Errors
+    ///
+    /// Propagates selected-region layout, allocation and scope-table preparation
+    /// failures for the selected scope and finalizer limits.
     pub fn prepare(
         memory: &PreparedMemory<'static>,
         metadata: RegionId,
@@ -35,12 +68,8 @@ impl<E: Send + 'static> PreparedScopePool<E> {
             FixedVector::prepare(memory.allocator(metadata)?, limits.finalizers)
         })?;
         let scopes = memory.slots(metadata, scopes, |_| {
-            let mut inner = Scope::<E>::new_inner(FinalizerBatch::Empty);
-            inner
-                .state
-                .get_mut()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .phase = Phase::Closed;
+            let mut inner = Scope::<E>::new_prepared_inner(FinalizerBatch::Empty);
+            inner.state.get_mut().phase = Phase::Closed;
             Ok(inner)
         })?;
         Ok(Self {
@@ -59,6 +88,11 @@ impl<E: Send + 'static> PreparedScopePool<E> {
         self
     }
     /// Attach a pool with room for checkout and body catch sites per scope.
+    ///
+    /// # Errors
+    ///
+    /// Returns arithmetic overflow or `NoSlot` when the supplied panic pool
+    /// cannot cover both selected panic sites for every scope.
     pub fn with_panic_diagnostics(
         mut self,
         pool: crate::PreparedPanicPool,
@@ -74,6 +108,11 @@ impl<E: Send + 'static> PreparedScopePool<E> {
         self.panic_pool = Some(pool);
         Ok(self)
     }
+    ///
+    /// # Errors
+    ///
+    /// Returns a memory refusal if any retained ownership handle cannot be copied.
+    /// The original owner and its stored state remain unchanged.
     pub fn try_clone(&self) -> Result<Self, MemoryError> {
         Ok(Self {
             scopes: self.scopes.try_clone()?,
@@ -93,7 +132,8 @@ impl<E: Send + 'static> PreparedScopePool<E> {
         })
     }
     #[must_use]
-    pub fn capacity(&self) -> usize {
+    /// Returns the provisioned simultaneous scope-row capacity.
+    pub const fn capacity(&self) -> usize {
         self.scopes.capacity()
     }
     /// Active includes closed rows retained by observers/detached cleanup. Such
@@ -106,6 +146,11 @@ impl<E: Send + 'static> PreparedScopePool<E> {
     pub fn close(&self) {
         self.scopes.close();
     }
+    ///
+    /// # Errors
+    ///
+    /// Returns cleanup/frame-contract validation, storage ownership or pool
+    /// checkout refusal before returning a live scope owner.
     pub fn checkout(&self) -> Result<PreparedScopeOwner<E>, MemoryError> {
         if let Some(cleanup) = &self.cleanup {
             cleanup.validate_frames()?;
@@ -122,13 +167,7 @@ impl<E: Send + 'static> PreparedScopePool<E> {
         // destructors under a gate; preserve the prepared Event storage itself.
         let mut state = Scope::<E>::new_state(root);
         state.segment_limit = Some(self.limits.segments);
-        let old = std::mem::replace(
-            inner
-                .state
-                .get_mut()
-                .unwrap_or_else(std::sync::PoisonError::into_inner),
-            state,
-        );
+        let old = std::mem::replace(inner.state.get_mut(), state);
         let owner = PreparedScopeOwner {
             scope: PreparedScope {
                 inner: inner.share(),
@@ -154,6 +193,11 @@ impl<E: Send + 'static> PreparedScopePool<E> {
     }
     /// Admit exactly one scope before returning its single-use Effect. Missing
     /// diagnostic storage is a pre-execution failure, so no mapper is invoked.
+    ///
+    /// # Errors
+    ///
+    /// Returns scoped-execution admission refusal before invoking `body`,
+    /// including selected frame, cleanup, panic and scope checkout failures.
     pub fn admit_scoped<A, R, F>(
         &self,
         body: F,
@@ -187,6 +231,7 @@ impl<E: Send + 'static> PreparedScopePool<E> {
         crate::effect_scope! { prepared; owner: owner, body: body, }
             .map_err(super::PreparedScopeAdmissionError::Memory)
     }
+    /// Constructs a reusable scoped description that checks out fresh admitted owner state before invoking its body.
     pub fn scoped<A, R, F, M>(self, body: F, on_capacity: M) -> Effect<A, E, R>
     where
         A: Send + 'static,
@@ -253,6 +298,11 @@ impl<E: Send + 'static> PreparedScopePool<E> {
                 Ok(inner) => ScopeLink::Prepared(inner),
                 Err(error) => return failed(finish, error, &on_capacity),
             };
+            let wait_frames = context.frames().unwrap_or(&owner.scope.callbacks);
+            let close_frames = match super::start::CloseFrames::reserve(&closing, wait_frames) {
+                Ok(close_frames) => close_frames,
+                Err(error) => return failed(finish, error, &on_capacity),
+            };
             super::start::start(
                 (
                     owner,
@@ -261,11 +311,13 @@ impl<E: Send + 'static> PreparedScopePool<E> {
                     cleanup_buffer,
                     close_buffer,
                     body_panic,
+                    close_frames,
                 ),
                 |scope| body(scope).map_err(|error| capacity_outcome(error, &on_capacity)),
                 environment,
                 context,
                 finish,
+                |error| capacity_outcome(error, &on_capacity),
             )
         })
     }

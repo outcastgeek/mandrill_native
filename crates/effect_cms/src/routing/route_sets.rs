@@ -38,7 +38,7 @@ pub fn has_route_set(route_set: &ResourceRouteSet) -> bool {
         || !route_set.edit.is_empty()
         || !route_set.edit_post.is_empty()
         || !route_set.delete.is_empty()
-        || !route_set.aux.with(|aux| aux.is_empty())
+        || !route_set.aux.with(std::collections::BTreeMap::is_empty)
 }
 
 /// Resolve the route set for a surface.
@@ -114,10 +114,9 @@ pub fn resource_route_set_for_kind<R: Registry + ?Sized>(
     kind: &ResourceKind,
     manage: bool,
 ) -> ResourceRouteSet {
-    match find_resource_definition(resources, kind) {
-        Some(definition) => resource_route_set_for_definition(&definition, manage),
-        None => ResourceRouteSet::default(),
-    }
+    find_resource_definition(resources, kind).map_or_else(ResourceRouteSet::default, |definition| {
+        resource_route_set_for_definition(&definition, manage)
+    })
 }
 
 /// Select the detail route name for a surface.

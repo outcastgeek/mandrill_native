@@ -1,48 +1,77 @@
 //! Startup-owned native extension loan controls.
 use crate::host::NativeSlot;
 use effect::memory::{
-    Bytes, FixedVector, MemoryError, PreparedMemory, RegionId, SharedSlot, SlotPool,
+    Bytes, FixedVector, MemoryError, PreparedMemory, RegionAllocator, RegionId, RegionalOwner,
+    SharedSlot, SlotPool,
 };
+use futures_util::lock::Mutex;
 use std::cell::UnsafeCell;
+use std::mem::MaybeUninit;
 use std::ops::Deref;
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicUsize, Ordering};
 
+/// Uninitialized native slot storage with an atomic count of published loans.
+/// Only the affine vacancy initializes it; the final loan removes its value.
 struct Payload<E: Send + 'static, R: Send + Sync + 'static> {
-    loans: Mutex<usize>,
-    slot: UnsafeCell<Option<NativeSlot<E, R>>>,
+    loans: AtomicUsize,
+    slot: UnsafeCell<MaybeUninit<NativeSlot<E, R>>>,
 }
-// SAFETY: slot installation and removal occur only with the loan gate held.
+// SAFETY: installation is exclusive to an affine vacancy; removal belongs to
+// the final atomic loan. Counted control ownership excludes registry reuse.
 // A frozen shared reference exists only through a live loan, so removal cannot
-// overlap a borrow. Arc::get_mut synchronizes final loan retirement with reuse.
+// overlap a borrow. RegionalOwner::get_mut synchronizes final loan retirement with reuse.
 unsafe impl<E: Send + 'static, R: Send + Sync + 'static> Sync for Payload<E, R> where
     NativeSlot<E, R>: Send + Sync
 {
 }
 
+/// Regional strong-control payload retaining the separately prepared native slot.
 struct Control<E: Send + 'static, R: Send + Sync + 'static> {
     payload: SharedSlot<'static, Payload<E, R>>,
 }
-type Controls<E, R> = Mutex<FixedVector<'static, Arc<Control<E, R>>>>;
+/// Fixed registry of regional controls serialized only during reservation scans.
+type Controls<E, R> =
+    Mutex<FixedVector<'static, RegionalOwner<Control<E, R>, RegionAllocator<'static>>>>;
 
-pub(crate) struct NativeSlotRegistry<E: Send + 'static, R: Send + Sync + 'static> {
+/// Regional strong owner of the startup native-extension registry.
+pub type NativeSlotRegistryOwner<E, R> =
+    RegionalOwner<NativeSlotRegistry<E, R>, RegionAllocator<'static>>;
+
+/// Startup registry whose controls cannot be reused while external strong owners remain.
+pub struct NativeSlotRegistry<E: Send + 'static, R: Send + Sync + 'static> {
     controls: SharedSlot<'static, Controls<E, R>>,
 }
-pub(crate) struct NativeSlotRef<E: Send + 'static, R: Send + Sync + 'static> {
-    control: Arc<Control<E, R>>,
+/// Counted immutable native-slot loan; the last loan destroys the installed slot.
+pub struct NativeSlotRef<E: Send + 'static, R: Send + Sync + 'static> {
+    control: RegionalOwner<Control<E, R>, RegionAllocator<'static>>,
 }
-pub(crate) struct NativeSlotVacancy<E: Send + 'static, R: Send + Sync + 'static> {
-    control: Arc<Control<E, R>>,
+/// Exclusive admission token allowed to initialize one native-extension slot.
+pub struct NativeSlotVacancy<E: Send + 'static, R: Send + Sync + 'static> {
+    control: RegionalOwner<Control<E, R>, RegionAllocator<'static>>,
 }
 
 impl<E: Send + 'static, R: Send + Sync + 'static> NativeSlotRegistry<E, R> {
-    /// Region payload only; `count` standard Arc controls are startup System allocations.
+    /// Return the alignment required by both inner controls and the registry owner.
+    pub(crate) fn control_alignment() -> usize {
+        RegionalOwner::<Control<E, R>, RegionAllocator<'static>>::layout()
+            .align()
+            .max(NativeSlotRegistryOwner::<E, R>::layout().align())
+    }
+    /// Region payload, index and complete allocator-owned control/header demand.
     pub(crate) fn storage_bytes(count: usize) -> Result<Bytes, MemoryError> {
-        let entries = std::alloc::Layout::array::<Arc<Control<E, R>>>(count)
-            .map_err(|_| MemoryError::InvalidLayout)?;
+        let entries = std::alloc::Layout::array::<
+            RegionalOwner<Control<E, R>, RegionAllocator<'static>>,
+        >(count)
+        .map_err(|_| MemoryError::InvalidLayout)?;
         SlotPool::<Payload<E, R>>::storage_bytes(count)?
             .checked_add(SlotPool::<Controls<E, R>>::storage_bytes(1)?)?
-            .checked_add(Bytes::new(entries.size()))
+            .checked_add(Bytes::new(entries.size()))?
+            .checked_add(
+                RegionalOwner::<Control<E, R>, RegionAllocator<'static>>::storage_bytes()
+                    .checked_mul(count)?,
+            )
     }
+    /// Prepare slot payloads, regional controls and their fixed registry in the selected region.
     pub(crate) fn prepare(
         memory: &PreparedMemory<'static>,
         region: RegionId,
@@ -51,15 +80,18 @@ impl<E: Send + 'static, R: Send + Sync + 'static> NativeSlotRegistry<E, R> {
         let _ = Self::storage_bytes(count)?;
         let payloads = memory.slots(region, count, |_| {
             Ok(Payload {
-                loans: Mutex::new(0),
-                slot: UnsafeCell::new(None),
+                loans: AtomicUsize::new(0),
+                slot: UnsafeCell::new(MaybeUninit::uninit()),
             })
         })?;
         let mut controls = FixedVector::prepare(memory.allocator(region)?, count)?;
         for _ in 0..count {
-            let control = Arc::new(Control {
-                payload: payloads.checkout()?.share(),
-            });
+            let control = RegionalOwner::try_new_in(
+                Control {
+                    payload: payloads.checkout()?.share(),
+                },
+                memory.allocator(region)?,
+            )?;
             if let Err(control) = controls.push(control) {
                 drop(control);
                 return Err(MemoryError::NoSlot);
@@ -73,83 +105,117 @@ impl<E: Send + 'static, R: Send + Sync + 'static> NativeSlotRegistry<E, R> {
             controls: registry.checkout()?.share(),
         })
     }
+    /// Scan without waiting for a control with no external strong owners.
+    ///
+    /// A contended registry returns `Busy`; exhausted controls return `NoSlot`.
     pub(crate) fn reserve(&self) -> Result<NativeSlotVacancy<E, R>, MemoryError> {
-        let mut controls = crate::try_admission_lock(&self.controls)?;
-        for control in controls.as_mut_slice() {
-            if Arc::get_mut(control).is_none() {
-                continue;
-            }
-            return Ok(NativeSlotVacancy {
-                control: Arc::clone(control),
-            });
-        }
-        Err(MemoryError::NoSlot)
+        let mut controls = self.controls.try_lock().ok_or(MemoryError::Busy)?;
+        let control = controls
+            .as_mut_slice()
+            .iter_mut()
+            .find_map(|control| {
+                RegionalOwner::get_mut(control)
+                    .is_some()
+                    .then(|| control.try_clone())
+            })
+            .transpose()?
+            .ok_or(MemoryError::NoSlot)?;
+        drop(controls);
+        Ok(NativeSlotVacancy { control })
     }
 }
 impl<E: Send + 'static, R: Send + Sync + 'static> NativeSlotVacancy<E, R> {
+    /// Initialize the reserved slot before publishing its first counted immutable loan.
     pub(crate) fn publish(self, slot: NativeSlot<E, R>) -> NativeSlotRef<E, R> {
-        let mut loans = self
-            .control
-            .payload
-            .loans
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        // SAFETY: the affine vacancy owns the only external Arc and no loans exist.
+        // SAFETY: this affine vacancy is the only external strong owner and no
+        // loans exist. Publish initialized storage before exposing the first loan.
         unsafe {
-            *self.control.payload.slot.get() = Some(slot);
+            (*self.control.payload.slot.get()).write(slot);
         }
-        *loans = 1;
-        drop(loans);
+        self.control.payload.loans.store(1, Ordering::Release);
         NativeSlotRef {
             control: self.control,
         }
     }
 }
-impl<E: Send + 'static, R: Send + Sync + 'static> Clone for NativeSlotRef<E, R> {
-    fn clone(&self) -> Self {
-        let control = Arc::clone(&self.control);
-        {
-            let mut loans = control
-                .payload
-                .loans
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            // Every loan owns an Arc; Arc's own count limit is reached first.
-            *loans += 1;
-        }
-        Self { control }
+impl<E: Send + 'static, R: Send + Sync + 'static> NativeSlotRef<E, R> {
+    /// Retain the strong control before incrementing its corresponding loan count.
+    pub(crate) fn try_clone(&self) -> Result<Self, MemoryError> {
+        let control = self.control.try_clone()?;
+        // The counted control is cloned first. Its Arc-like overflow bound is
+        // reached before this loan count can overflow; &self retains one loan.
+        control.payload.loans.fetch_add(1, Ordering::Relaxed);
+        Ok(Self { control })
     }
 }
 impl<E: Send + 'static, R: Send + Sync + 'static> Deref for NativeSlotRef<E, R> {
     type Target = NativeSlot<E, R>;
-    #[allow(clippy::expect_used)] // Every live loan retains an initialized frozen slot.
+    /// Borrow initialized slot data while this loan excludes final removal and registry reuse.
     fn deref(&self) -> &Self::Target {
-        // SAFETY: this loan prevents removal until its borrow has ended.
-        unsafe {
-            (&*self.control.payload.slot.get())
-                .as_ref()
-                .expect("live native slot loan")
-        }
+        // SAFETY: publish initializes the slot before creating the first loan.
+        // This counted loan prevents removal until its borrow has ended.
+        unsafe { (&*self.control.payload.slot.get()).assume_init_ref() }
     }
 }
 impl<E: Send + 'static, R: Send + Sync + 'static> Drop for NativeSlotRef<E, R> {
+    /// Destroy installed slot data on the final loan while its control still excludes reuse.
     fn drop(&mut self) {
-        let retired = {
-            let mut loans = self
-                .control
-                .payload
-                .loans
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            *loans -= 1;
-            if *loans == 0 {
-                // SAFETY: no other loan can borrow the slot after the last decrement.
-                unsafe { (&mut *self.control.payload.slot.get()).take() }
-            } else {
-                None
-            }
-        };
-        // This control Arc remains live throughout payload destruction.
-        drop(retired);
+        if self.control.payload.loans.fetch_sub(1, Ordering::AcqRel) == 1 {
+            // SAFETY: publish initialized this slot, and this final loan is the
+            // sole consuming reader. The control strong owner remains live
+            // through payload destruction, excluding registry reuse even while
+            // the count is zero and destruction runs outside the gate.
+            let retired = unsafe { (&*self.control.payload.slot.get()).assume_init_read() };
+            drop(retired);
+        }
+    }
+}
+
+#[cfg(test)]
+/// Contracts for regional control allocation and vacancy reuse after external owners retire.
+mod tests {
+    use super::*;
+    use effect::memory::{MemoryPlan, Partition};
+    #[test]
+    /// Verify preparation and vacancy reuse avoid global allocation and prevent reuse
+    /// while an otherwise unpublished control remains retained.
+    fn cold_controls_and_vacancy_reuse_have_no_global_allocations() -> Result<(), MemoryError> {
+        let region = RegionId(0);
+        let bytes = Bytes::new(256 * 1024);
+        let memory = MemoryPlan::new(
+            bytes,
+            &[Partition {
+                id: region,
+                capacity: bytes,
+            }],
+        )?
+        .metadata(region)?
+        .alignment(64)?
+        .prepare()?;
+        let (registry, allocations) = crate::prepared_native_bytes::tests::counted(|| {
+            RegionalOwner::try_new_in(
+                NativeSlotRegistry::<(), ()>::prepare(&memory, region, 1)?,
+                memory.allocator(region)?,
+            )
+        });
+        assert_eq!(allocations, 0);
+        let registry = registry?;
+        assert!(NativeSlotRegistry::<(), ()>::control_alignment() <= 64);
+        let _memory = memory.seal();
+        let (result, allocations) = crate::prepared_native_bytes::tests::counted(|| {
+            let vacancy = registry.reserve()?;
+            assert!(matches!(registry.reserve(), Err(MemoryError::NoSlot)));
+            // Even with no published loan, an external control owner excludes
+            // reuse until its own retirement, as during payload destruction.
+            let retiring = vacancy.control.try_clone()?;
+            drop(vacancy);
+            assert!(matches!(registry.reserve(), Err(MemoryError::NoSlot)));
+            drop(retiring);
+            drop(registry.reserve()?);
+            Ok::<_, MemoryError>(())
+        });
+        result?;
+        assert_eq!(allocations, 0);
+        Ok(())
     }
 }

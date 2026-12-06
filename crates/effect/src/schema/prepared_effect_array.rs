@@ -18,33 +18,56 @@ pub struct PreparedArrayOperationCapacity {
 }
 impl PreparedArrayOperationCapacity {
     /// Exact region slot and state-record storage; owned child pools are separate.
+    ///
+    /// # Errors
+    /// Returns a memory error if the operation-slot storage layout cannot be represented.
     pub fn demand<A: Send + 'static>(self) -> Result<Bytes, MemoryError> {
         SlotPool::<Mutex<Option<RunState<A>>>>::storage_bytes(self.operations)
     }
 }
+/// Owned composite invocation state retained across suspended child codec callbacks.
 struct RunState<A: Send + 'static> {
+    /// Owned encoded input or borrowed value cursor retained until its children are consumed.
     input: Option<SharedPreparedJsonValue>,
+    /// Ordered child values or immutable path segments retained by this owner.
     values: Option<PreparedJsonArray<A>>,
+    /// Admitted representation output owner retaining physical placement capacity through encoding.
     assembly: Option<PreparedArrayAssembly>,
+    /// Selected direct/counting writer or genuine witness retained through this operation.
     writer: Option<JsonWriter>,
+    /// Admitted issue builder or classification authority retained for this composite operation.
     errors: Option<PreparedJsonArrayBuilder<SchemaIssue>>,
+    /// Invocation context retained across suspended child codec work.
     context: Option<ParseContext>,
+    /// Caller-selected logical limits, field behavior, and error-accumulation policy.
     policy: ParsePolicy,
+    /// Shared/local issue accounting reused by every child in this composite operation.
     budget: Budget,
+    /// Issue-budget usage recorded before this composite operation begins.
     initial: usize,
+    /// Issue-budget usage recorded before the current child callback.
     before: usize,
+    /// Zero-based child position or retained node identity within the current traversal.
     index: usize,
+    /// Number of children or bytes already charged to this container operation.
     count: usize,
+    /// Terminal issue that prevents further child dispatch after resource or fail-fast termination.
     stop: Option<SchemaIssue>,
+    /// Selected diagnostic backing or pre-admitted issue collection retained for this invocation.
     issues: Arc<PreparedIssueMemory>,
+    /// Selected prepared representation and issue-counting scratch, admitted independently of output backing.
     validation: Arc<PreparedJsonValidationPool>,
 }
 /// Region-backed operation controls for owned managed array directions.
 pub struct PreparedArrayOperationPool<A: Send + 'static> {
+    /// Provisioned operation records checked out before child callbacks begin.
     slots: SlotPool<'static, Mutex<Option<RunState<A>>>>,
 }
 impl<A: Send + 'static> PreparedArrayOperationPool<A> {
     /// Prepare all operation records before descriptions are run.
+    ///
+    /// # Errors
+    /// Returns a memory error if the selected region cannot prepare every array operation slot.
     pub fn prepare(
         memory: &PreparedMemory<'static>,
         region: RegionId,
@@ -55,9 +78,11 @@ impl<A: Send + 'static> PreparedArrayOperationPool<A> {
             slots: memory.slots(region, capacity.operations, |_| Ok(Mutex::new(None)))?,
         })
     }
+    /// Checks out physical operation or builder ownership before invoking child codecs or constructors.
     fn reserve(&self) -> Result<SlotLease<'static, Mutex<Option<RunState<A>>>>, MemoryError> {
         self.slots.checkout()
     }
+    /// Installs initialized state/output into its already-admitted backing and transfers retained ownership to the returned handle.
     fn publish(
         slot: SlotLease<'static, Mutex<Option<RunState<A>>>>,
         value: RunState<A>,
@@ -74,14 +99,18 @@ impl<A: Send + 'static> PreparedArrayOperationPool<A> {
         }
     }
 }
+/// Counted run-state generation whose last owner retires partial values and physical operation storage.
 struct RunHandle<A: Send + 'static> {
+    /// Retained operation-state generation that cannot be reused while a continuation owns it.
     slot: Option<SharedSlot<'static, Mutex<Option<RunState<A>>>>>,
 }
 impl<A: Send + 'static> RunHandle<A> {
+    /// Fallibly retains the same operation-state generation without duplicating child payloads.
     fn try_clone(&self) -> Result<Self, MemoryError> {
         let slot = self.slot.as_ref().ok_or(MemoryError::Closed)?.try_clone()?;
         Ok(Self { slot: Some(slot) })
     }
+    /// Borrows or temporarily takes guarded operation state for synchronous work, retaining the same backing owner.
     fn with<T>(
         &self,
         f: impl FnOnce(&mut RunState<A>) -> Result<T, SchemaIssue>,
@@ -104,6 +133,7 @@ impl<A: Send + 'static> RunHandle<A> {
     }
 }
 impl<A: Send + 'static> RunHandle<A> {
+    /// Prepends the current child field/index/alternative location using selected issue backing, preserving physical cause.
     fn prefix(&self, issue: SchemaIssue, index: usize) -> SchemaIssue {
         let mut issue = Some(issue);
         self.with(|state| {
@@ -135,7 +165,9 @@ impl<A: Send + 'static> Drop for RunHandle<A> {
         }
     }
 }
+/// Composite run-state seeds retaining admitted issue builders, context, and accounting.
 type Seeds<A> = (RunHandle<A>, RunHandle<A>, RunHandle<A>);
+/// Pre-retains the distinct state handles needed by execution, completion, and abandonment before child dispatch.
 fn seeds<A: Send + 'static>(owner: RunHandle<A>) -> Result<Seeds<A>, SchemaIssue> {
     let guard = owner
         .try_clone()
@@ -145,14 +177,17 @@ fn seeds<A: Send + 'static>(owner: RunHandle<A>) -> Result<Seeds<A>, SchemaIssue
         .map_err(super::prepared_alternatives::memory)?;
     Ok((owner, guard, body))
 }
-fn invalid() -> SchemaIssue {
+/// Constructs the existing invalid-definition issue for an inconsistent schema or consumed internal state.
+const fn invalid() -> SchemaIssue {
     SchemaIssue::new(super::SchemaIssueKind::InvalidDefinition)
 }
 
 impl<A: Send + 'static> RunState<A> {
-    fn more(&self) -> bool {
+    /// Reports whether an unprocessed child remains and no terminal issue has stopped this run.
+    const fn more(&self) -> bool {
         self.stop.is_none() && self.index < self.count
     }
+    /// Checks issue availability and records the current child index and issue-budget baseline before child dispatch.
     fn begin_child(&mut self) -> Result<usize, SchemaIssue> {
         if self.policy.errors != super::SchemaErrorMode::First {
             self.budget.available()?;
@@ -160,6 +195,7 @@ impl<A: Send + 'static> RunState<A> {
         self.before = self.budget.used();
         Ok(self.index)
     }
+    /// Stops on fail-fast or resource failure; otherwise charges and retains the child issue in admitted storage.
     fn record_failure(&mut self, issue: SchemaIssue) -> Result<(), SchemaIssue> {
         if self.policy.errors == super::SchemaErrorMode::First
             || super::prepared_alternatives::root_resource(&issue)
@@ -181,6 +217,7 @@ impl<A: Send + 'static> RunState<A> {
         self.index += 1;
         Ok(())
     }
+    /// Returns the terminal failure or combines admitted child issues after all permitted children complete.
     fn finish_errors(&mut self) -> Result<(), SchemaIssue> {
         if let Some(issue) = self.stop.take() {
             return Err(issue);
@@ -224,20 +261,35 @@ pub struct PreparedJsonArrayCodec<
     F = fn(SchemaIssue) -> SchemaIssue,
     G = fn(SchemaIssue) -> Result<SchemaIssue, SchemaIssue>,
 > {
+    /// Retained typed child codec invoked after local admission and shape checks.
     codec: Arc<C>,
+    /// Caller-selected fixed arrays for decoded values and their retained element ownership.
     arrays: Arc<super::PreparedJsonArrayPool<A>>,
+    /// Selected output parser/pool or already-admitted representation write owner.
     output: Arc<super::PreparedJsonParserPool>,
+    /// Caller-selected run-state pool retained across effectful child suspension.
     operations: Arc<PreparedArrayOperationPool<A>>,
+    /// Selected diagnostic backing or pre-admitted issue collection retained for this invocation.
     issues: Arc<PreparedIssueMemory>,
+    /// Selected prepared representation and issue-counting scratch, admitted independently of output backing.
     validation: Arc<PreparedJsonValidationPool>,
+    /// Caller-selected logical limits, field behavior, and error-accumulation policy.
     policy: ParsePolicy,
+    /// Logical upper bound on this invocation's cumulative resource use.
     maximum: Option<std::num::NonZeroUsize>,
+    /// Whether every required child supplies an independent validation witness.
     has_validator: bool,
+    /// Whether independent borrowed validation is available for application defaults.
     has_default_validator: bool,
+    /// Whether all required children supply genuine direct-writing witnesses.
     has_writer: bool,
+    /// Encoded representation metadata retained with the codec; it is not an unchecked constructor for the application type.
     ast: super::SchemaAst,
+    /// Explicit conversion of schema issues into the application error channel.
     map: F,
+    /// Explicit classifier recovering schema issues from application errors while preserving unrelated failures.
     classify: G,
+    /// Compile-time application, encoded, future, or environment type witness without an extra runtime payload.
     marker: std::marker::PhantomData<fn() -> (D, E)>,
 }
 impl<C, A, D, E> PreparedJsonArrayCodec<C, A, D, E>
@@ -247,7 +299,7 @@ where
     E: Send + Sync + 'static,
     C: super::PreparedCodec<A, SharedPreparedJsonValue, D, E, Error = SchemaIssue>,
 {
-    /// Select the standard SchemaIssue root family.
+    /// Select the standard `SchemaIssue` root family.
     pub fn new(
         codec: Arc<C>,
         policy: ParsePolicy,
@@ -310,6 +362,7 @@ where
             marker: std::marker::PhantomData,
         }
     }
+    /// Reserves input/result, run-state, and issue ownership before any child decoder is invoked.
     fn admit_decode(
         &self,
         slot: SlotLease<'static, Mutex<Option<RunState<A>>>>,
@@ -373,9 +426,13 @@ where
 }
 
 #[derive(Clone, Copy)]
+/// Selected decode, encode, validation, or direct-writing operation for the same typed codec.
 enum Direction {
+    /// Encodes the owned application value into the selected admitted representation.
     Encode,
+    /// Checks borrowed typed values using independent child validation witnesses.
     Validate,
+    /// Writes typed values directly into the caller-selected writer through genuine child witnesses.
     Write,
 }
 impl<C, A, D, E, F, G> PreparedJsonArrayCodec<C, A, D, E, F, G>
@@ -384,6 +441,7 @@ where
     D: Send + Sync + 'static,
     E: Send + Sync + 'static,
 {
+    /// Reserves output/validation/write ownership before splitting values or invoking child encoders.
     fn admit_values(
         &self,
         slot: SlotLease<'static, Mutex<Option<RunState<A>>>>,
@@ -459,22 +517,29 @@ where
     G: Fn(X) -> Result<SchemaIssue, X> + Send + Sync + 'static,
     C: super::PreparedCodec<A, SharedPreparedJsonValue, D, E, Error = X>,
 {
+    /// Declared application failure channel selected for this prepared codec.
     type Error = X;
+    /// Borrows the encoded-side schema metadata retained with this typed codec.
     fn ast(&self) -> &super::SchemaAst {
         &self.ast
     }
+    /// Applies the explicit schema-to-application error mapper without converting unrelated application failures.
     fn map_schema_issue(&self, issue: SchemaIssue) -> X {
         (self.map)(issue)
     }
+    /// Reports whether this composition has genuine independent borrowed validation for its required children.
     fn has_validator(&self) -> bool {
         self.has_validator
     }
+    /// Reports whether this composition has genuine direct JSON-writing witnesses for its required children.
     fn has_writer(&self) -> bool {
         self.has_writer
     }
+    /// Reports whether defaults can be checked with independent borrowed validation rather than encoding fallback.
     fn has_default_validator(&self) -> bool {
         self.has_default_validator
     }
+    /// Checks a borrowed default using the selected independent witness and active invocation context.
     fn validate_default_ref(
         &self,
         values: &PreparedJsonArray<A>,
@@ -524,6 +589,7 @@ where
         }
         Ok(())
     }
+    /// Decodes selected child input into typed values while preserving invocation context and located schema failures.
     fn decode(
         self: Arc<Self>,
         input: SharedPreparedJsonValue,
@@ -588,6 +654,7 @@ where
             result
         }, }
     }
+    /// Encodes typed values into the selected owned representation while respecting omission and child failure paths.
     fn encode(
         self: Arc<Self>,
         values: PreparedJsonArray<A>,
@@ -652,6 +719,7 @@ where
             result
         }, }
     }
+    /// Checks borrowed typed values through independent validators without synthesizing encoded output.
     fn validate(
         self: Arc<Self>,
         values: PreparedJsonArray<A>,
@@ -716,6 +784,7 @@ where
             result
         }, }
     }
+    /// Writes the typed value through genuine direct witnesses using the caller's existing writer ownership.
     fn write(
         self: Arc<Self>,
         values: PreparedJsonArray<A>,

@@ -5,6 +5,9 @@
 //! Request middleware trims the pickup name; the handler validates cup count
 //! and saves the actual ticket in the selected local order desk.
 
+#[path = "support/program_memory.rs"]
+mod program_memory;
+
 use effect::{effect_die, effect_fail};
 pub mod cafe_support;
 use std::num::NonZeroUsize;
@@ -36,17 +39,33 @@ fn place_order() -> Effect<(), RpcProtocolError<OrderError>, CoffeeShop> {
             id: operation_id,
             version: RpcVersion::new(NonZeroU32::MIN), request: order_codec,
             success: accepted_ticket_codec, error: problem.clone(), limits: limits(),
-            handler |order: CoffeeOrder| {
+            handler: |order: CoffeeOrder| -> Effect<OrderTicket, OrderProblem, CoffeeShop> {
                 if !(1..=4).contains(&order.quantity) {
-                    let () = effect_fail! { error: OrderProblem::InvalidQuantity, }?;
+                    return effect_fail! { error: OrderProblem::InvalidQuantity, };
                 }
-                let desk = service! { env |env: &CoffeeShop| { env.services.clone() }, }?;
+                let desk = service! { env: |env: &CoffeeShop| env.services.clone(), };
                 let ticket = OrderTicket {
-                    number: "104".into(), customer: order.customer,
-                    drink: order.drink, quantity: order.quantity };
-                let saved = desk.tickets.lock().map(|mut records| records.insert(ticket.number.clone(), TrackedOrder { ticket: ticket.clone(), history: vec![Stage::Accepted] })).map_err(|error| effect::Defect::new(error.to_string()));
-                match saved { Ok(_) => (), Err(error) => effect_die! { defect: error, }?, };
-                ticket
+                    number: "104".into(), customer: order.customer, drink: order.drink,
+                    quantity: order.quantity,
+                };
+                effect! {
+                    bind; program: desk, body: move |desk: Arc<OrderDesk>| {
+                        let ticket = ticket.clone();
+                        let save = effect::effect_sync! {
+                            once; body: move || {
+                            match desk.tickets.lock() {
+                                Ok(mut records) => {
+                                    records.insert(ticket.number.clone(), TrackedOrder {
+                                        ticket: ticket.clone(), history: vec![Stage::Accepted],
+                                    });
+                                    Exit::Success(ticket)
+                                }
+                                Err(error) => Exit::Die(effect::Defect::new(error.to_string())),
+                            }
+                        }, };
+                        effect! { bind; program: save, body: |outcome| effect! { from_exit_once; exit: outcome, }, }
+                    },
+                }
             },
         };
         let errors = match schema_enum! {
@@ -58,15 +77,23 @@ fn place_order() -> Effect<(), RpcProtocolError<OrderError>, CoffeeShop> {
         } { Ok(errors) => errors, Err(error) => effect_die! { defect: effect::Defect::new(format!("middleware codec: {error:?}")), }?, };
         let accept = rpc_middleware! {
             handler: accept, error_codec: errors,
-            before |order: CoffeeOrder| { CoffeeOrder { customer: order.customer.trim().to_owned(), ..order } },
-            after |ticket: OrderTicket| {
-                use std::io::Write;
-                let (ticket, written) = {
-                    let written = writeln!(std::io::stdout().lock(), "Accepted ticket {}: {} requests {} {:?} cups.", ticket.number, ticket.customer, ticket.quantity, ticket.drink);
-                    (ticket, written)
-                };
-                match written { Ok(()) => (), Err(error) => effect_die! { defect: effect::Defect::from_io(error), }?, };
-                ticket
+            before: |order: CoffeeOrder| -> Effect<CoffeeOrder, OrderProblem, CoffeeShop> {
+                effect::effect_sync! {
+                    once; body: move || CoffeeOrder {
+                    customer: order.customer.trim().to_owned(), ..order
+                }, }
+            },
+            after: |ticket: OrderTicket| -> Effect<OrderTicket, OrderProblem, CoffeeShop> {
+                let output = effect::effect_sync! {
+                    once; body: move || {
+                    use std::io::Write;
+                    match writeln!(std::io::stdout().lock(), "Accepted ticket {}: {} requests {} {:?} cups.",
+                        ticket.number, ticket.customer, ticket.quantity, ticket.drink) {
+                        Ok(()) => Exit::Success(ticket),
+                        Err(error) => Exit::Die(effect::Defect::from_io(error)),
+                    }
+                }, };
+                effect! { bind; program: output, body: |outcome| effect! { from_exit_once; exit: outcome, }, }
             },
         };
         let operation = accept.operation().clone();
@@ -85,13 +112,34 @@ fn place_order() -> Effect<(), RpcProtocolError<OrderError>, CoffeeShop> {
 type OrderError = RpcServerMiddlewareError<OrderProblem, OrderProblem>;
 /// Execute against a fresh local desk and join admitted provider work.
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let backing = program_memory::initialize(64 * 1024 * 1024)?;
+    use effect::memory::{Bytes, MemoryPlan, Partition, RegionId};
+    let region = RegionId::named("place-coffee-order-recipes");
+    let bytes = Bytes::new(1024 * 1024);
+    let memory = MemoryPlan::new(
+        bytes,
+        &[Partition {
+            id: region,
+            capacity: bytes,
+        }],
+    )?
+    .metadata(region)?
+    .alignment(64)?
+    .prepare_in(backing)?;
+    let activation = Arc::new(effect::cluster! {
+        memory: &memory,
+        region: region,
+        store_capacity: cafe_support::activation_capacity(),
+    }?);
+    let _memory = memory.seal();
     let env: Arc<CoffeeShop> = Cafe::open(
         OrderDesk {
             tickets: Mutex::new(BTreeMap::new()),
         },
         NonZeroUsize::MIN.saturating_add(15),
         NonZeroUsize::MIN.saturating_add(3),
-    );
+        activation,
+    )?;
     let result = futures_executor::block_on(effect! {
         run;
         program: place_order(),

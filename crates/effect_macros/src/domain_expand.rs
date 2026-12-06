@@ -1,6 +1,6 @@
 //! Ordered field parsing and construction for the cross-cutting domain DSLs.
 
-use proc_macro2::{Ident, Span, TokenStream};
+use proc_macro2::{Delimiter, Group, Ident, Span, TokenStream, TokenTree};
 use quote::quote;
 use syn::parse::{Parse, ParseStream};
 use syn::{Expr, Token};
@@ -20,7 +20,7 @@ struct Field {
     taken: bool,
 }
 /// Ordered fields. Expressions evaluate once in written order; generated identities are hygienic locals only.
-pub(crate) struct Fields {
+pub struct Fields {
     /// Fields in source order, with no sorting or duplicate overwrites.
     fields: Vec<Field>,
 }
@@ -197,7 +197,9 @@ impl Fields {
             .into_iter()
             .filter_map(|field| field.binding)
             .map(|(local, value)| quote!(let #local = #value;));
-        Ok(quote!({ #(#bindings)* #output }))
+        let mut body = quote!(#(#bindings)*);
+        body.extend(output);
+        Ok(quote!({ #body }))
     }
 
     /// Keep callback expressions at a typed argument boundary. Arguments follow
@@ -251,21 +253,30 @@ impl Fields {
             arguments.push(quote!(::core::marker::PhantomData::<#actual>));
         }
         let apply = Ident::new("__effect_operator", Span::mixed_site());
-        Ok(quote!({
-            fn #apply<#generics>(#(#parameters),*) -> #returns where #bounds { #output }
-            #apply(#(#arguments),*)
-        }))
+        let mut body = quote!(fn #apply <);
+        body.extend(generics);
+        body.extend(quote!(>(#(#parameters),*) ->));
+        body.extend(returns);
+        body.extend(quote!(where));
+        body.extend(bounds);
+        let mut output = Group::new(Delimiter::Brace, output);
+        output.set_span(Span::call_site());
+        body.extend([TokenTree::Group(output)]);
+        body.extend(quote!(#apply(#(#arguments),*)));
+        let mut outer = Group::new(Delimiter::Brace, body);
+        outer.set_span(Span::call_site());
+        Ok(TokenTree::Group(outer).into())
     }
 }
 /// Typed definition/fold or source/schema pair; the two expressions stay statically typed.
-pub(crate) struct Pair {
+pub struct Pair {
     /// Definition or source expression evaluated once.
     pub(crate) left: Expr,
     /// Typed callback or schema associated with the left expression.
     pub(crate) right: Expr,
 }
 /// Ordered pair-list syntax used by hydration and typed projection cases.
-pub(crate) struct Pairs {
+pub struct Pairs {
     /// Pairs in source order, retaining their expression spans.
     pub(crate) values: Vec<Pair>,
 }
@@ -298,7 +309,7 @@ impl Pairs {
     }
 }
 /// Parse an explicitly bracketed pair-list expression retained by Fields.
-pub(crate) fn pairs(expression: Expr) -> syn::Result<Pairs> {
+pub fn pairs(expression: &Expr) -> syn::Result<Pairs> {
     /// Bracket wrapper for parsing without exposing it as stable Rust expression syntax.
     struct Bracketed(
         /// Ordered pairs retained from the enclosing brackets for the owning descriptor.
@@ -315,13 +326,13 @@ pub(crate) fn pairs(expression: Expr) -> syn::Result<Pairs> {
     syn::parse2::<Bracketed>(quote!(#expression)).map(|value| value.0)
 }
 /// Parse the common inline role expression, preserving Rust typed/destructuring patterns.
-pub(crate) fn parse_role(input: ParseStream<'_>) -> syn::Result<Expr> {
+pub fn parse_role(input: ParseStream<'_>) -> syn::Result<Expr> {
     input.parse()
 }
 /// Lower a Rust callback body to a fresh one-shot Effect for each owned input invocation.
 /// Explicit handle copies in the pure prefix run at callback execution before owned locals
 /// enter the future, retaining a reusable callback without fabricating capture clones.
-pub(crate) fn callback(expression: Expr, parameters: usize) -> syn::Result<TokenStream> {
+pub fn callback(expression: Expr, parameters: usize) -> syn::Result<TokenStream> {
     let Expr::Closure(closure) = expression else {
         return Err(syn::Error::new_spanned(
             expression,
@@ -345,7 +356,7 @@ pub(crate) fn callback(expression: Expr, parameters: usize) -> syn::Result<Token
     };
     let inputs = closure.inputs;
     let (prefix, statements) = crate::context_expand::split_prefix(block.block.stmts);
-    let body = crate::expand::expand_once(statements)?;
+    let body = crate::expand::expand_once(&statements)?;
     let path = crate::expand::effect_crate_path()?;
     let adapter = Ident::new(&format!("defer_callback{parameters}"), Span::mixed_site());
     Ok(quote!(#path::__private::#adapter(move |#inputs| {#(#prefix)* #body})))
@@ -357,7 +368,7 @@ fn effect_body(fields: &mut Fields) -> syn::Result<TokenStream> {
             let Expr::Block(block) = expr else {
                 return Err(syn::Error::new_spanned(expr, "body must be braced"));
             };
-            crate::expand::expand(block.block.stmts)
+            crate::expand::expand(&block.block.stmts)
         }),
         (false, true) => fields.take("effect"),
         _ => Err(syn::Error::new(
@@ -367,7 +378,12 @@ fn effect_body(fields: &mut Fields) -> syn::Result<TokenStream> {
     }
 }
 /// Instrument an ordinary Effect, installing annotations around span creation and execution.
-pub(crate) fn span(mut fields: Fields) -> syn::Result<TokenStream> {
+pub fn span(mut fields: Fields) -> syn::Result<TokenStream> {
+    let storage = fields
+        .contains("storage")
+        .then(|| fields.take("storage"))
+        .transpose()?;
+    let selected = Ident::new("__effect_span_storage", Span::mixed_site());
     let name = if fields.contains("name") {
         Some(fields.take("name")?)
     } else {
@@ -375,7 +391,11 @@ pub(crate) fn span(mut fields: Fields) -> syn::Result<TokenStream> {
     };
     let body = effect_body(&mut fields)?;
     let output = if let Some(name) = name {
-        quote!((#body).with_span(#name))
+        if storage.is_some() {
+            quote!((#body).with_span_with_storage(#selected, #name))
+        } else {
+            quote!((#body).with_span(#name))
+        }
     } else if fields.contains("annotations") {
         quote!(#body)
     } else {
@@ -386,47 +406,25 @@ pub(crate) fn span(mut fields: Fields) -> syn::Result<TokenStream> {
     };
     let output = if fields.contains("annotations") {
         let annotations = fields.take("annotations")?;
-        quote!((#output).annotate(#annotations))
+        if storage.is_some() {
+            quote!((#output).annotate_with_storage(#selected, #annotations))
+        } else {
+            quote!((#output).annotate(#annotations))
+        }
     } else {
         output
     };
-    fields.finish(output)
+    fields.finish(if let Some(storage) = storage {
+        quote!({ let #selected = #storage; #output })
+    } else {
+        output
+    })
 }
 /// Select an application service or explicitly project its environment, with no separate runtime.
-pub(crate) fn service(mut fields: Fields) -> syn::Result<TokenStream> {
+pub fn service(mut fields: Fields) -> syn::Result<TokenStream> {
     let path = crate::expand::effect_crate_path()?;
     if fields.contains("env") {
-        // Preserve an explicit native environment type without annotating the
-        // consumer callback; the adapter evaluates the factory exactly once.
-        let environment = if fields.contains("environment") {
-            Some(fields.raw("environment")?)
-        } else {
-            None
-        };
-        let select = fields.transform("env", |expression, inline| {
-            let expression = if inline {
-                role(expression, 1, BodyCategory::Native)?
-            } else {
-                quote!(#expression)
-            };
-            Ok(if let Some(environment) = environment {
-                let select = Ident::new("__service_select", Span::mixed_site());
-                quote!({
-                    fn #select<R, A, F>(select: F) -> F where F: Fn(&R) -> A { select }
-                    #select::<#environment, _, _>(#expression)
-                })
-            } else {
-                expression
-            })
-        })?;
-        return fields.finish_inferred(
-            quote!(A, E, R, F),
-            &[("env", quote!(F))],
-            quote!(#path::Effect<A, E, R>),
-            quote!(A: Send + 'static, E: Send + 'static, R: Send + Sync + 'static,
-                F: Fn(&R) -> A + Send + Sync + 'static),
-            quote!(#path::Effect::service(#select)),
-        );
+        return service_environment(fields, &path);
     }
     if fields.contains("operation") {
         let operation = fields.role("operation", 1, BodyCategory::EffectFactory)?;
@@ -461,14 +459,26 @@ pub(crate) fn service(mut fields: Fields) -> syn::Result<TokenStream> {
         let body = effect_body(&mut fields)?;
         return fields.finish(quote!((#body).provide_some(#project)));
     }
+    let inline = fields.inline("run");
+    let storage = if inline || fields.contains("storage") {
+        Some(fields.take("storage")?)
+    } else {
+        None
+    };
     let selected = match (fields.contains("select"), fields.contains("handle")) {
         (true, false) => {
             let select = fields.role("select", 1, BodyCategory::Native)?;
-            quote!(#path::Effect::service(#select))
+            storage.as_ref().map_or_else(
+                || quote!(#path::Effect::service(#select)),
+                |storage| quote!(#path::Effect::service_with_storage(#storage,#select)),
+            )
         }
         (false, true) => {
             let handle = fields.take("handle")?;
-            quote!(#path::Effect::sync_once(move || #handle))
+            storage.as_ref().map_or_else(
+                || quote!(#path::Effect::sync_once(move || #handle)),
+                |storage| quote!(#path::Effect::sync_once_with_storage(#storage,move || #handle)),
+            )
         }
         _ => {
             return Err(syn::Error::new(
@@ -477,84 +487,30 @@ pub(crate) fn service(mut fields: Fields) -> syn::Result<TokenStream> {
             ));
         }
     };
-    let mapped = fields.contains("on_error");
-    let mapper = if mapped {
+    let has_error_mapping = fields.contains("on_error");
+    let mapper = if has_error_mapping {
         fields.role("on_error", 1, BodyCategory::Native)?
     } else {
         quote!(::core::convert::identity)
     };
-    let inline = fields
-        .fields
-        .iter()
-        .any(|field| field.name == "run" && field.inline);
     if !inline {
         let run = fields.take("run")?;
         // A typed callback already owns its application error boundary. Merely declaring a
         // provider mapper must not transform unrelated errors returned by that callback.
-        return fields.finish(quote!({let _=&#mapper;(#selected).flat_map(#run)}));
+        let mapper_use = has_error_mapping.then(|| quote!(let _ = &#mapper;));
+        return fields.finish(storage.map_or_else(
+            || quote!({#mapper_use (#selected).flat_map(#run)}),
+            |storage| quote!({#mapper_use (#selected).flat_map_with_storage(#storage,#run)}),
+        ));
     }
-    let run = fields.transform("run", |expr, _| {
-        let Expr::Closure(closure) = expr else {
-            return Err(syn::Error::new_spanned(expr, "run requires a closure"));
-        };
-        if closure.inputs.len() != 1 || closure.asyncness.is_some() {
-            return Err(syn::Error::new_spanned(
-                closure,
-                "run requires one synchronous service parameter",
-            ));
-        }
-        let pattern = closure
-            .inputs
-            .first()
-            .ok_or_else(|| syn::Error::new_spanned(&closure, "run requires a service parameter"))?
-            .clone();
-        let Expr::Block(block) = *closure.body else {
-            return Err(syn::Error::new_spanned(
-                closure.body,
-                "run body must be braced",
-            ));
-        };
-        let context = Ident::new("__domain_context", Span::mixed_site());
-        let (prefix, mut statements) = crate::context_expand::split_prefix(block.block.stmts);
-        statements.insert(
-            0,
-            parse_quote!(#[allow(unused_variables)] let #pattern=#context.service();),
-        );
-        let callback = crate::context_expand::callback(statements);
-        // The selection callback is reusable. Explicit prefix handle copies occur at
-        // selection execution before the one-shot factory moves its evaluation locals.
-        Ok(quote!(move |__service_handle,__service_mapper| {
-            #[allow(unused_variables)] let #pattern=&__service_handle;
-            #(#prefix)*
-            #path::ServiceBody::from_body(__service_handle,__service_mapper,#callback)
-        }))
-    })?;
-    fields.finish(quote!({let __service_mapper: ::std::sync::Arc<dyn Fn(_) -> _ + Send + Sync> = ::std::sync::Arc::new(#mapper);(#selected).flat_map(move |service|#run(service,::std::sync::Arc::clone(&__service_mapper)))}))
+    let scopes = fields.take("scopes")?;
+    let run = fields.transform("run", |expr, _| service_run(expr, &path))?;
+    fields.finish(quote!(#path::ServiceBody::select(#storage,#scopes,#selected,#mapper,#run)))
 }
 /// Declare scoped cache acquisition with all caller-supplied configuration and admission options.
-pub(crate) fn cache(mut fields: Fields) -> syn::Result<TokenStream> {
+pub fn cache(mut fields: Fields) -> syn::Result<TokenStream> {
     if fields.contains("cache") {
-        let cache = fields.transform("cache", |value, _| Ok(quote!(&(#value))))?;
-        let role = ["get", "get_prepared", "get_observed", "try_get", "set", "invalidate", "invalidate_prepared", "invalidate_dependency", "clear", "shutdown"]
-            .into_iter()
-            .find(|role| fields.contains(role))
-            .ok_or_else(|| syn::Error::new(Span::call_site(), "expected a cache operation"))?;
-        let argument = fields.take(role)?;
-        let method = Ident::new(role, Span::mixed_site());
-        let output = match role {
-            "clear" | "shutdown" => quote!({ let (): () = #argument; (#cache).#method() }),
-            "set" => {
-                let value = fields.take("value")?;
-                if fields.contains("dependencies") {
-                    let dependencies = fields.take("dependencies")?;
-                    quote!((#cache).set(#argument, #value, #dependencies))
-                } else {
-                    quote!((#cache).set(#argument, #value))
-                }
-            }
-            _ => quote!((#cache).#method(#argument)),
-        };
-        return fields.finish(output);
+        return cache_operation(fields);
     }
     let path = crate::expand::effect_crate_path()?;
     let scope = fields.take("scope")?;
@@ -571,60 +527,14 @@ pub(crate) fn cache(mut fields: Fields) -> syn::Result<TokenStream> {
         .any(|field| field.name == role && field.inline);
     let load = fields.callback(role, 1)?;
     if fields.contains("memory") {
-        let memory = fields.take("memory")?;
-        let independent = fields.contains("independent").then(|| fields.take("independent")).transpose()?;
-        let (refusal, refusal_field, generic, refusal_bound, method) = if fields.contains("refusals") {
-            (
-                fields.take("refusals")?,
-                ("refusals", quote!(#path::PreparedCacheRefusals<E>)),
-                quote!(K, A, E, R, F),
-                quote!(),
-                quote!(make_prepared_with_refusals),
-            )
-        } else {
-            (
-                fields.take("on_capacity")?,
-                ("on_capacity", quote!(M)),
-                quote!(K, A, E, R, F, M),
-                quote!(M: Fn(#path::memory::MemoryError) -> E + Send + Sync + 'static),
-                quote!(make_prepared),
-            )
-        };
-        let (key, load_prepared) = if inline || role == "load_shared" {
-            (quote!(#path::CacheKey<K>), quote!(#load))
-        } else {
-            (quote!(&K), quote!(move |key: #path::CacheKey<K>| #load(&key)))
-        };
-        let construct = if let Some(independent) = independent {
-            if refusal_field.0 != "refusals" {
-                return Err(syn::Error::new(Span::call_site(), "independent prepared cache requires refusals"));
-            }
-            quote!(if #independent {
-                #path::Cache::make_prepared_independent(#scope, #options.admission, #memory, #refusal, #load_prepared)
-            } else {
-                #path::Cache::#method(#scope,#config,#options,#memory,#refusal,#load_prepared)
-            })
-        } else {
-            quote!(#path::Cache::#method(#scope,#config,#options,#memory,#refusal,#load_prepared))
-        };
-        return fields.finish_inferred(
-            generic,
-            &[
-                ("scope", quote!(#path::Scope<#path::SharedValue<E>>)),
-                ("config", quote!(#path::CacheConfig<K, E>)),
-                ("options", quote!(#path::CacheOptions<A, E>)),
-                ("load", quote!(F)),
-                ("load_shared", quote!(F)),
-                ("memory", quote!(#path::PreparedCacheStorage<K, A, E>)),
-                ("independent", quote!(bool)),
-                refusal_field,
-            ],
-            quote!(#path::Effect<#path::Cache<K, A, E>, #path::SharedValue<E>, R>),
-            quote!(K: Send + Sync + 'static, A: Send + 'static, E: Send + 'static,
-                R: #path::HasClock + #path::HasTaskSpawner + Send + Sync + 'static,
-                F: Fn(#key) -> #path::Effect<A, E, R> + Send + Sync + 'static,
-                #refusal_bound),
-            construct,
+        return prepared_cache(
+            fields,
+            &path,
+            &scope,
+            &config,
+            &options,
+            &load,
+            inline || role == "load_shared",
         );
     }
     let method = if inline || role == "load_shared" {
@@ -664,89 +574,287 @@ pub(crate) fn cache(mut fields: Fields) -> syn::Result<TokenStream> {
             quote!(#path::Cache::make_with_prepared_index(#scope,#config,#options,#index,#on_capacity,#load_shared)),
         );
     }
+    let config_type = if fields.contains("storage") && !inline && role == "load" {
+        quote!(impl ::core::convert::Into<#path::CachePolicy<K, E>>)
+    } else {
+        quote!(#path::CacheConfig<K, E>)
+    };
+    let mut types = vec![
+        ("scope", quote!(#path::Scope<#path::SharedValue<E>>)),
+        ("config", config_type),
+        ("options", quote!(#path::CacheOptions<A, E>)),
+        ("load", quote!(F)),
+        ("load_shared", quote!(F)),
+    ];
+    let output = if fields.contains("storage") {
+        let storage = fields.take("storage")?;
+        types.push((
+            "storage",
+            quote!(&#path::EffectConstruction<R, #path::SharedValue<E>>),
+        ));
+        if inline || role == "load_shared" {
+            quote!(#path::Cache::make_with_storage(#storage, #scope, #config, #options, #load))
+        } else {
+            quote!(#path::Cache::make_borrowed_with_storage(#storage, #scope, #config, #options, #load))
+        }
+    } else {
+        quote!(#path::Cache::#method(#scope, #config, #options, #load))
+    };
     fields.finish_inferred(
         quote!(K, A, E, R, F),
+        &types,
+        quote!(#path::Effect<#path::Cache<K, A, E>, #path::SharedValue<E>, R>),
+        quote!(K: Send + Sync + 'static, A: Send + 'static, E: Send + 'static,
+            R: #path::HasClock + #path::HasTaskSpawner + Send + Sync + 'static,
+            F: Fn(#key) -> #path::Effect<A, E, R> + Send + Sync + 'static),
+        output,
+    )
+}
+/// Lower service access with an explicit environment selection and projection callback.
+fn service_environment(mut fields: Fields, path: &TokenStream) -> syn::Result<TokenStream> {
+    // Preserve an explicit native environment type without annotating the
+    // consumer callback; the adapter evaluates the factory exactly once.
+    let environment = if fields.contains("environment") {
+        Some(fields.raw("environment")?)
+    } else {
+        None
+    };
+    let select = fields.transform("env", |expression, inline| {
+        let expression = if inline {
+            role(expression, 1, BodyCategory::Native)?
+        } else {
+            quote!(#expression)
+        };
+        Ok(if let Some(environment) = environment {
+            let select = Ident::new("__service_select", Span::mixed_site());
+            quote!({
+                fn #select<R, A, F>(select: F) -> F where F: Fn(&R) -> A { select }
+                #select::<#environment, _, _>(#expression)
+            })
+        } else {
+            expression
+        })
+    })?;
+    if fields.contains("storage") {
+        let storage = fields.take("storage")?;
+        return fields.finish_inferred(
+            quote!(A, E, R, F),
+            &[
+                ("storage", quote!(&#path::EffectConstruction<R,E>)),
+                ("env", quote!(F)),
+            ],
+            quote!(#path::Effect<A,E,R>),
+            quote!(A:Send+'static,E:Send+'static,R:Send+Sync+'static,F:Fn(&R)->A+Send+Sync+'static),
+            quote!(#path::Effect::service_with_storage(#storage,#select)),
+        );
+    }
+    fields.finish_inferred(
+        quote!(A, E, R, F),
+        &[("env", quote!(F))],
+        quote!(#path::Effect<A, E, R>),
+        quote!(A: Send + 'static, E: Send + 'static, R: Send + Sync + 'static,
+            F: Fn(&R) -> A + Send + Sync + 'static),
+        quote!(#path::Effect::service(#select)),
+    )
+}
+
+/// Construct service execution from the selected service and program callback.
+fn service_run(expr: Expr, path: &TokenStream) -> syn::Result<TokenStream> {
+    let Expr::Closure(closure) = expr else {
+        return Err(syn::Error::new_spanned(expr, "run requires a closure"));
+    };
+    if closure.inputs.len() != 1 || closure.asyncness.is_some() {
+        return Err(syn::Error::new_spanned(
+            closure,
+            "run requires one synchronous service parameter",
+        ));
+    }
+    let pattern = closure
+        .inputs
+        .first()
+        .ok_or_else(|| syn::Error::new_spanned(&closure, "run requires a service parameter"))?
+        .clone();
+    let Expr::Block(block) = *closure.body else {
+        return Err(syn::Error::new_spanned(
+            closure.body,
+            "run body must be braced",
+        ));
+    };
+    let context = Ident::new("__domain_context", Span::mixed_site());
+    let (prefix, mut statements) = crate::context_expand::split_prefix(block.block.stmts);
+    statements.insert(
+        0,
+        parse_quote!(#[allow(unused_variables)] let #pattern=#context.service();),
+    );
+    let callback = crate::context_expand::callback(statements);
+    // The selection callback is reusable. Explicit prefix handle copies occur at
+    // selection execution before the one-shot factory moves its evaluation locals.
+    Ok(
+        quote!(move |__service_handle,__service_mapper,__service_storage,__service_scopes| {
+            #[allow(unused_variables)] let #pattern=&__service_handle;
+            #(#prefix)*
+            #path::ServiceBody::from_body(&__service_storage,&__service_scopes,__service_handle,__service_mapper,#callback)
+        }),
+    )
+}
+
+/// Lower a cache operation with its selected key, loader and error mapping.
+fn cache_operation(mut fields: Fields) -> syn::Result<TokenStream> {
+    let cache = fields.transform("cache", |value, _| Ok(quote!(&(#value))))?;
+    let role = [
+        "get",
+        "get_prepared",
+        "get_observed",
+        "try_get",
+        "set",
+        "invalidate",
+        "invalidate_prepared",
+        "invalidate_dependency",
+        "clear",
+        "shutdown",
+    ]
+    .into_iter()
+    .find(|role| fields.contains(role))
+    .ok_or_else(|| syn::Error::new(Span::call_site(), "expected a cache operation"))?;
+    let argument = fields.take(role)?;
+    let method = Ident::new(role, Span::mixed_site());
+    let output = match role {
+        "clear" | "shutdown" => quote!({ let (): () = #argument; (#cache).#method() }),
+        "set" => {
+            let value = fields.take("value")?;
+            if fields.contains("dependencies") {
+                let dependencies = fields.take("dependencies")?;
+                quote!((#cache).set(#argument, #value, #dependencies))
+            } else {
+                quote!((#cache).set(#argument, #value))
+            }
+        }
+        _ => quote!((#cache).#method(#argument)),
+    };
+    fields.finish(output)
+}
+
+/// Construct a prepared cache operation using the caller's explicit owner selections.
+fn prepared_cache(
+    mut fields: Fields,
+    path: &TokenStream,
+    scope: &TokenStream,
+    config: &TokenStream,
+    options: &TokenStream,
+    load: &TokenStream,
+    shared_key: bool,
+) -> syn::Result<TokenStream> {
+    let memory = fields.take("memory")?;
+    let independent = fields
+        .contains("independent")
+        .then(|| fields.take("independent"))
+        .transpose()?;
+    let (refusal, refusal_field, generic, refusal_bound, method) = if fields.contains("refusals") {
+        (
+            fields.take("refusals")?,
+            ("refusals", quote!(#path::PreparedCacheRefusals<E>)),
+            quote!(K, A, E, R, F),
+            quote!(),
+            quote!(make_prepared_with_refusals),
+        )
+    } else {
+        (
+            fields.take("on_capacity")?,
+            ("on_capacity", quote!(M)),
+            quote!(K, A, E, R, F, M),
+            quote!(M: Fn(#path::memory::MemoryError) -> E + Send + Sync + 'static),
+            quote!(make_prepared),
+        )
+    };
+    let (key, load_prepared) = if shared_key {
+        (quote!(#path::CacheKey<K>), quote!(#load))
+    } else {
+        (
+            quote!(&K),
+            quote!(move |key: #path::CacheKey<K>| #load(&key)),
+        )
+    };
+    let construct = if let Some(independent) = independent {
+        if refusal_field.0 != "refusals" {
+            return Err(syn::Error::new(
+                Span::call_site(),
+                "independent prepared cache requires refusals",
+            ));
+        }
+        quote!(if #independent {
+            #path::Cache::make_prepared_independent(#scope, #options.admission, #memory, #refusal, #load_prepared)
+        } else {
+            #path::Cache::#method(#scope,#config,#options,#memory,#refusal,#load_prepared)
+        })
+    } else {
+        quote!(#path::Cache::#method(#scope,#config,#options,#memory,#refusal,#load_prepared))
+    };
+    fields.finish_inferred(
+        generic,
         &[
             ("scope", quote!(#path::Scope<#path::SharedValue<E>>)),
             ("config", quote!(#path::CacheConfig<K, E>)),
             ("options", quote!(#path::CacheOptions<A, E>)),
             ("load", quote!(F)),
             ("load_shared", quote!(F)),
+            ("memory", quote!(#path::PreparedCacheStorage<K, A, E>)),
+            ("independent", quote!(bool)),
+            refusal_field,
         ],
         quote!(#path::Effect<#path::Cache<K, A, E>, #path::SharedValue<E>, R>),
         quote!(K: Send + Sync + 'static, A: Send + 'static, E: Send + 'static,
             R: #path::HasClock + #path::HasTaskSpawner + Send + Sync + 'static,
-            F: Fn(#key) -> #path::Effect<A, E, R> + Send + Sync + 'static),
-        quote!(#path::Cache::#method(#scope,#config,#options,#load)),
+            F: Fn(#key) -> #path::Effect<A, E, R> + Send + Sync + 'static,
+            #refusal_bound),
+        construct,
     )
 }
+
 /// Declare a dependency-aware cache using its explicit policy and typed loader.
-pub(crate) fn dependency_cache(mut fields: Fields) -> syn::Result<TokenStream> {
+pub fn dependency_cache(mut fields: Fields) -> syn::Result<TokenStream> {
     let path = crate::expand::effect_crate_path()?;
     let scope = fields.take("scope")?;
     let coalescing = fields.contains("coalescing");
     let policy_role = if coalescing { "coalescing" } else { "policy" };
     let policy = fields.take(policy_role)?;
     if fields.contains("dependency_pool") {
-        if coalescing {
-            return Err(syn::Error::new(Span::call_site(), "prepared dependency storage requires its prepared policy"));
-        }
-        let (storage_field, storage_type, key_type, method) = if fields.contains("memory") {
-            (
-                "memory",
-                quote!(#path::PreparedDependencyStorage<K, D, A, E>),
-                quote!(#path::CacheKey<K>),
-                quote!(make_prepared),
-            )
-        } else {
-            (
-                "prepared_index",
-                quote!(#path::PreparedDependencyPayloadIndex<K, D, A, E>),
-                quote!(::std::sync::Arc<K>),
-                quote!(make),
-            )
-        };
-        let storage = fields.take(storage_field)?;
-        let pool = fields.take("dependency_pool")?;
-        let load = fields.callback("load", 2)?;
-        let mut inputs = vec![
-            ("scope", quote!(#path::Scope<#path::SharedValue<#path::DependencyCacheError<E>>>)),
-            ("policy", quote!(#path::PreparedDependencyPolicy<K, D, A, E>)),
-            (storage_field, storage_type),
-            ("dependency_pool", quote!(::std::sync::Arc<#path::PreparedDependencyPool<D>>)),
-            ("load", quote!(F)),
-        ];
-        let build = if storage_field == "memory" && fields.contains("refusals") {
-            let refusals = fields.take("refusals")?;
-            inputs.push(("refusals", quote!(#path::PreparedCacheRefusals<#path::DependencyCacheError<E>>)));
-            quote!(#path::PreparedDependencyCache::make_prepared_with_refusals(#scope,#policy,#storage,#pool,#refusals,#load))
-        } else {
-            quote!(#path::PreparedDependencyCache::#method(#scope,#policy,#storage,#pool,#load))
-        };
-        return fields.finish_inferred(
-            quote!(K, D, A, E, R, F),
-            &inputs,
-            quote!(#path::Effect<#path::PreparedDependencyCache<K, D, A, E>, #path::SharedValue<#path::DependencyCacheError<E>>, R>),
-            quote!(K: Send + Sync + 'static, D: Send + Sync + 'static,
-                A: Send + 'static, E: Send + 'static,
-                R: #path::HasClock + #path::HasTaskSpawner + Send + Sync + 'static,
-                F: Fn(#key_type, #path::PreparedDependencyWriter<D>)
-                    -> #path::Effect<(A, #path::PreparedDependencyWriter<D>), E, R>
-                    + Send + Sync + 'static),
-            build,
-        );
+        return prepared_dependency_cache(fields, &path, &scope, &policy, coalescing);
     }
-    let load_role = if fields.contains("load_shared") { "load_shared" } else { "load" };
+    let load_role = if fields.contains("load_shared") {
+        "load_shared"
+    } else {
+        "load"
+    };
     let shared = load_role == "load_shared" || fields.inline(load_role);
     let load = fields.callback(load_role, 1)?;
     let (policy_type, method, indexed_method) = if coalescing {
-        let method = if shared { quote!(make_coalescing_with_shared_key) } else { quote!(make_coalescing) };
-        (quote!(#path::DependencyCacheCoalescingPolicy<K, D>), method, quote!(make_coalescing_with_prepared_index))
+        let method = if shared {
+            quote!(make_coalescing_with_shared_key)
+        } else {
+            quote!(make_coalescing)
+        };
+        (
+            quote!(#path::DependencyCacheCoalescingPolicy<K, D>),
+            method,
+            quote!(make_coalescing_with_prepared_index),
+        )
     } else {
-        let method = if shared { quote!(make_with_shared_key) } else { quote!(make) };
-        (quote!(#path::DependencyCachePolicy<K, D, A, E>), method, quote!(make_with_prepared_index))
+        let method = if shared {
+            quote!(make_with_shared_key)
+        } else {
+            quote!(make)
+        };
+        (
+            quote!(#path::DependencyCachePolicy<K, D, A, E>),
+            method,
+            quote!(make_with_prepared_index),
+        )
     };
-    let key = if shared { quote!(::std::sync::Arc<K>) } else { quote!(&K) };
+    let key = if shared {
+        quote!(::std::sync::Arc<K>)
+    } else {
+        quote!(&K)
+    };
     if fields.contains("prepared_index") {
         let index = fields.take("prepared_index")?;
         let load_shared = if shared {
@@ -780,8 +888,79 @@ pub(crate) fn dependency_cache(mut fields: Fields) -> syn::Result<TokenStream> {
         quote!(#path::DependencyCache::#method(#scope,#policy,#load)),
     )
 }
+/// Lower prepared dependency storage after the common scope and policy fields.
+fn prepared_dependency_cache(
+    mut fields: Fields,
+    path: &TokenStream,
+    scope: &TokenStream,
+    policy: &TokenStream,
+    coalescing: bool,
+) -> syn::Result<TokenStream> {
+    if coalescing {
+        return Err(syn::Error::new(
+            Span::call_site(),
+            "prepared dependency storage requires its prepared policy",
+        ));
+    }
+    let (storage_field, storage_type, key_type, method) = if fields.contains("memory") {
+        (
+            "memory",
+            quote!(#path::PreparedDependencyStorage<K, D, A, E>),
+            quote!(#path::CacheKey<K>),
+            quote!(make_prepared),
+        )
+    } else {
+        (
+            "prepared_index",
+            quote!(#path::PreparedDependencyPayloadIndex<K, D, A, E>),
+            quote!(::std::sync::Arc<K>),
+            quote!(make),
+        )
+    };
+    let storage = fields.take(storage_field)?;
+    let pool = fields.take("dependency_pool")?;
+    let load = fields.callback("load", 2)?;
+    let mut inputs = vec![
+        (
+            "scope",
+            quote!(#path::Scope<#path::SharedValue<#path::DependencyCacheError<E>>>),
+        ),
+        (
+            "policy",
+            quote!(#path::PreparedDependencyPolicy<K, D, A, E>),
+        ),
+        (storage_field, storage_type),
+        (
+            "dependency_pool",
+            quote!(::std::sync::Arc<#path::PreparedDependencyPool<D>>),
+        ),
+        ("load", quote!(F)),
+    ];
+    let build = if storage_field == "memory" && fields.contains("refusals") {
+        let refusals = fields.take("refusals")?;
+        inputs.push((
+            "refusals",
+            quote!(#path::PreparedCacheRefusals<#path::DependencyCacheError<E>>),
+        ));
+        quote!(#path::PreparedDependencyCache::make_prepared_with_refusals(#scope,#policy,#storage,#pool,#refusals,#load))
+    } else {
+        quote!(#path::PreparedDependencyCache::#method(#scope,#policy,#storage,#pool,#load))
+    };
+    fields.finish_inferred(
+        quote!(K, D, A, E, R, F),
+        &inputs,
+        quote!(#path::Effect<#path::PreparedDependencyCache<K, D, A, E>, #path::SharedValue<#path::DependencyCacheError<E>>, R>),
+        quote!(K: Send + Sync + 'static, D: Send + Sync + 'static,
+            A: Send + 'static, E: Send + 'static,
+            R: #path::HasClock + #path::HasTaskSpawner + Send + Sync + 'static,
+            F: Fn(#key_type, #path::PreparedDependencyWriter<D>)
+                -> #path::Effect<(A, #path::PreparedDependencyWriter<D>), E, R>
+                + Send + Sync + 'static),
+        build,
+    )
+}
 /// Gather heterogeneous hydration bindings through the existing registry/duplicate checks.
-pub(crate) fn hydration(mut fields: Fields) -> syn::Result<TokenStream> {
+pub fn hydration(mut fields: Fields) -> syn::Result<TokenStream> {
     let path = crate::expand::effect_crate_path()?;
     let registry = fields.take("registry")?;
     let limits = fields.take("limits")?;
@@ -796,7 +975,7 @@ pub(crate) fn hydration(mut fields: Fields) -> syn::Result<TokenStream> {
     )
 }
 /// Execute one singleton body under the existing activation and lease protocol.
-pub(crate) fn singleton(mut fields: Fields) -> syn::Result<TokenStream> {
+pub fn singleton(mut fields: Fields) -> syn::Result<TokenStream> {
     if fields.contains("address") {
         let path = crate::expand::effect_crate_path()?;
         let address = fields.take("address")?;
@@ -809,7 +988,7 @@ pub(crate) fn singleton(mut fields: Fields) -> syn::Result<TokenStream> {
     fields.finish(quote!((#singleton).run(#activation,#lease,#run)))
 }
 /// Construct the existing cron schedule with every supported calendar and overlap policy explicit.
-pub(crate) fn cluster_schedule(mut fields: Fields) -> syn::Result<TokenStream> {
+pub fn cluster_schedule(mut fields: Fields) -> syn::Result<TokenStream> {
     let path = crate::expand::effect_crate_path()?;
     let id = fields.take("id")?;
     let cron = fields.take("cron")?;
@@ -820,7 +999,7 @@ pub(crate) fn cluster_schedule(mut fields: Fields) -> syn::Result<TokenStream> {
     fields.finish(quote!(#path::cluster::ClusterSchedule::new(#id,#cron,#transitions,#catch_up,#concurrent,#deadline)))
 }
 /// Construct a typed persisted queue without changing codec identities or durability authority.
-pub(crate) fn persisted_queue(mut fields: Fields) -> syn::Result<TokenStream> {
+pub fn persisted_queue(mut fields: Fields) -> syn::Result<TokenStream> {
     let path = crate::expand::effect_crate_path()?;
     let name = fields.take("name")?;
     let payload = fields.take("payload")?;
@@ -832,7 +1011,7 @@ pub(crate) fn persisted_queue(mut fields: Fields) -> syn::Result<TokenStream> {
     )
 }
 /// Wrap a queue or execute its existing recorded-result-before-acknowledgement worker boundary.
-pub(crate) fn durable_queue(input: crate::callback_expand::Input) -> syn::Result<TokenStream> {
+pub fn durable_queue(input: crate::callback_expand::Input) -> syn::Result<TokenStream> {
     let mode = input.mode(&["enqueue", "claim", "decode_claim"], "default")?;
     let mut fields = input.fields;
     if mode != "default" {
@@ -877,7 +1056,7 @@ pub(crate) fn durable_queue(input: crate::callback_expand::Input) -> syn::Result
 }
 
 /// Declare a unary operation, optionally pairing it with an inline or reusable typed handler.
-pub(crate) fn rpc_operation(mut fields: Fields) -> syn::Result<TokenStream> {
+pub fn rpc_operation(mut fields: Fields) -> syn::Result<TokenStream> {
     let path = crate::expand::effect_crate_path()?;
     if fields.contains("prepared_codec") {
         let id = fields.take("id")?;
@@ -930,7 +1109,7 @@ pub(crate) fn rpc_operation(mut fields: Fields) -> syn::Result<TokenStream> {
     fields.finish(output)
 }
 /// Declare streaming codecs and an optional request/context handler returning its typed producer Effect.
-pub(crate) fn rpc_stream_operation(mut fields: Fields) -> syn::Result<TokenStream> {
+pub fn rpc_stream_operation(mut fields: Fields) -> syn::Result<TokenStream> {
     let path = crate::expand::effect_crate_path()?;
     if fields.contains("operation") {
         let operation = fields.take("operation")?;
@@ -968,7 +1147,8 @@ pub(crate) fn rpc_stream_operation(mut fields: Fields) -> syn::Result<TokenStrea
     fields.finish(output)
 }
 
-pub(crate) fn rpc_stream_finite(input: crate::callback_expand::Input) -> syn::Result<TokenStream> {
+/// Construct a finite RPC stream from the selected protocol and handler fields.
+pub fn rpc_stream_finite(input: crate::callback_expand::Input) -> syn::Result<TokenStream> {
     input.mode(&["finite"], "finite")?;
     let mut fields = input.fields;
     let path = crate::expand::effect_crate_path()?;
@@ -1003,10 +1183,11 @@ fn handler_bindings(fields: &mut Fields, name: &str) -> syn::Result<(TokenStream
 }
 /// Build the existing checked registry only after ordered handler/policy expression evaluation.
 fn protocol_output(
-    value: TokenStream,
-    locals: Vec<Ident>,
+    value: &TokenStream,
+    locals: &[Ident],
     policy: &TokenStream,
     streaming: bool,
+    storage: Option<(&TokenStream, &TokenStream)>,
     path: &TokenStream,
 ) -> syn::Result<TokenStream> {
     let mut entries = locals.iter();
@@ -1018,39 +1199,58 @@ fn protocol_output(
     } else {
         quote!(#path::rpc::RpcProtocol)
     };
+    let storage = storage.map(|(storage, execution)| quote!(#storage, #execution,));
     Ok(
         quote!((|| -> ::core::result::Result<_,#path::rpc::RpcRegistryError>{
         let (#(#locals,)*)=#value;
-        let mut protocol=#constructor::from_handler(#policy,#first)?;
-        #(protocol.register(#entries)?;)* Ok(protocol)
+        let mut protocol=#constructor::from_handler(#storage #policy,#first)?;
+        #(protocol.register(#storage #entries)?;)* Ok(protocol)
     })()),
     )
 }
 /// Build the retained unary registry or an explicit grouping of separate unary/streaming registries.
-pub(crate) fn rpc_protocol(mut fields: Fields) -> syn::Result<TokenStream> {
+pub fn rpc_protocol(mut fields: Fields) -> syn::Result<TokenStream> {
     let path = crate::expand::effect_crate_path()?;
     let policy = fields.take("policy")?;
     if fields.contains("unary") || fields.contains("streaming") {
         let (unary, unary_locals) = handler_bindings(&mut fields, "unary")?;
         let (streaming, streaming_locals) = handler_bindings(&mut fields, "streaming")?;
-        let unary = protocol_output(unary, unary_locals, &policy, false, &path)?;
-        let streaming = protocol_output(streaming, streaming_locals, &policy, true, &path)?;
+        let storage = fields.take("storage")?;
+        let execution = fields.take("execution")?;
+        let unary = protocol_output(&unary, &unary_locals, &policy, false, None, &path)?;
+        let streaming = protocol_output(
+            &streaming,
+            &streaming_locals,
+            &policy,
+            true,
+            Some((&storage, &execution)),
+            &path,
+        )?;
         return fields.finish(quote!((|| -> ::core::result::Result<_,#path::rpc::RpcRegistryError>{Ok(#path::rpc::RpcProtocolGroup{unary:#unary?,streaming:#streaming?})})()));
     }
     let (handlers, locals) = handler_bindings(&mut fields, "handlers")?;
-    let output = protocol_output(handlers, locals, &policy, false, &path)?;
+    let output = protocol_output(&handlers, &locals, &policy, false, None, &path)?;
     fields.finish(output)
 }
 /// Build the retained streaming registry without erasing transport/session generic parameters.
-pub(crate) fn rpc_stream_protocol(mut fields: Fields) -> syn::Result<TokenStream> {
+pub fn rpc_stream_protocol(mut fields: Fields) -> syn::Result<TokenStream> {
     let path = crate::expand::effect_crate_path()?;
     let policy = fields.take("policy")?;
     let (handlers, locals) = handler_bindings(&mut fields, "handlers")?;
-    let output = protocol_output(handlers, locals, &policy, true, &path)?;
+    let storage = fields.take("storage")?;
+    let execution = fields.take("execution")?;
+    let output = protocol_output(
+        &handlers,
+        &locals,
+        &policy,
+        true,
+        Some((&storage, &execution)),
+        &path,
+    )?;
     fields.finish(output)
 }
 /// Build callback middleware or the distinct scoped service-producing middleware description.
-pub(crate) fn rpc_middleware(mut fields: Fields) -> syn::Result<TokenStream> {
+pub fn rpc_middleware(mut fields: Fields) -> syn::Result<TokenStream> {
     let path = crate::expand::effect_crate_path()?;
     if fields.contains("acquire") {
         let acquire = fields.transform("acquire", |expr, inline| {
@@ -1072,7 +1272,7 @@ pub(crate) fn rpc_middleware(mut fields: Fields) -> syn::Result<TokenStream> {
     fields.finish(quote!(#path::rpc::RpcServerMiddleware::wrap(#handler,#codec,#before,#after)))
 }
 /// Preserve before/chunk/terminal sequencing with inline or reused typed streaming callbacks.
-pub(crate) fn rpc_stream_middleware(mut fields: Fields) -> syn::Result<TokenStream> {
+pub fn rpc_stream_middleware(mut fields: Fields) -> syn::Result<TokenStream> {
     let path = crate::expand::effect_crate_path()?;
     if fields.contains("middleware") {
         let middleware = fields.take("middleware")?;
@@ -1080,8 +1280,54 @@ pub(crate) fn rpc_stream_middleware(mut fields: Fields) -> syn::Result<TokenStre
         let handler = fields.take("handler")?;
         let policy = fields.take("policy")?;
         let accepted = fields.take("accepted")?;
-        return fields
-            .finish(quote!((#middleware).serve_stream(#connect,#handler,#policy,#accepted)));
+        let storage = fields.take("storage")?;
+        let execution = fields.take("execution")?;
+        let middleware_storage = fields.take("middleware_storage")?;
+        let middleware_execution = fields.take("middleware_execution")?;
+        let acquisition_storage = fields.take("acquisition_storage")?;
+        let acquisition_execution = fields.take("acquisition_execution")?;
+        let names = [
+            "middleware",
+            "middleware_storage",
+            "middleware_execution",
+            "acquisition_storage",
+            "acquisition_execution",
+            "storage",
+            "execution",
+        ]
+        .map(|name| {
+            Ident::new(
+                &format!("__rpc_stream_middleware_{name}"),
+                Span::mixed_site(),
+            )
+        });
+        let [
+            middleware_value,
+            middleware_storage_value,
+            middleware_execution_value,
+            acquisition_storage_value,
+            acquisition_execution_value,
+            storage_value,
+            execution_value,
+        ] = &names;
+        return fields.finish(quote!({
+            let (#(#names,)*) = (
+                &(#middleware), #middleware_storage, #middleware_execution,
+                #acquisition_storage, #acquisition_execution, #storage, #execution,
+            );
+            (#middleware_value).serve_stream(
+                &#path::rpc::RpcServiceMiddlewareExecution {
+                    storage: #middleware_storage_value, execution: #middleware_execution_value,
+                    acquisition_storage: #acquisition_storage_value,
+                    acquisition_execution: #acquisition_execution_value,
+                },
+                #connect, #handler,
+                #path::rpc::RpcServiceMiddlewareStreamOptions {
+                    storage: #storage_value, execution: #execution_value,
+                    policy: #policy, accepted: #accepted,
+                },
+            )
+        }));
     }
     let handler = fields.take("handler")?;
     let codec = fields.take("error_codec")?;
@@ -1093,7 +1339,7 @@ pub(crate) fn rpc_stream_middleware(mut fields: Fields) -> syn::Result<TokenStre
     )
 }
 /// Retain low-level event descriptors and add one explicit aggregate-selector authority.
-pub(crate) fn event(mut fields: Fields) -> syn::Result<TokenStream> {
+pub fn event(mut fields: Fields) -> syn::Result<TokenStream> {
     let path = crate::expand::effect_crate_path()?;
     let group = fields.take("group")?;
     let tag = fields.take("tag")?;
@@ -1115,7 +1361,7 @@ pub(crate) fn event(mut fields: Fields) -> syn::Result<TokenStream> {
     fields.finish(output)
 }
 /// Couple an event's typed definition, aggregate authority, commit policy and Effect handler.
-pub(crate) fn handled_event(mut fields: Fields) -> syn::Result<TokenStream> {
+pub fn handled_event(mut fields: Fields) -> syn::Result<TokenStream> {
     let path = crate::expand::effect_crate_path()?;
     let definition = fields.take("definition")?;
     let commit = fields.take("commit")?;
@@ -1146,7 +1392,7 @@ pub(crate) fn handled_event(mut fields: Fields) -> syn::Result<TokenStream> {
     fields.finish(output)
 }
 /// Checked grouping accepts ordinary and handled definitions through their typed definition views.
-pub(crate) fn event_group(mut fields: Fields) -> syn::Result<TokenStream> {
+pub fn event_group(mut fields: Fields) -> syn::Result<TokenStream> {
     let path = crate::expand::effect_crate_path()?;
     let group = fields.take("group")?;
     let (events, locals) = handler_bindings(&mut fields, "events")?;
@@ -1163,7 +1409,7 @@ pub(crate) fn event_group(mut fields: Fields) -> syn::Result<TokenStream> {
     )
 }
 /// Retain raw folds or derive checked acceptance and typed payload/outcome decoding from cases.
-pub(crate) fn projection(mut fields: Fields) -> syn::Result<TokenStream> {
+pub fn projection(mut fields: Fields) -> syn::Result<TokenStream> {
     let path = crate::expand::effect_crate_path()?;
     let key = fields.take("key")?;
     let version = fields.take("version")?;
@@ -1201,12 +1447,10 @@ pub(crate) fn projection(mut fields: Fields) -> syn::Result<TokenStream> {
     )
 }
 /// Construct derived atoms with exactly one tracked program or retained evaluator callback.
-pub(crate) fn reactive_derived(mut fields: Fields) -> syn::Result<TokenStream> {
+pub fn reactive_derived(mut fields: Fields) -> syn::Result<TokenStream> {
     let path = crate::expand::effect_crate_path()?;
     let registry = fields.take("registry")?;
     let id = fields.take("id")?;
-    let capacity = fields.take("capacity")?;
-    let overflow = fields.take("overflow")?;
     let program_mode = fields.contains("program");
     let evaluate = match (fields.contains("program"), fields.contains("evaluate")) {
         (true, false) => {
@@ -1227,6 +1471,24 @@ pub(crate) fn reactive_derived(mut fields: Fields) -> syn::Result<TokenStream> {
             ));
         }
     };
+    if fields.contains("memory") {
+        let memory = fields.take("memory")?;
+        return fields.finish_inferred(
+            if program_mode { quote!(A, E, R) } else { quote!(A, E, R, F) },
+            &[("registry", quote!(#path::reactivity::AtomRegistry)),
+                ("id", quote!(#path::reactivity::AtomId)),
+                ("memory", quote!(&#path::reactivity::AtomMemory<A, E, R>)),
+                ("evaluate", quote!(F)),
+                ("program", quote!(#path::reactivity::AtomProgram<A, E, R>))],
+            quote!(::core::result::Result<#path::reactivity::Atom<A, E, R>, #path::reactivity::AtomError<E>>),
+            if program_mode { quote!(A: Send + 'static, E: Send + 'static, R: Send + Sync + 'static) }
+            else { quote!(A: Send + 'static, E: Send + 'static, R: Send + Sync + 'static,
+                F: Fn(#path::reactivity::AtomReadContext) -> #path::Effect<A, E, R> + Send + Sync + 'static) },
+            quote!(#path::reactivity::Atom::new_with_memory(#registry,#id,#evaluate,#memory)),
+        );
+    }
+    let capacity = fields.take("capacity")?;
+    let overflow = fields.take("overflow")?;
     fields.finish_inferred(
         if program_mode { quote!(A, E, R) } else { quote!(A, E, R, F) },
         &[("registry", quote!(#path::reactivity::AtomRegistry)),
@@ -1250,7 +1512,7 @@ fn pair_bindings(
 ) -> syn::Result<(TokenStream, Vec<(Ident, Ident)>)> {
     let mut locals = Vec::new();
     let value = fields.transform(name, |expr, _| {
-        let entries = pairs(expr)?.values;
+        let entries = pairs(&expr)?.values;
         let mut output = Vec::new();
         for (index, pair) in entries.into_iter().enumerate() {
             let left = pair.left;
@@ -1272,7 +1534,7 @@ fn pair_bindings(
 }
 
 /// Build a resource-aware typed entity definition with activation-owned state.
-pub(crate) fn entity(mut fields: Fields) -> syn::Result<TokenStream> {
+pub fn entity(mut fields: Fields) -> syn::Result<TokenStream> {
     let path = crate::expand::effect_crate_path()?;
     if fields.contains("dispatcher") {
         let policy = fields.take("dispatcher")?;
@@ -1335,7 +1597,7 @@ pub(crate) fn entity(mut fields: Fields) -> syn::Result<TokenStream> {
 }
 
 /// Aggregate typed resource-aware definitions without acquiring state.
-pub(crate) fn cluster(mut fields: Fields) -> syn::Result<TokenStream> {
+pub fn cluster(mut fields: Fields) -> syn::Result<TokenStream> {
     let path = crate::expand::effect_crate_path()?;
     if fields.contains("store_capacity") {
         let memory = fields.take("memory")?;
@@ -1385,7 +1647,7 @@ mod tests {
         let mut fields = syn::parse_str::<Fields>(
             "cases: [event! {tag: tag} => |state, value, outcome| {match value {v if v>0=>Ok(state+v),_=>outcome}}], extra: value",
         )?;
-        let pair_list = pairs(fields.raw("cases")?)?;
+        let pair_list = pairs(&fields.raw("cases")?)?;
         assert_eq!(pair_list.values.len(), 1);
         assert!(fields.finish(quote!(())).is_err());
         Ok(())
@@ -1394,7 +1656,7 @@ mod tests {
 
 /// Shared role vocabulary. Owners reject unused/incompatible roles in `finish`.
 /// Metadata remains colon-only; adding a spelling does not grant it a body category.
-pub(crate) fn inline_role(name: &str) -> bool {
+pub fn inline_role(name: &str) -> bool {
     matches!(
         name,
         "body"
@@ -1464,7 +1726,7 @@ pub(crate) fn inline_role(name: &str) -> bool {
 }
 /// The owning operation selects the body language; braces alone confer no runtime capability.
 #[derive(Clone, Copy)]
-pub(crate) enum BodyCategory {
+pub enum BodyCategory {
     /// Native value, Result or Future factory; all nested `?` and awaits remain Rust.
     Native,
     /// Native async Result body; explicit handle prefixes run before its future.
@@ -1479,11 +1741,7 @@ pub(crate) enum BodyCategory {
 /// Validate shared braced-role grammar and preserve typed/destructuring patterns.
 /// Native factories run only when their constructor invokes them; Effect callbacks
 /// return inert descriptions and never run a nested application interpreter.
-pub(crate) fn role(
-    expression: Expr,
-    arity: usize,
-    category: BodyCategory,
-) -> syn::Result<TokenStream> {
+pub fn role(expression: Expr, arity: usize, category: BodyCategory) -> syn::Result<TokenStream> {
     if matches!(category, BodyCategory::Effect) && arity > 0 {
         return callback(expression, arity);
     }
@@ -1523,76 +1781,14 @@ pub(crate) fn role(
     };
     match category {
         BodyCategory::Native => Ok(quote!(move |#inputs| {#(#statements)*})),
-        BodyCategory::NativeFuture => {
-            let (mut prefix, mut statements) = crate::context_expand::split_prefix(statements);
-            // Invocation inputs must be owned by the future before any references
-            // into them are formed. Only preparation of external captures belongs
-            // outside the future of a reusable callback.
-            /// Bound invocation names whose storage must live inside the future.
-            struct Inputs {
-                /// Names collected from every destructuring pattern.
-                names: std::collections::HashSet<String>,
-            }
-            impl<'ast> syn::visit::Visit<'ast> for Inputs {
-                /// Record bindings recursively, including nested tuple patterns.
-                fn visit_pat_ident(&mut self, pattern: &'ast syn::PatIdent) {
-                    self.names.insert(pattern.ident.to_string());
-                    syn::visit::visit_pat_ident(self, pattern);
-                }
-            }
-            let mut parameters = Inputs {
-                names: Default::default(),
-            };
-            for input in &inputs {
-                syn::visit::Visit::visit_pat(&mut parameters, input);
-            }
-            /// Detect input dependencies and opaque macro expressions conservatively.
-            struct References<'a> {
-                /// Callback bindings that cannot be borrowed outside the future.
-                names: &'a std::collections::HashSet<String>,
-                /// Whether this statement must stay inside the future.
-                found: bool,
-            }
-            impl<'ast> syn::visit::Visit<'ast> for References<'_> {
-                /// Opaque macro tokens can contain references to invocation inputs.
-                fn visit_macro(&mut self, _: &'ast syn::Macro) {
-                    self.found = true;
-                }
-                /// Detect direct input dependencies while visiting native expressions.
-                fn visit_expr_path(&mut self, expression: &'ast syn::ExprPath) {
-                    if expression.qself.is_none()
-                        && expression
-                            .path
-                            .get_ident()
-                            .is_some_and(|name| self.names.contains(&name.to_string()))
-                    {
-                        self.found = true;
-                    }
-                    syn::visit::visit_expr_path(self, expression);
-                }
-            }
-            let boundary = prefix.iter().position(|statement| {
-                let mut references = References {
-                    names: &parameters.names,
-                    found: false,
-                };
-                syn::visit::Visit::visit_stmt(&mut references, statement);
-                references.found
-            });
-            if let Some(boundary) = boundary {
-                let mut invocation = prefix.split_off(boundary);
-                invocation.append(&mut statements);
-                statements = invocation;
-            }
-            Ok(quote!(move |#inputs| { #(#prefix)* async move { #(#statements)* } }))
-        }
+        BodyCategory::NativeFuture => Ok(native_future_role(&inputs, statements)),
         BodyCategory::Effect => {
-            let body = crate::expand::expand(statements)?;
+            let body = crate::expand::expand(&statements)?;
             Ok(quote!(move || #body))
         }
         BodyCategory::EffectFactory => {
             let (prefix, statements) = crate::context_expand::split_prefix(statements);
-            let body = crate::expand::expand_once(statements)?;
+            let body = crate::expand::expand_once(&statements)?;
             Ok(quote!(move |#inputs| {#(#prefix)* #body}))
         }
         BodyCategory::SyncEffect => {
@@ -1600,4 +1796,72 @@ pub(crate) fn role(
             Ok(quote!(move |#inputs| #path::Effect::sync_once(move || {#(#statements)*})))
         }
     }
+}
+
+/// Validate and lower a native future callback while checking its captured inputs.
+fn native_future_role(
+    inputs: &syn::punctuated::Punctuated<syn::Pat, Token![,]>,
+    statements: Vec<syn::Stmt>,
+) -> TokenStream {
+    /// Bound invocation names whose storage must live inside the future.
+    struct Inputs {
+        /// Names collected from every destructuring pattern.
+        names: std::collections::HashSet<String>,
+    }
+    impl<'ast> syn::visit::Visit<'ast> for Inputs {
+        /// Record bindings recursively, including nested tuple patterns.
+        fn visit_pat_ident(&mut self, pattern: &'ast syn::PatIdent) {
+            self.names.insert(pattern.ident.to_string());
+            syn::visit::visit_pat_ident(self, pattern);
+        }
+    }
+    /// Detect input dependencies and opaque macro expressions conservatively.
+    struct References<'a> {
+        /// Callback bindings that cannot be borrowed outside the future.
+        names: &'a std::collections::HashSet<String>,
+        /// Whether this statement must stay inside the future.
+        found: bool,
+    }
+    impl<'ast> syn::visit::Visit<'ast> for References<'_> {
+        /// Opaque macro tokens can contain references to invocation inputs.
+        fn visit_macro(&mut self, _: &'ast syn::Macro) {
+            self.found = true;
+        }
+        /// Detect direct input dependencies while visiting native expressions.
+        fn visit_expr_path(&mut self, expression: &'ast syn::ExprPath) {
+            if expression.qself.is_none()
+                && expression
+                    .path
+                    .get_ident()
+                    .is_some_and(|name| self.names.contains(&name.to_string()))
+            {
+                self.found = true;
+            }
+            syn::visit::visit_expr_path(self, expression);
+        }
+    }
+    let (mut prefix, mut statements) = crate::context_expand::split_prefix(statements);
+    // Invocation inputs must be owned by the future before any references
+    // into them are formed. Only preparation of external captures belongs
+    // outside the future of a reusable callback.
+    let mut parameters = Inputs {
+        names: std::collections::HashSet::default(),
+    };
+    for input in inputs {
+        syn::visit::Visit::visit_pat(&mut parameters, input);
+    }
+    let boundary = prefix.iter().position(|statement| {
+        let mut references = References {
+            names: &parameters.names,
+            found: false,
+        };
+        syn::visit::Visit::visit_stmt(&mut references, statement);
+        references.found
+    });
+    if let Some(boundary) = boundary {
+        let mut invocation = prefix.split_off(boundary);
+        invocation.append(&mut statements);
+        statements = invocation;
+    }
+    quote!(move |#inputs| { #(#prefix)* async move { #(#statements)* } })
 }

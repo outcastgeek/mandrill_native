@@ -1,15 +1,17 @@
 //! Endpoint descriptions, registration metadata and owned middleware continuations.
 
-use crate::{effect_die, effect_fail, effect_from_result, effect_future, effect_resource, effect_sync};
 use crate::prepared_request_storage::{Loan, Vacancy};
 use crate::{BodyOutcome, HasRequest, Reply, Request, ResourceValidators, ServerError};
-use effect::{Effect, Exit, PrimaryOutcomeRef, Release, Scope, effect, service};
+use crate::{
+    effect_die, effect_fail, effect_from_result, effect_future, effect_resource, effect_sync,
+};
 use effect::memory::MemoryError;
+use effect::{Effect, Exit, PrimaryOutcomeRef, Release, Scope, effect, service};
 use std::future::Future;
 use std::sync::{Arc, Mutex};
 
 /// One-shot native callback, evaluated by the original interpreter/context without Clone payload bounds.
-pub(crate) fn native_once<A, E, R, F>(
+pub fn native_once<A, E, R, F>(
     factory: impl FnOnce(Arc<R>, effect::NativeContext) -> F + Send + 'static,
 ) -> Effect<A, E, R>
 where
@@ -57,7 +59,8 @@ impl<E: Send + 'static, R: Send + Sync + 'static> Clone for PipelineStage<E, R> 
     }
 }
 
-pub(crate) struct PipelineRun<E: Send + 'static, R: Send + Sync + 'static> {
+/// Prepared pipeline invocation state retaining stage descriptions and request ownership.
+pub struct PipelineRun<E: Send + 'static, R: Send + Sync + 'static> {
     request: Request,
     reply: Effect<(), E, R>,
     outer: Pipeline<E, R>,
@@ -71,12 +74,19 @@ pub struct PreparedNext<E: Send + 'static, R: Send + Sync + 'static> {
     run: Loan<PipelineRun<E, R>>,
     index: usize,
 }
-impl<E: Send + 'static, R: Send + Sync + 'static> Clone for PreparedNext<E, R> {
-    fn clone(&self) -> Self {
-        Self { run: self.run.clone(), index: self.index }
-    }
-}
 impl<E: Send + 'static, R: Send + Sync + 'static> PreparedNext<E, R> {
+    /// Retain the admitted request and continuation before another invocation.
+    ///
+    /// # Errors
+    ///
+    /// Returns the checked admitted-run ownership refusal. The original request,
+    /// continuation and terminal effect remain owned by the existing cursor.
+    pub fn try_clone(&self) -> Result<Self, MemoryError> {
+        Ok(Self {
+            run: self.run.try_clone()?,
+            index: self.index,
+        })
+    }
     /// Invoke the next stage or clone the terminal Effect at the end.
     /// Repeating this call starts at the same stage.
     pub fn invoke(&self) -> Effect<(), E, R> {
@@ -86,12 +96,20 @@ impl<E: Send + 'static, R: Send + Sync + 'static> PreparedNext<E, R> {
         } else {
             self.run.inner.stages().get(self.index - outer.len())
         };
-        let Some(stage) = stage else { return self.run.reply.clone(); };
+        let Some(stage) = stage else {
+            return self.run.reply.clone();
+        };
         let next = Self {
-            run: self.run.clone(),
+            run: match self.run.try_clone() {
+                Ok(run) => run,
+                Err(error) => return effect_die! { defect: effect::Defect::from(error), },
+            },
             index: self.index + 1,
         };
-        let request = self.run.request.clone();
+        let request = match self.run.request.try_clone() {
+            Ok(request) => request,
+            Err(error) => return effect_die! { defect: effect::Defect::from(error), },
+        };
         match stage {
             PipelineStage::Prepared(stage) => stage(request, next),
             PipelineStage::Ordinary(stage) => stage(request, Arc::new(move || next.invoke())),
@@ -150,6 +168,7 @@ impl<E: Send + 'static, R: Send + Sync + 'static> Endpoint<E, R> {
         self
     }
     /// Scope one expected-error renderer. Defects, interruption and cleanup remain distinct.
+    #[must_use]
     pub fn on_error(
         mut self,
         handler: impl Fn(E) -> Effect<Reply<E, R>, E, R> + Send + Sync + 'static,
@@ -159,6 +178,7 @@ impl<E: Send + 'static, R: Send + Sync + 'static> Endpoint<E, R> {
     }
     /// Await current validators and check mutation preconditions before application writes.
     /// Short-circuit replies retain validators; only Proceed evaluates the original scoped body.
+    #[must_use]
     pub fn preconditions(
         self,
         validators: impl Fn(Request) -> Effect<ResourceValidators, E, R> + Send + Sync + 'static,
@@ -176,27 +196,31 @@ impl<E: Send + 'static, R: Send + Sync + 'static> Endpoint<E, R> {
             let map = map.clone();
             effect! {
                 let body = body.clone();
-                let scope = scope.clone();
+                let scope = scope.try_clone();
                 let map = map.clone();
                 let validators = validators.clone();
-                let request = service! { env |env: &R| { env.request().clone() }, }?;
-                let current = validators(request.clone())?;
+                let scope = effect_from_result! { once; result: scope.map_err(|error| map(ServerError::Memory(error))), }?;
+                let request = service! { env |env: &R| { env.request().try_clone() }, }?;
+                let request = effect_from_result! {once; result: request.map_err(|error| map(ServerError::Memory(error))),}?;
+                let validator_request = effect_from_result! {once; result: request.try_clone().map_err(|error| map(ServerError::Memory(error))),}?;
+                let current = validators(validator_request)?;
                 let decision = effect_from_result! { once; result: current.evaluate(&request).map_err(|error| map(error)), }?;
-                match decision {
-                    crate::ConditionalOutcome::Proceed => body(scope)?,
-                    crate::ConditionalOutcome::NotModified => {
+                let reply = match decision {
+                    crate::ConditionalOutcome::Proceed => body(scope),
+                    crate::ConditionalOutcome::NotModified => effect_sync! { once; body: move || {
                         let mut reply = Reply::empty();
                         reply.status = http::StatusCode::NOT_MODIFIED;
                         current.write(&mut reply.headers);
                         reply
-                    }
-                    crate::ConditionalOutcome::PreconditionFailed => {
+                    }, },
+                    crate::ConditionalOutcome::PreconditionFailed => effect_sync! { once; body: move || {
                         let mut reply = Reply::empty();
                         reply.status = http::StatusCode::PRECONDITION_FAILED;
                         current.write(&mut reply.headers);
                         reply
-                    }
-                }
+                    }, },
+                }?;
+                reply
             }
         });
         Self {
@@ -228,10 +252,11 @@ impl<E: Send + 'static, R: Send + Sync + 'static> Default for Pipeline<E, R> {
 impl<E: Send + 'static, R: Send + Sync + 'static> Pipeline<E, R> {
     /// Create an inert ordered pipeline.
     #[must_use]
-    pub fn new() -> Self {
+    pub const fn new() -> Self {
         Self { stages: None }
     }
     /// Append extracted middleware whose continuation must remain owned and awaited.
+    #[must_use]
     pub fn stage(
         mut self,
         stage: impl Fn(Request, Continuation<E, R>) -> Effect<(), E, R> + Send + Sync + 'static,
@@ -242,6 +267,7 @@ impl<E: Send + 'static, R: Send + Sync + 'static> Pipeline<E, R> {
     }
     /// Add middleware that uses the request's prepared continuation storage.
     /// Run it on a prepared host with inner request controls.
+    #[must_use]
     pub fn prepared_stage(
         mut self,
         stage: impl Fn(Request, PreparedNext<E, R>) -> Effect<(), E, R> + Send + Sync + 'static,
@@ -251,6 +277,7 @@ impl<E: Send + 'static, R: Send + Sync + 'static> Pipeline<E, R> {
         self
     }
     /// Run an Effect before the entire downstream body program.
+    #[must_use]
     pub fn before(
         self,
         action: impl Fn(Request) -> Effect<(), E, R> + Send + Sync + 'static,
@@ -266,6 +293,7 @@ impl<E: Send + 'static, R: Send + Sync + 'static> Pipeline<E, R> {
         })
     }
     /// Run an Effect after downstream delivery succeeds, before the enclosing scope finalizes.
+    #[must_use]
     pub fn after(
         self,
         action: impl Fn(Request) -> Effect<(), E, R> + Send + Sync + 'static,
@@ -276,13 +304,19 @@ impl<E: Send + 'static, R: Send + Sync + 'static> Pipeline<E, R> {
             let delivery = next();
             effect! {
                 let action = action.clone();
-                let request = request.clone();
-                delivery.clone()?;
+                let delivery = delivery.clone();
+                let request = request.try_clone();
+                let request = match request {
+                    Ok(request) => effect_sync! {once;body:move || request,},
+                    Err(error) => effect_die! {defect:effect::Defect::from(error),},
+                }?;
+                delivery?;
                 action(request)?
             }
         })
     }
     /// Short-circuit with a typed expected failure before awaiting downstream work.
+    #[must_use]
     pub fn guard(
         self,
         predicate: impl Fn(Request) -> Effect<bool, E, R> + Send + Sync + 'static,
@@ -306,6 +340,7 @@ impl<E: Send + 'static, R: Send + Sync + 'static> Pipeline<E, R> {
         })
     }
     /// Observe the original full-delivery outcome, retaining release failures in core order.
+    #[must_use]
     pub fn on_exit(
         self,
         release: impl for<'a> Fn(Request, PrimaryOutcomeRef<'a, E>) -> Release<E, R>
@@ -316,14 +351,28 @@ impl<E: Send + 'static, R: Send + Sync + 'static> Pipeline<E, R> {
         let release = Arc::new(release);
         self.stage(move |request, next| {
             let release = release.clone();
-            effect_resource! {
-                ensuring_release;
-                program: next(),
-                release: move |outcome| release(request.clone(), outcome),
+            effect! {
+                let release = release.clone();
+                let next = next.clone();
+                let request = request.try_clone();
+                let request = match request {
+                    Ok(request) => effect_sync! {once;body:move || request,},
+                    Err(error) => effect_die! {defect:effect::Defect::from(error),},
+                }?;
+                let request = effect::memory::MetadataLock::new(Some(request));
+                effect_resource! {
+                    ensuring_release;
+                    program: next(),
+                    release: move |outcome| request.with(Option::take).map_or_else(
+                        || Release::from_effect(effect_die! { defect: effect::Defect::from(effect::LibraryDefect::ResourceReleasedTwice), }),
+                        |request| release(request, outcome),
+                    ),
+                }?
             }
         })
     }
     /// Deliberate early response invokes the native reply continuation installed by the request boundary.
+    #[must_use]
     pub fn respond(
         self,
         reply: impl Fn(Request) -> Effect<Reply<E, R>, E, R> + Send + Sync + 'static,
@@ -334,7 +383,7 @@ impl<E: Send + 'static, R: Send + Sync + 'static> Pipeline<E, R> {
         let reply = Arc::new(reply);
         self.stage(move |request, _| {
             let reply = reply.clone();
-            let request_for_reply = request.clone();
+            let request_for_reply = match request.try_clone() { Ok(request) => request, Err(error) => return effect_die! { defect: effect::Defect::from(error), } };
             effect! {
                 bind;
                 program: service! { env: move |_: &R| {
@@ -342,34 +391,50 @@ impl<E: Send + 'static, R: Send + Sync + 'static> Pipeline<E, R> {
                         extensions.get::<WeakReplyContinuation<E, R>>().and_then(WeakReplyContinuation::upgrade)
                     })
                 }, },
-                body: move |continuation| match continuation {
-                    Some(continuation) => effect! {
+                body: move |continuation| if let Some(continuation) = continuation {
+                    let request = match request_for_reply.try_clone() {
+                        Ok(request) => request,
+                        Err(error) => return effect_die! { defect: effect::Defect::from(error), },
+                    };
+                    effect! {
                         bind;
-                        program: reply(request_for_reply.clone()),
+                        program: reply(request),
                         body: move |reply| continuation.invoke(reply),
-                    },
-                    None => effect_die! { defect: effect::Defect::new(
-                        "response continuation unavailable outside request boundary",
-                    ), },
-                },
+                    }
+                } else { effect_die! { defect: effect::Defect::new(
+                    "response continuation unavailable outside request boundary",
+                ), } },
             }
         })
     }
     /// Add staged response metadata through the request's explicit response-field owner.
+    #[must_use]
     pub fn set_header(self, name: http::HeaderName, value: http::HeaderValue) -> Self {
+        let applied: Effect<(), E, R> = effect_sync! { body: || (), };
+        let refused: Effect<(), E, R> = effect_die! {
+            defect: effect::Defect::static_message("response header fields capacity exhausted"),
+        };
         self.before(move |request| {
             let name = name.clone();
             let value = value.clone();
-            effect_sync! { body: move || {
-                request.with_extensions(|extensions| {
-                    if let Some(headers) = extensions.get::<ResponseHeaders>() {
+            let applied = applied.clone();
+            let refused = refused.clone();
+            effect! { defer; body: move || {
+                let refused_header = request.with_extensions(|extensions| {
+                    extensions.get::<ResponseHeaders>().is_some_and(|headers| {
                         headers
                             .0
                             .lock()
                             .unwrap_or_else(std::sync::PoisonError::into_inner)
-                            .insert(name.clone(), value.clone());
-                    }
+                            .try_insert(name.clone(), value.clone())
+                            .is_err()
+                    })
                 });
+                if refused_header {
+                    refused.clone()
+                } else {
+                    applied.clone()
+                }
             }, }
         })
     }
@@ -386,7 +451,7 @@ impl<E: Send + 'static, R: Send + Sync + 'static> Pipeline<E, R> {
         self
     }
     fn stages(&self) -> &[PipelineStage<E, R>] {
-        self.stages.as_deref().map(Vec::as_slice).unwrap_or_default()
+        self.stages.as_deref().map_or_default(Vec::as_slice)
     }
     /// Apply the middleware nesting exactly once around an owned awaited continuation.
     pub(crate) fn apply(
@@ -402,15 +467,19 @@ impl<E: Send + 'static, R: Send + Sync + 'static> Pipeline<E, R> {
             return Ok(reply);
         }
         let stages = outer.iter().chain(inner_stages.iter());
-        if stages.clone().any(|stage| matches!(stage, PipelineStage::Prepared(_))) {
+        if stages
+            .clone()
+            .any(|stage| matches!(stage, PipelineStage::Prepared(_)))
+        {
             let prepared = prepared.ok_or(MemoryError::UnsupportedRunContract)?;
-            let run = prepared.publish(PipelineRun {
-                request,
-                reply,
-                outer: self.clone(),
-                inner: inner.clone(),
-            })
-            .map_err(|_| MemoryError::ConstructionUnbound)?;
+            let run = prepared
+                .publish(PipelineRun {
+                    request,
+                    reply,
+                    outer: self.clone(),
+                    inner: inner.clone(),
+                })
+                .map_err(|_| MemoryError::ConstructionUnbound)?;
             return Ok(PreparedNext { run, index: 0 }.invoke());
         }
         drop(prepared);
@@ -420,47 +489,83 @@ impl<E: Send + 'static, R: Send + Sync + 'static> Pipeline<E, R> {
                 return Err(MemoryError::UnsupportedRunContract);
             };
             let stage = stage.clone();
-            let request = request.clone();
+            let request = request.try_clone()?;
             let inner = next;
-            next = Arc::new(move || stage(request.clone(), inner.clone()));
+            next = Arc::new(move || match request.try_clone() {
+                Ok(request) => stage(request, inner.clone()),
+                Err(error) => effect_die! { defect: effect::Defect::from(error), },
+            });
         }
         Ok(next())
     }
 }
 /// Native response-field owner shared by outer wrappers and short circuits.
 #[derive(Clone, Default)]
-pub struct ResponseHeaders(pub Arc<Mutex<http::HeaderMap>>);
+pub struct ResponseHeaders(
+    /// Shared mutable native header map applied at the response boundary.
+    pub Arc<Mutex<http::HeaderMap>>,
+);
 /// A request-local continuation consuming one reply. It grants no authority beyond response ownership.
-pub(crate) enum ReplyContinuation<E: Send + 'static, R: Send + Sync + 'static> {
-    Ordinary(Arc<ReplyConsumer<E, R>>),
-    Prepared(crate::prepared_request_control::PreparedReplyContinuation<E, R>),
+pub enum ReplyContinuation<E: Send + 'static, R: Send + Sync + 'static> {
+    /// Ordinary shared callback ownership.
+    Ordinary(
+        /// Shared consumer invoked with the owned reply.
+        Arc<ReplyConsumer<E, R>>,
+    ),
+    /// Prepared inner-run continuation ownership.
+    Prepared(
+        /// Prepared continuation retaining its request-local reply consumer.
+        crate::prepared_request_control::PreparedReplyContinuation<E, R>,
+    ),
 }
 /// The request may outlive its boundary; this handle must not retain the
 /// callback that itself owns a clone of that request.
-pub(crate) enum WeakReplyContinuation<E: Send + 'static, R: Send + Sync + 'static> {
-    Ordinary(std::sync::Weak<ReplyConsumer<E, R>>),
-    Prepared(crate::prepared_request_control::WeakPreparedReplyContinuation<E, R>),
+pub enum WeakReplyContinuation<E: Send + 'static, R: Send + Sync + 'static> {
+    /// Ordinary shared callback ownership.
+    Ordinary(
+        /// Weak callback reference that does not reserve another strong owner.
+        std::sync::Weak<ReplyConsumer<E, R>>,
+    ),
+    /// Prepared inner-run continuation ownership.
+    Prepared(
+        /// Weak reference to the prepared request continuation.
+        crate::prepared_request_control::WeakPreparedReplyContinuation<E, R>,
+    ),
 }
 impl<E: Send + 'static, R: Send + Sync + 'static> Clone for WeakReplyContinuation<E, R> {
-    fn clone(&self) -> Self { match self { Self::Ordinary(value) => Self::Ordinary(value.clone()), Self::Prepared(value) => Self::Prepared(value.clone()) } }
+    fn clone(&self) -> Self {
+        match self {
+            Self::Ordinary(value) => Self::Ordinary(value.clone()),
+            Self::Prepared(value) => Self::Prepared(value.clone()),
+        }
+    }
 }
 impl<E: Send + 'static, R: Send + Sync + 'static> Clone for ReplyContinuation<E, R> {
     /// Share native continuation without copying its reply payload.
     fn clone(&self) -> Self {
-        match self { Self::Ordinary(value) => Self::Ordinary(value.clone()), Self::Prepared(value) => Self::Prepared(value.clone()) }
+        match self {
+            Self::Ordinary(value) => Self::Ordinary(value.clone()),
+            Self::Prepared(value) => Self::Prepared(value.clone()),
+        }
     }
 }
 impl<E: Send + 'static, R: Send + Sync + 'static> ReplyContinuation<E, R> {
     pub(crate) fn downgrade(&self) -> WeakReplyContinuation<E, R> {
-        match self { Self::Ordinary(value) => WeakReplyContinuation::Ordinary(Arc::downgrade(value)), Self::Prepared(value) => WeakReplyContinuation::Prepared(value.downgrade()) }
+        match self {
+            Self::Ordinary(value) => WeakReplyContinuation::Ordinary(Arc::downgrade(value)),
+            Self::Prepared(value) => WeakReplyContinuation::Prepared(value.downgrade()),
+        }
     }
     pub(crate) fn invoke(&self, reply: Reply<E, R>) -> Effect<(), E, R> {
         match self {
             Self::Ordinary(value) => value(reply),
             Self::Prepared(value) => match value.delivery() {
-                Some(delivery) => delivery.invoke(reply),
-                None => native_once(move |_, _| async move {
-                    effect::Exit::Die(effect::Defect::new("response continuation unavailable outside request boundary"))
+                Ok(Some(delivery)) => delivery.invoke(reply),
+                Err(error) => effect_die! { defect: effect::Defect::from(error), },
+                Ok(None) => native_once(move |_, _| async move {
+                    effect::Exit::Die(effect::Defect::new(
+                        "response continuation unavailable outside request boundary",
+                    ))
                 }),
             },
         }
@@ -468,7 +573,10 @@ impl<E: Send + 'static, R: Send + Sync + 'static> ReplyContinuation<E, R> {
 }
 impl<E: Send + 'static, R: Send + Sync + 'static> WeakReplyContinuation<E, R> {
     fn upgrade(&self) -> Option<ReplyContinuation<E, R>> {
-        match self { Self::Ordinary(value) => value.upgrade().map(ReplyContinuation::Ordinary), Self::Prepared(value) => value.upgrade().map(ReplyContinuation::Prepared) }
+        match self {
+            Self::Ordinary(value) => value.upgrade().map(ReplyContinuation::Ordinary),
+            Self::Prepared(value) => value.upgrade().map(ReplyContinuation::Prepared),
+        }
     }
 }
 /// Registration-time metadata remains distinct from an endpoint's per-request execution.
@@ -505,10 +613,11 @@ pub struct Registered<E: Send + 'static, R: Send + Sync + 'static> {
 impl<E: Send + 'static, R: Send + Sync + 'static> Registered<E, R> {
     /// Pair an inert endpoint and checked registration metadata.
     #[must_use]
-    pub fn new(endpoint: Endpoint<E, R>, metadata: Registration) -> Self {
+    pub const fn new(endpoint: Endpoint<E, R>, metadata: Registration) -> Self {
         Self { endpoint, metadata }
     }
     /// Apply an extracted native metadata configuration callback before mounting.
+    #[must_use]
     pub fn configure(mut self, configure: impl FnOnce(&mut Registration)) -> Self {
         configure(&mut self.metadata);
         self
@@ -531,7 +640,7 @@ pub struct RequestCompletion<E> {
 }
 
 /// Deferred endpoint body under the existing request scope.
-pub(crate) type EndpointBody<E, R> = dyn Fn(Scope<E>) -> Effect<Reply<E, R>, E, R> + Send + Sync;
+pub type EndpointBody<E, R> = dyn Fn(Scope<E>) -> Effect<Reply<E, R>, E, R> + Send + Sync;
 
 /// Typed endpoint failure renderer.
 type ErrorRenderer<E, R> = dyn Fn(E) -> Effect<Reply<E, R>, E, R> + Send + Sync;

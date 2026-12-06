@@ -3,8 +3,8 @@
 use super::ClusterOwner;
 use crate::{Effect, ResourceValue, Scope};
 use crate::{
-    effect, effect_finalizer, effect_map, effect_map_error, effect_provide_some,
-    effect_scope_acquire, effect_sync, service,
+    effect, effect_map, effect_map_error, effect_provide_some, effect_scope_acquire, effect_sync,
+    service,
 };
 use std::sync::Arc;
 
@@ -16,7 +16,9 @@ use std::sync::Arc;
 /// - `R`: Environment type.
 type EntityAcquire<T, E, R> = dyn Fn(&ClusterOwner) -> Effect<T, E, R> + Send + Sync;
 
-/// Scoped live state for one activation. The descriptor is reusable, while
+/// Scoped live state for one activation.
+///
+/// The descriptor is reusable, while
 /// every open reacquires a fresh T and registers exactly one awaited release.
 /// T is never placed in a message-store record or activation token.
 ///
@@ -114,10 +116,10 @@ impl<T: Send + Sync + 'static, E: Send + 'static, R: Send + Sync + 'static>
                 let now = Arc::clone(&now);
                 { let __dsl_program = { let __dsl_left_program = effect_map_error! { program: { let __dsl_factory = move || now(); effect! { __dsl_factory()? } }, map: EntityResourceError::Resource, }; let __dsl_right_program = crate::effect_from_result! { once; result: Ok(value), }; effect! { let __dsl_right_program = __dsl_right_program.clone(); let __dsl_left_program = __dsl_left_program.clone(); let __dsl_left = __dsl_left_program?; let __dsl_right = __dsl_right_program?; (__dsl_left, __dsl_right) } }; effect! { let check_owner = check_owner.clone(); let owner = owner.clone(); let (now , value) = __dsl_program.clone()?; {
                         let owner = owner.clone();
-                        let check_owner = check_owner.clone();
+                        let check_owner = check_owner;
                         { let __dsl_program = { let __dsl_left_program = { let __dsl_program = service! { env: |env: &R| env.cluster_activation_store(), }; effect! { let owner = owner.clone(); let store = __dsl_program.clone()?; {
                                 effect_provide_some! { program: effect_map_error! { program: store
-                                    .inspect_activation(owner.address.clone()), map: EntityResourceError::Store, }, project: |_: &R| (), }
+                                    .inspect_activation(owner.address), map: EntityResourceError::Store, }, project: |_: &R| (), }
                             }? } }; let __dsl_right_program = crate::effect_from_result! { once; result: Ok(value), }; effect! { let __dsl_right_program = __dsl_right_program.clone(); let __dsl_left_program = __dsl_left_program.clone(); let __dsl_left = __dsl_left_program?; let __dsl_right = __dsl_right_program?; (__dsl_left, __dsl_right) } }; effect! { let check_owner = check_owner.clone(); let (status , value) = __dsl_program.clone()?; {
                                 crate::effect_from_result! { once; result: if status.is_some_and(|status| {
                                         status.phase == super::ActivationPhase::Active
@@ -138,21 +140,53 @@ impl<T: Send + Sync + 'static, E: Send + 'static, R: Send + Sync + 'static>
 /// Reusable acquisition factory sharing the activation's owner and scope.
 type PlanAcquire<A, E, R> = dyn Fn(Scope<E>, ClusterOwner) -> Effect<A, E, R> + Send + Sync;
 
-/// A reusable activation-owned resource program. Construction is inert; `acquire` executes
+type StoredInvoke<A, E, R> =
+    fn(&crate::memory::ErasedSharedFrame, Scope<E>, ClusterOwner) -> Effect<A, E, R>;
+
+enum PlanFactory<A: Send + 'static, E: Send + 'static, R: Send + Sync + 'static> {
+    Ordinary(Arc<PlanAcquire<A, E, R>>),
+    Stored {
+        recipe: crate::memory::ErasedSharedFrame,
+        invoke: StoredInvoke<A, E, R>,
+        on_capacity: fn(crate::memory::MemoryError) -> E,
+    },
+    Refused(
+        crate::memory::MemoryError,
+        fn(crate::memory::MemoryError) -> E,
+    ),
+}
+
+/// A reusable activation-owned resource program.
+///
+/// Construction is inert; `acquire` executes
 /// under the supplied scope. Nested plans retain that same owner, and cleanup belongs to
 /// the activation rather than the lexical block which assembles its live state.
 pub struct EntityResourcePlan<A: Send + 'static, E: Send + 'static, R: Send + Sync + 'static> {
     /// Factory retaining typed acquisition and cleanup errors in one scope channel.
-    acquire: Arc<PlanAcquire<A, E, R>>,
+    acquire: PlanFactory<A, E, R>,
 }
 impl<A: Send + 'static, E: Send + 'static, R: Send + Sync + 'static> Clone
     for EntityResourcePlan<A, E, R>
 {
     /// Share the plan description without copying acquired values.
     fn clone(&self) -> Self {
-        Self {
-            acquire: Arc::clone(&self.acquire),
-        }
+        let acquire = match &self.acquire {
+            PlanFactory::Ordinary(factory) => PlanFactory::Ordinary(Arc::clone(factory)),
+            PlanFactory::Stored {
+                recipe,
+                invoke,
+                on_capacity,
+            } => match recipe.try_clone() {
+                Ok(recipe) => PlanFactory::Stored {
+                    recipe,
+                    invoke: *invoke,
+                    on_capacity: *on_capacity,
+                },
+                Err(error) => PlanFactory::Refused(error, *on_capacity),
+            },
+            PlanFactory::Refused(error, on_capacity) => PlanFactory::Refused(*error, *on_capacity),
+        };
+        Self { acquire }
     }
 }
 impl<A: Send + 'static, E: Send + 'static, R: Send + Sync + 'static> EntityResourcePlan<A, E, R> {
@@ -161,15 +195,56 @@ impl<A: Send + 'static, E: Send + 'static, R: Send + Sync + 'static> EntityResou
         acquire: impl Fn(Scope<E>, ClusterOwner) -> Effect<A, E, R> + Send + Sync + 'static,
     ) -> Self {
         Self {
-            acquire: Arc::new(acquire),
+            acquire: PlanFactory::Ordinary(Arc::new(acquire)),
         }
+    }
+    fn from_stored<F>(storage: &crate::EffectConstruction<R, E>, factory: F) -> Self
+    where
+        F: Fn(Scope<E>, ClusterOwner) -> Effect<A, E, R> + Send + Sync + 'static,
+    {
+        fn invoke<A, E, R, F>(
+            recipe: &crate::memory::ErasedSharedFrame,
+            scope: Scope<E>,
+            owner: ClusterOwner,
+        ) -> Effect<A, E, R>
+        where
+            A: Send + 'static,
+            E: Send + 'static,
+            R: Send + Sync + 'static,
+            F: Fn(Scope<E>, ClusterOwner) -> Effect<A, E, R> + Send + Sync + 'static,
+        {
+            // SAFETY: from_stored pairs this dispatcher with a frame containing exactly F.
+            let factory = unsafe { recipe.typed_ref_unchecked::<F>() };
+            factory(scope, owner)
+        }
+        let on_capacity = storage.on_capacity;
+        let acquire = match storage.capture(factory) {
+            Ok(recipe) => PlanFactory::Stored {
+                recipe: recipe.into_erased(),
+                invoke: invoke::<A, E, R, F>,
+                on_capacity,
+            },
+            Err(error) => PlanFactory::Refused(error, on_capacity),
+        };
+        Self { acquire }
     }
     /// Execute lazily in the supplied scope. Partial acquisition remains protected by its owner.
     pub fn acquire(&self, scope: Scope<E>, owner: ClusterOwner) -> Effect<A, E, R> {
-        let acquire = Arc::clone(&self.acquire);
-        {
-            let __dsl_factory = move || acquire(scope.clone(), owner.clone());
-            effect! { __dsl_factory()? }
+        match &self.acquire {
+            PlanFactory::Ordinary(acquire) => {
+                let acquire = Arc::clone(acquire);
+                let factory = move || match scope.try_clone() {
+                    Ok(retained) => acquire(retained, owner.clone()),
+                    Err(error) => {
+                        crate::effect! { from_exit_once; exit: crate::internal::runtime::frame_capacity_failure(scope.authority().map(|(_, mapper)| mapper), error), }
+                    }
+                };
+                effect! { factory()? }
+            }
+            PlanFactory::Stored { recipe, invoke, .. } => invoke(recipe, scope, owner),
+            PlanFactory::Refused(error, on_capacity) => {
+                Effect::capacity_refused(*error, *on_capacity)
+            }
         }
     }
     /// Lift an ordinary Effect without replacing the enclosing activation scope.
@@ -205,8 +280,20 @@ impl<A: Send + 'static, E: Send + 'static, R: Send + Sync + 'static> EntityResou
         EntityResourcePlan::new(move |scope, owner| {
             let next = Arc::clone(&next);
             {
-                let __dsl_program = self.acquire(scope.clone(), owner.clone());
-                effect! { let next = next.clone(); let owner = owner.clone(); let scope = scope.clone(); let value = __dsl_program.clone()?; next(value).acquire(scope.clone(), owner.clone())? }
+                let retained = match scope.try_clone() {
+                    Ok(retained) => retained,
+                    Err(error) => {
+                        return crate::effect! { from_exit_once; exit: crate::internal::runtime::frame_capacity_failure(scope.authority().map(|(_, mapper)| mapper), error), };
+                    }
+                };
+                let acquired = self.acquire(retained, owner.clone());
+                crate::effect! { bind; program: acquired, body: move |value| {
+                    let retained = match scope.try_clone() {
+                        Ok(retained) => retained,
+                        Err(error) => return crate::effect! { from_exit_once; exit: crate::internal::runtime::frame_capacity_failure(scope.authority().map(|(_, mapper)| mapper), error), },
+                    };
+                    next(value).acquire(retained, owner.clone())
+                }, }
             }
         })
     }
@@ -216,23 +303,61 @@ impl<A: Send + 'static, E: Send + 'static, R: Send + Sync + 'static> EntityResou
     /// parent scope. Already registered finalizers are never moved to an incompatible owner.
     pub fn map_error<F: Send + 'static>(
         self,
+        storage: &crate::EffectConstruction<R, E>,
+        target: &crate::EffectConstruction<R, F>,
+        execution: &crate::PreparedScopedExecution<E>,
         map: impl Fn(E) -> F + Send + Sync + 'static,
     ) -> EntityResourcePlan<A, F, R> {
-        let map = Arc::new(map);
-        EntityResourcePlan::new(move |parent, owner| {
-            let child = Scope::new();
-            let cleanup = child.clone();
-            let map_cleanup = Arc::clone(&map);
-            let map_acquire = Arc::clone(&map);
-            let acquisition = effect_map_error! { program: self
-            .acquire(child, owner), map: move |error| map_acquire(error), };
-            {
-                let __dsl_program = effect_finalizer! {
-                scope: parent, body: effect_map_error! { program: cleanup
-                                        .close_owned(), map: move |error| map_cleanup(error), },
+        let admitted = (|| {
+            Ok::<_, crate::memory::MemoryError>((
+                crate::scope::child::Authority::retain(storage, execution)?,
+                target.try_clone()?,
+                target.capture(map)?,
+            ))
+        })();
+        let (authority, target_selected, map) = match admitted {
+            Ok(admitted) => admitted,
+            Err(error) => {
+                let on_capacity = target.on_capacity;
+                return EntityResourcePlan {
+                    acquire: PlanFactory::Refused(error, on_capacity),
                 };
-                effect! { let acquisition = acquisition.clone(); let _ = __dsl_program.clone()?; acquisition.clone()? }
             }
+        };
+        EntityResourcePlan::from_stored(target, move |parent, owner| {
+            let cleanup = match parent
+                .prepared_handle()
+                .ok_or(crate::memory::MemoryError::MissingRuntimeStorage)
+                .and_then(|scope| scope.cleanup_config())
+                .and_then(crate::PreparedCleanupConfig::try_clone)
+            {
+                Ok(cleanup) => cleanup,
+                Err(error) => return Effect::construction_refused(&target_selected, error),
+            };
+            let map_child = match map.try_clone() {
+                Ok(map) => map,
+                Err(error) => return Effect::construction_refused(&target_selected, error),
+            };
+            let child = Scope::<E>::make_child(
+                &authority.storage,
+                &target_selected,
+                &authority.execution,
+                parent,
+                move |error| (map_child.value())(error),
+            );
+            let source = self.clone();
+            let target = match target_selected.try_clone() {
+                Ok(storage) => storage,
+                Err(error) => return Effect::construction_refused(&target_selected, error),
+            };
+            let map = match map.try_clone() {
+                Ok(map) => map,
+                Err(error) => return Effect::construction_refused(&target_selected, error),
+            };
+            crate::effect! {bind;storage:&target_selected,program:child,body:move|child| {
+                let map=match map.try_clone(){Ok(map)=>map,Err(error)=>return Effect::construction_refused(&target,error)};
+                crate::scope::child::map_program(source.acquire(child,owner.clone()),&target,&cleanup,move|error|(map.value())(error))
+            },}
         })
     }
     /// Generated native body bridge. Resources remain in the externally supplied activation scope.
@@ -249,11 +374,20 @@ impl<A: Send + 'static, E: Send + 'static, R: Send + Sync + 'static> EntityResou
             Effect::new(move |env, context, finish| {
                 use crate::internal::runtime::{self, Step};
                 use futures_util::FutureExt;
-                let bridge = crate::internal::macro_future::MacroContext::with_scope(
-                    env,
-                    context,
-                    scope.clone(),
-                );
+                let retained = match scope.try_clone() {
+                    Ok(retained) => retained,
+                    Err(error) => {
+                        return runtime::finish(
+                            finish,
+                            runtime::frame_capacity_failure(
+                                scope.authority().map(|(_, mapper)| mapper),
+                                error,
+                            ),
+                        );
+                    }
+                };
+                let bridge =
+                    crate::internal::macro_future::MacroContext::with_scope(env, context, retained);
                 let owner = owner.clone();
                 let factory = Arc::clone(&factory);
                 Step::composed(Box::pin(async move {
@@ -283,7 +417,7 @@ impl<T: Send + Sync + 'static, E: Send + 'static, R: Send + Sync + 'static>
     EntityResource<T, E, R>
 {
     /// Adapt a fenced resource with an explicitly typed check-time Effect. Both acquisition
-    /// and release use EntityResourceError, retaining the post-acquisition ownership check.
+    /// and release use `EntityResourceError`, retaining the post-acquisition ownership check.
     pub fn plan<S: Send + 'static>(
         self,
         now: impl Fn() -> Effect<crate::UtcMillis, E, R> + Send + Sync + 'static,
@@ -347,7 +481,7 @@ impl<A: Send + 'static, E: Send + 'static, R: Send + Sync + 'static> EntityPlanB
     /// Ordinary Effect success value.
     type Value = A;
     /// Execute ordinary initialization without ending the activation's resource lifetime.
-    fn in_activation(self, _: Scope<E>, _: ClusterOwner) -> Effect<A, E, R> {
+    fn in_activation(self, _: Scope<E>, _: ClusterOwner) -> Self {
         self
     }
 }
@@ -391,16 +525,101 @@ pub struct EntityPlanContext<E: Send + 'static, R: Send + Sync + 'static> {
 }
 impl<E: Send + 'static, R: Send + Sync + 'static> EntityPlanContext<E, R> {
     /// Bind only supported operations while sharing this activation's owner and scope.
+    ///
+    /// # Errors
+    /// Returns scope retention refusal through the selected capacity mapper, or the complete bound operation failure without losing its cleanup outcome.
     pub async fn bind<P: EntityPlanBindable<E, R>, A: Send + 'static>(
         &self,
         program: P,
     ) -> Result<P::Value, crate::Exit<A, E>> {
+        let scope = self.context.scope().map_err(|error| {
+            crate::internal::runtime::frame_capacity_failure(
+                self.context
+                    .scope_ref()
+                    .authority()
+                    .map(|(_, mapper)| mapper),
+                error,
+            )
+        })?;
         self.context
-            .bind(program.in_activation(self.context.scope(), self.owner.clone()))
+            .bind(program.in_activation(scope, self.owner.clone()))
             .await
     }
     /// Observe interruption between native loop iterations without releasing activation resources.
+    ///
+    /// # Errors
+    /// Returns the complete cooperation failure, including interruption and runtime storage refusal.
     pub async fn cooperate<A: Send + 'static>(&self) -> Result<(), crate::Exit<A, E>> {
         self.context.cooperate().await
+    }
+}
+
+#[cfg(test)]
+mod mapped_plan_tests {
+    use super::*;
+    use crate::memory::{Bytes, MemoryError, MemoryPlan, Partition, RegionId, RunFrames};
+    use std::alloc::Layout;
+
+    #[test]
+    fn mapped_plan_construction_and_refusal_use_only_supplied_recipes() -> Result<(), MemoryError> {
+        let region = RegionId::named("mapped-plan-construction");
+        let capacity = Bytes::new(128 * 1024);
+        let memory = MemoryPlan::new(
+            capacity,
+            &[Partition {
+                id: region,
+                capacity,
+            }],
+        )?
+        .metadata(region)?
+        .alignment(64)?
+        .prepare()?;
+        let layout = Layout::from_size_align(4096, 64).map_err(|_| MemoryError::InvalidLayout)?;
+        let recipes = memory.frames(region, 2, layout)?;
+        let one_recipe = memory.frames(region, 1, layout)?;
+        let frames = RunFrames::new(
+            memory.frames(region, 1, layout)?,
+            memory.frames(region, 1, layout)?,
+        )?;
+        let scopes = crate::effect_scope! { prepare_pool;
+            memory: &memory, metadata: region, scopes: 1,
+            limits: crate::PreparedScopeLimits { finalizers: 0, segments: 0 },
+            callbacks: memory.frames(region, 1, layout)?,
+        }?;
+        let execution =
+            crate::effect_scope! { prepare_execution; scopes: &scopes, frames: &frames, }?;
+        let storage =
+            effect! { construction; pool: &recipes, on_capacity: std::convert::identity, }?;
+        let limited =
+            effect! { construction; pool: &one_recipe, on_capacity: std::convert::identity, }?;
+        let source: EntityResourcePlan<(), MemoryError, ()> = crate::entity_resource! { () };
+        let (mapped, allocations) = crate::telemetry::counted_test_allocations(|| {
+            source
+                .clone()
+                .map_error(&storage, &storage, &execution, std::convert::identity)
+        });
+        assert_eq!(allocations, 0);
+        assert_eq!(recipes.active(), 2);
+        let alias = mapped.clone();
+        drop(mapped);
+        assert_eq!(recipes.active(), 2);
+        let (_, allocations) = crate::telemetry::counted_test_allocations(|| drop(alias));
+        assert_eq!(allocations, 0);
+        assert_eq!(recipes.active(), 0);
+
+        let (refused, allocations) = crate::telemetry::counted_test_allocations(|| {
+            source.map_error(&storage, &limited, &execution, std::convert::identity)
+        });
+        assert!(matches!(
+            refused.acquire,
+            PlanFactory::Refused(MemoryError::NoSlot, _)
+        ));
+        assert_eq!(allocations, 0);
+        assert_eq!(
+            one_recipe.active(),
+            0,
+            "failed plan admission retained its mapper"
+        );
+        Ok(())
     }
 }

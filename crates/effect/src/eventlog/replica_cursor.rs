@@ -154,6 +154,7 @@ impl ReplicaCursorStore for MemoryReplicaCursorStore {
                 return Err(MemoryReplicaCursorError::Capacity);
             }
             state.insert(key.clone(), next);
+            drop(state);
             Ok(ReplicaCursorAdvance::Advanced(next))
         }, on_error: std::convert::identity, }
     }

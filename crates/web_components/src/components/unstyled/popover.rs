@@ -1,9 +1,12 @@
+//! Popover markup, configuration, and rendering helpers.
+
 #![allow(non_snake_case)]
 
 use crate::components::{ComponentInfo, shared};
 use maud::{Markup, html};
 use std::collections::BTreeMap;
 
+/// Registry entries identifying the renderers exported by this module.
 pub const COMPONENTS: &[ComponentInfo] = &[
     ComponentInfo {
         family: "unstyled",
@@ -73,23 +76,35 @@ pub const COMPONENTS: &[ComponentInfo] = &[
 ];
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
+/// Configuration for rendering popover markup.
 pub struct PopoverProps {
+    /// DOM identifier used to associate this element with labels and controls.
     pub id: String,
+    /// Additional CSS classes merged into the rendered element's class list.
     pub class: String,
+    /// Additional named HTML attributes available to the renderer.
     pub attributes: BTreeMap<String, String>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
+/// Configuration for rendering popover trigger markup.
 pub struct PopoverTriggerProps {
+    /// DOM identifier for the popover element or controlled region.
     pub popover_id: String,
+    /// Additional CSS classes merged into the rendered element's class list.
     pub class: String,
+    /// Additional named HTML attributes available to the renderer.
     pub attributes: BTreeMap<String, String>,
+    /// Native HTML type attribute for the rendered element.
     pub type_attr: String,
+    /// Accessible name supplied to assistive technology.
     pub aria_label: String,
+    /// Expanded-state value exposed to assistive technology for the controlled region.
     pub aria_expanded: bool,
 }
 
 impl Default for PopoverTriggerProps {
+    /// Creates the initial property values with `aria_expanded = false`.
     fn default() -> Self {
         Self {
             popover_id: String::new(),
@@ -103,17 +118,26 @@ impl Default for PopoverTriggerProps {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
+/// Configuration for rendering popover content markup.
 pub struct PopoverContentProps {
+    /// DOM identifier for the popover element or controlled region.
     pub popover_id: String,
+    /// Placement token used to position the component.
     pub position: &'static str,
+    /// Additional CSS classes merged into the rendered element's class list.
     pub class: String,
+    /// Additional named HTML attributes available to the renderer.
     pub attributes: BTreeMap<String, String>,
+    /// Accessible name supplied to assistive technology.
     pub aria_label: String,
+    /// IDs of elements that provide the accessible name.
     pub aria_labelled_by: String,
+    /// Semantic role used by the component.
     pub role: String,
 }
 
 impl Default for PopoverContentProps {
+    /// Creates the initial property values with `position = shared::POSITION_BOTTOM`.
     fn default() -> Self {
         Self {
             popover_id: String::new(),
@@ -128,34 +152,51 @@ impl Default for PopoverContentProps {
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
+/// Configuration for rendering popover header markup.
 pub struct PopoverHeaderProps {
+    /// Additional CSS classes merged into the rendered element's class list.
     pub class: String,
+    /// Additional named HTML attributes available to the renderer.
     pub attributes: BTreeMap<String, String>,
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
+/// Configuration for rendering popover title markup.
 pub struct PopoverTitleProps {
+    /// DOM identifier used to associate this element with labels and controls.
     pub id: String,
+    /// Additional CSS classes merged into the rendered element's class list.
     pub class: String,
+    /// Additional named HTML attributes available to the renderer.
     pub attributes: BTreeMap<String, String>,
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
+/// Configuration for rendering popover description markup.
 pub struct PopoverDescriptionProps {
+    /// Additional CSS classes merged into the rendered element's class list.
     pub class: String,
+    /// Additional named HTML attributes available to the renderer.
     pub attributes: BTreeMap<String, String>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
+/// Configuration for rendering popover close markup.
 pub struct PopoverCloseProps {
+    /// DOM identifier for the popover element or controlled region.
     pub popover_id: String,
+    /// Additional CSS classes merged into the rendered element's class list.
     pub class: String,
+    /// Additional named HTML attributes available to the renderer.
     pub attributes: BTreeMap<String, String>,
+    /// Accessible name supplied to assistive technology.
     pub aria_label: String,
+    /// Whether to display icon.
     pub show_icon: bool,
 }
 
 impl Default for PopoverCloseProps {
+    /// Creates the initial property values with `show_icon = true`.
     fn default() -> Self {
         Self {
             popover_id: String::new(),
@@ -169,25 +210,30 @@ impl Default for PopoverCloseProps {
 
 impl PopoverProps {
     #[must_use]
+    /// Sets `id` and returns the updated properties. DOM identifier used to associate this element with labels and controls.
     pub fn with_id(mut self, value: impl Into<String>) -> Self {
         self.id = value.into();
         self
     }
     #[must_use]
+    /// Sets `class` and returns the updated properties. Additional CSS classes merged into the rendered element's class list.
     pub fn with_class(mut self, value: impl Into<String>) -> Self {
         self.class = value.into();
         self
     }
     #[must_use]
+    /// Adds or replaces one named attribute and returns the updated properties.
     pub fn with_attribute(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
         self.attributes.insert(name.into(), value.into());
         self
     }
     #[must_use]
+    /// Computes classes from `class`.
     pub fn build_classes(&self) -> String {
         shared::build_classes(&["relative inline-flex", self.class.as_str()])
     }
     #[must_use]
+    /// Builds attributes from component configuration and supplied attribute values.
     pub fn build_attributes(&self) -> BTreeMap<String, String> {
         let mut attrs = self.attributes.clone();
         if !self.id.is_empty() {
@@ -199,40 +245,48 @@ impl PopoverProps {
 
 impl PopoverTriggerProps {
     #[must_use]
+    /// Sets `popover_id` and returns the updated properties.
     pub fn with_popover_id(mut self, value: impl Into<String>) -> Self {
         self.popover_id = value.into();
         self
     }
     #[must_use]
+    /// Sets `class` and returns the updated properties. Additional CSS classes merged into the rendered element's class list.
     pub fn with_class(mut self, value: impl Into<String>) -> Self {
         self.class = value.into();
         self
     }
     #[must_use]
+    /// Adds or replaces one named attribute and returns the updated properties.
     pub fn with_attribute(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
         self.attributes.insert(name.into(), value.into());
         self
     }
     #[must_use]
+    /// Sets `type_attr` and returns the updated properties. Native HTML type attribute for the rendered element.
     pub fn with_type(mut self, value: impl Into<String>) -> Self {
         self.type_attr = value.into();
         self
     }
     #[must_use]
+    /// Sets `aria_label` and returns the updated properties. Accessible name supplied to assistive technology.
     pub fn with_aria_label(mut self, value: impl Into<String>) -> Self {
         self.aria_label = value.into();
         self
     }
     #[must_use]
+    /// Sets `aria_expanded` and returns the updated properties. Expanded-state value exposed to assistive technology for the controlled region.
     pub const fn with_aria_expanded(mut self, value: bool) -> Self {
         self.aria_expanded = value;
         self
     }
     #[must_use]
+    /// Computes classes from `class`.
     pub fn build_classes(&self) -> String {
         shared::build_classes(&["cursor-pointer", self.class.as_str()])
     }
     #[must_use]
+    /// Builds trigger attributes from component configuration and supplied attribute values.
     pub fn build_trigger_attributes(&self) -> BTreeMap<String, String> {
         let mut attrs = self.attributes.clone();
         if !self.type_attr.is_empty() {
@@ -253,41 +307,49 @@ impl PopoverTriggerProps {
 
 impl PopoverContentProps {
     #[must_use]
+    /// Sets `popover_id` and returns the updated properties.
     pub fn with_popover_id(mut self, value: impl Into<String>) -> Self {
         self.popover_id = value.into();
         self
     }
     #[must_use]
+    /// Sets `position` and returns the updated properties. Placement token used to position the component.
     pub const fn with_position(mut self, value: &'static str) -> Self {
         self.position = value;
         self
     }
     #[must_use]
+    /// Sets `class` and returns the updated properties. Additional CSS classes merged into the rendered element's class list.
     pub fn with_class(mut self, value: impl Into<String>) -> Self {
         self.class = value.into();
         self
     }
     #[must_use]
+    /// Adds or replaces one named attribute and returns the updated properties.
     pub fn with_attribute(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
         self.attributes.insert(name.into(), value.into());
         self
     }
     #[must_use]
+    /// Sets `aria_label` and returns the updated properties. Accessible name supplied to assistive technology.
     pub fn with_aria_label(mut self, value: impl Into<String>) -> Self {
         self.aria_label = value.into();
         self
     }
     #[must_use]
+    /// Sets `aria_labelled_by` and returns the updated properties. IDs of elements that provide the accessible name.
     pub fn with_aria_labelled_by(mut self, value: impl Into<String>) -> Self {
         self.aria_labelled_by = value.into();
         self
     }
     #[must_use]
+    /// Sets `role` and returns the updated properties. Semantic role used by the component.
     pub fn with_role(mut self, value: impl Into<String>) -> Self {
         self.role = value.into();
         self
     }
     #[must_use]
+    /// Computes content classes from `position`, `class`.
     pub fn build_content_classes(&self) -> String {
         shared::build_classes(&[
             "absolute z-50 hidden w-72 rounded-md border bg-popover p-4 text-popover-foreground shadow-md outline-none animate-popover-in",
@@ -296,6 +358,7 @@ impl PopoverContentProps {
         ])
     }
     #[must_use]
+    /// Builds content attributes from component configuration and supplied attribute values.
     pub fn build_content_attributes(&self) -> BTreeMap<String, String> {
         let mut attrs = self.attributes.clone();
         if !self.popover_id.is_empty() {
@@ -323,16 +386,19 @@ impl PopoverContentProps {
 
 impl PopoverHeaderProps {
     #[must_use]
+    /// Sets `class` and returns the updated properties. Additional CSS classes merged into the rendered element's class list.
     pub fn with_class(mut self, value: impl Into<String>) -> Self {
         self.class = value.into();
         self
     }
     #[must_use]
+    /// Adds or replaces one named attribute and returns the updated properties.
     pub fn with_attribute(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
         self.attributes.insert(name.into(), value.into());
         self
     }
     #[must_use]
+    /// Computes classes from `class`.
     pub fn build_classes(&self) -> String {
         shared::build_classes(&["mb-4", self.class.as_str()])
     }
@@ -340,21 +406,25 @@ impl PopoverHeaderProps {
 
 impl PopoverTitleProps {
     #[must_use]
+    /// Sets `id` and returns the updated properties. DOM identifier used to associate this element with labels and controls.
     pub fn with_id(mut self, value: impl Into<String>) -> Self {
         self.id = value.into();
         self
     }
     #[must_use]
+    /// Sets `class` and returns the updated properties. Additional CSS classes merged into the rendered element's class list.
     pub fn with_class(mut self, value: impl Into<String>) -> Self {
         self.class = value.into();
         self
     }
     #[must_use]
+    /// Adds or replaces one named attribute and returns the updated properties.
     pub fn with_attribute(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
         self.attributes.insert(name.into(), value.into());
         self
     }
     #[must_use]
+    /// Computes classes from `class`.
     pub fn build_classes(&self) -> String {
         shared::build_classes(&[
             "font-semibold leading-none tracking-tight",
@@ -362,6 +432,7 @@ impl PopoverTitleProps {
         ])
     }
     #[must_use]
+    /// Builds attributes from component configuration and supplied attribute values.
     pub fn build_attributes(&self) -> BTreeMap<String, String> {
         let mut attrs = self.attributes.clone();
         if !self.id.is_empty() {
@@ -373,16 +444,19 @@ impl PopoverTitleProps {
 
 impl PopoverDescriptionProps {
     #[must_use]
+    /// Sets `class` and returns the updated properties. Additional CSS classes merged into the rendered element's class list.
     pub fn with_class(mut self, value: impl Into<String>) -> Self {
         self.class = value.into();
         self
     }
     #[must_use]
+    /// Adds or replaces one named attribute and returns the updated properties.
     pub fn with_attribute(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
         self.attributes.insert(name.into(), value.into());
         self
     }
     #[must_use]
+    /// Computes classes from `class`.
     pub fn build_classes(&self) -> String {
         shared::build_classes(&["text-sm text-muted-foreground mt-2", self.class.as_str()])
     }
@@ -390,31 +464,37 @@ impl PopoverDescriptionProps {
 
 impl PopoverCloseProps {
     #[must_use]
+    /// Sets `popover_id` and returns the updated properties.
     pub fn with_popover_id(mut self, value: impl Into<String>) -> Self {
         self.popover_id = value.into();
         self
     }
     #[must_use]
+    /// Sets `class` and returns the updated properties. Additional CSS classes merged into the rendered element's class list.
     pub fn with_class(mut self, value: impl Into<String>) -> Self {
         self.class = value.into();
         self
     }
     #[must_use]
+    /// Adds or replaces one named attribute and returns the updated properties.
     pub fn with_attribute(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
         self.attributes.insert(name.into(), value.into());
         self
     }
     #[must_use]
+    /// Sets `aria_label` and returns the updated properties. Accessible name supplied to assistive technology.
     pub fn with_aria_label(mut self, value: impl Into<String>) -> Self {
         self.aria_label = value.into();
         self
     }
     #[must_use]
+    /// Sets `show_icon` and returns the updated properties.
     pub const fn with_show_icon(mut self, value: bool) -> Self {
         self.show_icon = value;
         self
     }
     #[must_use]
+    /// Computes close classes from `class`.
     pub fn build_close_classes(&self) -> String {
         shared::build_classes(&[
             "absolute right-2 top-2 rounded-sm opacity-70 transition-opacity hover:opacity-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2",
@@ -422,6 +502,7 @@ impl PopoverCloseProps {
         ])
     }
     #[must_use]
+    /// Builds attributes from component configuration and supplied attribute values.
     pub fn build_attributes(&self) -> BTreeMap<String, String> {
         let mut attrs = self.attributes.clone();
         attrs.insert("aria-label".to_string(), resolvePopoverCloseAriaLabel(self));
@@ -433,6 +514,7 @@ impl PopoverCloseProps {
 }
 
 #[must_use]
+/// Returns popover close aria label for the current component configuration.
 pub fn resolvePopoverCloseAriaLabel(props: &PopoverCloseProps) -> String {
     if props.aria_label.is_empty() {
         "Close popover".to_string()
@@ -442,7 +524,9 @@ pub fn resolvePopoverCloseAriaLabel(props: &PopoverCloseProps) -> String {
 }
 
 #[must_use]
-pub fn Popover(props: &PopoverProps, children: Markup) -> Markup {
+/// Renders popover markup.
+pub fn Popover(props: &PopoverProps, children: impl std::borrow::Borrow<Markup>) -> Markup {
+    let children: &Markup = children.borrow();
     let attrs = props.build_attributes();
     html! {
         div
@@ -456,7 +540,12 @@ pub fn Popover(props: &PopoverProps, children: Markup) -> Markup {
 }
 
 #[must_use]
-pub fn PopoverTrigger(props: &PopoverTriggerProps, children: Markup) -> Markup {
+/// Renders popover trigger markup.
+pub fn PopoverTrigger(
+    props: &PopoverTriggerProps,
+    children: impl std::borrow::Borrow<Markup>,
+) -> Markup {
+    let children: &Markup = children.borrow();
     let attrs = props.build_trigger_attributes();
     html! {
         button
@@ -476,7 +565,12 @@ pub fn PopoverTrigger(props: &PopoverTriggerProps, children: Markup) -> Markup {
 }
 
 #[must_use]
-pub fn PopoverContent(props: &PopoverContentProps, children: Markup) -> Markup {
+/// Renders popover content markup.
+pub fn PopoverContent(
+    props: &PopoverContentProps,
+    children: impl std::borrow::Borrow<Markup>,
+) -> Markup {
+    let children: &Markup = children.borrow();
     let attrs = props.build_content_attributes();
     html! {
         div
@@ -495,7 +589,12 @@ pub fn PopoverContent(props: &PopoverContentProps, children: Markup) -> Markup {
 }
 
 #[must_use]
-pub fn PopoverHeader(props: &PopoverHeaderProps, children: Markup) -> Markup {
+/// Renders popover header markup.
+pub fn PopoverHeader(
+    props: &PopoverHeaderProps,
+    children: impl std::borrow::Borrow<Markup>,
+) -> Markup {
+    let children: &Markup = children.borrow();
     html! {
         div
             class=(props.build_classes())
@@ -508,7 +607,12 @@ pub fn PopoverHeader(props: &PopoverHeaderProps, children: Markup) -> Markup {
 }
 
 #[must_use]
-pub fn PopoverTitle(props: &PopoverTitleProps, children: Markup) -> Markup {
+/// Renders popover title markup.
+pub fn PopoverTitle(
+    props: &PopoverTitleProps,
+    children: impl std::borrow::Borrow<Markup>,
+) -> Markup {
+    let children: &Markup = children.borrow();
     let attrs = props.build_attributes();
     html! {
         h4
@@ -522,7 +626,12 @@ pub fn PopoverTitle(props: &PopoverTitleProps, children: Markup) -> Markup {
 }
 
 #[must_use]
-pub fn PopoverDescription(props: &PopoverDescriptionProps, children: Markup) -> Markup {
+/// Renders popover description markup.
+pub fn PopoverDescription(
+    props: &PopoverDescriptionProps,
+    children: impl std::borrow::Borrow<Markup>,
+) -> Markup {
+    let children: &Markup = children.borrow();
     html! {
         p
             class=(props.build_classes())
@@ -535,7 +644,12 @@ pub fn PopoverDescription(props: &PopoverDescriptionProps, children: Markup) -> 
 }
 
 #[must_use]
-pub fn PopoverClose(props: &PopoverCloseProps, children: Markup) -> Markup {
+/// Renders popover close markup.
+pub fn PopoverClose(
+    props: &PopoverCloseProps,
+    children: impl std::borrow::Borrow<Markup>,
+) -> Markup {
+    let children: &Markup = children.borrow();
     let attrs = props.build_attributes();
     html! {
         button
@@ -558,13 +672,15 @@ pub fn PopoverClose(props: &PopoverCloseProps, children: Markup) -> Markup {
 }
 
 #[must_use]
+/// Renders simple popover markup.
 pub fn SimplePopover(
     popover_id: &str,
     title: &str,
     position: &'static str,
     trigger: Markup,
-    children: Markup,
+    children: impl std::borrow::Borrow<Markup>,
 ) -> Markup {
+    let children: &Markup = children.borrow();
     Popover(
         &PopoverProps::default().with_id(popover_id),
         html! {
@@ -590,6 +706,7 @@ pub fn SimplePopover(
 }
 
 #[must_use]
+/// Renders popover with description markup.
 pub fn PopoverWithDescription(
     popover_id: &str,
     title: &str,
@@ -622,16 +739,19 @@ pub fn PopoverWithDescription(
 }
 
 #[must_use]
+/// Renders top popover markup.
 pub fn TopPopover(popover_id: &str, title: &str, trigger: Markup, children: Markup) -> Markup {
     SimplePopover(popover_id, title, shared::POSITION_TOP, trigger, children)
 }
 
 #[must_use]
+/// Renders right popover markup.
 pub fn RightPopover(popover_id: &str, title: &str, trigger: Markup, children: Markup) -> Markup {
     SimplePopover(popover_id, title, shared::POSITION_RIGHT, trigger, children)
 }
 
 #[must_use]
+/// Renders bottom popover markup.
 pub fn BottomPopover(popover_id: &str, title: &str, trigger: Markup, children: Markup) -> Markup {
     SimplePopover(
         popover_id,
@@ -643,15 +763,18 @@ pub fn BottomPopover(popover_id: &str, title: &str, trigger: Markup, children: M
 }
 
 #[must_use]
+/// Renders left popover markup.
 pub fn LeftPopover(popover_id: &str, title: &str, trigger: Markup, children: Markup) -> Markup {
     SimplePopover(popover_id, title, shared::POSITION_LEFT, trigger, children)
 }
 
 #[cfg(test)]
+/// Rendering and property contract checks for this module.
 mod tests {
     use super::*;
 
     #[test]
+    /// Verifies helpers cover defaults classes and attributes.
     fn helpers_cover_defaults_classes_and_attributes() {
         assert_eq!(
             PopoverProps::default().build_classes(),
@@ -785,6 +908,7 @@ mod tests {
     }
 
     #[test]
+    /// Verifies parts render expected html and escape text.
     fn parts_render_expected_html_and_escape_text() {
         let root = Popover(
             &PopoverProps::default()
@@ -856,6 +980,7 @@ mod tests {
     }
 
     #[test]
+    /// Verifies close button renders icon or children.
     fn close_button_renders_icon_or_children() {
         let icon = PopoverClose(
             &PopoverCloseProps::default()
@@ -885,6 +1010,7 @@ mod tests {
     }
 
     #[test]
+    /// Verifies convenience popovers render all variations.
     fn convenience_popovers_render_all_variations() {
         let simple = SimplePopover(
             "pop",
@@ -944,6 +1070,7 @@ mod tests {
     }
 
     #[test]
+    /// Verifies remaining builder methods preserve attrs and classes.
     fn remaining_builder_methods_preserve_attrs_and_classes() {
         let trigger = PopoverTrigger(
             &PopoverTriggerProps::default()

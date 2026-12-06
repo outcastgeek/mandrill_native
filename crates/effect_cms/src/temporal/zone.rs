@@ -38,7 +38,10 @@ use chrono_tz::{OffsetName, Tz};
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum TemporalZone {
     /// A zone resolved from the IANA time-zone database.
-    Iana(Tz),
+    Iana(
+        /// Resolved IANA time-zone rules.
+        Tz,
+    ),
     /// A fixed offset with its zone label.
     Fixed {
         /// Zone label reported when formatting `MST`.
@@ -127,13 +130,14 @@ impl TemporalZone {
     /// chrono-tz has no POSIX future-rule evaluator; its final table offset remains
     /// in effect beyond the civil range, just as it does within that range.
     pub(crate) fn unix_offset_seconds(&self, seconds: i64) -> i32 {
-        let utc = DateTime::from_timestamp(seconds, 0)
-            .map(|time| time.naive_utc())
-            .unwrap_or(if seconds < 0 {
+        let utc = DateTime::from_timestamp(seconds, 0).map_or(
+            if seconds < 0 {
                 NaiveDateTime::MIN
             } else {
                 NaiveDateTime::MAX
-            });
+            },
+            |time| time.naive_utc(),
+        );
         self.offset_seconds_at(utc)
     }
 
@@ -199,7 +203,7 @@ pub struct TemporalInstant {
 impl TemporalInstant {
     /// Pair an explicit instant with an explicit zone.
     #[must_use]
-    pub fn new(instant: DateTime<Utc>, zone: TemporalZone) -> Self {
+    pub const fn new(instant: DateTime<Utc>, zone: TemporalZone) -> Self {
         Self { instant, zone }
     }
 
@@ -219,13 +223,13 @@ impl TemporalInstant {
 
     /// The absolute instant.
     #[must_use]
-    pub fn instant(&self) -> DateTime<Utc> {
+    pub const fn instant(&self) -> DateTime<Utc> {
         self.instant
     }
 
     /// The selected zone.
     #[must_use]
-    pub fn zone(&self) -> &TemporalZone {
+    pub const fn zone(&self) -> &TemporalZone {
         &self.zone
     }
 
@@ -275,7 +279,7 @@ impl ZonedDateTime {
 
     /// The zone this value was projected into.
     #[must_use]
-    pub fn zone(&self) -> &TemporalZone {
+    pub const fn zone(&self) -> &TemporalZone {
         &self.zone
     }
 
@@ -287,7 +291,7 @@ impl ZonedDateTime {
 
     /// Offset from UTC in effect, in seconds.
     #[must_use]
-    pub fn offset_seconds(&self) -> i32 {
+    pub const fn offset_seconds(&self) -> i32 {
         self.offset_seconds
     }
 
@@ -329,7 +333,7 @@ impl ZonedDateTime {
 
     /// Nanosecond within the civil second.
     #[must_use]
-    pub fn nanosecond(&self) -> u32 {
+    pub const fn nanosecond(&self) -> u32 {
         self.local.and_utc().timestamp_subsec_nanos()
     }
 

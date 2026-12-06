@@ -22,7 +22,7 @@ use web_components::components::unstyled::icons::{AlertTriangle, IconProps};
 use web_components::components::unstyled::input::{INPUT_TYPE_TEXT, InputProps, label_classes};
 use web_components::components::unstyled::select::SelectProps;
 use web_components::components::unstyled::tabs::{
-    TabListProps, TabsProps, TAB_LIST_VARIANT_UNDERLINE, buildTabClickExpr, buildTabSelectedExpr,
+    TAB_LIST_VARIANT_UNDERLINE, TabListProps, TabsProps, buildTabClickExpr, buildTabSelectedExpr,
     buildTabStateExpr, buildTabTabIndexExpr,
 };
 
@@ -76,10 +76,11 @@ pub fn localized_tabs(
             "flex items-center gap-1 border-b border-border bg-muted/15 px-2 py-1.5 overflow-x-auto [scrollbar-width:none] [&::-webkit-scrollbar]:hidden",
             props.list_class.as_str(),
         ]));
-    let trigger_base_class = "group relative inline-flex items-center justify-center whitespace-nowrap rounded-md px-3 py-1.5 text-xs font-semibold uppercase tracking-wider text-muted-foreground ring-offset-background transition-all hover:bg-muted hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 disabled:pointer-events-none disabled:opacity-50 data-[state=active]:bg-background data-[state=active]:text-foreground data-[state=active]:shadow-sm data-[state=active]:ring-1 data-[state=active]:ring-border/50";
     let aria_label = if props.aria_label.is_empty() {
         translate(translate_key, request, "component.tabs.aria_label")
-    } else { props.aria_label.clone() };
+    } else {
+        props.aria_label.clone()
+    };
     html! {
         div
             data-localized-widget=[root_attributes.get("data-localized-widget").map(String::as_str)]
@@ -110,52 +111,7 @@ pub fn localized_tabs(
             data-orientation=(tabs_attributes.get("data-orientation").map_or("horizontal", String::as_str))
             {
             div role="tablist" class=(list_props.build_classes()) aria-label=(aria_label) {
-                @for tab in &props.tabs {
-                    @let trigger_attributes = localized_tab_trigger_attributes(tab);
-                    button
-                        type="button"
-                        role="tab"
-                        class=(shared::build_classes(&[trigger_base_class]))
-                        data-value=(tab.value)
-                        data-on:click=(buildTabClickExpr(tab.value.as_str()))
-                        data-attr:data-state=(buildTabStateExpr(tab.value.as_str()))
-                        data-attr:aria-selected=(buildTabSelectedExpr(tab.value.as_str()))
-                        data-attr:tabindex=(buildTabTabIndexExpr(tab.value.as_str()))
-                        id=[trigger_attributes.get("id").map(String::as_str)]
-                        aria-controls=[trigger_attributes.get("aria-controls").map(String::as_str)]
-                    {
-                        span class="flex items-center gap-1.5" {
-                            @let indicator_class = localized_tab_indicator_class_expr(props, tab);
-                            @let indicator_title = localized_tab_indicator_title_expr(props, tab);
-                            @let indicator_state = localized_tab_indicator_state_expr(props, tab);
-                            @if tab.error {
-                                span
-                                    class="h-1.5 w-1.5 rounded-full flex-shrink-0 bg-destructive shadow-sm"
-                                    data-localized-tab-indicator="true"
-                                    data-localized-lang=(tab.value)
-                                    data-localized-tab-required=(localized_tab_required_value(tab.required))
-                                    data-localized-tab-state="error"
-                                    title=(first_non_blank(&[tab.error_message.clone(), translate(translate_key, request, VALIDATION_SUMMARY_TITLE_KEY)]))
-                                {}
-                            } @else {
-                                span
-                                    class="h-1.5 w-1.5 rounded-full flex-shrink-0"
-                                    data-localized-tab-indicator="true"
-                                    data-localized-lang=(tab.value)
-                                    data-localized-tab-required=(localized_tab_required_value(tab.required))
-                                    data-localized-tab-state=(initial_tab_state(tab))
-                                    data-attr:class=(indicator_class)
-                                    data-attr:title=(indicator_title)
-                                    data-attr:data-localized-tab-state=(indicator_state)
-                                {}
-                            }
-                            span { (tab.value.to_uppercase()) }
-                            @if tab.required {
-                                span class="text-[10px] text-destructive/80 font-bold ml-0.5" title=(translate(translate_key, request, "localized_tabs.tab_required")) { "*" }
-                            }
-                        }
-                    }
-                }
+                (LocalizedTabTriggers { request, translate_key, props })
                 div class="ml-auto px-2 flex items-center text-xs text-muted-foreground/50 font-medium tracking-wide uppercase pointer-events-none select-none hidden sm:block" {
                     (props.aria_label)
                 }
@@ -200,7 +156,130 @@ pub fn localized_tabs(
     }
 }
 
-fn initial_tab_state(tab: &LocalizedTab) -> &'static str {
+struct LocalizedTabTriggers<'a> {
+    request: &'a Request,
+    translate_key: Option<&'a TranslateKeyFunc<Request>>,
+    props: &'a LocalizedTabsProps,
+}
+
+impl maud::Render for LocalizedTabTriggers<'_> {
+    fn render_to(&self, output: &mut String) {
+        let Self {
+            request,
+            translate_key,
+            props,
+        } = *self;
+        let trigger_base_class = "group relative inline-flex items-center justify-center whitespace-nowrap rounded-md px-3 py-1.5 text-xs font-semibold uppercase tracking-wider text-muted-foreground ring-offset-background transition-all hover:bg-muted hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 disabled:pointer-events-none disabled:opacity-50 data-[state=active]:bg-background data-[state=active]:text-foreground data-[state=active]:shadow-sm data-[state=active]:ring-1 data-[state=active]:ring-border/50";
+        for tab in &props.tabs {
+            let trigger_attributes = localized_tab_trigger_attributes(tab);
+            output.push_str("<button type=\"button\" role=\"tab\"");
+            localized_tab_attribute(
+                output,
+                "class",
+                &shared::build_classes(&[trigger_base_class]),
+            );
+            localized_tab_attribute(output, "data-value", &tab.value);
+            localized_tab_attribute(
+                output,
+                "data-on:click",
+                &buildTabClickExpr(tab.value.as_str()),
+            );
+            localized_tab_attribute(
+                output,
+                "data-attr:data-state",
+                &buildTabStateExpr(tab.value.as_str()),
+            );
+            localized_tab_attribute(
+                output,
+                "data-attr:aria-selected",
+                &buildTabSelectedExpr(tab.value.as_str()),
+            );
+            localized_tab_attribute(
+                output,
+                "data-attr:tabindex",
+                &buildTabTabIndexExpr(tab.value.as_str()),
+            );
+            if let Some(value) = trigger_attributes.get("id") {
+                localized_tab_attribute(output, "id", value);
+            }
+            if let Some(value) = trigger_attributes.get("aria-controls") {
+                localized_tab_attribute(output, "aria-controls", value);
+            }
+            output.push_str("><span class=\"flex items-center gap-1.5\">");
+            render_localized_tab_indicator(output, request, translate_key, props, tab);
+            output.push_str("<span>");
+            maud::Render::render_to(&tab.value.to_uppercase(), output);
+            output.push_str("</span>");
+            if tab.required {
+                output.push_str("<span class=\"text-[10px] text-destructive/80 font-bold ml-0.5\"");
+                localized_tab_attribute(
+                    output,
+                    "title",
+                    &translate(translate_key, request, "localized_tabs.tab_required"),
+                );
+                output.push_str(">*</span>");
+            }
+            output.push_str("</span></button>");
+        }
+    }
+}
+
+fn render_localized_tab_indicator(
+    output: &mut String,
+    request: &Request,
+    translate_key: Option<&TranslateKeyFunc<Request>>,
+    props: &LocalizedTabsProps,
+    tab: &LocalizedTab,
+) {
+    let indicator_class = localized_tab_indicator_class_expr(props, tab);
+    let indicator_title = localized_tab_indicator_title_expr(props, tab);
+    let indicator_state = localized_tab_indicator_state_expr(props, tab);
+    if tab.error {
+        output.push_str("<span class=\"h-1.5 w-1.5 rounded-full flex-shrink-0 bg-destructive shadow-sm\" data-localized-tab-indicator=\"true\"");
+        localized_tab_attribute(output, "data-localized-lang", &tab.value);
+        localized_tab_attribute(
+            output,
+            "data-localized-tab-required",
+            &localized_tab_required_value(tab.required),
+        );
+        output.push_str(" data-localized-tab-state=\"error\"");
+        localized_tab_attribute(
+            output,
+            "title",
+            &first_non_blank(&[
+                tab.error_message.clone(),
+                translate(translate_key, request, VALIDATION_SUMMARY_TITLE_KEY),
+            ]),
+        );
+    } else {
+        output.push_str("<span class=\"h-1.5 w-1.5 rounded-full flex-shrink-0\" data-localized-tab-indicator=\"true\"");
+        localized_tab_attribute(output, "data-localized-lang", &tab.value);
+        localized_tab_attribute(
+            output,
+            "data-localized-tab-required",
+            &localized_tab_required_value(tab.required),
+        );
+        localized_tab_attribute(output, "data-localized-tab-state", &initial_tab_state(tab));
+        localized_tab_attribute(output, "data-attr:class", &indicator_class);
+        localized_tab_attribute(output, "data-attr:title", &indicator_title);
+        localized_tab_attribute(
+            output,
+            "data-attr:data-localized-tab-state",
+            &indicator_state,
+        );
+    }
+    output.push_str("></span>");
+}
+
+fn localized_tab_attribute(output: &mut String, name: &str, value: &impl maud::Render) {
+    output.push(' ');
+    output.push_str(name);
+    output.push_str("=\"");
+    maud::Render::render_to(value, output);
+    output.push('"');
+}
+
+const fn initial_tab_state(tab: &LocalizedTab) -> &'static str {
     if tab.error {
         "error"
     } else if tab.required && !tab.has_content {
@@ -245,12 +324,16 @@ fn localized_auto_translate_helper(
     let Some(authoring) = props.authoring.as_deref() else {
         return Markup::default();
     };
-    let signals = super::authoring::localized_authoring_signals_for_widget(authoring.widget_key.as_str());
+    let signals =
+        super::authoring::localized_authoring_signals_for_widget(authoring.widget_key.as_str());
     let checkbox_props = CheckboxProps {
         name: authoring.checkbox_name.clone(),
         id: format!("{}-{}", authoring.checkbox_id, tab.value),
         value: "true".to_owned(),
-        checked: authoring.checkbox_checked,
+        selection: web_components::components::unstyled::checkbox::CheckboxSelection {
+            checked: authoring.checkbox_checked,
+            ..Default::default()
+        },
         class: "mt-0.5 h-4 w-4 rounded border-border text-primary focus:ring-2 focus:ring-primary/25 focus:ring-offset-0".to_owned(),
         ..CheckboxProps::default()
     };
@@ -274,7 +357,7 @@ fn localized_auto_translate_helper(
                                 id=(checkbox_props.id)
                                 value=(checkbox_props.value)
                                 class=(checkbox_props.build_classes())
-                                checked[checkbox_props.checked]
+                                checked[checkbox_props.selection.checked]
                                 disabled[checkbox_props.disabled]
                                 data-auto-translate-toggle="true"
                                 data-bind=(signals.auto_translate)
@@ -466,7 +549,10 @@ pub fn localized_text_area_panel(input: &LocalizedTextAreaPanelVM) -> Markup {
         placeholder: input.placeholder.clone(),
         value: presentation_text(input.value.as_bytes()),
         size: shared::SIZE_MD,
-        required: input.required,
+        interaction: web_components::components::unstyled::input::InputInteraction {
+            required: input.required,
+            ..Default::default()
+        },
         class: localized_editor_text_area_class(),
         ..InputProps::default()
     };
@@ -494,7 +580,7 @@ pub fn localized_text_area_panel(input: &LocalizedTextAreaPanelVM) -> Markup {
                         id=(input.id)
                         placeholder=(input.placeholder)
                         class=(props.build_textarea_classes())
-                        disabled[props.disabled]
+                        disabled[props.interaction.disabled]
                         required[input.required]
                         rows=(rows.to_string())
                         data-content-editor="true"
@@ -521,18 +607,23 @@ pub fn localized_format_select(props: &LocalizedFormatSelectProps) -> Markup {
         name: props.input.name.clone(),
         id: props.input.id.clone(),
         value: presentation_text(props.input.value.as_bytes()),
-        required: props.input.required,
+        input: web_components::components::unstyled::select::SelectInputState {
+            required: props.input.required,
+            ..Default::default()
+        },
         size: shared::SIZE_MD,
         options: props
             .options
             .iter()
-            .map(|option| web_components::components::unstyled::select::SelectOption {
-                label: option.label.clone(),
-                value: option.value.clone(),
-                disabled: option.disabled,
-                selected: false,
-                attributes: std::collections::BTreeMap::new(),
-            })
+            .map(
+                |option| web_components::components::unstyled::select::SelectOption {
+                    label: option.label.clone(),
+                    value: option.value.clone(),
+                    disabled: option.disabled,
+                    selected: false,
+                    attributes: std::collections::BTreeMap::new(),
+                },
+            )
             .collect(),
         ..SelectProps::default()
     };
@@ -547,7 +638,7 @@ pub fn localized_format_select(props: &LocalizedFormatSelectProps) -> Markup {
             @if !props.label.is_empty() {
                 label for=(select_props.id) class="text-sm font-medium leading-none peer-disabled:cursor-not-allowed peer-disabled:opacity-70" {
                     (props.label)
-                    @if select_props.required {
+                    @if select_props.input.required {
                         span class="text-destructive ml-1" aria-label="required" { "*" }
                     }
                 }
@@ -557,7 +648,7 @@ pub fn localized_format_select(props: &LocalizedFormatSelectProps) -> Markup {
                     class=(select_props.build_classes())
                     id=(select_props.id)
                     name=(select_props.name)
-                    required[select_props.required]
+                    required[select_props.input.required]
                     data-localized-format=[format_attributes.get("data-localized-format").map(String::as_str)]
                     data-localized-widget-key=[format_attributes.get("data-localized-widget-key").map(String::as_str)]
                     data-localized-lang=[format_attributes.get("data-localized-lang").map(String::as_str)]
@@ -603,7 +694,8 @@ fn localized_translation_transport_form(props: &LocalizedTabsProps) -> Markup {
     let Some(authoring) = props.authoring.as_deref() else {
         return Markup::default();
     };
-    let signals = super::authoring::localized_authoring_signals_for_widget(authoring.widget_key.as_str());
+    let signals =
+        super::authoring::localized_authoring_signals_for_widget(authoring.widget_key.as_str());
     html! {
         div class="hidden" aria-hidden="true" data-localized-translation-transport="true" {
             input

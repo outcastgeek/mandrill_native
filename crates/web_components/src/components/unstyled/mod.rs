@@ -1,233 +1,353 @@
+//! Mod markup, configuration, and rendering helpers.
+
+/// Accordion renderers and configuration.
 pub mod accordion;
+/// Accountmenu renderers and configuration.
 pub mod accountmenu;
+/// Activityfeed renderers and configuration.
 pub mod activityfeed;
+/// Aiicon renderers and configuration.
 pub mod aiicon;
+/// Alert renderers and configuration.
 pub mod alert;
+/// Analytics renderers and configuration.
 pub mod analytics;
+/// Aspectratio renderers and configuration.
 pub mod aspectratio;
+/// Autocomplete renderers and configuration.
 pub mod autocomplete;
+/// Avatar renderers and configuration.
 pub mod avatar;
+/// Backlink renderers and configuration.
 pub mod backlink;
+/// Badge renderers and configuration.
 pub mod badge;
+/// Blockquote renderers and configuration.
 pub mod blockquote;
+/// Bottomnav renderers and configuration.
 pub mod bottomnav;
+/// Breadcrumb renderers and configuration.
 pub mod breadcrumb;
+/// Button renderers and configuration.
 pub mod button;
+/// Card renderers and configuration.
 pub mod card;
+/// Carousel renderers and configuration.
 pub mod carousel;
+/// Chatinput renderers and configuration.
 pub mod chatinput;
+/// Chatmessage renderers and configuration.
 pub mod chatmessage;
+/// Checkbox renderers and configuration.
 pub mod checkbox;
+/// Checkmarkitem renderers and configuration.
 pub mod checkmarkitem;
+/// Checkmarklist renderers and configuration.
 pub mod checkmarklist;
+/// Circularprogress renderers and configuration.
 pub mod circularprogress;
+/// Code renderers and configuration.
 pub mod code;
+/// Collapsible renderers and configuration.
 pub mod collapsible;
+/// Command renderers and configuration.
 pub mod command;
+/// Companylogo renderers and configuration.
 pub mod companylogo;
+/// Companylogosgrid renderers and configuration.
 pub mod companylogosgrid;
+/// Confirmdialog renderers and configuration.
 pub mod confirmdialog;
+/// Container renderers and configuration.
 pub mod container;
+/// Copybutton renderers and configuration.
 pub mod copybutton;
+/// Dashboard renderers and configuration.
 pub mod dashboard;
+/// Datepicker renderers and configuration.
 pub mod datepicker;
+/// Datetimepicker renderers and configuration.
 pub mod datetimepicker;
+/// Democard renderers and configuration.
 pub mod democard;
+/// Dialog renderers and configuration.
 pub mod dialog;
+/// Divider renderers and configuration.
 pub mod divider;
+/// Document renderers and configuration.
 pub mod document;
+/// Drawer renderers and configuration.
 pub mod drawer;
+/// Durationbadge renderers and configuration.
 pub mod durationbadge;
+/// Durationpicker renderers and configuration.
 pub mod durationpicker;
+/// Emptystate renderers and configuration.
 pub mod emptystate;
+/// Featuregrid renderers and configuration.
 pub mod featuregrid;
+/// Field renderers and configuration.
 pub mod field;
+/// Form renderers and configuration.
 pub mod form;
+/// Formerror renderers and configuration.
 pub mod formerror;
+/// Formfield renderers and configuration.
 pub mod formfield;
+/// Gamification renderers and configuration.
 pub mod gamification;
+/// Gradienttext renderers and configuration.
 pub mod gradienttext;
+/// Grid renderers and configuration.
 pub mod grid;
+/// Heading renderers and configuration.
 pub mod heading;
+/// Iconbox renderers and configuration.
 pub mod iconbox;
+/// Icons renderers and configuration.
 pub mod icons;
+/// Image renderers and configuration.
 pub mod image;
+/// Indicators renderers and configuration.
 pub mod indicators;
+/// Input renderers and configuration.
 pub mod input;
+/// Label renderers and configuration.
 pub mod label;
+/// Languageselector renderers and configuration.
 pub mod languageselector;
+/// Learning renderers and configuration.
 pub mod learning;
+/// List renderers and configuration.
 pub mod list;
+/// Megadropdown renderers and configuration.
 pub mod megadropdown;
+/// Megamenufooter renderers and configuration.
 pub mod megamenufooter;
+/// Menu renderers and configuration.
 pub mod menu;
+/// Mermaid renderers and configuration.
 pub mod mermaid;
+/// Minimalfeaturelink renderers and configuration.
 pub mod minimalfeaturelink;
+/// Nav renderers and configuration.
 pub mod nav;
+/// Navigationarrow renderers and configuration.
 pub mod navigationarrow;
+/// Pagination renderers and configuration.
 pub mod pagination;
+/// Paginationdots renderers and configuration.
 pub mod paginationdots;
+/// Playbutton renderers and configuration.
 pub mod playbutton;
+/// Popover renderers and configuration.
 pub mod popover;
+/// Producticoncard renderers and configuration.
 pub mod producticoncard;
+/// Producticongrid renderers and configuration.
 pub mod producticongrid;
+/// Productlink renderers and configuration.
 pub mod productlink;
+/// Progress renderers and configuration.
 pub mod progress;
+/// Radio renderers and configuration.
 pub mod radio;
+/// Resourceui renderers and configuration.
 pub mod resourceui;
+/// Scrollarea renderers and configuration.
 pub mod scrollarea;
+/// Select renderers and configuration.
 pub mod select;
+/// Selectfield renderers and configuration.
 pub mod selectfield;
+/// Separator renderers and configuration.
 pub mod separator;
+/// Sidebar renderers and configuration.
 pub mod sidebar;
+/// Skeleton renderers and configuration.
 pub mod skeleton;
+/// Slidepager renderers and configuration.
 pub mod slidepager;
+/// Slider renderers and configuration.
 pub mod slider;
+/// Stack renderers and configuration.
 pub mod stack;
+/// Starrating renderers and configuration.
 pub mod starrating;
+/// Statcard renderers and configuration.
 pub mod statcard;
+/// Statsbar renderers and configuration.
 pub mod statsbar;
+/// Stepper renderers and configuration.
 pub mod stepper;
+/// Svg renderers and configuration.
 pub mod svg;
+/// Switch renderers and configuration.
 pub mod switch;
+/// Switchfield renderers and configuration.
 pub mod switchfield;
+/// Table renderers and configuration.
 pub mod table;
+/// Tabs renderers and configuration.
 pub mod tabs;
+/// Testimonialcard renderers and configuration.
 pub mod testimonialcard;
+/// Testimonialcarousel renderers and configuration.
 pub mod testimonialcarousel;
+/// Text renderers and configuration.
 pub mod text;
+/// Textarea renderers and configuration.
 pub mod textarea;
+/// Themetoggle renderers and configuration.
 pub mod themetoggle;
+/// Timeago renderers and configuration.
 pub mod timeago;
+/// Toast renderers and configuration.
 pub mod toast;
+/// Tooltip renderers and configuration.
 pub mod tooltip;
+/// Topnav renderers and configuration.
 pub mod topnav;
+/// Uploadarea renderers and configuration.
 pub mod uploadarea;
+/// Videocontainer renderers and configuration.
 pub mod videocontainer;
+/// Videoplayer renderers and configuration.
 pub mod videoplayer;
 
 use crate::components::ComponentInfo;
 
+/// Module registries combined to enumerate every renderer in this component family.
+const COMPONENT_GROUPS: &[&[ComponentInfo]] = &[
+    accordion::COMPONENTS,
+    accountmenu::COMPONENTS,
+    activityfeed::COMPONENTS,
+    aiicon::COMPONENTS,
+    alert::COMPONENTS,
+    analytics::COMPONENTS,
+    aspectratio::COMPONENTS,
+    autocomplete::COMPONENTS,
+    avatar::COMPONENTS,
+    backlink::COMPONENTS,
+    badge::COMPONENTS,
+    blockquote::COMPONENTS,
+    bottomnav::COMPONENTS,
+    breadcrumb::COMPONENTS,
+    button::COMPONENTS,
+    card::COMPONENTS,
+    carousel::COMPONENTS,
+    chatinput::COMPONENTS,
+    chatmessage::COMPONENTS,
+    checkbox::COMPONENTS,
+    checkmarkitem::COMPONENTS,
+    checkmarklist::COMPONENTS,
+    circularprogress::COMPONENTS,
+    code::COMPONENTS,
+    collapsible::COMPONENTS,
+    command::COMPONENTS,
+    companylogo::COMPONENTS,
+    companylogosgrid::COMPONENTS,
+    confirmdialog::COMPONENTS,
+    container::COMPONENTS,
+    copybutton::COMPONENTS,
+    dashboard::COMPONENTS,
+    datepicker::COMPONENTS,
+    datetimepicker::COMPONENTS,
+    democard::COMPONENTS,
+    dialog::COMPONENTS,
+    divider::COMPONENTS,
+    document::COMPONENTS,
+    drawer::COMPONENTS,
+    durationbadge::COMPONENTS,
+    durationpicker::COMPONENTS,
+    emptystate::COMPONENTS,
+    featuregrid::COMPONENTS,
+    field::COMPONENTS,
+    form::COMPONENTS,
+    formerror::COMPONENTS,
+    formfield::COMPONENTS,
+    gamification::COMPONENTS,
+    gradienttext::COMPONENTS,
+    grid::COMPONENTS,
+    heading::COMPONENTS,
+    iconbox::COMPONENTS,
+    icons::COMPONENTS,
+    image::COMPONENTS,
+    indicators::COMPONENTS,
+    input::COMPONENTS,
+    label::COMPONENTS,
+    languageselector::COMPONENTS,
+    learning::COMPONENTS,
+    list::COMPONENTS,
+    megadropdown::COMPONENTS,
+    megamenufooter::COMPONENTS,
+    menu::COMPONENTS,
+    mermaid::COMPONENTS,
+    minimalfeaturelink::COMPONENTS,
+    nav::COMPONENTS,
+    navigationarrow::COMPONENTS,
+    pagination::COMPONENTS,
+    paginationdots::COMPONENTS,
+    playbutton::COMPONENTS,
+    popover::COMPONENTS,
+    producticoncard::COMPONENTS,
+    producticongrid::COMPONENTS,
+    productlink::COMPONENTS,
+    progress::COMPONENTS,
+    radio::COMPONENTS,
+    resourceui::COMPONENTS,
+    scrollarea::COMPONENTS,
+    select::COMPONENTS,
+    selectfield::COMPONENTS,
+    separator::COMPONENTS,
+    sidebar::COMPONENTS,
+    skeleton::COMPONENTS,
+    slidepager::COMPONENTS,
+    slider::COMPONENTS,
+    stack::COMPONENTS,
+    starrating::COMPONENTS,
+    statcard::COMPONENTS,
+    statsbar::COMPONENTS,
+    stepper::COMPONENTS,
+    switch::COMPONENTS,
+    switchfield::COMPONENTS,
+    svg::COMPONENTS,
+    table::COMPONENTS,
+    tabs::COMPONENTS,
+    testimonialcard::COMPONENTS,
+    testimonialcarousel::COMPONENTS,
+    text::COMPONENTS,
+    textarea::COMPONENTS,
+    themetoggle::COMPONENTS,
+    timeago::COMPONENTS,
+    toast::COMPONENTS,
+    tooltip::COMPONENTS,
+    topnav::COMPONENTS,
+    uploadarea::COMPONENTS,
+    videocontainer::COMPONENTS,
+    videoplayer::COMPONENTS,
+];
+
 #[must_use]
+/// Collects the named renderers from this family's module registries in declaration order.
 pub fn all_components() -> Vec<ComponentInfo> {
-    let mut components = Vec::new();
-    components.extend_from_slice(accordion::COMPONENTS);
-    components.extend_from_slice(accountmenu::COMPONENTS);
-    components.extend_from_slice(activityfeed::COMPONENTS);
-    components.extend_from_slice(aiicon::COMPONENTS);
-    components.extend_from_slice(alert::COMPONENTS);
-    components.extend_from_slice(analytics::COMPONENTS);
-    components.extend_from_slice(aspectratio::COMPONENTS);
-    components.extend_from_slice(autocomplete::COMPONENTS);
-    components.extend_from_slice(avatar::COMPONENTS);
-    components.extend_from_slice(backlink::COMPONENTS);
-    components.extend_from_slice(badge::COMPONENTS);
-    components.extend_from_slice(blockquote::COMPONENTS);
-    components.extend_from_slice(bottomnav::COMPONENTS);
-    components.extend_from_slice(breadcrumb::COMPONENTS);
-    components.extend_from_slice(button::COMPONENTS);
-    components.extend_from_slice(card::COMPONENTS);
-    components.extend_from_slice(carousel::COMPONENTS);
-    components.extend_from_slice(chatinput::COMPONENTS);
-    components.extend_from_slice(chatmessage::COMPONENTS);
-    components.extend_from_slice(checkbox::COMPONENTS);
-    components.extend_from_slice(checkmarkitem::COMPONENTS);
-    components.extend_from_slice(checkmarklist::COMPONENTS);
-    components.extend_from_slice(circularprogress::COMPONENTS);
-    components.extend_from_slice(code::COMPONENTS);
-    components.extend_from_slice(collapsible::COMPONENTS);
-    components.extend_from_slice(command::COMPONENTS);
-    components.extend_from_slice(companylogo::COMPONENTS);
-    components.extend_from_slice(companylogosgrid::COMPONENTS);
-    components.extend_from_slice(confirmdialog::COMPONENTS);
-    components.extend_from_slice(container::COMPONENTS);
-    components.extend_from_slice(copybutton::COMPONENTS);
-    components.extend_from_slice(dashboard::COMPONENTS);
-    components.extend_from_slice(datepicker::COMPONENTS);
-    components.extend_from_slice(datetimepicker::COMPONENTS);
-    components.extend_from_slice(democard::COMPONENTS);
-    components.extend_from_slice(dialog::COMPONENTS);
-    components.extend_from_slice(divider::COMPONENTS);
-    components.extend_from_slice(document::COMPONENTS);
-    components.extend_from_slice(drawer::COMPONENTS);
-    components.extend_from_slice(durationbadge::COMPONENTS);
-    components.extend_from_slice(durationpicker::COMPONENTS);
-    components.extend_from_slice(emptystate::COMPONENTS);
-    components.extend_from_slice(featuregrid::COMPONENTS);
-    components.extend_from_slice(field::COMPONENTS);
-    components.extend_from_slice(form::COMPONENTS);
-    components.extend_from_slice(formerror::COMPONENTS);
-    components.extend_from_slice(formfield::COMPONENTS);
-    components.extend_from_slice(gamification::COMPONENTS);
-    components.extend_from_slice(gradienttext::COMPONENTS);
-    components.extend_from_slice(grid::COMPONENTS);
-    components.extend_from_slice(heading::COMPONENTS);
-    components.extend_from_slice(iconbox::COMPONENTS);
-    components.extend_from_slice(icons::COMPONENTS);
-    components.extend_from_slice(image::COMPONENTS);
-    components.extend_from_slice(indicators::COMPONENTS);
-    components.extend_from_slice(input::COMPONENTS);
-    components.extend_from_slice(label::COMPONENTS);
-    components.extend_from_slice(languageselector::COMPONENTS);
-    components.extend_from_slice(learning::COMPONENTS);
-    components.extend_from_slice(list::COMPONENTS);
-    components.extend_from_slice(megadropdown::COMPONENTS);
-    components.extend_from_slice(megamenufooter::COMPONENTS);
-    components.extend_from_slice(menu::COMPONENTS);
-    components.extend_from_slice(mermaid::COMPONENTS);
-    components.extend_from_slice(minimalfeaturelink::COMPONENTS);
-    components.extend_from_slice(nav::COMPONENTS);
-    components.extend_from_slice(navigationarrow::COMPONENTS);
-    components.extend_from_slice(pagination::COMPONENTS);
-    components.extend_from_slice(paginationdots::COMPONENTS);
-    components.extend_from_slice(playbutton::COMPONENTS);
-    components.extend_from_slice(popover::COMPONENTS);
-    components.extend_from_slice(producticoncard::COMPONENTS);
-    components.extend_from_slice(producticongrid::COMPONENTS);
-    components.extend_from_slice(productlink::COMPONENTS);
-    components.extend_from_slice(progress::COMPONENTS);
-    components.extend_from_slice(radio::COMPONENTS);
-    components.extend_from_slice(resourceui::COMPONENTS);
-    components.extend_from_slice(scrollarea::COMPONENTS);
-    components.extend_from_slice(select::COMPONENTS);
-    components.extend_from_slice(selectfield::COMPONENTS);
-    components.extend_from_slice(separator::COMPONENTS);
-    components.extend_from_slice(sidebar::COMPONENTS);
-    components.extend_from_slice(skeleton::COMPONENTS);
-    components.extend_from_slice(slidepager::COMPONENTS);
-    components.extend_from_slice(slider::COMPONENTS);
-    components.extend_from_slice(stack::COMPONENTS);
-    components.extend_from_slice(starrating::COMPONENTS);
-    components.extend_from_slice(statcard::COMPONENTS);
-    components.extend_from_slice(statsbar::COMPONENTS);
-    components.extend_from_slice(stepper::COMPONENTS);
-    components.extend_from_slice(switch::COMPONENTS);
-    components.extend_from_slice(switchfield::COMPONENTS);
-    components.extend_from_slice(svg::COMPONENTS);
-    components.extend_from_slice(table::COMPONENTS);
-    components.extend_from_slice(tabs::COMPONENTS);
-    components.extend_from_slice(testimonialcard::COMPONENTS);
-    components.extend_from_slice(testimonialcarousel::COMPONENTS);
-    components.extend_from_slice(text::COMPONENTS);
-    components.extend_from_slice(textarea::COMPONENTS);
-    components.extend_from_slice(themetoggle::COMPONENTS);
-    components.extend_from_slice(timeago::COMPONENTS);
-    components.extend_from_slice(toast::COMPONENTS);
-    components.extend_from_slice(tooltip::COMPONENTS);
-    components.extend_from_slice(topnav::COMPONENTS);
-    components.extend_from_slice(uploadarea::COMPONENTS);
-    components.extend_from_slice(videocontainer::COMPONENTS);
-    components.extend_from_slice(videoplayer::COMPONENTS);
+    let total = COMPONENT_GROUPS.iter().map(|group| group.len()).sum();
+    let mut components = Vec::with_capacity(total);
+    for group in COMPONENT_GROUPS {
+        components.extend_from_slice(group);
+    }
     components
 }
 
 #[cfg(test)]
+/// Rendering and property contract checks for this module.
 mod tests {
     use super::*;
     use crate::components::shared;
     use maud::html;
 
     #[test]
+    /// Verifies all components includes every unstyled module registry.
     fn all_components_includes_every_unstyled_module_registry() {
         let components = all_components();
         let expected_len = accordion::COMPONENTS.len()
@@ -335,6 +455,7 @@ mod tests {
             + topnav::COMPONENTS.len()
             + uploadarea::COMPONENTS.len()
             + videocontainer::COMPONENTS.len()
+            + resourceui::COMPONENTS.len()
             + videoplayer::COMPONENTS.len();
 
         assert_eq!(components.len(), expected_len);
@@ -361,6 +482,7 @@ mod tests {
     }
 
     #[test]
+    /// Verifies public branch variations render real html and helper outputs.
     fn public_branch_variations_render_real_html_and_helper_outputs() {
         let alert_html = alert::Alert(
             &alert::AlertProps {

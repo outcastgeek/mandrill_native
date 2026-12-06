@@ -1,9 +1,12 @@
+//! Nav markup, configuration, and rendering helpers.
+
 #![allow(non_snake_case)]
 
 use crate::components::{ComponentInfo, shared};
 use maud::{Markup, html};
 use std::collections::BTreeMap;
 
+/// Registry entries identifying the renderers exported by this module.
 pub const COMPONENTS: &[ComponentInfo] = &[
     ComponentInfo {
         family: "unstyled",
@@ -38,15 +41,22 @@ pub const COMPONENTS: &[ComponentInfo] = &[
 ];
 
 #[derive(Clone, Debug, Eq, PartialEq)]
+/// Configuration for rendering nav markup.
 pub struct NavProps {
+    /// Axis along which the component lays out its content.
     pub orientation: String,
+    /// Additional CSS classes merged into the rendered element's class list.
     pub class: String,
+    /// Additional named HTML attributes available to the renderer.
     pub attributes: BTreeMap<String, String>,
+    /// Accessible name supplied to assistive technology.
     pub aria_label: String,
+    /// IDs of elements that provide an accessible description.
     pub aria_described_by: String,
 }
 
 impl Default for NavProps {
+    /// Creates the initial property values used by this component.
     fn default() -> Self {
         Self {
             orientation: "horizontal".to_string(),
@@ -59,49 +69,64 @@ impl Default for NavProps {
 }
 
 #[derive(Clone, Debug, Default)]
+/// Configuration for rendering nav item markup.
 pub struct NavItemProps {
+    /// Navigation destination emitted on the rendered link.
     pub href: String,
+    /// Whether the item uses its active-state presentation.
     pub active: bool,
+    /// Whether the control is rendered in its disabled state.
     pub disabled: bool,
+    /// Optional icon; `None` leaves this content or override unset.
     pub icon: Option<Markup>,
+    /// Additional CSS classes merged into the rendered element's class list.
     pub class: String,
+    /// Additional named HTML attributes available to the renderer.
     pub attributes: BTreeMap<String, String>,
+    /// Accessible name supplied to assistive technology.
     pub aria_label: String,
+    /// Current-item value exposed to assistive technology within navigation.
     pub aria_current: String,
 }
 
 impl NavProps {
     #[must_use]
+    /// Sets `orientation` and returns the updated properties. Axis along which the component lays out its content.
     pub fn with_orientation(mut self, value: impl Into<String>) -> Self {
         self.orientation = value.into();
         self
     }
 
     #[must_use]
+    /// Sets `class` and returns the updated properties. Additional CSS classes merged into the rendered element's class list.
     pub fn with_class(mut self, value: impl Into<String>) -> Self {
         self.class = value.into();
         self
     }
 
     #[must_use]
+    /// Adds or replaces one named attribute and returns the updated properties.
     pub fn with_attribute(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
         self.attributes.insert(name.into(), value.into());
         self
     }
 
     #[must_use]
+    /// Sets `aria_label` and returns the updated properties. Accessible name supplied to assistive technology.
     pub fn with_aria_label(mut self, value: impl Into<String>) -> Self {
         self.aria_label = value.into();
         self
     }
 
     #[must_use]
+    /// Sets `aria_described_by` and returns the updated properties. IDs of elements that provide an accessible description.
     pub fn with_aria_described_by(mut self, value: impl Into<String>) -> Self {
         self.aria_described_by = value.into();
         self
     }
 
     #[must_use]
+    /// Computes classes from `orientation`, `class`.
     pub fn build_classes(&self) -> String {
         let orientation = if self.orientation == "vertical" {
             "flex-col space-y-1"
@@ -112,6 +137,7 @@ impl NavProps {
     }
 
     #[must_use]
+    /// Builds attributes from component configuration and supplied attribute values.
     pub fn build_attributes(&self) -> BTreeMap<String, String> {
         let mut attrs = self.attributes.clone();
         if !self.aria_label.is_empty() {
@@ -129,54 +155,63 @@ impl NavProps {
 
 impl NavItemProps {
     #[must_use]
+    /// Sets `href` and returns the updated properties. Navigation destination emitted on the rendered link.
     pub fn with_href(mut self, value: impl Into<String>) -> Self {
         self.href = value.into();
         self
     }
 
     #[must_use]
+    /// Sets `active` and returns the updated properties. Whether the item uses its active-state presentation.
     pub const fn with_active(mut self, value: bool) -> Self {
         self.active = value;
         self
     }
 
     #[must_use]
+    /// Sets `disabled` and returns the updated properties. Whether the control is rendered in its disabled state.
     pub const fn with_disabled(mut self, value: bool) -> Self {
         self.disabled = value;
         self
     }
 
     #[must_use]
+    /// Sets `icon` and returns the updated properties.
     pub fn with_icon(mut self, icon: Markup) -> Self {
         self.icon = Some(icon);
         self
     }
 
     #[must_use]
+    /// Sets `class` and returns the updated properties. Additional CSS classes merged into the rendered element's class list.
     pub fn with_class(mut self, value: impl Into<String>) -> Self {
         self.class = value.into();
         self
     }
 
     #[must_use]
+    /// Adds or replaces one named attribute and returns the updated properties.
     pub fn with_attribute(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
         self.attributes.insert(name.into(), value.into());
         self
     }
 
     #[must_use]
+    /// Sets `aria_label` and returns the updated properties. Accessible name supplied to assistive technology.
     pub fn with_aria_label(mut self, value: impl Into<String>) -> Self {
         self.aria_label = value.into();
         self
     }
 
     #[must_use]
+    /// Sets `aria_current` and returns the updated properties. Current-item value exposed to assistive technology within navigation.
     pub fn with_aria_current(mut self, value: impl Into<String>) -> Self {
         self.aria_current = value.into();
         self
     }
 
     #[must_use]
+    /// Computes classes from `active`, `disabled`, `class`.
     pub fn build_classes(&self) -> String {
         let state = if self.active {
             "bg-accent text-accent-foreground"
@@ -193,6 +228,7 @@ impl NavItemProps {
     }
 
     #[must_use]
+    /// Builds attributes from component configuration and supplied attribute values.
     pub fn build_attributes(&self) -> BTreeMap<String, String> {
         let mut attrs = self.attributes.clone();
         if !self.aria_label.is_empty() {
@@ -216,7 +252,9 @@ impl NavItemProps {
 }
 
 #[must_use]
-pub fn Nav(props: &NavProps, children: Markup) -> Markup {
+/// Renders nav markup.
+pub fn Nav(props: &NavProps, children: impl std::borrow::Borrow<Markup>) -> Markup {
+    let children: &Markup = children.borrow();
     let attrs = props.build_attributes();
     html! {
         nav
@@ -232,7 +270,9 @@ pub fn Nav(props: &NavProps, children: Markup) -> Markup {
     }
 }
 
-fn nav_item_content(props: &NavItemProps, children: Markup) -> Markup {
+/// Computes nav item content for the component's markup or client-side bindings.
+fn nav_item_content(props: &NavItemProps, children: impl std::borrow::Borrow<Markup>) -> Markup {
+    let children: &Markup = children.borrow();
     html! {
         @if let Some(icon) = &props.icon {
             span class="nav-item-icon" {
@@ -246,6 +286,7 @@ fn nav_item_content(props: &NavItemProps, children: Markup) -> Markup {
 }
 
 #[must_use]
+/// Renders nav item markup.
 pub fn NavItem(props: &NavItemProps, children: Markup) -> Markup {
     let attrs = props.build_attributes();
     if props.disabled {
@@ -278,6 +319,7 @@ pub fn NavItem(props: &NavItemProps, children: Markup) -> Markup {
 }
 
 #[must_use]
+/// Renders horizontal nav markup.
 pub fn HorizontalNav(aria_label: &str, class: &str, children: Markup) -> Markup {
     Nav(
         &NavProps::default()
@@ -289,6 +331,7 @@ pub fn HorizontalNav(aria_label: &str, class: &str, children: Markup) -> Markup 
 }
 
 #[must_use]
+/// Renders vertical nav markup.
 pub fn VerticalNav(aria_label: &str, class: &str, children: Markup) -> Markup {
     Nav(
         &NavProps::default()
@@ -300,6 +343,7 @@ pub fn VerticalNav(aria_label: &str, class: &str, children: Markup) -> Markup {
 }
 
 #[must_use]
+/// Renders simple nav item markup.
 pub fn SimpleNavItem(href: &str, active: bool, class: &str, children: Markup) -> Markup {
     NavItem(
         &NavItemProps::default()
@@ -311,6 +355,7 @@ pub fn SimpleNavItem(href: &str, active: bool, class: &str, children: Markup) ->
 }
 
 #[must_use]
+/// Renders nav item with icon markup.
 pub fn NavItemWithIcon(
     href: &str,
     active: bool,
@@ -329,10 +374,12 @@ pub fn NavItemWithIcon(
 }
 
 #[cfg(test)]
+/// Rendering and property contract checks for this module.
 mod tests {
     use super::*;
 
     #[test]
+    /// Verifies nav helpers cover orientations classes and aria attrs.
     fn nav_helpers_cover_orientations_classes_and_aria_attrs() {
         let props = NavProps::default();
         assert_eq!(props.orientation, "horizontal");
@@ -361,6 +408,7 @@ mod tests {
     }
 
     #[test]
+    /// Verifies nav item helpers cover active disabled icon and aria attrs.
     fn nav_item_helpers_cover_active_disabled_icon_and_aria_attrs() {
         assert_eq!(
             NavItemProps::default().build_classes(),
@@ -409,6 +457,7 @@ mod tests {
     }
 
     #[test]
+    /// Verifies nav and items render links disabled spans icons and escaping.
     fn nav_and_items_render_links_disabled_spans_icons_and_escaping() {
         let rendered = Nav(
             &NavProps::default()
@@ -449,6 +498,7 @@ mod tests {
     }
 
     #[test]
+    /// Verifies convenience nav components render expected html.
     fn convenience_nav_components_render_expected_html() {
         let horizontal = HorizontalNav("Primary", "top", html! { "Body" }).into_string();
         assert_eq!(

@@ -67,7 +67,6 @@
 //! handles; the current contents are used. There is no recovery of a required
 //! capability here — a handle carries plain collection data only.
 
-use std::cmp::Ordering;
 use std::collections::BTreeMap;
 use std::sync::{Arc, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
@@ -155,34 +154,52 @@ impl<T> SharedList<T> {
 
     /// This handle's length.
     #[must_use]
-    pub fn len(&self) -> usize {
+    pub const fn len(&self) -> usize {
         self.length
     }
 
     /// This handle's capacity: how many elements it can hold before an append
     /// allocates a fresh backing store instead of writing into the shared one.
     #[must_use]
-    pub fn capacity(&self) -> usize {
+    pub const fn capacity(&self) -> usize {
         self.capacity
     }
 
     /// Whether this handle's view holds no elements.
     #[must_use]
-    pub fn is_empty(&self) -> bool {
+    pub const fn is_empty(&self) -> bool {
         self.length == 0
     }
 
     /// Whether this handle has a nil header.
     #[must_use]
-    pub fn is_nil(&self) -> bool {
+    pub const fn is_nil(&self) -> bool {
         self.nil
     }
 
     /// Borrow this handle's elements for one read without copying them.
     pub fn with<R>(&self, reader: impl FnOnce(&[T]) -> R) -> R {
         let values = read(&self.values);
-        let end = self.start.checked_add(self.length).expect("list header overflow");
-        reader(&values[self.start..end])
+        reader(self.visible(&values))
+    }
+
+    // Constructors and views publish initialized ranges; append only grows backing
+    // length, and detachment resets start to zero. Thus this header's complete
+    // start..start+length range remains present. Slice iterator skips preserve that
+    // exact range without indexing or allocating, including an empty view.
+    fn visible<'a>(&self, values: &'a [T]) -> &'a [T] {
+        let mut window = values.iter();
+        if let Some(skip) = self.start.checked_sub(1) {
+            let _ = window.nth(skip);
+        }
+        if let Some(skip) = window
+            .len()
+            .checked_sub(self.length)
+            .and_then(|trailing| trailing.checked_sub(1))
+        {
+            let _ = window.nth_back(skip);
+        }
+        window.as_slice()
     }
 
     /// Inspect the view while avoiding nested waits on shared collection owners.
@@ -196,9 +213,16 @@ impl<T> SharedList<T> {
             Err(std::sync::TryLockError::Poisoned(error)) => error.into_inner(),
             Err(std::sync::TryLockError::WouldBlock) => return Err(MemoryError::Busy),
         };
-        let end = self.start.checked_add(self.length).ok_or(MemoryError::InvalidRange)?;
-        let view = values.get(self.start..end).ok_or(MemoryError::InvalidRange)?;
-        Ok(reader(view))
+        let end = self
+            .start
+            .checked_add(self.length)
+            .ok_or(MemoryError::InvalidRange)?;
+        let view = values
+            .get(self.start..end)
+            .ok_or(MemoryError::InvalidRange)?;
+        let result = reader(view);
+        drop(values);
+        Ok(result)
     }
 
     /// Mutate one element of this handle in place.
@@ -211,8 +235,15 @@ impl<T> SharedList<T> {
         if index >= self.length {
             return false;
         }
-        let index = self.start.checked_add(index).expect("list header overflow");
-        writer(&mut write(&self.values)[index]);
+        let Some(index) = self.start.checked_add(index) else {
+            return false;
+        };
+        let mut values = write(&self.values);
+        let Some(value) = values.get_mut(index) else {
+            return false;
+        };
+        writer(value);
+        drop(values);
         true
     }
 }
@@ -229,21 +260,28 @@ impl<T: Clone> SharedList<T> {
     pub fn push(&mut self, value: T) {
         if self.length < self.capacity {
             let mut values = write(&self.values);
-            let index = self.start.checked_add(self.length).expect("list header overflow");
-            match index.cmp(&values.len()) {
-                Ordering::Less => values[index] = value,
-                Ordering::Equal => values.push(value),
-                Ordering::Greater => panic!("invalid list header"),
-            }
+            // The initialized header range ends at or before the backing length.
+            let index = self.start + self.length;
+            let replaced = if let Some(slot) = values.get_mut(index) {
+                Some(std::mem::replace(slot, value))
+            } else {
+                // With index <= values.len(), absence means the exact append slot.
+                values.push(value);
+                None
+            };
+            // Commit the shared write and this header before user destruction.
+            // Drop may re-enter another handle or unwind; neither may retain
+            // the write lock or leave this completed append uncommitted.
+            drop(values);
             self.length += 1;
             self.nil = false;
+            drop(replaced);
             return;
         }
 
         let visible = {
             let values = read(&self.values);
-            let end = self.start.checked_add(self.length).expect("list header overflow");
-            values[self.start..end].to_vec()
+            self.visible(&values).to_vec()
         };
         let mut values = visible;
         values.push(value);
@@ -283,7 +321,11 @@ impl<T> Default for SharedList<T> {
 impl<K, V> SharedMap<K, V> {
     /// Own one map whose mutations are shared through cloned handles.
     #[must_use]
-    pub fn new(values: BTreeMap<K,V>) -> Self {Self {value:Arc::new(RwLock::new(values))}}
+    pub fn new(values: BTreeMap<K, V>) -> Self {
+        Self {
+            value: Arc::new(RwLock::new(values)),
+        }
+    }
 
     /// Borrow the shared map for one read without copying it.
     pub fn with<R>(&self, reader: impl FnOnce(&BTreeMap<K, V>) -> R) -> R {
@@ -335,4 +377,54 @@ fn read<T>(lock: &RwLock<T>) -> RwLockReadGuard<'_, T> {
 
 fn write<T>(lock: &RwLock<T>) -> RwLockWriteGuard<'_, T> {
     lock.write().unwrap_or_else(PoisonError::into_inner)
+}
+
+#[cfg(test)]
+mod replacement_drop_tests {
+    use super::SharedList;
+    use std::sync::{
+        Arc, RwLock, Weak,
+        atomic::{AtomicUsize, Ordering},
+    };
+
+    #[derive(Clone)]
+    struct Probe {
+        backing: Weak<RwLock<Vec<Probe>>>,
+        observed: Arc<AtomicUsize>,
+        generation: usize,
+    }
+    impl Drop for Probe {
+        fn drop(&mut self) {
+            if let Some(backing) = self.backing.upgrade() {
+                let observed = backing
+                    .try_read()
+                    .ok()
+                    .and_then(|values| values.first().map(|value| value.generation));
+                self.observed
+                    .store(observed.unwrap_or_default(), Ordering::SeqCst);
+            }
+        }
+    }
+
+    #[test]
+    fn shared_list_replacement_releases_lock_before_element_drop() -> Result<(), &'static str> {
+        let observed = Arc::new(AtomicUsize::new(0));
+        let original = SharedList::wrap(vec![Probe {
+            backing: Weak::new(),
+            observed: Arc::clone(&observed),
+            generation: 0,
+        }]);
+        let backing = Arc::downgrade(&original.values);
+        assert!(original.with_element_mut(0, |value| value.backing = backing));
+        let mut prefix = original.view(0, 0).ok_or("empty prefix view")?;
+        prefix.push(Probe {
+            backing: Weak::new(),
+            observed: Arc::clone(&observed),
+            generation: 1,
+        });
+        assert_eq!(observed.load(Ordering::SeqCst), 1);
+        assert_eq!(prefix.len(), 1);
+        assert!(!prefix.is_nil());
+        Ok(())
+    }
 }

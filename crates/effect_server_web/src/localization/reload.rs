@@ -5,12 +5,19 @@ use super::{
     BoundMessage, Catalog, CatalogDefinition, CatalogLimits, CatalogResource, CultureId,
     CultureSet, LocalizationError, MessageContract, MissingMessage,
 };
-use crate::{effect_future, effect_map, effect_map_error, effect_ref};
-use effect::memory::{Buffer, Bytes, MemoryError, PreparedMemory, RegionId, SharedSlot, SlotPool};
-use effect::{Effect, Exit, HasClock, HasTaskSpawner, Scope, SynchronizedRef, effect};
+use crate::{effect_future, effect_map, effect_ref};
+use effect::memory::{
+    Buffer, Bytes, FramePool, MemoryError, PreparedMemory, RegionId, SharedSlot, SlotLease,
+    SlotPool,
+};
+use effect::{
+    Effect, EffectConstruction, Exit, HasClock, HasTaskSpawner, PreparedScopedExecution, Scope,
+    SemaphoreMemory, SynchronizedRef, SynchronizedRefError, SynchronizedRefMemory, effect,
+};
 use effect_server::Request;
 use std::collections::BTreeMap;
 use std::marker::PhantomData;
+use std::mem::{ManuallyDrop, MaybeUninit};
 use std::num::NonZeroUsize;
 use std::ops::Deref;
 use std::sync::Arc;
@@ -41,20 +48,27 @@ pub struct CatalogStatus {
 /// Region-owned generation records retained by the runtime and every pinned reader.
 #[must_use]
 pub struct PreparedCatalogGenerations<C: Send + Sync + 'static> {
-    slots: Arc<SlotPool<'static, Option<Catalog<C>>>>,
+    /// Reusable initialized-generation owner slots.
+    slots: Arc<SlotPool<'static, MaybeUninit<Catalog<C>>>>,
+    /// Prepared bounded source and index storage for each retained generation.
     data: Arc<SlotPool<'static, PreparedCatalogData>>,
+    /// Prepared per-resource file scratch buffers.
     files: Arc<SlotPool<'static, Buffer<'static>>>,
+    /// Selected maximum resource count used to size generation backing.
     resources: NonZeroUsize,
 }
 impl<C: Send + Sync + 'static> PreparedCatalogGenerations<C> {
     /// Size actual generation records, template bytes/indexes and bounded file-read scratch.
+    ///
+    /// # Errors
+    /// Returns a layout or arithmetic error if catalogue generation, entry, template, or source backing cannot be represented.
     pub fn storage_bytes(
         generations: NonZeroUsize,
         limits: CatalogLimits,
         resources: NonZeroUsize,
     ) -> Result<Bytes, MemoryError> {
         let (entries, templates, source) = Self::sizes(limits, resources)?;
-        SlotPool::<Option<Catalog<C>>>::storage_bytes(generations.get())?
+        SlotPool::<MaybeUninit<Catalog<C>>>::storage_bytes(generations.get())?
             .checked_add(SlotPool::<PreparedCatalogData>::storage_bytes(
                 generations.get(),
             )?)?
@@ -69,6 +83,9 @@ impl<C: Send + Sync + 'static> PreparedCatalogGenerations<C> {
     }
 
     /// Provision the fixed number of simultaneously live generation owners.
+    ///
+    /// # Errors
+    /// Returns the actual layout, arithmetic, or regional allocation refusal while preparing catalogue generations.
     pub fn prepare(
         memory: &PreparedMemory<'static>,
         region: RegionId,
@@ -78,7 +95,9 @@ impl<C: Send + Sync + 'static> PreparedCatalogGenerations<C> {
     ) -> Result<Self, MemoryError> {
         let (entries, templates, source) = Self::sizes(limits, resources)?;
         Ok(Self {
-            slots: Arc::new(memory.slots(region, generations.get(), |_| Ok(None))?),
+            slots: Arc::new(
+                memory.slots(region, generations.get(), |_| Ok(MaybeUninit::uninit()))?,
+            ),
             data: Arc::new(memory.slots(region, generations.get(), |_| {
                 PreparedCatalogData::prepare(memory, region, entries, templates)
             })?),
@@ -87,6 +106,7 @@ impl<C: Send + Sync + 'static> PreparedCatalogGenerations<C> {
         })
     }
 
+    /// Compute index, aggregate template and per-file scratch demand using checked resource-count arithmetic.
     fn sizes(
         limits: CatalogLimits,
         resources: NonZeroUsize,
@@ -112,6 +132,7 @@ impl<C: Send + Sync + 'static> PreparedCatalogGenerations<C> {
     }
 }
 impl<C: Send + Sync + 'static> Clone for PreparedCatalogGenerations<C> {
+    /// Retain the same catalog generation or startup resource pools; infallible generation cloning preserves its owner-limit panic contract.
     fn clone(&self) -> Self {
         Self {
             slots: self.slots.clone(),
@@ -122,45 +143,78 @@ impl<C: Send + Sync + 'static> Clone for PreparedCatalogGenerations<C> {
     }
 }
 
-type GenerationSlot<C> = SharedSlot<'static, Option<Catalog<C>>>;
+/// Shared regional storage initialized with exactly one immutable catalog generation.
+type GenerationSlot<C> = SharedSlot<'static, MaybeUninit<Catalog<C>>>;
+/// Counted initialized catalog slot whose final owner destroys the catalog before returning backing.
+struct PreparedGeneration<C: Send + Sync + 'static>(ManuallyDrop<GenerationSlot<C>>);
+impl<C: Send + Sync + 'static> PreparedGeneration<C> {
+    /// Initialize a uniquely leased catalog slot before publishing shared generation ownership.
+    fn new(mut slot: SlotLease<'static, MaybeUninit<Catalog<C>>>, catalog: Catalog<C>) -> Self {
+        *slot = MaybeUninit::new(catalog);
+        Self(ManuallyDrop::new(slot.share()))
+    }
+
+    /// Retain the same immutable generation, propagating regional ownership refusal.
+    fn try_clone(&self) -> Result<Self, MemoryError> {
+        Ok(Self(ManuallyDrop::new(self.0.try_clone()?)))
+    }
+}
+impl<C: Send + Sync + 'static> Drop for PreparedGeneration<C> {
+    /// On the final owner, destroy the initialized catalog before returning its physical slot, including on destructor unwind.
+    fn drop(&mut self) {
+        // SAFETY: this destructor takes the mandatory owner exactly once.
+        let slot = unsafe { ManuallyDrop::take(&mut self.0) };
+        if let Some(slot) = slot.into_last() {
+            // SAFETY: publication initialized this slot before sharing; the last
+            // owner alone consumes its catalogue.
+            let catalog = unsafe { slot.assume_init_read() };
+            let mut cleanup = effect::__private::CleanupUnwinds::new();
+            cleanup.capture(|| drop(catalog));
+            cleanup.capture(|| drop(slot));
+            cleanup.finish();
+        }
+    }
+}
+impl<C: Send + Sync + 'static> Deref for PreparedGeneration<C> {
+    /// The immutable catalog family retained by this generation owner.
+    type Target = Catalog<C>;
+    /// Borrow the initialized immutable catalog while this owner prevents slot retirement.
+    fn deref(&self) -> &Self::Target {
+        // SAFETY: new initializes uniquely before sharing; try_clone retains
+        // only an existing initialized owner,
+        // and the catalogue remains initialized until the last owner retires.
+        unsafe { self.0.assume_init_ref() }
+    }
+}
+/// Ordinary or prepared ownership of a complete immutable catalog generation.
 enum Generation<C: Send + Sync + 'static> {
     Ordinary(Arc<Catalog<C>>),
-    Prepared(Option<GenerationSlot<C>>),
+    Prepared(PreparedGeneration<C>),
+}
+impl<C: Send + Sync + 'static> Generation<C> {
+    /// Retain the same immutable generation, propagating regional ownership refusal.
+    fn try_clone(&self) -> Result<Self, MemoryError> {
+        Ok(match self {
+            Self::Ordinary(catalog) => Self::Ordinary(catalog.clone()),
+            Self::Prepared(slot) => Self::Prepared(slot.try_clone()?),
+        })
+    }
 }
 impl<C: Send + Sync + 'static> Clone for Generation<C> {
-    #[allow(clippy::expect_used)] // Published owners retain their slot and share its checked counter.
+    #[allow(clippy::expect_used)] // Existing infallible clone contract retains owner-limit panic.
+    /// Retain the same catalog generation or startup resource pools; infallible generation cloning preserves its owner-limit panic contract.
     fn clone(&self) -> Self {
-        match self {
-            Self::Ordinary(catalog) => Self::Ordinary(catalog.clone()),
-            Self::Prepared(slot) => Self::Prepared(Some(
-                slot.as_ref()
-                    .expect("live generation owner")
-                    .try_clone()
-                    .expect("generation owner limit"),
-            )),
-        }
+        self.try_clone().expect("generation owner limit")
     }
 }
 impl<C: Send + Sync + 'static> Deref for Generation<C> {
+    /// The immutable catalog family retained by this generation owner.
     type Target = Catalog<C>;
-    #[allow(clippy::expect_used)] // A prepared owner is published only after initializing the catalogue.
+    /// Borrow the initialized immutable catalog while this owner prevents slot retirement.
     fn deref(&self) -> &Self::Target {
         match self {
             Self::Ordinary(catalog) => catalog,
-            Self::Prepared(slot) => slot
-                .as_ref()
-                .expect("live generation owner")
-                .as_ref()
-                .expect("published catalogue"),
-        }
-    }
-}
-impl<C: Send + Sync + 'static> Drop for Generation<C> {
-    fn drop(&mut self) {
-        if let Self::Prepared(slot) = self
-            && let Some(mut slot) = slot.take().and_then(SharedSlot::into_last)
-        {
-            drop(slot.take());
+            Self::Prepared(slot) => slot,
         }
     }
 }
@@ -173,12 +227,68 @@ struct State<C: Send + Sync + 'static> {
     status: CatalogStatus,
 }
 
+/// Selected request-to-culture Effect factory executed before environment projection.
 type SelectCulture<R> =
     dyn Fn(Request) -> Effect<Arc<CatalogSelection>, LocalizationError, R> + Send + Sync;
 
-/// Inert localization description. Source/culture callbacks execute only within
-/// the application's selected R and the host-owned Effect scope.
+/// Caller-provisioned synchronized catalogue state and runtime operation storage.
 #[must_use]
+pub struct LocalizationRuntimeMemory<C: Send + Sync + 'static> {
+    /// Prepared synchronized catalog/status state capacity.
+    states: SynchronizedRefMemory<State<C>>,
+    /// Prepared construction frames for catalog runtime recipes.
+    recipes: FramePool<'static>,
+    /// Selected scope execution authority for catalog acquisition and refresh.
+    execution: PreparedScopedExecution<LocalizationError>,
+}
+impl<C: Send + Sync + 'static> LocalizationRuntimeMemory<C> {
+    /// Prepare exactly the requested concurrent runtimes and retained state
+    /// versions. The supplied gate, recipes and cleanup retain caller capacity.
+    ///
+    /// # Errors
+    /// Returns the actual regional state, recipe, callback, cleanup, or ownership refusal while preparing runtimes.
+    pub fn prepare(
+        memory: &PreparedMemory<'static>,
+        region: RegionId,
+        instances: usize,
+        versions: usize,
+        gates: &SemaphoreMemory,
+        recipes: &FramePool<'static>,
+        execution: &PreparedScopedExecution<LocalizationError>,
+    ) -> Result<Self, MemoryError> {
+        Ok(Self {
+            states: SynchronizedRefMemory::prepare(memory, region, instances, versions, gates)?,
+            recipes: recipes.try_clone()?,
+            execution: execution.try_clone()?,
+        })
+    }
+    /// Retain the exact startup-selected physical authorities.
+    ///
+    /// # Errors
+    /// Returns the actual memory refusal if runtime state or selected storage ownership cannot be retained.
+    pub fn try_clone(&self) -> Result<Self, MemoryError> {
+        Ok(Self {
+            states: self.states.try_clone()?,
+            recipes: self.recipes.try_clone()?,
+            execution: self.execution.try_clone()?,
+        })
+    }
+    /// Build construction authority from the selected prepared recipe frames and memory error mapper.
+    fn construction<R: Send + Sync + 'static>(
+        &self,
+    ) -> Result<EffectConstruction<R, LocalizationError>, MemoryError> {
+        effect! {construction;pool:&self.recipes,on_capacity:LocalizationError::Memory,}
+    }
+}
+/// Keep synchronized-reference backing refusal distinct from reference admission refusal.
+const fn reference_error(error: &SynchronizedRefError) -> LocalizationError {
+    match error {
+        SynchronizedRefError::Memory(error) => LocalizationError::Memory(*error),
+        SynchronizedRefError::Admission(_) => LocalizationError::Admission,
+    }
+}
+
+/// Inert catalogue policy; runtime state uses explicit caller storage.
 pub struct Localization<C: Send + Sync + 'static, R: Send + Sync + 'static> {
     /// Prepared family/resources/argument contracts.
     pub(crate) catalogue: CatalogDefinition<C, R>,
@@ -190,6 +300,7 @@ pub struct Localization<C: Send + Sync + 'static, R: Send + Sync + 'static> {
     pub(crate) missing: MissingMessage,
     /// Positive elapsed refresh interval; None means explicit/manual refresh only.
     pub(crate) reload: Option<Duration>,
+    /// Optional prepared generation pools selected before runtime acquisition.
     generations: Option<PreparedCatalogGenerations<C>>,
 }
 impl<C: Send + Sync + 'static, R: Send + Sync + 'static> Clone for Localization<C, R> {
@@ -207,6 +318,9 @@ impl<C: Send + Sync + 'static, R: Send + Sync + 'static> Clone for Localization<
 }
 impl<C: Send + Sync + 'static, R: Send + Sync + 'static> Localization<C, R> {
     /// Validate positive refresh duration and retain the typed selected callbacks.
+    ///
+    /// # Errors
+    /// Returns a definition error for a zero reload interval or resource cultures outside the selected set.
     pub fn new(
         catalogue: CatalogDefinition<C, R>,
         cultures: CultureSet,
@@ -229,6 +343,9 @@ impl<C: Send + Sync + 'static, R: Send + Sync + 'static> Localization<C, R> {
     }
 
     /// Select shared language choices and admit a physical generation before loading sources.
+    ///
+    /// # Errors
+    /// Returns a definition error for a zero reload interval or resource cultures outside the selected set.
     pub fn new_prepared(
         catalogue: CatalogDefinition<C, R>,
         cultures: CultureSet,
@@ -246,6 +363,7 @@ impl<C: Send + Sync + 'static, R: Send + Sync + 'static> Localization<C, R> {
         )
     }
 
+    /// Validate culture resources and reload timing before retaining the selected request culture callback.
     fn with_selection(
         catalogue: CatalogDefinition<C, R>,
         cultures: CultureSet,
@@ -271,11 +389,13 @@ impl<C: Send + Sync + 'static, R: Send + Sync + 'static> Localization<C, R> {
     }
 
     /// Use the prepared partition for current, refreshing and request-pinned generations.
+    #[must_use]
     pub fn with_prepared_generations(mut self, generations: PreparedCatalogGenerations<C>) -> Self {
         self.generations = Some(generations);
         self
     }
 
+    /// Load one complete replacement generation using the configured ordinary or prepared storage path.
     fn load_generation(&self) -> Effect<Generation<C>, LocalizationError, R> {
         let definition = self.clone();
         effect_future! {
@@ -304,10 +424,7 @@ impl<C: Send + Sync + 'static, R: Send + Sync + 'static> Localization<C, R> {
                         Err(failure) => return failure,
                     };
                     Exit::Success(match slot {
-                        Some(mut slot) => {
-                            *slot = Some(catalog);
-                            Generation::Prepared(Some(slot.share()))
-                        }
+                        Some(slot) => Generation::Prepared(PreparedGeneration::new(slot, catalog)),
                         None => Generation::Ordinary(Arc::new(catalog)),
                     })
                 }
@@ -317,84 +434,68 @@ impl<C: Send + Sync + 'static, R: Send + Sync + 'static> Localization<C, R> {
     /// Acquire one validated generation before serving, then optionally fork one
     /// serialized refresh worker into the supplied host scope. Partial startup is
     /// owned immediately; refresh/provider cleanup remains in the caller's E channel.
-    pub fn scoped<E: Send + 'static>(
+    pub fn scoped<E, F>(
         &self,
         scope: Scope<E>,
-        inject: impl Fn(LocalizationError) -> E + Send + Sync + 'static,
+        inject: F,
+        memory: &LocalizationRuntimeMemory<C>,
+        startup: &EffectConstruction<R, E>,
     ) -> Effect<CatalogRuntime<C, R>, E, R>
     where
+        E: Send + 'static,
+        F: Fn(LocalizationError) -> E + Send + Sync + 'static,
         R: HasClock + HasTaskSpawner,
     {
         let definition = self.clone();
-        let inject = Arc::new(inject);
-        let initial_inject = inject.clone();
-        effect! {
-        bind;
-        program: effect_map_error! {
-            program: self.load_generation(), map: move |error| initial_inject(error), },
-        body: move |catalog| {
-                       let runtime = CatalogRuntime {
-                           definition: definition.clone(),
-                           state: SynchronizedRef::new(State {
-                               catalog,
-                               status: CatalogStatus {
-                                   generation: 0,
-                                   failure: None,
-                               },
-                           }),
-                       };
-                       match definition.reload {
-                           None => effect::effect_from_result! { once; result: Ok(runtime), },
-                           Some(interval) => {
-                               let worker_runtime = runtime.clone();
-                               let worker_inject = inject.clone();
-                               let worker =
-                                   effect_future! {
-                                       exit_with_context; body: move |env: Arc<R>, context| {
-                                       let runtime = worker_runtime.clone();
-                                       let inject = worker_inject.clone();
-                                       async move {
-                                           loop {
-                                               match effect::effect! {
-                                                   run_in_context;
-                                                   context: context,
-                                                   program: effect! { sleep; duration: interval, },
-                                                   environment: env.clone(),
-                                               }
-                                                   .await
-                                               {
-                                                   Exit::Success(()) => {}
-                                                   Exit::Fail(error) => return Exit::Fail(error),
-                                                   Exit::Die(defect) => return Exit::Die(defect),
-                                                   Exit::Interrupted => return Exit::Interrupted,
-                                                   Exit::FinalizationFailed(failure) => {
-                                                       return Exit::FinalizationFailed(failure);
-                                                   }
-                                               }
-                                               let result =
-                                                   effect::effect! {
-                                                       run_in_context;
-                                                       context: context,
-                                                       program: runtime.reload(),
-                                                       environment: env.clone(),
-                                                   }.await;
-                                               match result {
-                                                   Exit::Success(()) | Exit::Fail(_) => {}
-                                                   Exit::Die(defect) => return Exit::Die(defect),
-                                                   Exit::Interrupted => return Exit::Interrupted,
-                                                   Exit::FinalizationFailed(failure) => {
-                                                       return Exit::<(), _>::FinalizationFailed(failure)
-                                                           .map_error(|error| inject(error));
-                                                   }
-                                               }
-                                           }
-                                       }
-                                   }, };
-                               effect_map! { program: effect::effect_scope! { fork; scope: scope, program: worker, }, map: move |_| runtime.clone(), }
-                           }
-                       }
-                   },
-        }
+        let memory = match memory.try_clone() {
+            Ok(memory) => memory,
+            Err(error) => return Effect::construction_refused(startup, error),
+        };
+        let inject = match memory.recipes.reserve::<F>() {
+            Ok(frame) => frame.initialize_shared(inject),
+            Err(error) => return Effect::construction_refused(startup, error),
+        };
+        let selected = match startup.try_clone() {
+            Ok(storage) => storage,
+            Err(error) => return Effect::construction_refused(startup, error),
+        };
+        effect_future! {exit_with_context;storage:startup,body:move|environment:Arc<R>,native| {
+            let definition=definition.clone();let scope=scope.try_clone().map_err(|error|selected.capacity_error(error));
+            let admitted=(||Ok::<_,MemoryError>((memory.try_clone()?,inject.try_clone()?,selected.try_clone()?)))().map_err(|error|selected.capacity_error(error));
+            async move {
+                let scope=match scope {Ok(scope)=>scope,Err(error)=>return Exit::Fail(error)};
+                let (memory,inject,storage)=match admitted {Ok(admitted)=>admitted,Err(error)=>return Exit::Fail(error)};
+                // State, initial snapshot and mutation authority precede loader
+                // side effects; a refusal cannot launch an unowned runtime.
+                let state=match memory.states.reserve(){Ok(state)=>state,Err(error)=>return Exit::Fail((inject.value())(reference_error(&error)))};
+                let catalog=match native.run(definition.load_generation(),Arc::clone(&environment)).await.into_failure::<CatalogRuntime<C,R>>() {
+                    Ok(catalog)=>catalog,Err(failure)=>return failure.map_error(|error|(inject.value())(error)),
+                };
+                let runtime=CatalogRuntime{definition:definition.clone(),state:state.initialize(State{catalog,status:CatalogStatus{generation:0,failure:None}}),memory};
+                let Some(interval)=definition.reload else {return Exit::Success(runtime)};
+                let worker_runtime=match runtime.try_clone(){Ok(runtime)=>runtime,Err(error)=>return Exit::Fail(storage.capacity_error(error))};
+                let worker_inject=match inject.try_clone(){Ok(inject)=>inject,Err(error)=>return Exit::Fail(storage.capacity_error(error))};
+                let worker_storage=match storage.try_clone(){Ok(storage)=>storage,Err(error)=>return Exit::Fail(storage.capacity_error(error))};
+                let worker=effect_future!{exit_with_context;storage:&storage,body:move|environment:Arc<R>,native| {
+                    let admitted=(||Ok::<_,MemoryError>((worker_runtime.try_clone()?,worker_inject.try_clone()?,worker_storage.try_clone()?)))().map_err(|error|worker_storage.capacity_error(error));
+                    async move {
+                        let (runtime,inject,storage)=match admitted {Ok(admitted)=>admitted,Err(error)=>return Exit::Fail(error)};
+                        loop {
+                            match native.run(effect!{sleep;storage:&storage,duration:interval,},Arc::clone(&environment)).await.into_failure::<()>() {
+                                Ok(())=>(),Err(failure)=>return failure,
+                            }
+                            match native.run(runtime.reload(),Arc::clone(&environment)).await {
+                                Exit::Success(())|Exit::Fail(_)=>(),Exit::Die(defect)=>return Exit::Die(defect),Exit::Interrupted=>return Exit::Interrupted,
+                                Exit::FinalizationFailed(failure)=>return Exit::<(),LocalizationError>::FinalizationFailed(failure).map_error(|error|(inject.value())(error)),
+                            }
+                        }
+                    }
+                },};
+                match native.run(effect::effect_scope!{fork;scope:scope,program:worker,},environment).await.into_failure::<CatalogRuntime<C,R>>() {
+                    Ok(_)=>Exit::Success(runtime),Err(failure)=>failure,
+                }
+            }
+        },}
     }
 }
 /// Host-owned catalogue runtime. The core synchronized reference serializes
@@ -405,14 +506,20 @@ pub struct CatalogRuntime<C: Send + Sync + 'static, R: Send + Sync + 'static> {
     definition: Localization<C, R>,
     /// Atomic complete generation and last refresh status.
     state: SynchronizedRef<State<C>>,
+    /// Retained construction, state and scope backing for this localization runtime.
+    memory: LocalizationRuntimeMemory<C>,
 }
-impl<C: Send + Sync + 'static, R: Send + Sync + 'static> Clone for CatalogRuntime<C, R> {
+impl<C: Send + Sync + 'static, R: Send + Sync + 'static> CatalogRuntime<C, R> {
     /// Share one refresh/generation owner rather than starting another worker.
-    fn clone(&self) -> Self {
-        Self {
+    ///
+    /// # Errors
+    /// Returns the actual memory refusal if pinned generation, state, or runtime storage cannot be retained.
+    pub fn try_clone(&self) -> Result<Self, MemoryError> {
+        Ok(Self {
             definition: self.definition.clone(),
-            state: self.state.clone(),
-        }
+            state: self.state.try_clone()?,
+            memory: self.memory.try_clone()?,
+        })
     }
 }
 impl<C: Send + Sync + 'static, R: Send + Sync + 'static> CatalogRuntime<C, R> {
@@ -420,131 +527,75 @@ impl<C: Send + Sync + 'static, R: Send + Sync + 'static> CatalogRuntime<C, R> {
     /// update protected status while retaining last good content/generation.
     /// Defect/interruption/cleanup remain their original Effect outcomes.
     pub fn reload(&self) -> Effect<(), LocalizationError, R> {
+        let storage = match self.memory.construction() {
+            Ok(storage) => storage,
+            Err(error) => {
+                return effect::effect_fail! {pool:&self.memory.recipes,error:error,on_capacity:LocalizationError::Memory,};
+            }
+        };
+        let updates = match storage.try_clone() {
+            Ok(storage) => storage,
+            Err(error) => return Effect::construction_refused(&storage, error),
+        };
         let source = self.definition.clone();
-        effect! {
-        bind;
-        program: effect_ref! {
-                       synchronized;
-                       reference: self.state,
-                       modify: move |old| {
-                           let old_for_load = old.clone();
-                           effect_map! {
-                               program: effect_map_error! {
-                               program: source
-                               .load_generation()
-                               .materialize_exit(), map: |never| match never {}, }, map: move |outcome| {
-                                   let old = old_for_load.clone();
-                                   match outcome {
-                                       Exit::Success(catalog) => {
-                                           if old.catalog.same(&catalog) {
-                                               (
-                                                   Exit::Success(()),
-                                                   State {
-                                                       catalog: old.catalog.clone(),
-                                                       status: CatalogStatus {
-                                                           generation: old.status.generation,
-                                                           failure: None,
-                                                       },
-                                                   },
-                                               )
-                                           } else {
-                                               match old.status.generation.checked_add(1) {
-                                                   Some(generation) => (
-                                                       Exit::Success(()),
-                                                       State {
-                                                           catalog,
-                                                           status: CatalogStatus {
-                                                               generation,
-                                                               failure: None,
-                                                           },
-                                                       },
-                                                   ),
-                                                   None => (
-                                                       Exit::Fail(LocalizationError::GenerationOverflow),
-                                                       State {
-                                                           catalog: old.catalog.clone(),
-                                                           status: CatalogStatus {
-                                                               generation: old.status.generation,
-                                                               failure: Some(
-                                                                   LocalizationError::GenerationOverflow,
-                                                               ),
-                                                           },
-                                                       },
-                                                   ),
-                                               }
-                                           }
-                                       }
-                                       Exit::Fail(error) => {
-                                           let status_error = error.clone();
-                                           (
-                                               Exit::Fail(error),
-                                               State {
-                                                   catalog: old.catalog.clone(),
-                                                   status: CatalogStatus {
-                                                       generation: old.status.generation,
-                                                       failure: Some(status_error),
-                                                   },
-                                               },
-                                           )
-                                       }
-                                       Exit::Die(defect) => (
-                                           Exit::Die(defect),
-                                           State {
-                                               catalog: old.catalog.clone(),
-                                               status: old.status.clone(),
-                                           },
-                                       ),
-                                       Exit::Interrupted => (
-                                           Exit::Interrupted,
-                                           State {
-                                               catalog: old.catalog.clone(),
-                                               status: old.status.clone(),
-                                           },
-                                       ),
-                                       Exit::FinalizationFailed(failure) => (
-                                           Exit::FinalizationFailed(failure),
-                                           State {
-                                               catalog: old.catalog.clone(),
-                                               status: old.status.clone(),
-                                           },
-                                       ),
-                                   }
-                               }, }
-                       },
-                       on_error: |_| LocalizationError::Admission,
-                   },
-        body: crate::restore_exit,
-        }
+        let modified = effect_ref! {synchronized;reference:self.state,storage:&storage,execution:&self.memory.execution,
+            modify:move|old:effect::PubSubValue<State<C>>| {
+                let load=source.load_generation();
+                effect_future!{exit_with_context;storage:&updates,body:move|environment,native| {
+                    let admitted=(||Ok::<_,MemoryError>((old.try_clone()?,load.try_clone_recipe()?)))().map_err(LocalizationError::Memory);
+                    async move {
+                        let (old,load)=match admitted{Ok(admitted)=>admitted,Err(error)=>return Exit::Fail(error)};
+                        let outcome=native.run(load,environment).await;
+                        Exit::Success(reloaded(&old,outcome))
+                    }
+                },}
+            },on_error:|_|LocalizationError::Admission,
+        };
+        effect_future! {exit_with_context;storage:&storage,body:move|environment,native| {
+            let modified=modified.try_clone_recipe().map_err(LocalizationError::Memory);
+            async move {match modified {
+                Ok(modified)=>match native.run(modified,environment).await.into_failure::<()>(){Ok(outcome)=>outcome,Err(failure)=>failure},
+                Err(error)=>Exit::Fail(error),
+            }}
+        },}
     }
     /// Read protected refresh status without exposing or cloning source/catalogue payloads.
     pub fn status(&self) -> Effect<CatalogStatus, LocalizationError, R> {
-        effect_map! { program: effect_ref! { synchronized_read; reference: self.state, }, map: |state| state.status.clone(), }
+        let storage = match self.memory.construction() {
+            Ok(storage) => storage,
+            Err(error) => {
+                return effect::effect_fail! {pool:&self.memory.recipes,error:error,on_capacity:LocalizationError::Memory,};
+            }
+        };
+        effect_map! {storage:&storage,program:effect_ref!{synchronized_read;reference:self.state,storage:&storage,},map:|state|state.status.clone(),}
     }
     /// Select native cultures and pin one exact immutable generation before the
     /// application's request environment projection. The extension stores a handle,
     /// never request-scoped services inside the reload worker.
     pub fn for_request(&self, request: Request) -> Effect<PinnedCatalog<C>, LocalizationError, R> {
-        let state = self.state.clone();
+        let storage = match self.memory.construction() {
+            Ok(storage) => storage,
+            Err(error) => {
+                return effect::effect_fail! {pool:&self.memory.recipes,error:error,on_capacity:LocalizationError::Memory,};
+            }
+        };
+        let read = effect_ref! {synchronized_read;reference:self.state,storage:&storage,};
         let cultures = self.definition.cultures.clone();
         let missing = self.definition.missing;
         let selected = (self.definition.select_by)(request);
-        effect! {
-            let state = state.clone();
-            let cultures = cultures.clone();
-            let selection = selected.clone()?;
-            let state = effect_ref! { synchronized_read; reference: state, }?;
-            let culture = effect::effect_from_result! {
-                once;
-                result: if !cultures.contains(&selection.ui)
-                        || !cultures.contains(&selection.formatting) {
-                        Err(LocalizationError::Definition("selected cultures".into()))
-                    } else { cultures.metadata(&selection.ui) },
-            }?;
-            PinnedCatalog {
-                catalog: state.catalog.clone(), generation: state.status.generation,
-                selection, culture, missing, marker: PhantomData,
+        effect_future! {exit_with_context;storage:&storage,body:move|environment:Arc<R>,native| {
+            let cultures=cultures.clone();
+            let admitted=(||Ok::<_,MemoryError>((read.try_clone_recipe()?,selected.try_clone_recipe()?)))().map_err(LocalizationError::Memory);
+            async move {
+                let (read,selected)=match admitted{Ok(admitted)=>admitted,Err(error)=>return Exit::Fail(error)};
+                let selection=match native.run(selected,Arc::clone(&environment)).await.into_failure::<PinnedCatalog<C>>(){Ok(selection)=>selection,Err(failure)=>return failure};
+                let state=match native.run(read,environment).await.into_failure::<PinnedCatalog<C>>(){Ok(state)=>state,Err(failure)=>return failure};
+                if !cultures.contains(&selection.ui)||!cultures.contains(&selection.formatting) {return Exit::Fail(LocalizationError::Definition("selected cultures".into()));}
+                let culture=match cultures.metadata(&selection.ui){Ok(culture)=>culture,Err(error)=>return Exit::Fail(error)};
+                let catalog=match state.catalog.try_clone(){Ok(catalog)=>catalog,Err(error)=>return Exit::Fail(LocalizationError::Memory(error))};
+                Exit::Success(PinnedCatalog{catalog,generation:state.status.generation,selection,culture,missing,marker:PhantomData})
             }
-        }
+        },}
     }
 }
 /// Request-local exact generation and language selection. Clone shares immutable
@@ -580,6 +631,9 @@ impl<C: Send + Sync + 'static> Clone for PinnedCatalog<C> {
 impl<C: Send + Sync + 'static> PinnedCatalog<C> {
     /// Format only a message from this catalogue family, with its typed argument
     /// contract. Exact/parent/default precedence matches enumeration/native access.
+    ///
+    /// # Errors
+    /// Returns catalogue-identity, missing-message, argument-formatting, or rendered-byte-limit failures.
     pub fn text<M: MessageContract<Catalogue = C>>(
         &self,
         message: &BoundMessage<M>,
@@ -593,6 +647,9 @@ impl<C: Send + Sync + 'static> PinnedCatalog<C> {
     }
 
     /// Append a typed message to fixed backing, restoring its prefix on refusal or unwind.
+    ///
+    /// # Errors
+    /// Returns catalogue-identity, missing-message, argument-formatting, rendered-byte-limit, or output-buffer memory failures.
     pub fn text_into<M: MessageContract<Catalogue = C>>(
         &self,
         message: &BoundMessage<M>,
@@ -609,6 +666,7 @@ impl<C: Send + Sync + 'static> PinnedCatalog<C> {
         Ok(())
     }
 
+    /// Format a typed message under this pinned catalog generation into a bounded append destination.
     pub(crate) fn write_text<M: MessageContract<Catalogue = C>>(
         &self,
         message: &BoundMessage<M>,
@@ -649,7 +707,11 @@ impl<C: Send + Sync + 'static> PinnedCatalog<C> {
         output
     }
     /// Stage selected content-language and all declared variation fields on outer
-    /// replies/short circuits, using native validated HeaderValue construction.
+    /// replies/short circuits, using native validated `HeaderValue` construction.
+    ///
+    /// # Errors
+    /// Returns a definition error for invalid content-language or Vary metadata,
+    /// or a memory refusal if the response header map is at capacity.
     pub fn response_headers(&self, headers: &mut http::HeaderMap) -> Result<(), LocalizationError> {
         let selected = self.selection.ui.as_str();
         let value = if self.culture.content_language.as_bytes() == selected.as_bytes() {
@@ -658,13 +720,17 @@ impl<C: Send + Sync + 'static> PinnedCatalog<C> {
             http::HeaderValue::from_str(selected)
                 .map_err(|_| LocalizationError::Definition("content language".into()))?
         };
-        headers.insert(http::header::CONTENT_LANGUAGE, value);
+        headers
+            .try_insert(http::header::CONTENT_LANGUAGE, value)
+            .map_err(|_| LocalizationError::Memory(MemoryError::CollectionReservationFailed))?;
         for name in self.selection.vary.iter() {
-            headers.append(
-                http::header::VARY,
-                http::HeaderValue::from_str(name.as_str())
-                    .map_err(|_| LocalizationError::Definition("language vary".into()))?,
-            );
+            headers
+                .try_append(
+                    http::header::VARY,
+                    http::HeaderValue::from_str(name.as_str())
+                        .map_err(|_| LocalizationError::Definition("language vary".into()))?,
+                )
+                .map_err(|_| LocalizationError::Memory(MemoryError::CollectionReservationFailed))?;
         }
         Ok(())
     }
@@ -673,13 +739,16 @@ impl<C: Send + Sync + 'static> PinnedCatalog<C> {
 /// Typed root nesting conversion preserving checked localization configuration.
 pub trait IntoLocalization<C: Send + Sync + 'static, R: Send + Sync + 'static> {
     /// Retain resource/culture/reload validation errors until host startup.
+    ///
+    /// # Errors
+    /// Returns the selected localization configuration failure without loading resources.
     fn into_localization(self) -> Result<Localization<C, R>, LocalizationError>;
 }
 impl<C: Send + Sync + 'static, R: Send + Sync + 'static> IntoLocalization<C, R>
     for Localization<C, R>
 {
     /// Already checked descriptions remain inert.
-    fn into_localization(self) -> Result<Localization<C, R>, LocalizationError> {
+    fn into_localization(self) -> Result<Self, LocalizationError> {
         Ok(self)
     }
 }
@@ -687,7 +756,101 @@ impl<C: Send + Sync + 'static, R: Send + Sync + 'static> IntoLocalization<C, R>
     for Result<Localization<C, R>, LocalizationError>
 {
     /// Nested localization macro failures remain typed.
-    fn into_localization(self) -> Result<Localization<C, R>, LocalizationError> {
+    fn into_localization(self) -> Self {
         self
     }
+}
+
+/// Update refresh status and generation identity only after a complete replacement catalog is available.
+fn reloaded<C: Send + Sync + 'static>(
+    old: &State<C>,
+    outcome: Exit<Generation<C>, LocalizationError>,
+) -> (Exit<(), LocalizationError>, State<C>) {
+    match outcome {
+        Exit::Success(catalog) => {
+            let unchanged = match old.catalog.same(&catalog) {
+                Ok(unchanged) => unchanged,
+                Err(error) => return reload_failed(old, error),
+            };
+            if unchanged {
+                (
+                    Exit::Success(()),
+                    State {
+                        catalog: old.catalog.clone(),
+                        status: CatalogStatus {
+                            generation: old.status.generation,
+                            failure: None,
+                        },
+                    },
+                )
+            } else {
+                old.status.generation.checked_add(1).map_or_else(
+                    || {
+                        (
+                            Exit::Fail(LocalizationError::GenerationOverflow),
+                            State {
+                                catalog: old.catalog.clone(),
+                                status: CatalogStatus {
+                                    generation: old.status.generation,
+                                    failure: Some(LocalizationError::GenerationOverflow),
+                                },
+                            },
+                        )
+                    },
+                    |generation| {
+                        (
+                            Exit::Success(()),
+                            State {
+                                catalog,
+                                status: CatalogStatus {
+                                    generation,
+                                    failure: None,
+                                },
+                            },
+                        )
+                    },
+                )
+            }
+        }
+        Exit::Fail(error) => reload_failed(old, error),
+        Exit::Die(defect) => (
+            Exit::Die(defect),
+            State {
+                catalog: old.catalog.clone(),
+                status: old.status.clone(),
+            },
+        ),
+        Exit::Interrupted => (
+            Exit::Interrupted,
+            State {
+                catalog: old.catalog.clone(),
+                status: old.status.clone(),
+            },
+        ),
+        Exit::FinalizationFailed(failure) => (
+            Exit::FinalizationFailed(failure),
+            State {
+                catalog: old.catalog.clone(),
+                status: old.status.clone(),
+            },
+        ),
+    }
+}
+
+/// Retain the last valid catalog generation while recording the failed refresh status.
+fn reload_failed<C: Send + Sync + 'static>(
+    old: &State<C>,
+    error: LocalizationError,
+) -> (Exit<(), LocalizationError>, State<C>) {
+    let status_error = error.clone();
+    (
+        Exit::Fail(error),
+        State {
+            catalog: old.catalog.clone(),
+            status: CatalogStatus {
+                generation: old.status.generation,
+                failure: Some(status_error),
+            },
+        },
+    )
 }

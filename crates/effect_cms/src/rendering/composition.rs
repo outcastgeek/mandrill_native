@@ -15,9 +15,7 @@ use crate::definitions::{Registry, ResourceKind};
 use crate::queries::{ResourceDetailQuery, ResourceListQuery};
 use crate::seo::Service as SEOService;
 
-use super::contracts::{
-    DetailPageOptions, ListPageOptions, RenderingCallbacks, RenderingService,
-};
+use super::contracts::{DetailPageOptions, ListPageOptions, RenderingCallbacks, RenderingService};
 use super::detail_service::DetailService;
 use super::detail_vms::PageVM;
 use super::error::RenderingError;
@@ -51,12 +49,11 @@ where
 {
     /// Construct the aggregate from the two owner services.
     #[must_use]
-    pub fn new(list: ListService<E>, detail: DetailService<E>) -> Self {
+    pub const fn new(list: ListService<E>, detail: DetailService<E>) -> Self {
         Self { list, detail }
     }
 
     /// Produce the list page.
-    #[must_use]
     pub fn list_page<R>(
         &self,
         request: &Request,
@@ -70,7 +67,6 @@ where
     }
 
     /// Produce the detail page.
-    #[must_use]
     pub fn detail_page<R>(
         &self,
         request: &Request,
@@ -112,7 +108,7 @@ where
         kind: &ResourceKind,
         query: ResourceListQuery,
     ) -> Effect<ResourceListPageVM, RenderingError<E>, R> {
-        Service::list_page::<R>(self, request, kind, query)
+        Self::list_page::<R>(self, request, kind, query)
     }
 
     fn detail_page<R: Send + Sync + 'static>(
@@ -121,7 +117,7 @@ where
         kind: &ResourceKind,
         query: ResourceDetailQuery,
     ) -> Effect<PageVM, RenderingError<E>, R> {
-        Service::detail_page::<R>(self, request, kind, query)
+        Self::detail_page::<R>(self, request, kind, query)
     }
 }
 

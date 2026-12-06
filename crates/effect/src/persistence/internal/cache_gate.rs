@@ -12,7 +12,7 @@ type Gates = BTreeMap<Arc<[u8]>, Weak<Semaphore>>;
 /// Serializes one persisted key's lookup and invalidation without coupling
 /// unrelated keys or retaining identities after the last operation settles.
 #[derive(Clone)]
-pub(crate) struct CacheGate {
+pub struct CacheGate {
     gates: Arc<Mutex<Gates>>,
 }
 
@@ -57,7 +57,7 @@ impl Drop for GateHandle {
 
 /// Field order releases the permit before the final handle can remove the
 /// keyed semaphore. A new caller therefore cannot bypass an issued permit.
-pub(crate) struct CacheGatePermit {
+pub struct CacheGatePermit {
     _permit: SemaphorePermit,
     _handle: GateHandle,
 }
@@ -84,13 +84,14 @@ impl CacheGate {
                 .gates
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if let Some(existing) = gates.get(&key).and_then(Weak::upgrade) {
-                existing
-            } else {
+            let existing = gates.get(&key).and_then(Weak::upgrade);
+            let selected = existing.unwrap_or_else(|| {
                 let created = Arc::new(Semaphore::full(NonZeroUsize::MIN));
                 gates.insert(Arc::clone(&key), Arc::downgrade(&created));
                 created
-            }
+            });
+            drop(gates);
+            selected
         };
         GateHandle {
             gates: Arc::clone(&self.gates),
@@ -169,15 +170,16 @@ mod tests {
     }
 
     #[test]
-    fn cancelled_waiter_does_not_retain_the_key_or_permit() -> Result<(), &'static str> {
+    fn cancelled_waiter_does_not_retain_the_key_or_permit() -> Result<(), Box<dyn std::error::Error>>
+    {
         let registry = CacheGate::new();
         let key: Arc<[u8]> = Arc::from([]);
         let Exit::Success(held) =
             block_on(registry.acquire::<()>(Arc::clone(&key)).run(Arc::new(())))
         else {
-            return Err("expected the first waiter to acquire the gate");
+            return Err("expected the first waiter to acquire the gate".into());
         };
-        let cancellation = Arc::new(Cancellation::new());
+        let cancellation = Arc::new(Cancellation::try_new()?);
         let mut waiter = Box::pin(
             registry
                 .acquire::<Cancellation>(Arc::clone(&key))

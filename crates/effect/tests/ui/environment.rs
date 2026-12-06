@@ -1,4 +1,4 @@
-use mandrill_effect::{Effect, effect};
+use effect::{Effect, effect};
 struct Environment;
 fn main() {
     let _: Effect<usize, (), ()> = effect! {

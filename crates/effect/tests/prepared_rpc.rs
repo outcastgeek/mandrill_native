@@ -29,10 +29,12 @@ const ONE: NonZeroUsize = NonZeroUsize::MIN;
 const LIMIT: NonZeroUsize = ONE.saturating_add(255);
 const DEPTH: NonZeroUsize = ONE.saturating_add(7);
 
+/// Convert typed setup failures into diagnostic strings for the prepared RPC integration test.
 fn checked<T, E: Debug>(result: Result<T, E>) -> Result<T, String> {
     result.map_err(|error| format!("{error:?}"))
 }
 
+/// Decode a boolean payload and reject every other prepared JSON kind.
 fn read_boolean(value: PreparedJsonValue<'_>) -> Result<bool, SchemaIssue> {
     match value.kind() {
         Some(PreparedJsonKind::Bool(value)) => Ok(value),
@@ -90,6 +92,7 @@ impl PreparedRpcHandler<bool, bool, bool> for Handler {
 }
 
 #[test]
+/// Verify RPC reserves storage before codec execution and recovers capacity after cancellation.
 fn prepared_rpc_reserves_before_codec_and_recovers_after_cancelled_exchange() -> Result<(), String>
 {
     let plan = checked(memory! {

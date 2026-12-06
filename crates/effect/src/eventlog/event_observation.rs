@@ -66,6 +66,7 @@ pub enum EventObservationError<JournalError> {
 }
 
 /// Reconcile committed journal entries with local reactive invalidation.
+///
 /// The returned cursor is advanced only after publication. A lost/dropped
 /// notification is recoverable by reading the journal again from the prior
 /// cursor; the notification itself is never treated as append authority.
@@ -116,7 +117,15 @@ impl EventObservation {
     where
         R: HasEventJournal + Send + Sync + 'static,
     {
-        let registry = self.registry.clone();
+        let registry = match self.registry.try_clone() {
+            Ok(registry) => registry,
+            Err(error) => {
+                return crate::effect_fail! {error: EventObservationError::Notification {
+                    replay_after: after,
+                    source: InvalidationError::PubSub(crate::PubSubError::Memory(error)),
+                },};
+            }
+        };
         let keys = Arc::clone(&self.keys);
         let validation_stream = stream.clone();
         {
@@ -131,7 +140,10 @@ impl EventObservation {
                 }? }
             };
             effect! {
-                           let __dsl_program = __dsl_program.clone(); let keys = keys.clone(); let registry = registry.clone(); let validation_stream = validation_stream.clone(); let read = __dsl_program.clone()?; (move || {
+                           let __dsl_program = __dsl_program.clone(); let keys = keys.clone(); let validation_stream = validation_stream.clone(); let registry = crate::effect_from_result! {once;result: registry.try_clone().map_err(|error| EventObservationError::Notification {
+                               replay_after: after,
+                               source: InvalidationError::PubSub(crate::PubSubError::Memory(error)),
+                           }),}?; let read = __dsl_program.clone()?; (move || {
                            let read = match read {
                                JournalReadOutcome::Complete(read) => read,
                                JournalReadOutcome::HistoryTruncated { first_available } => {

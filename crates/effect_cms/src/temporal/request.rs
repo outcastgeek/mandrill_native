@@ -11,25 +11,35 @@ use effect::{Effect, effect, service};
 use effect_server::{BytePairs, HasRequest, ServerError};
 use std::sync::Arc;
 
+/// Canonical total-minutes field used after text and structured-part inputs.
 pub const DURATION_FIELD: &str = "duration";
+/// Free-form duration text field, which has highest normalization precedence.
 pub const DURATION_TEXT_FIELD: &str = "duration_text";
+/// Structured whole-weeks duration field.
 pub const DURATION_WEEKS_FIELD: &str = "duration_weeks";
+/// Structured whole-days duration field.
 pub const DURATION_DAYS_FIELD: &str = "duration_days";
+/// Structured whole-hours duration field.
 pub const DURATION_HOURS_FIELD: &str = "duration_hours";
+/// Structured minutes duration field.
 pub const DURATION_MINUTES_FIELD: &str = "duration_minutes";
 
 /// Borrowed decoded values; the first body entry wins even when empty.
 #[derive(Clone, Copy, Debug)]
 pub struct DurationFormValues<'a> {
+    /// Decoded body values, consulted before query values even when the first value is empty.
     body: Option<&'a BytePairs>,
+    /// Decoded query values used only when no body value exists for the field.
     query: Option<&'a BytePairs>,
 }
 impl<'a> DurationFormValues<'a> {
     #[must_use]
-    pub fn new(body: Option<&'a BytePairs>, query: Option<&'a BytePairs>) -> Self {
+    /// Borrow body and query snapshots without parsing, copying, or merging their values.
+    pub const fn new(body: Option<&'a BytePairs>, query: Option<&'a BytePairs>) -> Self {
         Self { body, query }
     }
     #[must_use]
+    /// Read the first body value, falling back to the first query value only when absent.
     pub fn first(&self, name: &str) -> Option<&'a [u8]> {
         self.body
             .and_then(|v| v.get(name.as_bytes()))
@@ -42,6 +52,7 @@ impl<'a> DurationFormValues<'a> {
             .map(Vec::as_slice)
     }
 }
+/// Read and Unicode-trim a selected field, returning empty bytes when absent.
 fn value<'a>(values: Option<&DurationFormValues<'a>>, name: &str) -> &'a [u8] {
     trim_unicode_whitespace(values.and_then(|v| v.first(name)).unwrap_or_default())
 }
@@ -61,10 +72,10 @@ pub fn normalize_duration_form_request_from_decoded(
     // Malformed bytes cannot be duration syntax. Only the branch selected by the
     // source precedence is decoded; invalid lower-priority fields do not reject it.
     if !text.is_empty() {
-        return match std::str::from_utf8(text) {
-            Ok(text) => normalize_duration_form_values("", text, "", "", "", ""),
-            Err(_) => (String::new(), false),
-        };
+        return std::str::from_utf8(text).map_or_else(
+            |_| (String::new(), false),
+            |text| normalize_duration_form_values("", text, "", "", "", ""),
+        );
     }
     if parts.iter().any(|v| !v.is_empty()) {
         let decoded = parts.map(std::str::from_utf8);
@@ -73,10 +84,10 @@ pub fn normalize_duration_form_request_from_decoded(
             _ => (String::new(), false),
         };
     }
-    match std::str::from_utf8(canonical) {
-        Ok(raw) => normalize_duration_form_values(raw, "", "", "", "", ""),
-        Err(_) => (String::new(), false),
-    }
+    std::str::from_utf8(canonical).map_or_else(
+        |_| (String::new(), false),
+        |raw| normalize_duration_form_values(raw, "", "", "", "", ""),
+    )
 }
 /// Return canonical minutes, or the original trimmed hidden field on failure.
 #[must_use]
@@ -105,6 +116,8 @@ pub fn invalid_duration_text_from_decoded(values: Option<&DurationFormValues<'_>
         raw.into()
     }
 }
+/// Read the merged form under the supplied policy and normalize the selected duration input.
+/// Transport failures are mapped with `on_error`; invalid duration syntax returns a false validity flag.
 pub fn normalize_duration_form_request<E, R>(
     policy: DurationFormPolicy,
     on_error: impl Fn(ServerError) -> E + Send + Sync + 'static,
@@ -119,6 +132,8 @@ where
         normalize_duration_form_request_from_decoded,
     )
 }
+/// Read the merged form and return canonical minutes, retaining the trimmed hidden field on invalid input.
+/// Map transport failures into the caller's error type.
 pub fn requested_duration_form_value<E, R>(
     policy: DurationFormPolicy,
     on_error: impl Fn(ServerError) -> E + Send + Sync + 'static,
@@ -129,6 +144,8 @@ where
 {
     duration_read_effect(policy, on_error, requested_duration_form_value_from_decoded)
 }
+/// Read the merged form and retain invalid typed duration bytes for redisplay.
+/// Valid or empty typed text yields empty bytes; transport failures use `on_error`.
 pub fn invalid_duration_text_from_request<E, R>(
     policy: DurationFormPolicy,
     on_error: impl Fn(ServerError) -> E + Send + Sync + 'static,
@@ -139,6 +156,8 @@ where
 {
     duration_read_effect(policy, on_error, invalid_duration_text_from_decoded)
 }
+/// Clone the request capability, initialize the policy-controlled merged form, and project its decoded values.
+/// Successful pairs remain usable when parsing reports a diagnostic; request and form failures use `on_error`.
 fn duration_read_effect<E, R, A>(
     policy: DurationFormPolicy,
     on_error: impl Fn(ServerError) -> E + Send + Sync + 'static,
@@ -154,7 +173,8 @@ where
     effect! {
         let on_error = on_error.clone();
         let project = project.clone();
-        let request = service! { env: |env: &R| env.request().clone(), }?;
+        let request = service! { env: |env: &R| env.request().try_clone(), }?;
+        let request = match request { Ok(request) => request, Err(error) => effect::effect_from_result! { once; result: Err(on_error(effect_server::ServerError::Memory(error))), }? };
         let (form, _diagnostic) = crate::form_media::initialize_merged_form(&request, policy, crate::form_media::InitializeForm::FormValue, move |error| on_error(error))?;
         project(Some(&DurationFormValues::new(Some(&form.values), None)))
     }

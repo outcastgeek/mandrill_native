@@ -122,7 +122,7 @@ struct ResourceRelationValue {
 impl ResourceRelationDescriptor {
     /// Whether a checked constructor admitted this descriptor.
     #[must_use]
-    pub fn is_valid(&self) -> bool {
+    pub const fn is_valid(&self) -> bool {
         self.value.is_some()
     }
 
@@ -167,17 +167,30 @@ impl ResourceRelationDescriptor {
 ///
 /// Reports validation failures in their exact precedence, with the refusal message.
 pub fn new_resource_relation_descriptor(
-    source: ResourceKind,
+    source: impl std::borrow::Borrow<ResourceKind>,
     definition: ResourceRelationDefinition,
 ) -> Result<ResourceRelationDescriptor, RelationError> {
+    let source: &ResourceKind = std::borrow::Borrow::borrow(&source);
     let source = ResourceKind::new(source.as_str().trim());
-    let mut definition = clone_relation_definition(&definition);
-    definition.name = definition.name.trim().to_owned();
-    definition.cardinality = definition.cardinality.trim().to_owned();
+    let mut definition = definition;
+    trim_relation_text(&mut definition.name);
+    trim_relation_text(&mut definition.cardinality);
     validate_relation_definition(&source, &definition)?;
     Ok(ResourceRelationDescriptor {
         value: Some(Arc::new(ResourceRelationValue { source, definition })),
     })
+}
+
+fn trim_relation_text(value: &mut String) {
+    // Offsets measured from trim slices are UTF-8 character boundaries.
+    let start = value.len() - value.trim_start().len();
+    let end = value.trim_end().len();
+    if start >= end {
+        value.clear();
+    } else {
+        value.truncate(end);
+        value.replace_range(..start, "");
+    }
 }
 
 /// Admit the named relation declared by `resource`.
@@ -232,7 +245,7 @@ impl RelationError {
 
     /// The message text for this refusal.
     #[must_use]
-    pub fn message(&self) -> &str {
+    pub const fn message(&self) -> &str {
         self.message.as_str()
     }
 }
@@ -250,15 +263,11 @@ impl std::error::Error for RelationError {}
 /// A Rust value copy copies the declaration's own `Vec`/`String`/`Option` fields,
 /// so the copy is detached from the original; the shared collection handles used
 /// elsewhere in the definition model are not part of a relation declaration.
-pub(crate) fn clone_relation_definition(
-    value: &ResourceRelationDefinition,
-) -> ResourceRelationDefinition {
+pub fn clone_relation_definition(value: &ResourceRelationDefinition) -> ResourceRelationDefinition {
     value.clone()
 }
 
 /// Detached copy of a declared relation collection.
-pub(crate) fn clone_relations(
-    values: &[ResourceRelationDefinition],
-) -> Vec<ResourceRelationDefinition> {
+pub fn clone_relations(values: &[ResourceRelationDefinition]) -> Vec<ResourceRelationDefinition> {
     values.to_vec()
 }

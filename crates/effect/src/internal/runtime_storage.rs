@@ -3,18 +3,25 @@
 //! capacity error into Die or falls back to system storage.
 use super::destruction::FlatDrop;
 use super::runtime::Step;
-use crate::memory::{FrameReservation, RuntimeFrame};
+use crate::memory::{FrameReservation, MemoryError, RuntimeFrame};
+use std::alloc::{Allocator, Global, Layout};
 use std::future::Future;
 use std::pin::Pin;
 use std::task::{Context, Poll};
 
+/// Stored contextual transitions and restoration controls.
+///
 mod native_context;
+/// Typed future reservations used by the prepared evaluator.
+///
 mod prepared_future;
 pub use native_context::PreparedContextualDemand;
-pub(crate) use native_context::{InstrumentationReservation, TaggedStep};
-pub(crate) use prepared_future::{FutureReservation, prepare_future};
+pub use native_context::{InlineRestore, InstrumentationReservation, TaggedStep};
+pub use prepared_future::{FutureReservation, prepare_composed_future, prepare_future};
 
-pub(crate) trait Consume<A, B> {
+/// Typed one-shot handoff contract pairing owned callback state with its input and output.
+pub trait Consume<A, B> {
+    /// Consume the owned callback state with its input and produce the next result.
     fn consume(self, input: A) -> B;
 }
 
@@ -23,14 +30,20 @@ pub(crate) trait Consume<A, B> {
 /// or heap fallback.
 #[doc(hidden)]
 pub struct ReservedOnce<A: 'static, B: 'static> {
+    /// Physical backing retained for this operation.
     frame: RuntimeFrame,
+    /// Typed callback paired with its retained payload.
     call: unsafe fn(RuntimeFrame, A) -> B,
 }
+/// Concrete callback payload paired with its typed invocation shim.
 struct ReservedHandoff<T, A, B> {
+    /// Owned value or retained view used by this state.
     value: T,
+    /// Typed callback paired with its retained payload.
     call: fn(T, A) -> B,
 }
 impl<T, A, B> Consume<A, B> for ReservedHandoff<T, A, B> {
+    /// Consume this retained state and perform its typed handoff.
     fn consume(self, input: A) -> B {
         (self.call)(self.value, input)
     }
@@ -38,18 +51,24 @@ impl<T, A, B> Consume<A, B> for ReservedHandoff<T, A, B> {
 /// Uninitialized concrete backing for one reserved-only handoff.
 #[doc(hidden)]
 pub struct ReservedOnceReservation<T: Send + 'static, A: 'static, B: 'static> {
+    /// Physical backing retained for this operation.
     frame: FrameReservation<'static, ReservedHandoff<T, A, B>>,
 }
 impl<T: Send + 'static, A: 'static, B: 'static> ReservedOnceReservation<T, A, B> {
+    /// Initialize the reserved callback frame with its value and matching typed call function.
     pub fn initialize(self, value: T, call: fn(T, A) -> B) -> ReservedOnce<A, B> {
         ReservedOnce::from_prepared(self.frame, ReservedHandoff { value, call })
     }
 }
 impl<A: 'static, B: 'static> ReservedOnce<A, B> {
+    /// Return the exact layout of the typed callback and owned handoff payload.
     #[must_use]
-    pub fn layout<T: Send + 'static>() -> std::alloc::Layout {
+    pub const fn layout<T: Send + 'static>() -> std::alloc::Layout {
         std::alloc::Layout::new::<ReservedHandoff<T, A, B>>()
     }
+    ///
+    /// # Errors
+    /// Returns a memory error if the selected frame pool cannot admit the concrete one-shot callback storage.
     pub fn reserve<T: Send + 'static>(
         frames: &crate::memory::FramePool<'static>,
     ) -> Result<ReservedOnceReservation<T, A, B>, crate::memory::MemoryError> {
@@ -57,10 +76,15 @@ impl<A: 'static, B: 'static> ReservedOnce<A, B> {
             frame: frames.reserve()?,
         })
     }
+    /// Pair the concrete callback with its checked, never-pinned frame.
     fn from_prepared<T: Consume<A, B> + Send + 'static>(
         reservation: FrameReservation<'static, T>,
         value: T,
     ) -> Self {
+        /// Invoke the concrete callback with the owned state paired with its frame.
+        ///
+        /// # Safety
+        /// The frame must contain the exact initialized payload paired with this shim.
         unsafe fn invoke<A, B, T: Consume<A, B>>(mut frame: RuntimeFrame, input: A) -> B {
             // SAFETY: the constructor pairs this exact never-pinned T with the frame.
             let value = unsafe { frame.take::<T>() };
@@ -73,33 +97,43 @@ impl<A: 'static, B: 'static> ReservedOnce<A, B> {
             call: invoke::<A, B, T>,
         }
     }
+    /// Consume the frame and invoke its paired one-shot callback.
     pub fn call(self, input: A) -> B {
         // SAFETY: the constructor pairs the callback with its exact frame.
         unsafe { (self.call)(self.frame, input) }
     }
 }
 impl<A, B, F: FnOnce(A) -> B> Consume<A, B> for F {
+    /// Consume this retained state and perform its typed handoff.
     fn consume(self, input: A) -> B {
         self(input)
     }
 }
 
 /// Typed enclosing payload proves its guard fits the same callback allocation.
-/// Initially both fields are owned here; call_with leaves guard initialized in
+/// Initially both fields are owned here; `call_with` leaves guard initialized in
 /// that physical frame until the terminal owner completes or is abandoned.
-pub(crate) struct Settlement<T, G> {
+pub struct Settlement<T, G> {
+    /// Concrete operation to execute or retain through settlement.
     pub(crate) operation: T,
+    /// Owner that keeps the protected state valid until this phase ends.
     pub(crate) guard: G,
 }
 
+/// Erased input builder that may receive a retained runtime frame.
 type InputBuilder<'a, A> = &'a mut dyn FnMut(Option<RuntimeFrame>) -> Option<A>;
+/// Erased invocation shim that can transfer its frame to the input builder.
 type RetainedCall<A, B> = for<'a> unsafe fn(RuntimeFrame, InputBuilder<'a, A>) -> Option<B>;
 
+/// Callback and its frame owner kept together until invocation.
 struct Retained<F> {
+    /// Callback retained until the enclosing operation invokes it.
     callback: F,
+    /// Physical backing retained for this operation.
     frame: Option<RuntimeFrame>,
 }
 impl<F> Retained<F> {
+    /// Invoke the selected callback with its retained state.
     fn invoke<A, B>(self, input: A) -> B
     where
         F: FnOnce(A) -> B,
@@ -110,22 +144,76 @@ impl<F> Retained<F> {
     }
 }
 
-pub(crate) enum Once<A: 'static, B: 'static> {
-    System(FlatDrop<Box<dyn FnOnce(A) -> B + Send>>),
+/// One-shot callback stored either on the ordinary heap or in an explicitly reserved runtime frame.
+pub enum Once<A: 'static, B: 'static> {
+    /// Ordinary system-allocated storage for this operation.
+    System(#[doc = "Boxed callback whose drop is managed by the system drain."] FlatDrop<Box<dyn FnOnce(A) -> B + Send>>),
+    /// Concrete runtime-frame storage paired with its matching typed invocation functions.
     Reserved {
+        /// Exclusive frame initialized with the concrete callback payload.
         frame: RuntimeFrame,
+        /// Typed shim for invocation with an already constructed input.
         call: unsafe fn(RuntimeFrame, A) -> B,
+        /// Typed shim for building an input with ownership of the retained frame.
         retained_call: RetainedCall<A, B>,
+        /// Whether invocation gives the backing frame to the input builder.
+        yields: bool,
     },
 }
 impl<A: 'static, B: 'static> Once<A, B> {
+    /// Store a callback in the ordinary one-shot representation.
     pub(crate) fn system(callback: impl FnOnce(A) -> B + Send + 'static) -> Self {
         Self::System(FlatDrop::new(Box::new(callback)))
     }
+    /// Allocate and initialize an ordinary callback fallibly.
+    pub(crate) fn try_system<F>(callback: F) -> Result<Self, MemoryError>
+    where
+        F: FnOnce(A) -> B + Send + 'static,
+    {
+        let allocation = Global
+            .allocate(Layout::new::<F>())
+            .map_err(|_| MemoryError::BackingAllocationFailed)?
+            .cast::<F>();
+        // SAFETY: Global supplied a unique allocation with F's layout (or the
+        // aligned zero-sized pointer). After initialization Box owns it and
+        // will use the same global allocator to release it.
+        let callback = unsafe {
+            allocation.as_ptr().write(callback);
+            Box::from_raw(allocation.as_ptr())
+        };
+        Ok(Self::System(FlatDrop::new(callback)))
+    }
+    /// Construct the owner using explicitly admitted backing.
     pub(crate) fn prepared<T: Consume<A, B> + Send + 'static>(
         reservation: FrameReservation<'static, T>,
         value: T,
     ) -> Self {
+        Self::prepare(reservation, value, false)
+    }
+
+    /// Prepare a continuation that transfers its frame to the input builder.
+    pub(crate) fn prepared_yielding<T: Consume<A, B> + Send + 'static>(
+        reservation: FrameReservation<'static, T>,
+        value: T,
+    ) -> Self {
+        Self::prepare(reservation, value, true)
+    }
+
+    /// Check whether the prepared callback transfers its frame to the input builder.
+    pub(crate) const fn yields(&self) -> bool {
+        matches!(self, Self::Reserved { yields: true, .. })
+    }
+
+    /// Prepare the backing needed by this operation before it starts.
+    fn prepare<T: Consume<A, B> + Send + 'static>(
+        reservation: FrameReservation<'static, T>,
+        value: T,
+        yields: bool,
+    ) -> Self {
+        /// Invoke the concrete callback after transferring the frame through the input builder.
+        ///
+        /// # Safety
+        /// The frame must contain the exact initialized payload paired with this shim.
         unsafe fn invoke_retained<A, B, T: Consume<A, B>>(
             mut frame: RuntimeFrame,
             build: InputBuilder<'_, A>,
@@ -142,12 +230,18 @@ impl<A: 'static, B: 'static> Once<A, B> {
             frame,
             call,
             retained_call: invoke_retained::<A, B, T>,
+            yields,
         }
     }
+    /// Pair the operation and settlement guard in one reserved frame.
     pub(crate) fn prepared_settlement<T: Consume<A, B> + Send + 'static, G: Send + 'static>(
         reservation: FrameReservation<'static, Settlement<T, G>>,
         value: Settlement<T, G>,
     ) -> Self {
+        /// Invoke the concrete callback with the owned state paired with its frame.
+        ///
+        /// # Safety
+        /// The frame must contain the exact initialized payload paired with this shim.
         unsafe fn invoke<A, B, T: Consume<A, B>, G>(mut frame: RuntimeFrame, input: A) -> B {
             // SAFETY: paired constructor's exact, never-pinned enclosing type.
             let Settlement { operation, guard } = unsafe { frame.take::<Settlement<T, G>>() };
@@ -156,6 +250,10 @@ impl<A: 'static, B: 'static> Once<A, B> {
             drop(frame);
             output
         }
+        /// Transfer the frame containing the settlement guard before invoking the callback.
+        ///
+        /// # Safety
+        /// The frame must contain the exact initialized payload paired with this shim.
         unsafe fn retained<A, B, T: Consume<A, B>, G: Send + 'static>(
             mut frame: RuntimeFrame,
             build: InputBuilder<'_, A>,
@@ -174,8 +272,10 @@ impl<A: 'static, B: 'static> Once<A, B> {
             frame: reservation.erase(value),
             call: invoke::<A, B, T, G>,
             retained_call: retained::<A, B, T, G>,
+            yields: false,
         }
     }
+    /// Keep a frame alive with an ordinary callback until invocation or abandonment.
     pub(crate) fn retained_system(
         callback: impl FnOnce(A) -> B + Send + 'static,
         frame: Option<RuntimeFrame>,
@@ -185,6 +285,7 @@ impl<A: 'static, B: 'static> Once<A, B> {
         let retained = Retained { callback, frame };
         Self::system(move |input| retained.invoke(input))
     }
+    /// Build the input during handoff, transferring the retained frame where supported.
     pub(crate) fn call_with(self, build: impl FnOnce(Option<RuntimeFrame>) -> A) -> Option<B> {
         let mut build = Some(build);
         let mut adapter = |frame| build.take().map(|build| build(frame));
@@ -203,6 +304,7 @@ impl<A: 'static, B: 'static> Once<A, B> {
             }
         }
     }
+    /// Invoke the stored one-shot callback once with an already constructed input.
     pub(crate) fn call(self, input: A) -> Option<B> {
         match self {
             Self::System(callback) => callback.take().map(|callback| callback(input)),
@@ -214,18 +316,28 @@ impl<A: 'static, B: 'static> Once<A, B> {
     }
 }
 
-pub(crate) enum Pending {
-    System(Pin<Box<dyn Future<Output = Step> + Send>>),
+/// Pending asynchronous work backed by an ordinary boxed future or an explicitly reserved frame.
+pub enum Pending {
+    /// Ordinary system-allocated storage for this operation.
+    System(#[doc = "Pinned future in ordinary owned storage."] Pin<Box<dyn Future<Output = Step> + Send>>),
+    /// Concrete runtime-frame storage paired with its matching typed invocation functions.
     Reserved {
+        /// Frame retaining the future at its pinned address.
         frame: RuntimeFrame,
+        /// Typed shim that polls the future without moving it.
         poll: unsafe fn(&mut RuntimeFrame, &mut Context<'_>) -> Poll<Step>,
     },
 }
 impl Pending {
+    /// Construct the owner using explicitly admitted backing.
     pub(crate) fn prepared<F: Future<Output = Step> + Send + 'static>(
         reservation: FrameReservation<'static, F>,
         future: F,
     ) -> Self {
+        /// Project the exact initialized future and poll it in place.
+        ///
+        /// # Safety
+        /// The frame must retain the exact initialized future type at its pinned address.
         unsafe fn poll<F: Future<Output = Step>>(
             frame: &mut RuntimeFrame,
             context: &mut Context<'_>,
@@ -239,6 +351,7 @@ impl Pending {
             poll: poll::<F>,
         }
     }
+    /// Poll the active state, retaining unfinished work for the next wake.
     pub(crate) fn poll(&mut self, context: &mut Context<'_>) -> Poll<Step> {
         match self {
             Self::System(future) => future.as_mut().poll(context),

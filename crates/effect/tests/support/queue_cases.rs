@@ -1,5 +1,6 @@
-use fx::effect_scope;
+use super::tasks::scope_memory::ScopeMemory;
 use fx::effect;
+use fx::effect_scope;
 use fx::{AsyncQueue, Effect, Exit, QueueCapacity, QueueError, QueueShutdown};
 use std::cell::Cell;
 use std::sync::Arc;
@@ -12,11 +13,37 @@ enum Marker {
 #[derive(Debug, PartialEq, Eq)]
 struct Payload(Cell<Marker>); // Neither Clone nor Sync.
 
-pub async fn queue_cases() {
+#[allow(
+    dead_code,
+    reason = "standalone consumers supply their selected process backing"
+)]
+/// Run shared queue ownership and coordination scenarios using local fixture backing.
+pub async fn queue_cases() -> Result<(), fx::memory::MemoryError> {
+    exercise(ScopeMemory::prepare_parallel(8, 4).unwrap()).await?;
+    Ok(())
+}
+
+#[allow(
+    dead_code,
+    reason = "the corresponding integration test uses its own fixture backing"
+)]
+/// Run shared queue ownership and coordination scenarios using supplied process backing.
+pub async fn queue_cases_in(
+    backing: &'static fx::memory::RegionAllocator<'static>,
+) -> Result<(), fx::memory::MemoryError> {
+    exercise(ScopeMemory::prepare_in(8, 4, true, backing).unwrap()).await?;
+    Ok(())
+}
+
+async fn exercise(memory: ScopeMemory<QueueError>) -> Result<(), fx::memory::MemoryError> {
     // Actual const context for the source's zero-capacity rendezvous contract.
     const CAPACITY: QueueCapacity = QueueCapacity::from_limit(Some(0));
-    let env = Arc::new(super::tasks::Environment::default());
+    let env = Arc::new(super::tasks::Environment::try_default()?);
+    let storage = memory
+        .construction(|error| panic!("queue fixture storage refused: {error:?}"))
+        .unwrap();
     let workflow: Effect<Payload, QueueError, super::tasks::Environment> = effect_scope! {
+    storage: &storage, execution: &memory.execution,
     body: |scope| {
             effect! {
                 let scope = scope.clone();
@@ -32,7 +59,10 @@ pub async fn queue_cases() {
     for _ in 0..2 {
         // A fresh queue and moved payload per run; no stored payload copying.
         assert_eq!(
-            workflow.clone().run(Arc::clone(&env)).await,
+            workflow
+                .clone()
+                .run_with_frames(Arc::clone(&env), memory.frames.try_clone().unwrap())
+                .await,
             Exit::Success(Payload(Cell::new(Marker::First)))
         );
     }
@@ -64,4 +94,5 @@ pub async fn queue_cases() {
         queue.take().run(Arc::new(())).await,
         Exit::Fail(QueueError::Shutdown)
     );
+    Ok(())
 }

@@ -24,7 +24,10 @@ use std::sync::Arc;
 pub struct CultureId(Arc<str>);
 impl CultureId {
     /// Validate a language tag and normalize case for stable equality. Actual
-    /// culture parents are declared explicitly by CultureSet, not guessed by truncation.
+    /// culture parents are declared explicitly by `CultureSet`, not guessed by truncation.
+    ///
+    /// # Errors
+    /// Returns a definition error if the supplied culture does not have valid language-tag syntax.
     pub fn new(value: &str) -> Result<Self, LocalizationError> {
         let normalized = value.to_ascii_lowercase();
         if !valid_language_tag(&normalized) {
@@ -38,11 +41,9 @@ impl CultureId {
         &self.0
     }
 }
-/// Validate RFC 5646 subtag structure without claiming registry membership or
-/// guessing a culture's parent. Applications explicitly select supported tags.
-fn valid_language_tag(value: &str) -> bool {
-    // Grandfathered registered syntax has no ordinary language-tag decomposition.
-    if matches!(
+/// Registered grandfathered tags use their complete identity rather than ordinary subtags.
+fn grandfathered_language_tag(value: &str) -> bool {
+    matches!(
         value,
         "art-lojban"
             | "cel-gaulish"
@@ -70,7 +71,14 @@ fn valid_language_tag(value: &str) -> bool {
             | "zh-min"
             | "zh-min-nan"
             | "zh-xiang"
-    ) {
+    )
+}
+
+/// Validate RFC 5646 subtag structure without claiming registry membership or
+/// guessing a culture's parent. Applications explicitly select supported tags.
+fn valid_language_tag(value: &str) -> bool {
+    // Grandfathered registered syntax has no ordinary language-tag decomposition.
+    if grandfathered_language_tag(value) {
         return true;
     }
     let mut parts = value.split('-').peekable();
@@ -180,14 +188,20 @@ pub struct CultureSet {
 }
 
 #[derive(Clone)]
+/// Prevalidated lookup precedence and native language header for one supported culture.
 pub(super) struct CultureMetadata {
+    /// Prevalidated ordered culture and parent fallback chain.
     pub(super) precedence: Arc<[CultureId]>,
+    /// Validated native Content-Language value for the selected culture.
     pub(super) content_language: http::HeaderValue,
 }
 
 impl CultureSet {
     /// Prepare a nonempty culture set. The parent relation is explicit because
     /// locale inheritance can differ from blindly removing a hyphen segment.
+    ///
+    /// # Errors
+    /// Returns a definition error for empty or duplicate supported cultures, an unsupported fallback or parent, duplicate parents, parent cycles, or invalid language header metadata.
     pub fn new(
         supported: Vec<CultureId>,
         parents: Vec<(CultureId, CultureId)>,
@@ -248,14 +262,18 @@ impl CultureSet {
     }
     /// Borrow the application's default culture.
     #[must_use]
-    pub fn fallback(&self) -> &CultureId {
+    pub const fn fallback(&self) -> &CultureId {
         &self.fallback
     }
     /// Return exact/actual-parent/default precedence without duplicate fallback entries.
+    ///
+    /// # Errors
+    /// Returns a definition error if the requested culture is not supported.
     pub fn precedence(&self, culture: &CultureId) -> Result<Vec<CultureId>, LocalizationError> {
         Ok(self.metadata(culture)?.precedence.to_vec())
     }
 
+    /// Retain the prevalidated precedence and language metadata for a supported culture; reject unknown cultures.
     pub(super) fn metadata(
         &self,
         culture: &CultureId,
@@ -345,6 +363,7 @@ impl<R: effect::HasBlockingExecutor + Send + Sync + 'static> CatalogResource<R> 
         }
     }
 
+    /// Describe a deferred bounded file read using the selected prepared scratch pool.
     pub(super) fn prepared_file(
         identity: impl Into<Arc<str>>,
         culture: CultureId,
@@ -371,6 +390,7 @@ impl<R: effect::HasBlockingExecutor + Send + Sync + 'static> CatalogResource<R> 
     }
 }
 
+/// Read at most the selected byte ceiling plus one lookahead byte into admitted backing; reject oversize files before returning a retained byte owner.
 fn read_prepared_file(
     path: &std::path::Path,
     identity: &str,
@@ -415,7 +435,7 @@ fn read_prepared_file(
 #[derive(Clone)]
 #[must_use]
 pub struct Contract {
-    /// Catalogue family identity supplied by MessageContract.
+    /// Catalogue family identity supplied by `MessageContract`.
     pub catalogue: &'static str,
     /// Flattened message key.
     pub key: &'static str,
@@ -435,7 +455,7 @@ impl Contract {
 /// Typed reusable resource description and complete message contracts.
 #[must_use]
 pub struct CatalogDefinition<C: Send + Sync + 'static, R: Send + Sync + 'static> {
-    /// Safe identity checked against each MessageContract family.
+    /// Safe identity checked against each `MessageContract` family.
     pub(crate) identity: Arc<str>,
     /// Explicit parser/output resource limits.
     pub(crate) limits: CatalogLimits,
@@ -461,6 +481,9 @@ impl<C: Send + Sync + 'static, R: Send + Sync + 'static> Clone for CatalogDefini
 impl<C: Send + Sync + 'static, R: Send + Sync + 'static> CatalogDefinition<C, R> {
     /// Validate static identities and contracts before acquiring any source. Empty
     /// resources deliberately represent a valid empty replacement catalogue.
+    ///
+    /// # Errors
+    /// Returns a definition or limit error for invalid catalogue, message-contract, resource identities, or contract key lengths.
     pub fn new(
         identity: impl Into<Arc<str>>,
         limits: CatalogLimits,
@@ -513,6 +536,7 @@ impl<C: Send + Sync + 'static, R: Send + Sync + 'static> CatalogDefinition<C, R>
         Ok(())
     }
 
+    /// Return the number of configured resources without invoking their loaders.
     pub(super) fn resource_count(&self) -> usize {
         self.resources.len()
     }
@@ -522,6 +546,7 @@ impl<C: Send + Sync + 'static, R: Send + Sync + 'static> CatalogDefinition<C, R>
         self.load_with(None)
     }
 
+    /// Load every resource into one ordinary or admitted prepared catalog generation, preserving Effect failure, interruption and cleanup channels.
     pub(super) fn load_with(
         &self,
         prepared: Option<Arc<effect::memory::SlotPool<'static, PreparedCatalogData>>>,
@@ -584,18 +609,27 @@ pub struct Catalog<C: Send + Sync + 'static> {
     marker: PhantomData<fn() -> C>,
 }
 
+/// Validated culture/key contract pointing into immutable bounded template source bytes.
 struct PreparedCatalogEntry {
+    /// Exact supported culture owning this template entry.
     culture: CultureId,
+    /// Static flattened message key validated against the catalog contract.
     key: &'static str,
+    /// Exact ordered named argument contract for this template.
     fields: &'static [&'static str],
+    /// Immutable template source bytes or its checked range within generation backing.
     source: Range<usize>,
 }
 
+/// Bounded template source storage and sorted culture/key index for one generation.
 pub(super) struct PreparedCatalogData {
+    /// Immutable template source bytes or its checked range within generation backing.
     source: Buffer<'static>,
+    /// Sorted finite culture/key template index for this generation.
     entries: FixedVector<'static, PreparedCatalogEntry>,
 }
 impl PreparedCatalogData {
+    /// Compute fixed catalog index and source backing with checked layout arithmetic.
     pub(super) fn storage_bytes(
         entries: usize,
         bytes: MemoryBytes,
@@ -605,6 +639,7 @@ impl PreparedCatalogData {
         MemoryBytes::new(layout.size()).checked_add(bytes)
     }
 
+    /// Prepare empty bounded source bytes and catalog index in the selected region.
     pub(super) fn prepare(
         memory: &PreparedMemory<'static>,
         region: RegionId,
@@ -617,16 +652,24 @@ impl PreparedCatalogData {
         })
     }
 
-    #[allow(clippy::expect_used)] // Insertion stores only complete UTF-8 strings and their exact bounds.
-    fn source(&self, entry: &PreparedCatalogEntry) -> &str {
+    /// Borrow the indexed source range only after range and UTF-8 validation.
+    fn try_source(&self, entry: &PreparedCatalogEntry) -> Result<&str, LocalizationError> {
         let source = self
             .source
             .as_slice()
             .get(entry.source.clone())
-            .expect("prepared catalogue source range");
-        std::str::from_utf8(source).expect("prepared catalogue source UTF-8")
+            .ok_or(LocalizationError::Memory(MemoryError::InvalidRange))?;
+        std::str::from_utf8(source)
+            .map_err(|_| LocalizationError::Memory(MemoryError::InvalidRange))
     }
 
+    #[allow(clippy::expect_used)] // Infallible enumeration relies on validated immutable insertion.
+    /// Borrow source whose range and UTF-8 were validated at immutable insertion.
+    fn validated_source(&self, entry: &PreparedCatalogEntry) -> &str {
+        self.try_source(entry).expect("validated catalogue source")
+    }
+
+    /// Binary-search the immutable index for the exact culture and static contract key.
     fn find(&self, culture: &CultureId, key: &'static str) -> Option<&PreparedCatalogEntry> {
         let entries = self.entries.as_slice();
         let index = entries
@@ -636,19 +679,23 @@ impl PreparedCatalogData {
     }
 }
 
+/// Generation data lease returned only after all readers of that generation retire.
 struct PreparedCatalogLease(SlotLease<'static, PreparedCatalogData>);
 impl Drop for PreparedCatalogLease {
+    /// Clear indexed entries and source bytes before returning the prepared generation slot.
     fn drop(&mut self) {
         self.0.entries.clear();
         self.0.source.clear();
     }
 }
 
+/// Ordinary parsed templates or one retained prepared generation data lease.
 enum CatalogEntries {
     Ordinary(BTreeMap<(CultureId, &'static str), Template>),
     Prepared(PreparedCatalogLease),
 }
 impl CatalogEntries {
+    /// Validate a resource against finite parser limits and exact field contracts before inserting its culture/key templates.
     fn parse(
         &mut self,
         culture: &CultureId,
@@ -720,31 +767,39 @@ impl CatalogEntries {
 
 impl<C: Send + Sync + 'static> Catalog<C> {
     /// Compare prepared content without cloning templates or argument payloads.
-    pub(crate) fn same(&self, other: &Self) -> bool {
-        self.identity == other.identity
-            && match (&self.entries, &other.entries) {
-                (CatalogEntries::Ordinary(left), CatalogEntries::Ordinary(right)) => left == right,
-                (
-                    CatalogEntries::Prepared(PreparedCatalogLease(left)),
-                    CatalogEntries::Prepared(PreparedCatalogLease(right)),
-                ) => {
-                    let left_entries = left.entries.as_slice();
-                    let right_entries = right.entries.as_slice();
-                    left_entries.len() == right_entries.len()
-                        && left_entries
-                            .iter()
-                            .zip(right_entries)
-                            .all(|(entry, candidate)| {
-                                entry.culture == candidate.culture
-                                    && entry.key == candidate.key
-                                    && left.source(entry) == right.source(candidate)
-                            })
+    pub(crate) fn same(&self, other: &Self) -> Result<bool, LocalizationError> {
+        if self.identity != other.identity {
+            return Ok(false);
+        }
+        match (&self.entries, &other.entries) {
+            (CatalogEntries::Ordinary(left), CatalogEntries::Ordinary(right)) => Ok(left == right),
+            (
+                CatalogEntries::Prepared(PreparedCatalogLease(left)),
+                CatalogEntries::Prepared(PreparedCatalogLease(right)),
+            ) => {
+                let left_entries = left.entries.as_slice();
+                let right_entries = right.entries.as_slice();
+                if left_entries.len() != right_entries.len() {
+                    return Ok(false);
                 }
-                (CatalogEntries::Ordinary(_), CatalogEntries::Prepared(_))
-                | (CatalogEntries::Prepared(_), CatalogEntries::Ordinary(_)) => false,
+                for (entry, candidate) in left_entries.iter().zip(right_entries) {
+                    if entry.culture != candidate.culture || entry.key != candidate.key {
+                        return Ok(false);
+                    }
+                    let original = left.try_source(entry)?;
+                    let replacement = right.try_source(candidate)?;
+                    if original != replacement {
+                        return Ok(false);
+                    }
+                }
+                Ok(true)
             }
+            (CatalogEntries::Ordinary(_), CatalogEntries::Prepared(_))
+            | (CatalogEntries::Prepared(_), CatalogEntries::Ordinary(_)) => Ok(false),
+        }
     }
 
+    /// Resolve and write the selected validated template with bounded typed arguments.
     pub(super) fn write(
         &self,
         culture: &CultureId,
@@ -765,8 +820,9 @@ impl<C: Send + Sync + 'static> Catalog<C> {
                 let Some(entry) = data.find(culture, key) else {
                     return Ok(false);
                 };
+                let source = data.try_source(entry)?;
                 write_bounded(maximum, emit, |append| {
-                    visit_template(data.source(entry), entry.fields, |field, value| {
+                    visit_template(source, entry.fields, |field, value| {
                         if field {
                             arguments.write_value(value, formatting, append)
                         } else {
@@ -780,6 +836,7 @@ impl<C: Send + Sync + 'static> Catalog<C> {
     }
 
     #[allow(clippy::expect_used)] // Prepared source entered the generation only after contract validation.
+    /// Populate the selected culture's templates from the same immutable checked generation.
     pub(super) fn enumerate(&self, culture: &CultureId, output: &mut BTreeMap<String, Template>) {
         match &self.entries {
             CatalogEntries::Ordinary(entries) => {
@@ -796,7 +853,7 @@ impl<C: Send + Sync + 'static> Catalog<C> {
                     .iter()
                     .filter(|entry| entry.culture == *culture)
                 {
-                    let template = Template::parse(data.source(entry), entry.fields)
+                    let template = Template::parse(data.validated_source(entry), entry.fields)
                         .expect("validated template");
                     output.insert(entry.key.into(), template);
                 }
@@ -805,6 +862,7 @@ impl<C: Send + Sync + 'static> Catalog<C> {
     }
 }
 
+/// Borrowed template sink used during finite resource parsing and contract validation.
 type StoreTemplate<'a> =
     dyn FnMut(&'static str, &'static [&'static str], &str) -> Result<(), LocalizationError> + 'a;
 /// One bounded parse budget shared by recursive serde seeds.
@@ -951,7 +1009,7 @@ impl<'de> Visitor<'de> for Node<'_, '_> {
     }
 }
 /// Parse one bounded finite source directly, rejecting duplicate JSON keys and
-/// non-string leaves rather than converting an already-lossy serde_json Value.
+/// non-string leaves rather than converting an already-lossy `serde_json` Value.
 fn parse_resource(
     bytes: &[u8],
     limits: CatalogLimits,

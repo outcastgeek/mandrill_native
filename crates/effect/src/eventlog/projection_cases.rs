@@ -53,6 +53,9 @@ impl<S: Send + Sync + 'static, F: Send + 'static> ProjectionCases<S, F> {
     }
     /// Register one definition and typed payload/outcome fold. Values decode without cloning or
     /// serializing an intermediate representation; identity/version and codec share one authority.
+    ///
+    /// # Errors
+    /// Returns a duplicate registration error if a group/tag case is already registered.
     pub fn register<D: EventDefinitionView>(
         &mut self,
         definition: &D,
@@ -89,6 +92,9 @@ impl<S: Send + Sync + 'static, F: Send + 'static> ProjectionCases<S, F> {
     }
     /// Produce the existing Projection with checked identity/decoding dispatch. Advance remains
     /// the ordinary Effect boundary, and the raw-fold constructor remains available unchanged.
+    ///
+    /// # Errors
+    /// Returns `ProjectionCasesError::Empty` if no event cases have been registered.
     pub fn finish(
         self,
         key: ProjectionKey,
@@ -104,11 +110,13 @@ impl<S: Send + Sync + 'static, F: Send + 'static> ProjectionCases<S, F> {
             version,
             self.accepted,
             initial,
-            move |state, entry| match folds
-                .get(&(entry.event.group.clone(), entry.event.tag.clone()))
-            {
-                Some(fold) => fold(state, entry),
-                None => Err(ProjectionCaseError::Unregistered),
+            move |state, entry| {
+                folds
+                    .get(&(entry.event.group.clone(), entry.event.tag.clone()))
+                    .map_or_else(
+                        || Err(ProjectionCaseError::Unregistered),
+                        |fold| fold(state, entry),
+                    )
             },
         ))
     }

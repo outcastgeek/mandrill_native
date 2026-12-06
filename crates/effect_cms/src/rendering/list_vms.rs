@@ -135,7 +135,7 @@ impl ResourceItemActionKind {
 
     /// The action kind exactly as written.
     #[must_use]
-    pub fn as_str(&self) -> &str {
+    pub const fn as_str(&self) -> &str {
         self.0.as_str()
     }
 }
@@ -192,7 +192,7 @@ pub struct ResourceListItemVM {
     /// Primary action target.
     pub action_href: String,
     /// Nested child items.
-    pub children: Option<SharedList<ResourceListItemVM>>,
+    pub children: Option<SharedList<Self>>,
 }
 
 /// One rendered list section.

@@ -18,6 +18,7 @@ use std::pin::pin;
 use std::sync::{Arc, Mutex};
 
 /// Explicit element capacity and maximum number of values returned per pull.
+///
 /// An upstream chunk already produced remains owned by its producer until
 /// admitted, so the capacity bounds the added queue, not upstream chunk size.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -33,6 +34,7 @@ pub struct StreamBufferOptions {
 /// # Type parameters
 /// - `A`: Application value type.
 struct Buffered<A> {
+    /// Shared queue, notifications, and reader gate for the producer fibers.
     inner: Arc<Inner<A>>,
 }
 
@@ -52,9 +54,13 @@ impl<A> Clone for Buffered<A> {
 /// # Type parameters
 /// - `A`: Application value type.
 struct Inner<A> {
+    /// Maximum number of queued values before a producer must wait.
     capacity: NonZeroUsize,
+    /// Queue and terminal-observation state protected together by the mutex.
     state: Mutex<State<A>>,
+    /// Notifies blocked readers or writers after queue or producer changes.
     changed: Event,
+    /// Serializes polling and terminal observation by concurrent readers.
     pull_gate: AsyncMutex<()>,
 }
 
@@ -63,7 +69,9 @@ struct Inner<A> {
 /// # Type parameters
 /// - `A`: Application value type.
 struct State<A> {
+    /// Pending values in their order of arrival.
     values: VecDeque<A>,
+    /// Records that a reader has already consumed the terminal state.
     terminal_observed: bool,
 }
 
@@ -137,22 +145,32 @@ impl<A: Send + 'static> Buffered<A> {
     /// - `batch` (`NonZeroUsize`): Ordered group of values processed together.
     ///
     /// # Returns
-    /// Type: `Option<Chunk<A>>`.
-    /// Returns the value when present, or `None`.
-    fn take(&self, batch: NonZeroUsize) -> Option<Chunk<A>> {
+    /// Returns the next chunk, or a reservation failure before removing queued values.
+    fn take(&self, batch: NonZeroUsize) -> Result<Option<Chunk<A>>, crate::memory::MemoryError> {
         let mut state = self
             .inner
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if state.terminal_observed {
-            return Some(Chunk::End);
+            return Ok(Some(Chunk::End));
         }
         if state.values.is_empty() {
-            return None;
+            return Ok(None);
         }
         let was_full = state.values.len() == self.inner.capacity.get();
-        let mut values = Vec::with_capacity(batch.get().min(state.values.len()));
+        if batch.get().min(state.values.len()) == 1 {
+            let value = state.values.pop_front();
+            drop(state);
+            if was_full {
+                notify_all(&self.inner.changed);
+            }
+            return Ok(value.map(Chunk::One));
+        }
+        let mut values = Vec::new();
+        values
+            .try_reserve_exact(batch.get().min(state.values.len()))
+            .map_err(|_| crate::memory::MemoryError::CollectionReservationFailed)?;
         for _ in 0..batch.get() {
             let Some(value) = state.values.pop_front() else {
                 break;
@@ -163,7 +181,7 @@ impl<A: Send + 'static> Buffered<A> {
         if was_full {
             notify_all(&self.inner.changed);
         }
-        Some(Chunk::Values(values))
+        Ok(Some(Chunk::Values(values)))
     }
 
     ///
@@ -205,7 +223,7 @@ impl<A: Send + 'static> Buffered<A> {
                                 .await;
                         match pulled.into_failure::<()>() {
                             Ok(Chunk::End) => return Exit::Success(()),
-                            Ok(Chunk::Values(values)) => {
+                            Ok(values @ (Chunk::One(_) | Chunk::Values(_))) => {
                                 for value in values {
                                     match buffer.offer(value, &context.cancellation).await {
                                         Ok(true) => {}
@@ -271,57 +289,49 @@ impl<A: Send + 'static> Buffered<A> {
                             let active = active
                                 .lock()
                                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-                            (
-                                active.first().cloned().flatten(),
-                                active.get(1).cloned().flatten(),
-                            )
-                        };
-                        let ready = left
-                            .as_ref()
-                            .and_then(|fiber| {
-                                fiber.settled().now_or_never().map(|status| (0, status))
-                            })
-                            .or_else(|| {
-                                right.as_ref().and_then(|fiber| {
-                                    fiber.settled().now_or_never().map(|status| (1, status))
-                                })
-                            });
-                        if let Some((index, status)) = ready
-                            && status != OutcomeStatus::Succeeded
-                        {
-                            let peer = if index == 0 { &right } else { &left };
-                            if let Some(peer) = peer {
-                                peer.cancel();
+                            let retained = retain_producers(&active);
+                            drop(active);
+                            match retained {
+                                Ok(retained) => retained,
+                                Err(error) => return runtime::frame_capacity_failure(None, error),
                             }
-                        }
-                        if let Some(chunk) = buffer.take(batch) {
-                            return Exit::Success(chunk);
+                        };
+                        let ready =
+                            settled_producer_with_peer_cancellation(left.as_ref(), right.as_ref());
+                        match buffer.take(batch) {
+                            Ok(Some(chunk)) => return Exit::Success(chunk),
+                            Ok(None) => {}
+                            Err(error) => return runtime::frame_capacity_failure(None, error),
                         }
                         if let Some((index, _)) = ready {
-                            let Some(producer) = (if index == 0 { left } else { right }) else {
+                            let (producer, peer) = if index == 0 {
+                                (left, right)
+                            } else {
+                                (right, left)
+                            };
+                            let Some(producer) = producer else {
                                 return Exit::Die(Defect::from(
                                     LibraryDefect::StreamProducerSlotMissing,
                                 ));
                             };
-                            let protected = context.protected();
-                            let observed = runtime::evaluate_context(
-                                producer.await_exit::<R>(),
-                                Arc::clone(&env),
-                                &protected,
-                            )
-                            .await;
-                            let remaining = {
-                                let mut active = active
-                                    .lock()
-                                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                                let Some(slot) = active.get_mut(index) else {
-                                    return Exit::Die(Defect::from(
-                                        LibraryDefect::StreamProducerSlotMissing,
-                                    ));
-                                };
-                                *slot = None;
-                                active.iter().filter_map(Clone::clone).collect::<Vec<_>>()
+                            let observe = producer.await_exit::<R>();
+                            let protected = match context.try_protected_context() {
+                                Ok(context) => context,
+                                Err(error) => {
+                                    return runtime::frame_capacity_failure(
+                                        observe.capacity_mapper(),
+                                        error,
+                                    );
+                                }
                             };
+                            let observed =
+                                runtime::evaluate_context(observe, Arc::clone(&env), &protected)
+                                    .await;
+                            let retired = match retire_producer(&active, index) {
+                                Ok(retired) => retired,
+                                Err(defect) => return Exit::Die(defect),
+                            };
+                            drop(retired);
                             let failure = match observed.into_failure::<Chunk<A>>() {
                                 Ok(producer_outcome) => {
                                     match producer_outcome.into_failure::<Chunk<A>>() {
@@ -331,7 +341,10 @@ impl<A: Send + 'static> Buffered<A> {
                                 }
                                 Err(failure) => failure,
                             };
-                            for producer in remaining {
+                            // The pull gate excludes another state update.
+                            // Reuse the already retained peer; the canonical
+                            // handle remains in active until normal retirement.
+                            if let Some(producer) = peer {
                                 producer.cancel();
                             }
                             buffer.mark_terminal();
@@ -344,6 +357,7 @@ impl<A: Send + 'static> Buffered<A> {
                         match wait_for_change(changed, &context.cancellation, left, right).await {
                             Wake::Data | Wake::Finished => {}
                             Wake::Cancelled => return Exit::Interrupted,
+                            Wake::Failed(error) => return Exit::Fail(error),
                         }
                     }
                 };
@@ -357,11 +371,72 @@ impl<A: Send + 'static> Buffered<A> {
     }
 }
 
+/// Optional retained handles for both producer slots.
+type ProducerPair<E> = (Option<Fiber<(), E>>, Option<Fiber<(), E>>);
+
+/// Retains independent checked aliases of the live producer handles.
+fn retain_producers<E: Send + 'static>(
+    active: &[Option<Fiber<(), E>>],
+) -> Result<ProducerPair<E>, crate::memory::MemoryError> {
+    Ok((
+        active
+            .first()
+            .and_then(Option::as_ref)
+            .map(Fiber::try_clone)
+            .transpose()?,
+        active
+            .get(1)
+            .and_then(Option::as_ref)
+            .map(Fiber::try_clone)
+            .transpose()?,
+    ))
+}
+
+/// Takes the producer in the selected slot, releasing the lock before the handle can retire.
+fn retire_producer<E: Send + 'static>(
+    active: &Mutex<Vec<Option<Fiber<(), E>>>>,
+    index: usize,
+) -> Result<Option<Fiber<(), E>>, Defect> {
+    let mut active = active
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let Some(slot) = active.get_mut(index) else {
+        return Err(Defect::from(LibraryDefect::StreamProducerSlotMissing));
+    };
+    let retired = slot.take();
+    drop(active);
+    Ok(retired)
+}
+
+/// Finds a settled producer and interrupts its peer when its status indicates failure.
+fn settled_producer_with_peer_cancellation<E: Send + 'static>(
+    left: Option<&Fiber<(), E>>,
+    right: Option<&Fiber<(), E>>,
+) -> Option<(usize, OutcomeStatus)> {
+    let ready = left
+        .and_then(|fiber| fiber.settled_status().map(|status| (0, status)))
+        .or_else(|| right.and_then(|fiber| fiber.settled_status().map(|status| (1, status))));
+    if let Some((index, status)) = ready
+        && status != OutcomeStatus::Succeeded
+    {
+        let peer = if index == 0 { right } else { left };
+        if let Some(peer) = peer {
+            peer.cancel();
+        }
+    }
+    ready
+}
+
 /// Variants of wake used by stream internal buffer.
-enum Wake {
+enum Wake<E> {
+    /// A buffer notification arrived, or no producer handles remain.
     Data,
+    /// At least one retained producer settled and its status can be inspected.
     Finished,
+    /// The reader's cancellation won the wait.
     Cancelled,
+    /// A producer settlement wait returned a domain error.
+    Failed(/** The typed error returned by the settlement wait. */ E),
 }
 
 ///
@@ -382,7 +457,7 @@ async fn wait_for_change<E: Send + 'static>(
     cancellation: &Cancellation,
     left: Option<Fiber<(), E>>,
     right: Option<Fiber<(), E>>,
-) -> Wake {
+) -> Wake<E> {
     match (left, right) {
         (Some(left), Some(right)) => {
             let left_wait = pin!(left.settled());
@@ -392,7 +467,10 @@ async fn wait_for_change<E: Send + 'static>(
             let cancelled = pin!(cancellation.cancelled());
             match select(wake, cancelled).await {
                 Either::Left((Either::Left(_), _)) => Wake::Data,
-                Either::Left((Either::Right(_), _)) => Wake::Finished,
+                Either::Left((
+                    Either::Right((Either::Left((status, _)) | Either::Right((status, _)), _)),
+                    _,
+                )) => status.map_or_else(Wake::Failed, |_| Wake::Finished),
                 Either::Right(_) => Wake::Cancelled,
             }
         }
@@ -402,11 +480,24 @@ async fn wait_for_change<E: Send + 'static>(
             let cancelled = pin!(cancellation.cancelled());
             match select(wake, cancelled).await {
                 Either::Left((Either::Left(_), _)) => Wake::Data,
-                Either::Left((Either::Right(_), _)) => Wake::Finished,
+                Either::Left((Either::Right((status, _)), _)) => {
+                    status.map_or_else(Wake::Failed, |_| Wake::Finished)
+                }
                 Either::Right(_) => Wake::Cancelled,
             }
         }
         (None, None) => Wake::Data,
+    }
+}
+
+/// Reports ownership refusal using the scope's capacity policy when available.
+fn scope_refusal<A: Send + 'static, E: Send + 'static, R: Send + Sync + 'static>(
+    scope: &Scope<E>,
+    error: crate::memory::MemoryError,
+) -> Effect<A, E, R> {
+    match scope.authority() {
+        Some((_, mapper)) => Effect::capacity_refused(error, mapper),
+        None => Effect::ready(move |_, _| runtime::frame_capacity_failure(None, error)),
     }
 }
 
@@ -422,26 +513,27 @@ async fn wait_for_change<E: Send + 'static>(
 /// # Returns
 /// Type: `Stream<A, E, R>`.
 /// Returns a scoped stream with the declared item, error, and environment types.
-pub(crate) fn buffered<A, E, R>(
-    upstream: Stream<A, E, R>,
-    options: StreamBufferOptions,
-) -> Stream<A, E, R>
+pub fn buffered<A, E, R>(upstream: Stream<A, E, R>, options: StreamBufferOptions) -> Stream<A, E, R>
 where
     A: Send + 'static,
     E: Send + 'static,
     R: HasTaskSpawner + Send + Sync + 'static,
 {
     Stream::new(move |scope: Scope<E>| {
+        let fork_scope = match scope.try_clone() {
+            Ok(scope) => scope,
+            Err(error) => return scope_refusal(&scope, error),
+        };
         let buffer = Buffered::new(options.capacity);
-        let fork_scope = scope.clone();
-        {
-            let __dsl_program = upstream.open(scope);
-            effect! { let buffer = buffer.clone(); let fork_scope = fork_scope.clone(); let reader = __dsl_program.clone()?; {
-                let producer = buffer.producer(reader);
-                let buffer = buffer.clone();
-                effect_map! { program: crate::effect_scope! { fork; scope: fork_scope, program: producer, }, map: move |fiber| buffer.reader(vec![fiber], options.pull_batch), }
-            }? }
-        }
+        let opened = upstream.open(scope);
+        effect! { bind; program: opened, body: move |reader| {
+            let producer = buffer.producer(reader);
+            let buffer = buffer.clone();
+            effect_map! {
+                program: crate::effect_scope! { fork; scope: fork_scope, program: producer, },
+                map: move |fiber| buffer.reader(vec![fiber], options.pull_batch),
+            }
+        }, }
     })
 }
 
@@ -458,7 +550,7 @@ where
 /// # Returns
 /// Type: `Stream<A, E, R>`.
 /// Returns a scoped stream with the declared item, error, and environment types.
-pub(crate) fn merged<A, E, R>(
+pub fn merged<A, E, R>(
     left: Stream<A, E, R>,
     right: Stream<A, E, R>,
     options: StreamBufferOptions,
@@ -469,23 +561,31 @@ where
     R: HasTaskSpawner + Send + Sync + 'static,
 {
     Stream::new(move |scope: Scope<E>| {
+        let right_scope = match scope.try_clone() {
+            Ok(scope) => scope,
+            Err(error) => return scope_refusal(&scope, error),
+        };
+        let fork_scope = match scope.try_clone() {
+            Ok(scope) => scope,
+            Err(error) => return scope_refusal(&scope, error),
+        };
         let buffer = Buffered::new(options.capacity);
-        let right_open = right.open(scope.clone());
-        let fork_scope = scope.clone();
-        {
-            let __dsl_program = left.open(scope);
-            effect! { let buffer = buffer.clone(); let fork_scope = fork_scope.clone(); let right_open = right_open.clone(); let left_reader = __dsl_program.clone()?; {
+        let right_open = right.open(right_scope);
+        let left_open = left.open(scope);
+        effect! { bind; program: left_open, body: move |left_reader| {
+            let retained_scope = match fork_scope.try_clone() {
+                Ok(scope) => scope,
+                Err(error) => return scope_refusal(&fork_scope, error),
+            };
+            let buffer = buffer.clone();
+            effect! { bind; program: right_open.clone(), body: move |right_reader| {
+                let producers = effect_all! { items: vec![
+                    crate::effect_scope! { fork; scope: retained_scope, program: buffer.producer(left_reader.clone()), },
+                    crate::effect_scope! { fork; scope: retained_scope, program: buffer.producer(right_reader), },
+                ], };
                 let buffer = buffer.clone();
-                let fork_scope = fork_scope.clone();
-                { let __dsl_program = right_open.clone(); effect! { let buffer = buffer.clone(); let fork_scope = fork_scope.clone(); let left_reader = left_reader.clone(); let right_reader = __dsl_program.clone()?; {
-                    let producers = effect_all! { items: vec![
-                        crate::effect_scope! { fork; scope: fork_scope, program: buffer.producer(left_reader.clone()), },
-                        crate::effect_scope! { fork; scope: fork_scope, program: buffer.producer(right_reader), },
-                    ], };
-                    let buffer = buffer.clone();
-                    effect_map! { program: producers, map: move |fibers| buffer.reader(fibers, options.pull_batch), }
-                }? } }
-            }? }
-        }
+                effect_map! { program: producers, map: move |fibers| buffer.reader(fibers, options.pull_batch), }
+            }, }
+        }, }
     })
 }

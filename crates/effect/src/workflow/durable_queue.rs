@@ -105,7 +105,7 @@ impl<P: Send + 'static, D: KeyDomain> DurableQueue<P, D> {
     ///
     /// # Returns
     /// Type: `Self`.
-    pub fn new(queue: PersistedQueue<P, D>) -> Self {
+    pub const fn new(queue: PersistedQueue<P, D>) -> Self {
         Self { queue }
     }
 
@@ -118,7 +118,7 @@ impl<P: Send + 'static, D: KeyDomain> DurableQueue<P, D> {
     ///
     /// # Returns
     /// Type: `&PersistedQueue<P, D>`.
-    pub fn queue(&self) -> &PersistedQueue<P, D> {
+    pub const fn queue(&self) -> &PersistedQueue<P, D> {
         &self.queue
     }
 
@@ -177,6 +177,8 @@ impl<P: Send + 'static, D: KeyDomain> DurableQueue<P, D> {
     ///
     /// # Returns
     /// Type: `Result<DecodedQueueClaim<P>, QueueDecodeFailure>`.
+    /// # Errors
+    /// Returns queue, stable-key or payload decoding failure while retaining the original claim for explicit settlement.
     pub fn decode_claim(
         &self,
         claim: QueueClaim,
@@ -462,13 +464,14 @@ impl<P: Send + 'static, D: KeyDomain> DurableQueue<P, D> {
     pub fn complete<R, T: Send + 'static>(
         &self,
         claim: QueueClaimToken,
-        deferred: DurableDeferred<T>,
+        deferred: impl std::borrow::Borrow<DurableDeferred<T>>,
         result: T,
         acknowledged_at: UtcMillis,
     ) -> DurableQueueEffect<QueueSettlement, R>
     where
         R: HasPersistedQueueStore + HasWorkflowEngine + Send + Sync + 'static,
     {
+        let deferred: &DurableDeferred<T> = std::borrow::Borrow::borrow(&deferred);
         if claim.queue() != self.queue.name() {
             return effect_try_sync! { body: { let __dsl_error = || DurableQueueError::WrongQueue; move || Err(__dsl_error()) }, on_error: ::core::convert::identity, };
         }
@@ -523,12 +526,13 @@ impl<P: Send + 'static, D: KeyDomain> DurableQueue<P, D> {
     pub fn acknowledge_recorded<R, T: Send + 'static>(
         &self,
         claim: QueueClaimToken,
-        deferred: DurableDeferred<T>,
+        deferred: impl std::borrow::Borrow<DurableDeferred<T>>,
         acknowledged_at: UtcMillis,
     ) -> DurableQueueEffect<QueueSettlement, R>
     where
         R: HasPersistedQueueStore + HasWorkflowEngine + Send + Sync + 'static,
     {
+        let deferred: &DurableDeferred<T> = std::borrow::Borrow::borrow(&deferred);
         if claim.queue() != self.queue.name() {
             return effect_try_sync! { body: { let __dsl_error = || DurableQueueError::WrongQueue; move || Err(__dsl_error()) }, on_error: ::core::convert::identity, };
         }
@@ -541,34 +545,32 @@ impl<P: Send + 'static, D: KeyDomain> DurableQueue<P, D> {
             program: deferred
             .inspect::<R>(), map: DurableQueueError::Signal, };
             effect! {
-                let __dsl_program = __dsl_program.clone(); let claim = claim.clone(); let queue = queue.clone(); let recorded = __dsl_program?; match recorded {
-                Some(_) => {
-                    let __dsl_program = effect_map_error! {
-                    program: queue
-                    .settle(
-                        claim.clone(),
-                        QueueSettlementAction::Acknowledge {
-                            at: acknowledged_at,
-                        },
-                    ), map: DurableQueueError::Queue, }; effect! {
-                        let settlement = __dsl_program.clone()?; match settlement {
-                        QueueSettlement::Applied => effect_sync! { body: || QueueSettlement::Applied, },
-                        QueueSettlement::StaleClaim => {
-                            effect_try_sync! { body: { let __dsl_error = || DurableQueueError::StaleClaim; move || Err(__dsl_error()) }, on_error: ::core::convert::identity, }
-                        }
-                        QueueSettlement::Missing => {
-                            effect_try_sync! { body: { let __dsl_error = || DurableQueueError::MissingClaim; move || Err(__dsl_error()) }, on_error: ::core::convert::identity, }
-                        }
-                    }? } },
-                None => effect_try_sync! { body: { let __dsl_error = || DurableQueueError::ResultNotRecorded; move || Err(__dsl_error()) }, on_error: ::core::convert::identity, },
-            }? }
+            let __dsl_program = __dsl_program.clone(); let claim = claim.clone(); let queue = queue.clone(); let recorded = __dsl_program?; if recorded.is_some() {
+            let __dsl_program = effect_map_error! {
+            program: queue
+            .settle(
+                claim.clone(),
+                QueueSettlementAction::Acknowledge {
+                    at: acknowledged_at,
+                },
+            ), map: DurableQueueError::Queue, }; effect! {
+                let settlement = __dsl_program.clone()?; match settlement {
+                QueueSettlement::Applied => effect_sync! { body: || QueueSettlement::Applied, },
+                QueueSettlement::StaleClaim => {
+                    effect_try_sync! { body: { let __dsl_error = || DurableQueueError::StaleClaim; move || Err(__dsl_error()) }, on_error: ::core::convert::identity, }
+                }
+                QueueSettlement::Missing => {
+                    effect_try_sync! { body: { let __dsl_error = || DurableQueueError::MissingClaim; move || Err(__dsl_error()) }, on_error: ::core::convert::identity, }
+                }
+            }? } } else { effect_try_sync! { body: { let __dsl_error = || DurableQueueError::ResultNotRecorded; move || Err(__dsl_error()) }, on_error: ::core::convert::identity, } }? }
         }
     }
 }
 
 /// A queue-to-workflow handoff bound to one environment whose providers
-/// warrant recovery after their documented restart boundaries. Construction
-/// fails to typecheck with the core's volatile memory providers.
+/// warrant recovery after their documented restart boundaries.
+///
+/// Construction fails to typecheck with the core's volatile memory providers.
 ///
 /// # Type parameters
 /// - `P`: Payload type. Bound or type: `Send + 'static`.
@@ -613,6 +615,8 @@ where
     ///
     /// # Returns
     /// Type: `Result<DecodedQueueClaim<P>, QueueDecodeFailure>`.
+    /// # Errors
+    /// Returns queue, stable-key or payload decoding failure while retaining the original claim for explicit settlement.
     pub fn decode_claim(
         &self,
         claim: QueueClaim,

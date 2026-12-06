@@ -5,11 +5,11 @@ use crate::transactional::{TxSubscriptionError, TxSubscriptionRef, TxValue};
 use crate::{Effect, PubSubError, Stream};
 use std::sync::Arc;
 
-/// Server adapters can observe a state source without knowing whether it is
-/// an atom, persistence-backed view, RPC query or external capability.
-/// A source that promises an initial snapshot must establish its subscription
-/// boundary inside `changes`; a separate `read` followed by `changes` is not
-/// an atomic observation protocol.
+/// Server adapters can observe a state source without knowing whether it is an atom,
+/// persistence-backed view, RPC query or external capability.
+///
+/// A source that promises an initial snapshot must establish its subscription boundary inside
+/// `changes`; a separate `read` followed by `changes` is not an atomic observation protocol.
 pub trait ReactiveStateSource<R: Send + Sync + 'static> {
     /// Snapshot value read from this reactive source.
     type Snapshot: Send + 'static;
@@ -31,7 +31,11 @@ pub trait ReactiveStateSource<R: Send + Sync + 'static> {
     /// # Returns
     /// Type: `Stream<Self::Snapshot, Self::StreamError, R>`.
     /// Returns a scoped stream with the declared item, error, and environment types.
-    fn changes(&self) -> Stream<Self::Snapshot, Self::StreamError, R>;
+    fn changes(
+        &self,
+        storage: &crate::EffectConstruction<R, Self::StreamError>,
+        cleanup: &crate::PreparedCleanupConfig<Self::StreamError>,
+    ) -> Stream<Self::Snapshot, Self::StreamError, R>;
 }
 
 /// A reactive source assembled from a snapshot Effect and a change Stream.
@@ -101,6 +105,12 @@ where
             changes: Arc::new(changes),
         }
     }
+    /// Return the already-assembled change stream. Its factory supplies its own
+    /// authority; no new construction or cleanup policy is selected here.
+    #[must_use]
+    pub fn changes(&self) -> Stream<A, StreamError, R> {
+        (self.changes)()
+    }
 }
 
 impl<A, ReadError, StreamError, R> ReactiveStateSource<R>
@@ -137,7 +147,11 @@ where
     /// # Returns
     /// Type: `Stream<A, StreamError, R>`.
     /// Returns a scoped stream with the declared item, error, and environment types.
-    fn changes(&self) -> Stream<A, StreamError, R> {
+    fn changes(
+        &self,
+        _storage: &crate::EffectConstruction<R, StreamError>,
+        _cleanup: &crate::PreparedCleanupConfig<StreamError>,
+    ) -> Stream<A, StreamError, R> {
         (self.changes)()
     }
 }
@@ -149,7 +163,7 @@ where
     R: Send + Sync + 'static,
 {
     /// Type alias for snapshot in reactivity source.
-    type Snapshot = Arc<AsyncResult<A, AtomError<E>>>;
+    type Snapshot = crate::PubSubValue<AsyncResult<A, AtomError<E>>>;
     /// Type alias for read error in reactivity source.
     type ReadError = AtomError<E>;
     /// Type alias for stream error in reactivity source.
@@ -163,7 +177,7 @@ where
     /// Type: `Effect<Self::Snapshot, Self::ReadError, R>`.
     /// Returns a lazy `Effect` with the declared success, error, and environment types.
     fn read(&self) -> Effect<Self::Snapshot, Self::ReadError, R> {
-        Atom::read(self)
+        Self::read(self)
     }
     ///
     /// # Type parameters
@@ -172,8 +186,12 @@ where
     /// # Returns
     /// Type: `Stream<Self::Snapshot, Self::StreamError, R>`.
     /// Returns a scoped stream with the declared item, error, and environment types.
-    fn changes(&self) -> Stream<Self::Snapshot, Self::StreamError, R> {
-        Atom::stream(self)
+    fn changes(
+        &self,
+        _storage: &crate::EffectConstruction<R, Self::StreamError>,
+        _cleanup: &crate::PreparedCleanupConfig<Self::StreamError>,
+    ) -> Stream<Self::Snapshot, Self::StreamError, R> {
+        Self::stream(self)
     }
 }
 
@@ -183,7 +201,7 @@ where
     R: Send + Sync + 'static,
 {
     /// Type alias for snapshot in reactivity source.
-    type Snapshot = Arc<A>;
+    type Snapshot = crate::PubSubValue<A>;
     /// Type alias for read error in reactivity source.
     type ReadError = AtomRefError;
     /// Type alias for stream error in reactivity source.
@@ -197,7 +215,7 @@ where
     /// Type: `Effect<Self::Snapshot, Self::ReadError, R>`.
     /// Returns a lazy `Effect` with the declared success, error, and environment types.
     fn read(&self) -> Effect<Self::Snapshot, Self::ReadError, R> {
-        AtomRef::read(self)
+        Self::read(self)
     }
     ///
     /// # Type parameters
@@ -206,8 +224,12 @@ where
     /// # Returns
     /// Type: `Stream<Self::Snapshot, Self::StreamError, R>`.
     /// Returns a scoped stream with the declared item, error, and environment types.
-    fn changes(&self) -> Stream<Self::Snapshot, Self::StreamError, R> {
-        AtomRef::stream(self)
+    fn changes(
+        &self,
+        _storage: &crate::EffectConstruction<R, Self::StreamError>,
+        _cleanup: &crate::PreparedCleanupConfig<Self::StreamError>,
+    ) -> Stream<Self::Snapshot, Self::StreamError, R> {
+        Self::stream(self)
     }
 }
 
@@ -241,7 +263,11 @@ where
     /// # Returns
     /// Type: `Stream<Self::Snapshot, Self::StreamError, R>`.
     /// Returns a scoped stream with the declared item, error, and environment types.
-    fn changes(&self) -> Stream<Self::Snapshot, Self::StreamError, R> {
-        self.stream()
+    fn changes(
+        &self,
+        storage: &crate::EffectConstruction<R, Self::StreamError>,
+        cleanup: &crate::PreparedCleanupConfig<Self::StreamError>,
+    ) -> Stream<Self::Snapshot, Self::StreamError, R> {
+        self.stream(storage, cleanup)
     }
 }

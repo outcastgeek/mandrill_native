@@ -18,28 +18,38 @@
 //! each encoded batch in its actual region and keeps that lease through one
 //! sender call. SDK records, native allocations and the supplied transport have
 //! their own ownership and limits.
+//!
+//! The `watch_order_progress` example uses the `server` feature to run an
+//! HTTP/SSE host. It acquires [`OwnedProviders`] in the application scope and
+//! uses server request hooks to trace incoming requests and their streamed
+//! responses. The example guide supplies the invocation and a sample history
+//! file.
 
 extern crate self as effect_otel;
 
 /// Typed callback blocks using this facade's existing Effect dependency.
 pub use effect::{
-    EffectEnvironment,
-    codec, effect_all, effect_all_concurrent, effect_blocking, effect_cpu, effect_die, effect_fail,
-    effect_finalizer, effect_for_each, effect_for_each_concurrent, effect_from_option, effect_from_result,
-    effect_future, effect_map, effect_map_error, effect_on_interrupt, effect_permit,
-    effect_provide_some, effect_provided, effect_race, effect_recover, effect_ref, effect_repeat,
-    effect_resource, effect_retry, effect_sandbox, effect_schema_parse, effect_scope,
-    effect_scope_acquire, effect_socket, effect_stream_for_each, effect_sync, effect_timeout,
-    effect_try_blocking, effect_try_cpu, effect_try_future, effect_try_sync,
-    effect_uninterruptible, effect_using, effect_with_layer, layer, pool, request_resolver,
-    schedule, sink, weak_cache,
+    EffectEnvironment, codec, effect_all, effect_all_concurrent, effect_blocking, effect_cpu,
+    effect_die, effect_fail, effect_finalizer, effect_for_each, effect_for_each_concurrent,
+    effect_from_option, effect_from_result, effect_future, effect_map, effect_map_error,
+    effect_on_interrupt, effect_permit, effect_provide_some, effect_provided, effect_race,
+    effect_recover, effect_ref, effect_repeat, effect_resource, effect_retry, effect_sandbox,
+    effect_schema_parse, effect_scope, effect_scope_acquire, effect_socket, effect_stream_for_each,
+    effect_sync, effect_timeout, effect_try_blocking, effect_try_cpu, effect_try_future,
+    effect_try_sync, effect_uninterruptible, effect_using, effect_with_layer, layer, pool,
+    request_resolver, schedule, sink, weak_cache,
 };
 
+/// Charge the span context’s retained trace-state text against the ingress envelope.
 mod context;
+/// Metric registration, identity validation, and bounded series admission for native OpenTelemetry instruments.
 mod metrics;
+/// Owned and borrowed SDK provider lifecycle with ordered acquisition and shutdown reporting.
 mod providers;
 #[cfg(feature = "server")]
+/// Inbound request context extraction and scoped server-span integration.
 pub mod server;
+/// Logging, tracing, and poll-context adapters connecting Effect telemetry to OpenTelemetry.
 mod signals;
 
 pub use context::{
@@ -60,6 +70,7 @@ pub use context::{
 /// values/errors move without blanket Clone bounds. Invalid/duplicate fields or
 /// conflicting body forms produce source diagnostics. Construction exports nothing.
 pub use effect_macros::otel;
+pub use effect_tracing::TracingStorage;
 pub use metrics::{
     LatencyUnit, MetricDefinition, MetricPolicy, NativeInstrument, NativeInstrumentKind,
     OtelMetricError, OtelMetricRecorder, PreparedOtelMetricCapacity,
@@ -73,12 +84,13 @@ pub use providers::{
     LifecycleFailure, LifecyclePhase, OwnedProviders, PreparedBatchLimits, PreparedExport,
     PreparedExportBatch, PreparedExportCapacity, PreparedLifecycleCause, PreparedLifecycleError,
     PreparedLifecycleFailure, PreparedOwnedProviders, PreparedProviderLifecycle,
-    PreparedProviderLifecycleError, PreparedProviderLimits, PreparedShutdown, PreparedShutdownRefusal,
-    PreparedShutdownWorkers, ProviderFactories, ShutdownPolicy, Signal,
+    PreparedProviderLifecycleError, PreparedProviderLimits, PreparedShutdown,
+    PreparedShutdownRefusal, PreparedShutdownWorkers, ProviderFactories, ShutdownPolicy, Signal,
 };
 pub use signals::{
-    HasOtel, LogRouting, NativeError, Otel, OtelBackend, PreparedAttributeWriter,
-    PreparedOtelRedaction, PreparedOtelSignalCapacity, Redaction, SpanOptions,
+    HasOtel, LogRouting, NativeError, Otel, OtelBackend, OtelBackendStorage,
+    PreparedAttributeWriter, PreparedOtelRedaction, PreparedOtelSignalCapacity, Redaction,
+    SpanOptions,
 };
 
 /// Hygienic macro lowering support; not an alternate application interpreter.

@@ -1,3 +1,5 @@
+//! Slidepager markup, configuration, and rendering helpers.
+
 #![allow(non_snake_case)]
 
 use crate::components::unstyled::paginationdots::{PaginationDots, PaginationDotsProps};
@@ -5,6 +7,7 @@ use crate::components::{ComponentInfo, shared};
 use maud::{Markup, html};
 use std::collections::BTreeMap;
 
+/// Registry entries identifying the renderers exported by this module.
 pub const COMPONENTS: &[ComponentInfo] = &[
     ComponentInfo {
         family: "unstyled",
@@ -33,51 +36,91 @@ pub const COMPONENTS: &[ComponentInfo] = &[
     },
 ];
 
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct SlidePagerProps {
-    pub total_slides: i32,
-    pub state_var: String,
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+/// Value describing slide pager indicators in component rendering.
+pub struct SlidePagerIndicators {
+    /// Whether to display counter.
     pub show_counter: bool,
+    /// Whether to display thumbnails.
     pub show_thumbnails: bool,
-    pub show_arrows: bool,
+    /// Whether to display dots.
     pub show_dots: bool,
+}
+
+impl Default for SlidePagerIndicators {
+    /// Creates the initial property values with `show_counter = true`, `show_thumbnails = false`, `show_dots = false`.
+    fn default() -> Self {
+        Self {
+            show_counter: true,
+            show_thumbnails: false,
+            show_dots: false,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+/// Configuration for rendering slide pager markup.
+pub struct SlidePagerProps {
+    /// Total slides used when rendering this component.
+    pub total_slides: i32,
+    /// Client-side state-variable name used by generated interaction expressions.
+    pub state_var: String,
+    /// Indicators used when rendering this component.
+    pub indicators: SlidePagerIndicators,
+    /// Whether to display arrows.
+    pub show_arrows: bool,
+    /// Whether to enable enable keyboard for this component.
     pub enable_keyboard: bool,
+    /// Whether to render the compact layout.
     pub compact: bool,
+    /// Additional CSS classes merged into the rendered element's class list.
     pub class: String,
+    /// Additional CSS classes for the content element.
     pub content_class: String,
+    /// Additional named HTML attributes available to the renderer.
     pub attributes: BTreeMap<String, String>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
+/// Configuration for rendering slide counter markup.
 pub struct SlideCounterProps {
+    /// Client-side state-variable name used by generated interaction expressions.
     pub state_var: String,
+    /// Total slides used when rendering this component.
     pub total_slides: i32,
+    /// Additional CSS classes merged into the rendered element's class list.
     pub class: String,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
+/// Value describing slide thumbnail in component rendering.
 pub struct SlideThumbnail {
+    /// Index used when rendering this component.
     pub index: i32,
+    /// Visible label displayed alongside the component's value or control.
     pub label: String,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
+/// Configuration for rendering slide thumbnail strip markup.
 pub struct SlideThumbnailStripProps {
+    /// Ordered thumbnails rendered by this component.
     pub thumbnails: Vec<SlideThumbnail>,
+    /// Client-side state-variable name used by generated interaction expressions.
     pub state_var: String,
+    /// Additional CSS classes merged into the rendered element's class list.
     pub class: String,
 }
 
 impl SlidePagerProps {
     #[must_use]
+    /// Computes default for for the component's markup or client-side bindings.
     pub fn default_for(total_slides: i32) -> Self {
         Self {
             total_slides,
             state_var: "currentSlide".to_string(),
-            show_counter: true,
-            show_thumbnails: false,
+            indicators: SlidePagerIndicators::default(),
             show_arrows: true,
-            show_dots: false,
             enable_keyboard: true,
             compact: false,
             class: String::new(),
@@ -87,6 +130,7 @@ impl SlidePagerProps {
     }
 
     #[must_use]
+    /// Computes compact for for the component's markup or client-side bindings.
     pub fn compact_for(total_slides: i32) -> Self {
         Self {
             compact: true,
@@ -95,59 +139,67 @@ impl SlidePagerProps {
     }
 
     #[must_use]
+    /// Computes full for for the component's markup or client-side bindings.
     pub fn full_for(total_slides: i32) -> Self {
-        Self {
-            show_thumbnails: true,
-            ..Self::default_for(total_slides)
-        }
+        Self::default_for(total_slides).with_thumbnails(true)
     }
 
     #[must_use]
+    /// Sets `state_var` and returns the updated properties. Client-side state-variable name used by generated interaction expressions.
     pub fn with_state_var(mut self, value: impl Into<String>) -> Self {
         self.state_var = value.into();
         self
     }
     #[must_use]
+    /// Sets `indicators.show_counter` and returns the updated properties.
     pub const fn with_counter(mut self, value: bool) -> Self {
-        self.show_counter = value;
+        self.indicators.show_counter = value;
         self
     }
     #[must_use]
+    /// Sets `indicators.show_thumbnails` and returns the updated properties.
     pub const fn with_thumbnails(mut self, value: bool) -> Self {
-        self.show_thumbnails = value;
+        self.indicators.show_thumbnails = value;
         self
     }
     #[must_use]
+    /// Sets `show_arrows` and returns the updated properties.
     pub const fn with_arrows(mut self, value: bool) -> Self {
         self.show_arrows = value;
         self
     }
     #[must_use]
+    /// Sets `indicators.show_dots` and returns the updated properties.
     pub const fn with_dots(mut self, value: bool) -> Self {
-        self.show_dots = value;
+        self.indicators.show_dots = value;
         self
     }
     #[must_use]
+    /// Sets `enable_keyboard` and returns the updated properties.
     pub const fn with_keyboard(mut self, value: bool) -> Self {
         self.enable_keyboard = value;
         self
     }
     #[must_use]
+    /// Sets `compact` and returns the updated properties. Whether to render the compact layout.
     pub const fn with_compact(mut self, value: bool) -> Self {
         self.compact = value;
         self
     }
     #[must_use]
+    /// Sets `class` and returns the updated properties. Additional CSS classes merged into the rendered element's class list.
     pub fn with_class(mut self, value: impl Into<String>) -> Self {
         self.class = value.into();
         self
     }
     #[must_use]
+    /// Sets `content_class` and returns the updated properties.
     pub fn with_content_class(mut self, value: impl Into<String>) -> Self {
         self.content_class = value.into();
         self
     }
     #[must_use]
+    /// Adds or replaces one named attribute and returns the updated properties.
     pub fn with_attribute(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
         self.attributes.insert(name.into(), value.into());
         self
@@ -155,12 +207,14 @@ impl SlidePagerProps {
 }
 
 impl Default for SlidePagerProps {
+    /// Creates the initial property values used by this component.
     fn default() -> Self {
         Self::default_for(0)
     }
 }
 
 impl Default for SlideCounterProps {
+    /// Creates the initial property values with `total_slides = 0`.
     fn default() -> Self {
         Self {
             state_var: "currentSlide".to_string(),
@@ -172,16 +226,19 @@ impl Default for SlideCounterProps {
 
 impl SlideCounterProps {
     #[must_use]
+    /// Sets `state_var` and returns the updated properties. Client-side state-variable name used by generated interaction expressions.
     pub fn with_state_var(mut self, value: impl Into<String>) -> Self {
         self.state_var = value.into();
         self
     }
     #[must_use]
+    /// Sets `total_slides` and returns the updated properties.
     pub const fn with_total_slides(mut self, value: i32) -> Self {
         self.total_slides = value;
         self
     }
     #[must_use]
+    /// Sets `class` and returns the updated properties. Additional CSS classes merged into the rendered element's class list.
     pub fn with_class(mut self, value: impl Into<String>) -> Self {
         self.class = value.into();
         self
@@ -190,6 +247,7 @@ impl SlideCounterProps {
 
 impl SlideThumbnail {
     #[must_use]
+    /// Constructs this value from the supplied configuration.
     pub fn new(index: i32, label: impl Into<String>) -> Self {
         Self {
             index,
@@ -199,6 +257,7 @@ impl SlideThumbnail {
 }
 
 impl Default for SlideThumbnailStripProps {
+    /// Creates the initial property values used by this component.
     fn default() -> Self {
         Self {
             thumbnails: Vec::new(),
@@ -210,16 +269,19 @@ impl Default for SlideThumbnailStripProps {
 
 impl SlideThumbnailStripProps {
     #[must_use]
+    /// Sets `thumbnails` and returns the updated properties.
     pub fn with_thumbnails(mut self, value: Vec<SlideThumbnail>) -> Self {
         self.thumbnails = value;
         self
     }
     #[must_use]
+    /// Sets `state_var` and returns the updated properties. Client-side state-variable name used by generated interaction expressions.
     pub fn with_state_var(mut self, value: impl Into<String>) -> Self {
         self.state_var = value.into();
         self
     }
     #[must_use]
+    /// Sets `class` and returns the updated properties. Additional CSS classes merged into the rendered element's class list.
     pub fn with_class(mut self, value: impl Into<String>) -> Self {
         self.class = value.into();
         self
@@ -227,21 +289,25 @@ impl SlideThumbnailStripProps {
 }
 
 #[must_use]
+/// Renders default slide pager props markup.
 pub fn DefaultSlidePagerProps(total_slides: i32) -> SlidePagerProps {
     SlidePagerProps::default_for(total_slides)
 }
 
 #[must_use]
+/// Renders compact slide pager props markup.
 pub fn CompactSlidePagerProps(total_slides: i32) -> SlidePagerProps {
     SlidePagerProps::compact_for(total_slides)
 }
 
 #[must_use]
+/// Renders full slide pager props markup.
 pub fn FullSlidePagerProps(total_slides: i32) -> SlidePagerProps {
     SlidePagerProps::full_for(total_slides)
 }
 
 #[must_use]
+/// Computes build signals for the component's markup or client-side bindings.
 pub fn buildSignals(props: &SlidePagerProps) -> String {
     format!(
         "{{{}Current: 0, {}Total: {}}}",
@@ -250,16 +316,19 @@ pub fn buildSignals(props: &SlidePagerProps) -> String {
 }
 
 #[must_use]
+/// Computes build prev click for the component's markup or client-side bindings.
 pub fn buildPrevClick(state_var: &str) -> String {
     format!("${state_var}Current = Math.max(0, ${state_var}Current - 1)")
 }
 
 #[must_use]
+/// Computes build next click for the component's markup or client-side bindings.
 pub fn buildNextClick(state_var: &str, _total: i32) -> String {
     format!("${state_var}Current = Math.min(${state_var}Total - 1, ${state_var}Current + 1)")
 }
 
 #[must_use]
+/// Computes build keydown handler for the component's markup or client-side bindings.
 pub fn buildKeydownHandler(state_var: &str, total: i32) -> String {
     let _ = total;
     format!(
@@ -268,6 +337,7 @@ pub fn buildKeydownHandler(state_var: &str, total: i32) -> String {
 }
 
 #[must_use]
+/// Computes build wrapper classes for the component's markup or client-side bindings.
 pub fn buildWrapperClasses(props: &SlidePagerProps) -> String {
     let base = if props.compact {
         "slide-pager slide-pager-compact"
@@ -278,6 +348,7 @@ pub fn buildWrapperClasses(props: &SlidePagerProps) -> String {
 }
 
 #[must_use]
+/// Computes content area class for the component's markup or client-side bindings.
 pub const fn contentAreaClass(compact: bool) -> &'static str {
     if compact {
         "relative overflow-hidden max-h-[400px]"
@@ -287,11 +358,13 @@ pub const fn contentAreaClass(compact: bool) -> &'static str {
 }
 
 #[must_use]
+/// Computes counter class for the component's markup or client-side bindings.
 pub const fn counterClass(compact: bool) -> &'static str {
     if compact { "px-2 py-1" } else { "px-4 py-2" }
 }
 
 #[must_use]
+/// Computes nav container class for the component's markup or client-side bindings.
 pub const fn navContainerClass(compact: bool) -> &'static str {
     if compact {
         "flex justify-center gap-2 mt-2"
@@ -301,6 +374,7 @@ pub const fn navContainerClass(compact: bool) -> &'static str {
 }
 
 #[must_use]
+/// Computes nav arrow size for the component's markup or client-side bindings.
 pub const fn navArrowSize(compact: bool) -> &'static str {
     if compact {
         shared::SIZE_SM
@@ -310,6 +384,7 @@ pub const fn navArrowSize(compact: bool) -> &'static str {
 }
 
 #[must_use]
+/// Computes slide counter expression for the component's markup or client-side bindings.
 pub fn slideCounterExpression(props: &SlideCounterProps) -> String {
     format!(
         "`Slide ${{${}Current + 1}} of ${{${}Total}}`",
@@ -318,7 +393,9 @@ pub fn slideCounterExpression(props: &SlideCounterProps) -> String {
 }
 
 #[must_use]
-pub fn SlidePager(props: &SlidePagerProps, children: Markup) -> Markup {
+/// Renders slide pager markup. Initializes the client-side signals used by its bindings. Emits client-side event bindings for its controls.
+pub fn SlidePager(props: &SlidePagerProps, children: impl std::borrow::Borrow<Markup>) -> Markup {
+    let children: &Markup = children.borrow();
     html! {
         div
             class=(buildWrapperClasses(props))
@@ -329,7 +406,7 @@ pub fn SlidePager(props: &SlidePagerProps, children: Markup) -> Markup {
             id=[shared::attr_value(&props.attributes, "id")]
             data-testid=[shared::attr_value(&props.attributes, "data-testid")]
         {
-            @if props.show_counter {
+            @if props.indicators.show_counter {
                 (SlideCounter(&SlideCounterProps::default()
                     .with_state_var(&props.state_var)
                     .with_total_slides(props.total_slides)
@@ -341,13 +418,13 @@ pub fn SlidePager(props: &SlidePagerProps, children: Markup) -> Markup {
             @if props.show_arrows {
                 (SlideNavigation(&props.state_var, props.total_slides, props.compact))
             }
-            @if props.show_dots {
+            @if props.indicators.show_dots {
                 (PaginationDots(&PaginationDotsProps::default()
                     .with_total(props.total_slides)
                     .with_current(0)
                     .with_state_var(format!("{}Current", props.state_var))))
             }
-            @if props.show_thumbnails {
+            @if props.indicators.show_thumbnails {
                 div class="mt-2" id=(format!("{}-thumbnails", props.state_var)) {
                     (children)
                 }
@@ -357,7 +434,13 @@ pub fn SlidePager(props: &SlidePagerProps, children: Markup) -> Markup {
 }
 
 #[must_use]
-pub fn SlidePanel(index: i32, state_var: &str, children: Markup) -> Markup {
+/// Renders slide panel markup.
+pub fn SlidePanel(
+    index: i32,
+    state_var: &str,
+    children: impl std::borrow::Borrow<Markup>,
+) -> Markup {
+    let children: &Markup = children.borrow();
     let expression = format!("${state_var}Current === {index}");
     html! {
         div
@@ -372,6 +455,7 @@ pub fn SlidePanel(index: i32, state_var: &str, children: Markup) -> Markup {
 }
 
 #[must_use]
+/// Renders slide counter markup.
 pub fn SlideCounter(props: &SlideCounterProps) -> Markup {
     html! {
         div class=(shared::build_classes(&["flex items-center justify-between", props.class.as_str()])) {
@@ -383,12 +467,15 @@ pub fn SlideCounter(props: &SlideCounterProps) -> Markup {
     }
 }
 
+/// Computes slide nav button for the component's markup or client-side bindings.
 fn slide_nav_button(
     direction: &'static str,
     size: &'static str,
-    on_click: String,
-    disabled_expr: String,
+    on_click: impl std::borrow::Borrow<str>,
+    disabled_expr: impl std::borrow::Borrow<str>,
 ) -> Markup {
+    let on_click: &str = on_click.borrow();
+    let disabled_expr: &str = disabled_expr.borrow();
     let label = if direction == shared::POSITION_LEFT {
         shared::default_strings().nav_arrow_previous
     } else {
@@ -423,6 +510,7 @@ fn slide_nav_button(
 }
 
 #[must_use]
+/// Renders slide navigation markup.
 pub fn SlideNavigation(state_var: &str, total: i32, compact: bool) -> Markup {
     html! {
         div class=(navContainerClass(compact)) {
@@ -443,6 +531,7 @@ pub fn SlideNavigation(state_var: &str, total: i32, compact: bool) -> Markup {
 }
 
 #[must_use]
+/// Computes thumbnail class expression for the component's markup or client-side bindings.
 pub fn thumbnailClassExpression(state_var: &str, index: i32) -> String {
     format!(
         "${state_var}Current === {index} ? 'border-primary bg-primary/10 text-primary' : 'border-border bg-muted/50 text-muted-foreground hover:border-primary/50'"
@@ -450,16 +539,19 @@ pub fn thumbnailClassExpression(state_var: &str, index: i32) -> String {
 }
 
 #[must_use]
+/// Computes thumbnail click expression for the component's markup or client-side bindings.
 pub fn thumbnailClickExpression(state_var: &str, index: i32) -> String {
     format!("${state_var}Current = {index}")
 }
 
 #[must_use]
+/// Computes thumbnail aria label for the component's markup or client-side bindings.
 pub fn thumbnailAriaLabel(index: i32, label: &str) -> String {
     format!("Go to slide {}: {label}", index + 1)
 }
 
 #[must_use]
+/// Renders slide thumbnail strip markup. Emits client-side event bindings for its controls.
 pub fn SlideThumbnailStrip(props: &SlideThumbnailStripProps) -> Markup {
     html! {
         div class=(shared::build_classes(&["flex gap-2 overflow-x-auto py-2 px-1 scrollbar-thin", props.class.as_str()])) {
@@ -479,19 +571,21 @@ pub fn SlideThumbnailStrip(props: &SlideThumbnailStripProps) -> Markup {
 }
 
 #[cfg(test)]
+/// Rendering and property contract checks for this module.
 mod tests {
     use super::*;
 
     #[test]
+    /// Verifies constructors and helpers cover defaults compact full and classes.
     fn constructors_and_helpers_cover_defaults_compact_full_and_classes() {
         assert_eq!(SlidePagerProps::default().total_slides, 0);
         let default = DefaultSlidePagerProps(5);
         assert_eq!(default.total_slides, 5);
         assert_eq!(default.state_var, "currentSlide");
-        assert!(default.show_counter);
+        assert!(default.indicators.show_counter);
         assert!(default.show_arrows);
-        assert!(!default.show_dots);
-        assert!(!default.show_thumbnails);
+        assert!(!default.indicators.show_dots);
+        assert!(!default.indicators.show_thumbnails);
         assert!(default.enable_keyboard);
         assert!(!default.compact);
         assert_eq!(
@@ -519,7 +613,7 @@ mod tests {
         assert_eq!(navArrowSize(true), shared::SIZE_SM);
 
         let full = FullSlidePagerProps(7);
-        assert!(full.show_thumbnails);
+        assert!(full.indicators.show_thumbnails);
 
         let built = DefaultSlidePagerProps(2)
             .with_state_var("deck")
@@ -533,10 +627,10 @@ mod tests {
             .with_content_class("content")
             .with_attribute("data-testid", "deck");
         assert_eq!(built.state_var, "deck");
-        assert!(!built.show_counter);
-        assert!(built.show_thumbnails);
+        assert!(!built.indicators.show_counter);
+        assert!(built.indicators.show_thumbnails);
         assert!(!built.show_arrows);
-        assert!(built.show_dots);
+        assert!(built.indicators.show_dots);
         assert!(!built.enable_keyboard);
         assert!(built.compact);
         assert_eq!(built.class, "outer");
@@ -548,6 +642,7 @@ mod tests {
     }
 
     #[test]
+    /// Verifies expression helpers match datastar output.
     fn expression_helpers_match_datastar_output() {
         assert_eq!(
             buildPrevClick("deck"),
@@ -574,6 +669,7 @@ mod tests {
     }
 
     #[test]
+    /// Verifies slide panel counter navigation and thumbnails render html.
     fn slide_panel_counter_navigation_and_thumbnails_render_html() {
         let panel = SlidePanel(2, "galleryDeck", html! { "<Slide>" }).into_string();
         assert_eq!(
@@ -629,6 +725,7 @@ mod tests {
     }
 
     #[test]
+    /// Verifies slide pager renders global keyboard compact keyboard controls dots and thumbnails.
     fn slide_pager_renders_global_keyboard_compact_keyboard_controls_dots_and_thumbnails() {
         let full = SlidePager(
             &FullSlidePagerProps(2)

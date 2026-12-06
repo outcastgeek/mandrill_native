@@ -1,11 +1,15 @@
+//! Megadropdown markup, configuration, and rendering helpers.
+
 #![allow(non_snake_case)]
 
 use crate::components::{ComponentInfo, shared};
 use maud::{Markup, html};
 use std::collections::BTreeMap;
 
+/// Ordered map of named HTML attributes available to component renderers.
 type Attrs = BTreeMap<String, String>;
 
+/// Registry entries identifying the renderers exported by this module.
 pub const COMPONENTS: &[ComponentInfo] = &[
     ComponentInfo {
         family: "unstyled",
@@ -54,24 +58,29 @@ pub const COMPONENTS: &[ComponentInfo] = &[
     },
 ];
 
+/// Computes attr for the component's markup or client-side bindings.
 fn attr<'a>(attrs: &'a Attrs, name: &str) -> Option<&'a str> {
     shared::attr_value(attrs, name)
 }
 
-fn optional(value: &str) -> Option<&str> {
+/// Computes optional for the component's markup or client-side bindings.
+const fn optional(value: &str) -> Option<&str> {
     if value.is_empty() { None } else { Some(value) }
 }
 
+/// Adds class and attribute builders to each supplied property type.
 macro_rules! attrs_impl {
     ($name:ident) => {
         impl $name {
             #[must_use]
+            /// Sets `class` and returns the updated properties. Additional CSS classes merged into the rendered element's class list.
             pub fn with_class(mut self, value: impl Into<String>) -> Self {
                 self.class = value.into();
                 self
             }
 
             #[must_use]
+            /// Adds or replaces one named attribute and returns the updated properties.
             pub fn with_attribute(
                 mut self,
                 name: impl Into<String>,
@@ -82,6 +91,7 @@ macro_rules! attrs_impl {
             }
 
             #[must_use]
+            /// Builds attributes from component configuration and supplied attribute values.
             pub fn build_attributes(&self) -> Attrs {
                 self.attributes.clone()
             }
@@ -90,18 +100,28 @@ macro_rules! attrs_impl {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
+/// Configuration for rendering mega dropdown nav markup.
 pub struct MegaDropdownNavProps {
+    /// Prefix used to isolate this instance's generated signals.
     pub signal_prefix: String,
+    /// Additional CSS classes merged into the rendered element's class list.
     pub class: String,
+    /// Additional CSS classes for the backdrop element.
     pub backdrop_class: String,
+    /// Additional CSS classes for the header element.
     pub header_class: String,
+    /// Backdrop z index used when rendering this component.
     pub backdrop_z_index: String,
+    /// Header z index used when rendering this component.
     pub header_z_index: String,
+    /// Panel z index used when rendering this component.
     pub panel_z_index: String,
+    /// Additional named HTML attributes available to the renderer.
     pub attributes: Attrs,
 }
 
 impl Default for MegaDropdownNavProps {
+    /// Creates the initial property values used by this component.
     fn default() -> Self {
         Self {
             signal_prefix: String::new(),
@@ -120,27 +140,33 @@ attrs_impl!(MegaDropdownNavProps);
 
 impl MegaDropdownNavProps {
     #[must_use]
+    /// Sets `signal_prefix` and returns the updated properties. Prefix used to isolate this instance's generated signals.
     pub fn with_signal_prefix(mut self, value: impl Into<String>) -> Self {
         self.signal_prefix = value.into();
         self
     }
     #[must_use]
+    /// Computes active dropdown signal for the component's markup or client-side bindings.
     pub fn active_dropdown_signal(&self) -> String {
         prefixed_signal(&self.signal_prefix, "ActiveDropdown", "activeDropdown")
     }
     #[must_use]
+    /// Computes mobile menu signal for the component's markup or client-side bindings.
     pub fn mobile_menu_signal(&self) -> String {
         prefixed_signal(&self.signal_prefix, "MobileMenuOpen", "mobileMenuOpen")
     }
     #[must_use]
+    /// Computes expanded section signal for the component's markup or client-side bindings.
     pub fn expanded_section_signal(&self) -> String {
         prefixed_signal(&self.signal_prefix, "ExpandedSection", "expandedSection")
     }
     #[must_use]
+    /// Computes nav classes from `class`.
     pub fn build_nav_classes(&self) -> String {
         shared::build_classes(&["relative", self.class.as_str()])
     }
     #[must_use]
+    /// Computes backdrop classes from `backdrop_z_index`, `backdrop_class`.
     pub fn build_backdrop_classes(&self) -> String {
         shared::build_classes(&[
             "fixed inset-0 bg-transparent",
@@ -149,6 +175,7 @@ impl MegaDropdownNavProps {
         ])
     }
     #[must_use]
+    /// Computes header classes from `header_z_index`, `header_class`.
     pub fn build_header_classes(&self) -> String {
         shared::build_classes(&[
             "relative",
@@ -159,17 +186,26 @@ impl MegaDropdownNavProps {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
+/// Configuration for rendering mega dropdown trigger markup.
 pub struct MegaDropdownTriggerProps {
+    /// DOM identifier used to associate this element with labels and controls.
     pub id: String,
+    /// Prefix used to isolate this instance's generated signals.
     pub signal_prefix: String,
+    /// Visible label displayed alongside the component's value or control.
     pub label: String,
+    /// Additional CSS classes merged into the rendered element's class list.
     pub class: String,
+    /// Additional CSS classes for the button element.
     pub button_class: String,
+    /// Whether to display chevron.
     pub show_chevron: bool,
+    /// Additional named HTML attributes available to the renderer.
     pub attributes: Attrs,
 }
 
 impl Default for MegaDropdownTriggerProps {
+    /// Creates the initial property values with `show_chevron = true`.
     fn default() -> Self {
         Self {
             id: String::new(),
@@ -187,34 +223,41 @@ attrs_impl!(MegaDropdownTriggerProps);
 
 impl MegaDropdownTriggerProps {
     #[must_use]
+    /// Sets `id` and returns the updated properties. DOM identifier used to associate this element with labels and controls.
     pub fn with_id(mut self, value: impl Into<String>) -> Self {
         self.id = value.into();
         self
     }
     #[must_use]
+    /// Sets `label` and returns the updated properties. Visible label displayed alongside the component's value or control.
     pub fn with_label(mut self, value: impl Into<String>) -> Self {
         self.label = value.into();
         self
     }
     #[must_use]
+    /// Sets `signal_prefix` and returns the updated properties. Prefix used to isolate this instance's generated signals.
     pub fn with_signal_prefix(mut self, value: impl Into<String>) -> Self {
         self.signal_prefix = value.into();
         self
     }
     #[must_use]
+    /// Sets `show_chevron` and returns the updated properties.
     pub const fn with_show_chevron(mut self, value: bool) -> Self {
         self.show_chevron = value;
         self
     }
     #[must_use]
+    /// Computes active dropdown signal for the component's markup or client-side bindings.
     pub fn active_dropdown_signal(&self) -> String {
         prefixed_signal(&self.signal_prefix, "ActiveDropdown", "activeDropdown")
     }
     #[must_use]
+    /// Computes trigger classes from `class`.
     pub fn build_trigger_classes(&self) -> String {
         shared::build_classes(&["relative", self.class.as_str()])
     }
     #[must_use]
+    /// Computes button classes from `button_class`.
     pub fn build_button_classes(&self) -> String {
         shared::build_classes(&[
             "inline-flex items-center gap-1.5 rounded-md px-3 py-2 text-sm font-medium text-foreground hover:bg-muted",
@@ -224,20 +267,32 @@ impl MegaDropdownTriggerProps {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
+/// Configuration for rendering mega dropdown panel markup.
 pub struct MegaDropdownPanelProps {
+    /// DOM identifier used to associate this element with labels and controls.
     pub id: String,
+    /// Prefix used to isolate this instance's generated signals.
     pub signal_prefix: String,
+    /// Additional CSS classes merged into the rendered element's class list.
     pub class: String,
+    /// Additional CSS classes for the content element.
     pub content_class: String,
+    /// CSS width used to size the rendered element.
     pub width: String,
+    /// CSS max height used to size the rendered element.
     pub max_height: String,
+    /// Top offset used when rendering this component.
     pub top_offset: String,
+    /// Horizontal style used when rendering this component.
     pub horizontal_style: String,
+    /// Z index used when rendering this component.
     pub z_index: String,
+    /// Additional named HTML attributes available to the renderer.
     pub attributes: Attrs,
 }
 
 impl Default for MegaDropdownPanelProps {
+    /// Creates the initial property values used by this component.
     fn default() -> Self {
         Self {
             id: String::new(),
@@ -258,20 +313,24 @@ attrs_impl!(MegaDropdownPanelProps);
 
 impl MegaDropdownPanelProps {
     #[must_use]
+    /// Sets `id` and returns the updated properties. DOM identifier used to associate this element with labels and controls.
     pub fn with_id(mut self, value: impl Into<String>) -> Self {
         self.id = value.into();
         self
     }
     #[must_use]
+    /// Sets `signal_prefix` and returns the updated properties. Prefix used to isolate this instance's generated signals.
     pub fn with_signal_prefix(mut self, value: impl Into<String>) -> Self {
         self.signal_prefix = value.into();
         self
     }
     #[must_use]
+    /// Computes active dropdown signal for the component's markup or client-side bindings.
     pub fn active_dropdown_signal(&self) -> String {
         prefixed_signal(&self.signal_prefix, "ActiveDropdown", "activeDropdown")
     }
     #[must_use]
+    /// Computes panel classes from `width`, `max_height`, `top_offset`, `z_index`, `class`.
     pub fn build_panel_classes(&self) -> String {
         shared::build_classes(&[
             "fixed overflow-y-auto rounded-2xl border border-border bg-popover p-0 text-popover-foreground shadow-xl",
@@ -283,42 +342,63 @@ impl MegaDropdownPanelProps {
         ])
     }
     #[must_use]
+    /// Returns panel style for the current component configuration.
     pub fn build_panel_style(&self) -> String {
         self.horizontal_style.clone()
     }
     #[must_use]
+    /// Computes content classes from `content_class`.
     pub fn build_content_classes(&self) -> String {
         shared::build_classes(&["overflow-hidden rounded-2xl", self.content_class.as_str()])
     }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Default)]
+/// Configuration for rendering mega dropdown feature link markup.
 pub struct MegaDropdownFeatureLinkProps {
+    /// Title used when rendering this component.
     pub title: String,
+    /// Description used when rendering this component.
     pub description: String,
+    /// Navigation destination emitted on the rendered link.
     pub href: String,
+    /// Icon used when rendering this component.
     pub icon: String,
+    /// Additional CSS classes merged into the rendered element's class list.
     pub class: String,
+    /// Additional CSS classes for the icon element.
     pub icon_class: String,
+    /// Additional named HTML attributes available to the renderer.
     pub attributes: Attrs,
 }
 
 attrs_impl!(MegaDropdownFeatureLinkProps);
 
 #[derive(Clone, Debug, Eq, PartialEq)]
+/// Configuration for rendering mega dropdown featured card markup.
 pub struct MegaDropdownFeaturedCardProps {
+    /// Title used when rendering this component.
     pub title: String,
+    /// Subtitle used when rendering this component.
     pub subtitle: String,
+    /// Description used when rendering this component.
     pub description: String,
+    /// Icon used when rendering this component.
     pub icon: String,
+    /// Navigation destination emitted on the rendered link.
     pub href: String,
+    /// Additional CSS classes for the gradient element.
     pub gradient_class: String,
+    /// Additional CSS classes merged into the rendered element's class list.
     pub class: String,
+    /// CSS width used to size the rendered element.
     pub width: String,
+    /// Additional named HTML attributes available to the renderer.
     pub attributes: Attrs,
 }
 
 impl Default for MegaDropdownFeaturedCardProps {
+    /// Creates the initial property values used by this component.
     fn default() -> Self {
         Self {
             title: String::new(),
@@ -337,29 +417,42 @@ impl Default for MegaDropdownFeaturedCardProps {
 attrs_impl!(MegaDropdownFeaturedCardProps);
 
 #[derive(Clone, Debug, Eq, PartialEq, Default)]
+/// Value describing mega dropdown footer link in component rendering.
 pub struct MegaDropdownFooterLink {
+    /// Text used when rendering this component.
     pub text: String,
+    /// Navigation destination emitted on the rendered link.
     pub href: String,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Default)]
+/// Configuration for rendering mega dropdown footer markup.
 pub struct MegaDropdownFooterProps {
+    /// Ordered links rendered by this component.
     pub links: Vec<MegaDropdownFooterLink>,
+    /// Additional CSS classes merged into the rendered element's class list.
     pub class: String,
+    /// Additional named HTML attributes available to the renderer.
     pub attributes: Attrs,
 }
 
 attrs_impl!(MegaDropdownFooterProps);
 
 #[derive(Clone, Debug, Eq, PartialEq)]
+/// Configuration for rendering mega dropdown section markup.
 pub struct MegaDropdownSectionProps {
+    /// Title used when rendering this component.
     pub title: String,
+    /// Additional CSS classes merged into the rendered element's class list.
     pub class: String,
+    /// Grid cols used when rendering this component.
     pub grid_cols: String,
+    /// Additional named HTML attributes available to the renderer.
     pub attributes: Attrs,
 }
 
 impl Default for MegaDropdownSectionProps {
+    /// Creates the initial property values used by this component.
     fn default() -> Self {
         Self {
             title: String::new(),
@@ -373,6 +466,7 @@ impl Default for MegaDropdownSectionProps {
 attrs_impl!(MegaDropdownSectionProps);
 
 #[must_use]
+/// Computes prefixed signal for the component's markup or client-side bindings.
 pub fn prefixed_signal(prefix: &str, suffix: &str, fallback: &str) -> String {
     if prefix.is_empty() {
         fallback.to_string()
@@ -382,6 +476,7 @@ pub fn prefixed_signal(prefix: &str, suffix: &str, fallback: &str) -> String {
 }
 
 #[must_use]
+/// Computes build signals for the component's markup or client-side bindings.
 pub fn buildSignals(props: &MegaDropdownNavProps) -> String {
     if props.signal_prefix.is_empty() {
         "{mobileMenuOpen: false, activeDropdown: '', expandedSection: ''}".to_string()
@@ -394,11 +489,13 @@ pub fn buildSignals(props: &MegaDropdownNavProps) -> String {
 }
 
 #[must_use]
+/// Computes trigger mouse enter expr for the component's markup or client-side bindings.
 pub fn triggerMouseEnterExpr(props: &MegaDropdownTriggerProps) -> String {
     format!("${} = '{}'", props.active_dropdown_signal(), props.id)
 }
 
 #[must_use]
+/// Computes trigger click expr for the component's markup or client-side bindings.
 pub fn triggerClickExpr(props: &MegaDropdownTriggerProps) -> String {
     format!(
         "${0} = ${0} === '{1}' ? '' : '{1}'",
@@ -408,6 +505,7 @@ pub fn triggerClickExpr(props: &MegaDropdownTriggerProps) -> String {
 }
 
 #[must_use]
+/// Computes trigger chevron class expr for the component's markup or client-side bindings.
 pub fn triggerChevronClassExpr(props: &MegaDropdownTriggerProps) -> String {
     format!(
         "{{'rotate-180': ${} === '{}'}}",
@@ -417,11 +515,13 @@ pub fn triggerChevronClassExpr(props: &MegaDropdownTriggerProps) -> String {
 }
 
 #[must_use]
+/// Computes panel show expr for the component's markup or client-side bindings.
 pub fn panelShowExpr(props: &MegaDropdownPanelProps) -> String {
     format!("${} === '{}'", props.active_dropdown_signal(), props.id)
 }
 
 #[must_use]
+/// Renders mega dropdown nav markup. Initializes the client-side signals used by its bindings. Emits client-side event bindings for its controls.
 pub fn MegaDropdownNav(props: &MegaDropdownNavProps) -> Markup {
     let attrs = props.build_attributes();
     html! {
@@ -433,6 +533,7 @@ pub fn MegaDropdownNav(props: &MegaDropdownNavProps) -> Markup {
 }
 
 #[must_use]
+/// Renders mega dropdown trigger markup. Emits client-side event bindings for its controls.
 pub fn MegaDropdownTrigger(props: &MegaDropdownTriggerProps) -> Markup {
     let attrs = props.build_attributes();
     html! {
@@ -450,6 +551,7 @@ pub fn MegaDropdownTrigger(props: &MegaDropdownTriggerProps) -> Markup {
 }
 
 #[must_use]
+/// Renders mega dropdown panel markup.
 pub fn MegaDropdownPanel(props: &MegaDropdownPanelProps) -> Markup {
     let attrs = props.build_attributes();
     html! {
@@ -460,6 +562,7 @@ pub fn MegaDropdownPanel(props: &MegaDropdownPanelProps) -> Markup {
 }
 
 #[must_use]
+/// Renders mega dropdown feature link markup.
 pub fn MegaDropdownFeatureLink(props: &MegaDropdownFeatureLinkProps) -> Markup {
     let attrs = props.build_attributes();
     html! {
@@ -476,6 +579,7 @@ pub fn MegaDropdownFeatureLink(props: &MegaDropdownFeatureLinkProps) -> Markup {
 }
 
 #[must_use]
+/// Renders mega dropdown featured card markup.
 pub fn MegaDropdownFeaturedCard(props: &MegaDropdownFeaturedCardProps) -> Markup {
     let attrs = props.build_attributes();
     html! {
@@ -503,6 +607,7 @@ pub fn MegaDropdownFeaturedCard(props: &MegaDropdownFeaturedCardProps) -> Markup
 }
 
 #[must_use]
+/// Renders mega dropdown footer markup.
 pub fn MegaDropdownFooter(props: &MegaDropdownFooterProps) -> Markup {
     let attrs = props.build_attributes();
     html! {
@@ -516,6 +621,7 @@ pub fn MegaDropdownFooter(props: &MegaDropdownFooterProps) -> Markup {
 }
 
 #[must_use]
+/// Renders mega dropdown section markup.
 pub fn MegaDropdownSection(props: &MegaDropdownSectionProps) -> Markup {
     let attrs = props.build_attributes();
     html! {
@@ -528,6 +634,7 @@ pub fn MegaDropdownSection(props: &MegaDropdownSectionProps) -> Markup {
 }
 
 #[must_use]
+/// Renders mega dropdown two column markup.
 pub fn MegaDropdownTwoColumn(leftWidth: &str, rightWidth: &str) -> Markup {
     html! {
         div class="flex gap-6" {
@@ -538,6 +645,7 @@ pub fn MegaDropdownTwoColumn(leftWidth: &str, rightWidth: &str) -> Markup {
 }
 
 #[must_use]
+/// Renders simple mega dropdown markup.
 pub fn SimpleMegaDropdown(id: &str, label: &str, panelProps: &MegaDropdownPanelProps) -> Markup {
     html! {
         div {
@@ -559,14 +667,17 @@ pub fn SimpleMegaDropdown(id: &str, label: &str, panelProps: &MegaDropdownPanelP
 }
 
 #[cfg(test)]
+/// Rendering and property contract checks for this module.
 mod tests {
     use super::*;
 
+    /// Asserts contains in rendered HTML, reporting the output on failure.
     fn assert_contains(html: &str, expected: &str) {
         assert!(html.contains(expected), "missing `{expected}` in `{html}`");
     }
 
     #[test]
+    /// Verifies helper functions build signals and expressions.
     fn helper_functions_build_signals_and_expressions() {
         assert_eq!(
             prefixed_signal("", "ActiveDropdown", "activeDropdown"),
@@ -616,6 +727,7 @@ mod tests {
     }
 
     #[test]
+    /// Verifies nav trigger and panel render datastar attributes.
     fn nav_trigger_and_panel_render_datastar_attributes() {
         let nav = MegaDropdownNav(
             &MegaDropdownNavProps::default()
@@ -665,6 +777,7 @@ mod tests {
     }
 
     #[test]
+    /// Verifies feature card footer section and layout render.
     fn feature_card_footer_section_and_layout_render() {
         let link = MegaDropdownFeatureLink(&MegaDropdownFeatureLinkProps {
             title: "Analytics".to_string(),
@@ -723,6 +836,7 @@ mod tests {
     }
 
     #[test]
+    /// Verifies simple mega dropdown combines trigger and panel.
     fn simple_mega_dropdown_combines_trigger_and_panel() {
         let output =
             SimpleMegaDropdown("lxp", "Learning", &MegaDropdownPanelProps::default()).into_string();

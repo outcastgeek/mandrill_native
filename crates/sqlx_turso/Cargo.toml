@@ -18,7 +18,6 @@ default = [
     "mac_address",
     "macros",
     "migrate",
-    "mimalloc",
     "offline",
     "runtime-tokio",
     "rust_decimal",

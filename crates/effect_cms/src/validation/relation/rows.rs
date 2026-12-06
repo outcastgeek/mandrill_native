@@ -43,7 +43,7 @@ pub struct RelationRowInput {
 }
 
 /// The decoded transport input for one relation validation.
-#[derive(Clone, Default)]
+#[derive(Default)]
 pub struct RelationValidationInput {
     /// The request whose cancellation source gates each validation step.
     pub request: Option<Request>,
@@ -63,7 +63,27 @@ pub struct RelationValidationInput {
     pub rows: Vec<RelationRowInput>,
 }
 
+impl RelationValidationInput {
+    ///
+    /// # Errors
+    /// Returns a memory error if the optional request owner cannot be retained. The original input remains unchanged.
+    pub fn try_clone(&self) -> Result<Self, effect::memory::MemoryError> {
+        let request = self.request.as_ref().map(Request::try_clone).transpose()?;
+        Ok(Self {
+            request,
+            source: self.source.clone(),
+            relation: self.relation.clone(),
+            source_id: self.source_id.clone(),
+            revision: self.revision.clone(),
+            operation: self.operation.clone(),
+            save_mode: self.save_mode.clone(),
+            rows: self.rows.clone(),
+        })
+    }
+}
+
 impl fmt::Debug for RelationValidationInput {
+    /// Show request presence, relation metadata, and row count without dumping the request or row values.
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter
             .debug_struct("RelationValidationInput")
@@ -99,13 +119,25 @@ pub struct RelationRowIssue {
 #[derive(Debug)]
 pub enum RelationValidationCause<E> {
     /// The consumer's expected failure value.
-    Consumer(E),
+    Consumer(
+        /// Original expected failure from the consumer.
+        E,
+    ),
     /// A registered source definition was absent.
-    Definition(UnknownResourceKind),
+    Definition(
+        /// Missing source resource kind reported by lookup.
+        UnknownResourceKind,
+    ),
     /// A named relation declaration was refused.
-    Relation(RelationError),
+    Relation(
+        /// Reason the relation declaration was not accepted.
+        RelationError,
+    ),
     /// An owner contract violation, with its message text.
-    Message(String),
+    Message(
+        /// Human-readable owner contract diagnostic.
+        String,
+    ),
     /// The request's cancellation source was requested.
     ///
     /// The token is boolean: it does not establish whether the caller cancelled or a
@@ -114,6 +146,7 @@ pub enum RelationValidationCause<E> {
 }
 
 impl<E: fmt::Display> fmt::Display for RelationValidationCause<E> {
+    /// Render the original validation failure or the cancellation diagnostic.
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Consumer(error) => fmt::Display::fmt(error, formatter),
@@ -128,6 +161,7 @@ impl<E: fmt::Display> fmt::Display for RelationValidationCause<E> {
 impl<E: fmt::Debug + fmt::Display + std::error::Error + 'static> std::error::Error
     for RelationValidationCause<E>
 {
+    /// Expose the consumer, source definition, or relation error when present.
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Consumer(error) => Some(error),
@@ -141,10 +175,12 @@ impl<E: fmt::Debug + fmt::Display + std::error::Error + 'static> std::error::Err
 /// A relation-validation constructor or observation contract refusal.
 #[derive(Debug)]
 pub struct RelationValidationContractError {
+    /// Owned refusal diagnostic for a validation constructor or observation.
     message: String,
 }
 
 impl RelationValidationContractError {
+    /// Retain a diagnostic explaining why the validation contract refused the operation.
     pub(crate) fn new(message: impl Into<String>) -> Self {
         Self {
             message: message.into(),
@@ -153,12 +189,13 @@ impl RelationValidationContractError {
 
     /// The refusal message.
     #[must_use]
-    pub fn message(&self) -> &str {
+    pub const fn message(&self) -> &str {
         self.message.as_str()
     }
 }
 
 impl fmt::Display for RelationValidationContractError {
+    /// Write the refusal diagnostic verbatim.
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter.write_str(self.message.as_str())
     }
@@ -168,17 +205,25 @@ impl std::error::Error for RelationValidationContractError {}
 
 /// The admitted relation rows payload.
 pub(super) struct RelationRowsValue {
+    /// Request supplying cancellation and extensions to the validation workflow.
     pub(super) request: Request,
+    /// Checked descriptor of the relation being validated.
     pub(super) descriptor: ResourceRelationDescriptor,
+    /// Identity of the source record whose relations are being edited.
     pub(super) source_id: String,
+    /// Source record revision submitted with the draft.
     pub(super) revision: String,
+    /// Requested operation for the relation rows.
     pub(super) operation: String,
+    /// Requested save policy for the submitted rows.
     pub(super) save_mode: String,
+    /// Decoded row values admitted as validation input.
     pub(super) rows: Vec<RelationRowInput>,
 }
 
 impl RelationRowsValue {
-    pub(super) fn new(
+    /// Capture the admitted request, descriptor, revision, operation, save mode, and rows.
+    pub(super) const fn new(
         request: Request,
         descriptor: ResourceRelationDescriptor,
         source_id: String,
@@ -204,16 +249,24 @@ impl RelationRowsValue {
 /// The draft remains user input until those validators accept it.
 #[derive(Clone, Default)]
 pub struct RelationRowsDraft {
+    /// Shared admitted payload, absent on a default draft.
     value: Option<Arc<RelationRowsValue>>,
 }
 
 impl RelationRowsDraft {
-    pub(super) fn from_value(value: Arc<RelationRowsValue>) -> Self {
+    /// Wrap an admitted value as a detached draft view.
+    pub(super) const fn from_value(value: Arc<RelationRowsValue>) -> Self {
         Self { value: Some(value) }
     }
 
-    pub(super) fn value(&self) -> Option<&Arc<RelationRowsValue>> {
+    /// Borrow the shared admitted value when the draft has one.
+    pub(super) const fn value(&self) -> Option<&Arc<RelationRowsValue>> {
         self.value.as_ref()
+    }
+
+    /// Take ownership of the shared admitted value when present.
+    pub(super) fn into_value(self) -> Option<Arc<RelationRowsValue>> {
+        self.value
     }
 
     /// Whether this draft was admitted by the owner's decode stage.
@@ -283,6 +336,7 @@ impl RelationRowsDraft {
 }
 
 impl PartialEq for RelationRowsDraft {
+    /// Compare admitted drafts by allocation identity and empty drafts by equality.
     fn eq(&self, other: &Self) -> bool {
         match (self.value.as_ref(), other.value.as_ref()) {
             (None, None) => true,
@@ -295,6 +349,7 @@ impl PartialEq for RelationRowsDraft {
 impl Eq for RelationRowsDraft {}
 
 impl fmt::Debug for RelationRowsDraft {
+    /// Show draft validity, metadata, and row count without exposing the row values.
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter
             .debug_struct("RelationRowsDraft")
@@ -309,18 +364,23 @@ impl fmt::Debug for RelationRowsDraft {
 
 /// One execution owner for a validated relation-rows value.
 pub(super) struct RelationValidationExecution {
+    /// Exact admitted value this execution owner may authorize.
     owner: Arc<RelationRowsValue>,
+    /// Atomic flag recording whether the single execution claim was consumed.
     used: AtomicBool,
 }
 
 /// Rows accepted by the complete relation-validation sequence.
 #[derive(Clone, Default)]
 pub struct ValidatedRelationRows {
+    /// Shared row payload that passed the complete validation sequence.
     value: Option<Arc<RelationRowsValue>>,
+    /// Execution owner that authorizes a single mutation preparation.
     execution: Option<Arc<RelationValidationExecution>>,
 }
 
 impl ValidatedRelationRows {
+    /// Accept validated rows with a fresh unused execution owner.
     pub(super) fn accept(value: Arc<RelationRowsValue>) -> Self {
         let execution = Arc::new(RelationValidationExecution {
             owner: Arc::clone(&value),
@@ -346,9 +406,7 @@ impl ValidatedRelationRows {
     #[must_use]
     pub fn draft(&self) -> RelationRowsDraft {
         match self.value.as_ref() {
-            Some(value) if self.is_valid() => {
-                RelationRowsDraft::from_value(Arc::clone(value))
-            }
+            Some(value) if self.is_valid() => RelationRowsDraft::from_value(Arc::clone(value)),
             _ => RelationRowsDraft::default(),
         }
     }
@@ -368,9 +426,7 @@ impl ValidatedRelationRows {
         if !self.is_valid() {
             return None;
         }
-        let (Some(value), Some(execution)) =
-            (self.value.as_ref(), self.execution.as_ref())
-        else {
+        let (Some(value), Some(execution)) = (self.value.as_ref(), self.execution.as_ref()) else {
             return None;
         };
         if execution.used.swap(true, Ordering::SeqCst) {
@@ -384,6 +440,7 @@ impl ValidatedRelationRows {
 }
 
 impl fmt::Debug for ValidatedRelationRows {
+    /// Display acceptance and row count without exposing payloads.
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter
             .debug_struct("ValidatedRelationRows")
@@ -396,7 +453,9 @@ impl fmt::Debug for ValidatedRelationRows {
 /// A one-shot claim on one validated relation-rows execution owner.
 #[derive(Clone, Default)]
 pub struct RelationRowsClaim {
+    /// Validated payload associated with the claimed execution owner.
     value: Option<Arc<RelationRowsValue>>,
+    /// Execution owner whose one permitted claim has been consumed.
     execution: Option<Arc<RelationValidationExecution>>,
 }
 
@@ -414,15 +473,14 @@ impl RelationRowsClaim {
     #[must_use]
     pub fn draft(&self) -> RelationRowsDraft {
         match self.value.as_ref() {
-            Some(value) if self.is_valid() => {
-                RelationRowsDraft::from_value(Arc::clone(value))
-            }
+            Some(value) if self.is_valid() => RelationRowsDraft::from_value(Arc::clone(value)),
             _ => RelationRowsDraft::default(),
         }
     }
 }
 
 impl fmt::Debug for RelationRowsClaim {
+    /// Display whether the claim belongs to its consumed execution owner.
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter
             .debug_struct("RelationRowsClaim")
@@ -433,13 +491,17 @@ impl fmt::Debug for RelationRowsClaim {
 
 /// Rows the owner rejected.
 pub struct RelationRowsRejected<E> {
+    /// Original decoded rows retained as rejection evidence.
     rows: Vec<RelationRowInput>,
+    /// Validation issues in their recorded order.
     issues: Vec<RelationRowIssue>,
+    /// Optional explanation of the validation rejection.
     cause: Option<RelationValidationCause<E>>,
 }
 
 impl<E> RelationRowsRejected<E> {
-    pub(super) fn new(
+    /// Retain rejected rows, ordered issues, and any diagnostic cause.
+    pub(super) const fn new(
         rows: Vec<RelationRowInput>,
         issues: Vec<RelationRowIssue>,
         cause: Option<RelationValidationCause<E>>,
@@ -465,12 +527,13 @@ impl<E> RelationRowsRejected<E> {
 
     /// The rejection cause, when one was recorded.
     #[must_use]
-    pub fn cause(&self) -> Option<&RelationValidationCause<E>> {
+    pub const fn cause(&self) -> Option<&RelationValidationCause<E>> {
         self.cause.as_ref()
     }
 }
 
 impl<E> fmt::Debug for RelationRowsRejected<E> {
+    /// Display row count, issues, and cause presence without requiring a printable consumer error.
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter
             .debug_struct("RelationRowsRejected")
@@ -484,9 +547,15 @@ impl<E> fmt::Debug for RelationRowsRejected<E> {
 /// The closed relation-validation outcome.
 pub enum RelationValidationOutcome<E> {
     /// The rows were accepted.
-    Accepted(ValidatedRelationRows),
+    Accepted(
+        /// Accepted rows and their validation state.
+        ValidatedRelationRows,
+    ),
     /// The owner rejected the rows.
-    Rejected(RelationRowsRejected<E>),
+    Rejected(
+        /// Details retained for rows rejected by the owner.
+        RelationRowsRejected<E>,
+    ),
 }
 
 impl<E> RelationValidationOutcome<E> {
@@ -501,7 +570,7 @@ impl<E> RelationValidationOutcome<E> {
 
     /// The rejection cause, absent for an accepted outcome.
     #[must_use]
-    pub fn cause(&self) -> Option<&RelationValidationCause<E>> {
+    pub const fn cause(&self) -> Option<&RelationValidationCause<E>> {
         match self {
             Self::Accepted(_) => None,
             Self::Rejected(rejected) => rejected.cause(),
@@ -510,6 +579,7 @@ impl<E> RelationValidationOutcome<E> {
 }
 
 impl<E> fmt::Debug for RelationValidationOutcome<E> {
+    /// Display the accepted or rejected branch using its bounded debug view.
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Accepted(accepted) => formatter

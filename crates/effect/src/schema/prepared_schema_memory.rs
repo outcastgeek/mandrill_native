@@ -31,13 +31,20 @@ pub struct PreparedSchemaMemoryDemand {
 }
 /// A narrow owner of the same four pools, sharing the one actual writer pool.
 pub struct PreparedSchemaMemory {
+    /// Selected counting/direct writer pool; its capacity is independent of parser document storage.
     writers: Arc<PreparedJsonWriterPool>,
+    /// Selected prepared representation and issue-counting scratch, admitted independently of output backing.
     validation: Arc<PreparedJsonValidationPool>,
+    /// Shared prepared parser pool retaining complete managed input/output documents.
     parser: Arc<PreparedJsonParserPool>,
+    /// Selected invocation-root and immutable path-snapshot pool.
     contexts: Arc<PreparedParseContextPool>,
 }
 impl PreparedSchemaMemoryCapacity {
     /// Compute pool backing once; caller-supplied frame pool and outer Arc are separate.
+    ///
+    /// # Errors
+    /// Returns a memory error if any component layout or combined memory/control demand overflows.
     pub fn demand(self) -> Result<PreparedSchemaMemoryDemand, MemoryError> {
         let context = self.contexts.demand()?;
         let region_bytes = self
@@ -65,6 +72,9 @@ impl PreparedSchemaMemoryCapacity {
 }
 impl PreparedSchemaMemory {
     /// Prepare four pools in one selected region; no runtime or provider is selected.
+    ///
+    /// # Errors
+    /// Returns a memory error if the selected region or supplied frames cannot prepare the schema pools.
     pub fn prepare(
         memory: &PreparedMemory<'static>,
         region: RegionId,
@@ -74,6 +84,9 @@ impl PreparedSchemaMemory {
         Self::prepare_inner(memory, region, capacity, frames, None)
     }
     /// Prepare the same four pools and select independently prepared issue backing.
+    ///
+    /// # Errors
+    /// Returns a memory error if the selected region or supplied frames cannot prepare the schema pools.
     pub fn prepare_with_issues(
         memory: &PreparedMemory<'static>,
         region: RegionId,
@@ -83,6 +96,7 @@ impl PreparedSchemaMemory {
     ) -> Result<Self, MemoryError> {
         Self::prepare_inner(memory, region, capacity, frames, Some(issues))
     }
+    /// Prepares the shared writer/parser/validation/context owners using the explicitly supplied frame and issue authority.
     fn prepare_inner(
         memory: &PreparedMemory<'static>,
         region: RegionId,

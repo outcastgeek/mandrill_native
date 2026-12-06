@@ -25,9 +25,9 @@
 
 use chrono::{DateTime, NaiveDate, NaiveDateTime, Utc};
 use effect::memory::{Buffer, MemoryError};
+use serde::Serialize;
 use std::num::NonZeroUsize;
 use std::ops::ControlFlow;
-use serde::Serialize;
 
 use crate::byte_text::BufferWriter;
 use crate::definitions::{Registry, ResourceDefinition, ResourceKind, SitemapChangeFrequency};
@@ -42,7 +42,10 @@ pub struct SitemapEntryVM {
     #[serde(rename = "RouteName")]
     pub route_name: String,
     /// The declared change frequency.
-    #[serde(rename = "ChangeFrequency", serialize_with = "serialize_change_frequency")]
+    #[serde(
+        rename = "ChangeFrequency",
+        serialize_with = "serialize_change_frequency"
+    )]
     pub change_frequency: SitemapChangeFrequency,
     /// The declared priority.
     #[serde(rename = "Priority")]
@@ -108,21 +111,34 @@ pub fn definition_sitemap_index(definitions_list: &[ResourceDefinition]) -> Site
 #[derive(Debug)]
 pub enum SitemapWriteError {
     /// The prepared output buffer was unavailable or could not fit the document.
-    Memory(MemoryError),
+    Memory(
+        /// Memory error writing the index to prepared storage.
+        MemoryError,
+    ),
     /// Another contributing definition exceeded the configured index length.
-    EntryLimit { maximum: NonZeroUsize },
+    EntryLimit {
+        /// Maximum number of contributing definitions accepted by the index.
+        maximum: NonZeroUsize,
+    },
     /// The configured validator needs the mutable owned index model.
     OwnedIndexValidator,
     /// The native JSON adapter failed independently of the prepared buffer limit.
-    Encoding(serde_json::Error),
+    Encoding(
+        /// Encoding error from the native document adapter.
+        serde_json::Error,
+    ),
 }
 
 impl std::fmt::Display for SitemapWriteError {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Memory(error) => error.fmt(formatter),
-            Self::EntryLimit { maximum } => write!(formatter, "sitemap index exceeds {maximum} entries"),
-            Self::OwnedIndexValidator => formatter.write_str("sitemap validator requires an owned index"),
+            Self::EntryLimit { maximum } => {
+                write!(formatter, "sitemap index exceeds {maximum} entries")
+            }
+            Self::OwnedIndexValidator => {
+                formatter.write_str("sitemap validator requires an owned index")
+            }
             Self::Encoding(error) => error.fmt(formatter),
         }
     }
@@ -171,6 +187,9 @@ fn append_sitemap_entry(
 /// Entries retain registration order and ordinary JSON field names. The caller's
 /// original output prefix survives refusal or unwind, and no index vector or
 /// detached definition copy is constructed by this writer.
+///
+/// # Errors
+/// Returns an entry-limit or output-capacity error. Failure restores the original output prefix.
 pub fn write_sitemap_index(
     registry: &dyn Registry,
     maximum_entries: NonZeroUsize,
@@ -178,34 +197,42 @@ pub fn write_sitemap_index(
 ) -> Result<(), SitemapWriteError> {
     let start = output.len();
     let mut output = std::mem::DropGuard::new(output, move |output| output.truncate(start));
-    output.extend_from_slice(b"{\"Entries\":[").map_err(SitemapWriteError::Memory)?;
+    output
+        .extend_from_slice(b"{\"Entries\":[")
+        .map_err(SitemapWriteError::Memory)?;
     let mut count = 0;
     let mut failure = None;
-    let _ = registry.visit_prepared_definitions(&mut |definition| {
-        if !definition.sitemap.enabled || definition.sitemap.route_name.trim().is_empty() {
-            return ControlFlow::Continue(());
-        }
-        if count == maximum_entries.get() {
-            failure = Some(SitemapWriteError::EntryLimit { maximum: maximum_entries });
-            return ControlFlow::Break(());
-        }
-        if count != 0
-            && let Err(error) = output.extend_from_slice(b",")
-        {
-            failure = Some(SitemapWriteError::Memory(error));
-            return ControlFlow::Break(());
-        }
-        if let Err(error) = append_sitemap_entry(&mut output, definition) {
-            failure = Some(error);
-            return ControlFlow::Break(());
-        }
-        count += 1;
-        ControlFlow::Continue(())
-    }).map_err(SitemapWriteError::Memory)?;
+    let _ = registry
+        .visit_prepared_definitions(&mut |definition| {
+            if !definition.sitemap.enabled || definition.sitemap.route_name.trim().is_empty() {
+                return ControlFlow::Continue(());
+            }
+            if count == maximum_entries.get() {
+                failure = Some(SitemapWriteError::EntryLimit {
+                    maximum: maximum_entries,
+                });
+                return ControlFlow::Break(());
+            }
+            if count != 0
+                && let Err(error) = output.extend_from_slice(b",")
+            {
+                failure = Some(SitemapWriteError::Memory(error));
+                return ControlFlow::Break(());
+            }
+            if let Err(error) = append_sitemap_entry(&mut output, definition) {
+                failure = Some(error);
+                return ControlFlow::Break(());
+            }
+            count += 1;
+            ControlFlow::Continue(())
+        })
+        .map_err(SitemapWriteError::Memory)?;
     if let Some(error) = failure {
         return Err(error);
     }
-    output.extend_from_slice(b"]}").map_err(SitemapWriteError::Memory)?;
+    output
+        .extend_from_slice(b"]}")
+        .map_err(SitemapWriteError::Memory)?;
     let _ = std::mem::DropGuard::dismiss(output);
     Ok(())
 }
@@ -232,15 +259,12 @@ pub fn normalize_sitemap_lastmod(value: &str) -> String {
     if value.is_empty() {
         return String::new();
     }
-    if let Ok(date) = NaiveDate::parse_from_str(value, "%Y-%m-%d") {
-        if date.format("%Y-%m-%d").to_string() == value {
-            return value.to_owned();
-        }
+    if let Ok(date) = NaiveDate::parse_from_str(value, "%Y-%m-%d")
+        && date.format("%Y-%m-%d").to_string() == value
+    {
+        return value.to_owned();
     }
-    match parse_sitemap_date_time(value) {
-        Some(parsed) => format_utc_date_time(parsed),
-        None => String::new(),
-    }
+    parse_sitemap_date_time(value).map_or_else(String::new, format_utc_date_time)
 }
 
 /// Format an instant as a sitemap calendar date.
@@ -342,7 +366,7 @@ fn rfc3339_shape(value: &str) -> bool {
         return false;
     }
     let mut index = 19;
-    if matches!(bytes.get(index), Some(&b'.') | Some(&b',')) {
+    if matches!(bytes.get(index), Some(&b'.' | &b',')) {
         index += 1;
         let digits_start = index;
         while matches!(bytes.get(index), Some(byte) if byte.is_ascii_digit()) {
@@ -354,7 +378,7 @@ fn rfc3339_shape(value: &str) -> bool {
     }
     match bytes.get(index) {
         Some(&b'Z') => index.checked_add(1) == Some(bytes.len()),
-        Some(&b'+') | Some(&b'-') => {
+        Some(&b'+' | &b'-') => {
             bytes.len() == index.saturating_add(6)
                 && two_digits(bytes, index + 1).is_some()
                 && bytes.get(index + 3) == Some(&b':')

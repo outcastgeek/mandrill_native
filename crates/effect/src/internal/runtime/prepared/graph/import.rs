@@ -1,6 +1,13 @@
 //! Dynamically selected, physically admitted prepared-run imports. Type erasure
 //! is the existing Step/Once storage, not an ordinary Effect/System interpreter.
-use super::*;
+use super::{
+    Bytes, Consume, Continuation, Defect, Demand, Description, Environment, Exit, Finish,
+    FramePool, FrameReservation, MemoryError, Once, PhantomData, PreparedInvocation,
+    PreparedMemory, PreparedOutput, PreparedOutputOwnerReservation, PreparedRunContext, RegionId,
+    Spec, Step, Transition, bind, output_origin_reserve, output_origin_shape, output_owner_shape,
+};
+/// Import of native work under a selected environment.
+///
 #[path = "import_environment.rs"]
 mod environment;
 use crate::PreparedCancellationWait;
@@ -12,49 +19,79 @@ use std::future::Future;
 use std::pin::Pin;
 use std::task::{Context, Poll};
 
+/// Type relationship retained by an imported native description.
 type ImportTypes<A, E, R> = fn() -> (A, E, R);
-pub struct Import<A, E, R, const KEY: u64>(PhantomData<ImportTypes<A, E, R>>);
+/// Description importing a selected native program into the prepared graph protocol.
+pub struct Import<A, E, R, const KEY: u64>(
+    /// Tracks the imported description's value, error, and environment types.
+    PhantomData<ImportTypes<A, E, R>>,
+);
+/// Import the selected native callback as a prepared description.
 #[must_use]
 pub fn import<A: Send + 'static, E: Send + 'static, R: Send + Sync + 'static, const KEY: u64>()
 -> Import<A, E, R, KEY> {
     Import(PhantomData)
 }
+/// Reserved context and completion state for an imported program.
 pub struct ImportAdmission<
     A: Send + 'static,
     E: Send + 'static,
     R: Send + Sync + 'static,
     V: Send + 'static,
 > {
+    /// Concrete operation to execute or retain through settlement.
     operation: FrameReservation<'static, Operation<A, E, R, V>>,
+    /// Future retained until the active step can make progress.
     pending: FrameReservation<'static, Imported<A, E, V>>,
+    /// Source operation or backing from which this transition derives.
     source: ConstructionValue<PreparedInvocation<A, E>>,
+    /// Retained ownership that outlives the active execution phase.
     ownership: PreparedOutputOwnerReservation<PreparedOutput<A, E>, V, E>,
+    /// Cancellation source or link selected for this operation.
     cancellation: PreparedCancellationWait<V, E>,
+    /// Execution context retained across this operation.
     context: PreparedRunContext<V, E>,
 }
+/// Retained operation and controls needed for the next runtime transition.
 struct Operation<A: Send + 'static, E: Send + 'static, R: Send + Sync + 'static, V: Send + 'static>
 {
+    /// Future retained until the active step can make progress.
     pending: FrameReservation<'static, Imported<A, E, V>>,
+    /// Source operation or backing from which this transition derives.
     source: ConstructionValue<PreparedInvocation<A, E>>,
+    /// Retained ownership that outlives the active execution phase.
     ownership: PreparedOutputOwnerReservation<PreparedOutput<A, E>, V, E>,
+    /// Cancellation source or link selected for this operation.
     cancellation: PreparedCancellationWait<V, E>,
+    /// Continuation that receives the completed operation outcome.
     finish: Finish<A, E>,
+    /// Execution context retained across this operation.
     context: PreparedRunContext<V, E>,
+    /// Tracks type relationships without storing an additional value.
     marker: PhantomData<fn() -> R>,
 }
+/// Owns a value received from the selected input or environment.
 struct Imported<A: Send + 'static, E: Send + 'static, V: Send + 'static> {
+    /// Source operation or backing from which this transition derives.
     source: Option<PreparedInvocation<A, E>>,
+    /// Trace and instrumentation selected while polling this operation.
     poll_context: crate::internal::runtime::PollContext,
+    /// Retained ownership that outlives the active execution phase.
     ownership: Option<PreparedOutputOwnerReservation<PreparedOutput<A, E>, V, E>>,
+    /// Cancellation source or link selected for this operation.
     cancellation: PreparedCancellationWait<V, E>,
+    /// Continuation that receives the completed operation outcome.
     finish: Option<Finish<A, E>>,
+    /// Execution context retained across this operation.
     context: PreparedRunContext<V, E>,
 }
 // Only separately stored Step payloads are pinned. These are movable control
 // handles; no projection ever pins the aggregate or its Option bookkeeping.
 impl<A: Send, E: Send, V: Send> Unpin for Imported<A, E, V> {}
 impl<A: Send, E: Send, V: Send> Future for Imported<A, E, V> {
+    /// Value returned when the operation completes.
     type Output = Step;
+    /// Poll the active state, retaining unfinished work for the next wake.
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Step> {
         let this = self.get_mut();
         let cancel = Pin::new(&mut this.cancellation).poll(cx).is_ready();
@@ -70,7 +107,7 @@ impl<A: Send, E: Send, V: Send> Future for Imported<A, E, V> {
             output,
             ..
         } = source;
-        if poll_drive(
+        match poll_drive(
             step,
             context,
             &mut this.poll_context,
@@ -80,11 +117,13 @@ impl<A: Send, E: Send, V: Send> Future for Imported<A, E, V> {
                 output.root.store(context.publish(value));
             },
             cx,
-        )
-        .is_pending()
-        {
-            this.context.acknowledge_clock();
-            return Poll::Pending;
+        ) {
+            Poll::Pending => {
+                this.context.acknowledge_clock();
+                return Poll::Pending;
+            }
+            Poll::Ready(Ok(())) => {}
+            Poll::Ready(Err(defect)) => output.root.store(context.publish(Exit::Die(defect))),
         }
         let (Some(source), Some(ownership), Some(finish)) = (
             this.source.take(),
@@ -107,24 +146,22 @@ impl<A: Send, E: Send, V: Send> Future for Imported<A, E, V> {
     }
 }
 impl<A: Send, E: Send, R: Send + Sync, V: Send> Consume<(), Step> for Operation<A, E, R, V> {
+    /// Consume this retained state and perform its typed handoff.
     fn consume(self, (): ()) -> Step {
         self.context
             .root
             .contexts
             .protected_failure(self.context.id, false);
-        let source = match self.source.take() {
-            Ok(source) => source,
+        let Ok(source) = self.source.take() else {
             // Native preflight verifies every vacancy BEFORE graph factories;
             // a missing affine value is an engine/construction contract defect,
             // not an unreported late capacity refusal in business E.
-            Err(_) => {
-                return self
-                    .finish
-                    .call(Exit::Die(Defect::from(
-                        crate::LibraryDefect::PreparedConstructionUnbound,
-                    )))
-                    .unwrap_or(Step::Done);
-            }
+            return self
+                .finish
+                .call(Exit::Die(Defect::from(
+                    crate::LibraryDefect::PreparedConstructionUnbound,
+                )))
+                .unwrap_or(Step::Done);
         };
         let poll_context = source.context.poll_context();
         Step::Suspended(Pending::prepared(
@@ -147,11 +184,17 @@ impl<A: Send + 'static, E: Send + 'static, R: Send + Sync + 'static, const KEY: 
 impl<A: Send + 'static, E: Send + 'static, R: Send + Sync + 'static, const KEY: u64> Spec
     for Import<A, E, R, KEY>
 {
+    /// Success value produced by this description.
     type Value = A;
+    /// Expected failure type carried by this description.
     type Error = E;
+    /// Environment required by this description.
     type Env = R;
+    /// Reusable provisioned backing required by this description.
     type Storage = ();
+    /// Per-invocation ownership reserved before dispatch.
     type Admission<V: Send + 'static> = ImportAdmission<A, E, R, V>;
+    /// Provision reusable backing for the selected invocation capacity.
     fn provision<V: Send + 'static>(
         _memory: &PreparedMemory<'static>,
         _region: RegionId,
@@ -162,15 +205,18 @@ impl<A: Send + 'static, E: Send + 'static, R: Send + Sync + 'static, const KEY: 
         let _ = cleanup;
         Ok(())
     }
+    /// Count the finalizer entries needed from the enclosing scope.
     fn scope_finalizers() -> Result<usize, MemoryError> {
         Ok(0)
     }
+    /// Compute the concrete per-invocation storage demand for this description.
     fn shape<V: Send + 'static>() -> Result<Demand, MemoryError> {
         Demand::cell::<Operation<A, E, R, V>>(false)
             .add(Demand::cell::<Imported<A, E, V>>(false))?
             .add(output_owner_shape::<PreparedOutput<A, E>, V, E>())?
             .add(output_origin_shape::<R, V, E>())
     }
+    /// Admit the operation using the enclosing scope and its cleanup context.
     fn reserve_scoped<V: Send + 'static>(
         frames: &FramePool<'static>,
         storage: &(),
@@ -181,6 +227,7 @@ impl<A: Send + 'static, E: Send + 'static, R: Send + Sync + 'static, const KEY: 
     ) -> Result<Self::Admission<V>, MemoryError> {
         Self::reserve(frames, storage, environment, context)
     }
+    /// Reserve the concrete backing needed to admit this operation.
     fn reserve<V: Send + 'static>(
         frames: &FramePool<'static>,
         _storage: &(),
@@ -211,6 +258,7 @@ impl<A: Send + 'static, E: Send + 'static, R: Send + Sync + 'static, const KEY: 
             .map_err(|(error, _)| error)?;
         Ok(admission)
     }
+    /// Start the description with its matching admission and result continuation.
     fn dispatch<V: Send + 'static>(
         self,
         admission: Self::Admission<V>,

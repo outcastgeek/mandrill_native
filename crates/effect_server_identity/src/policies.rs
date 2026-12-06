@@ -8,6 +8,10 @@ pub trait PolicySlot {
     /// Actual selected service type; absent policy is uninhabited.
     type Service;
     /// Borrow the exact selected generation or return precise missing policy.
+    ///
+    /// # Errors
+    ///
+    /// Propagates the selected policy slot error, including a missing-policy selection.
     fn selected_policy(&self, name: &'static str) -> Result<&Self::Service, IdentityError>;
 }
 
@@ -16,6 +20,10 @@ pub trait TokenSelection {
     /// Actual application-selected native provider or registry composition.
     type Provider: Send + Sync;
     /// Missing selection remains an expected configuration result.
+    ///
+    /// # Errors
+    ///
+    /// Propagates the selected policy slot error, including a missing-policy selection.
     fn token_provider(&self) -> Result<&Self::Provider, IdentityError>;
 }
 /// Borrow the selected native passkey relying-party policy.
@@ -23,6 +31,10 @@ pub trait PasskeySelection {
     /// Actual trusted RP/origin/verification selector.
     type Policy: Send + Sync;
     /// Never derive weaker settings from caller-supplied assurance fields.
+    ///
+    /// # Errors
+    ///
+    /// Propagates the selected policy slot error, including a missing-policy selection.
     fn passkey_policy(&self) -> Result<&Self::Policy, IdentityError>;
 }
 /// Borrow the selected native email confirmation provider.
@@ -30,6 +42,10 @@ pub trait EmailSelection {
     /// Actual native purpose-bound provider.
     type Provider: Send + Sync;
     /// Preserve absence instead of instantiating a default token format.
+    ///
+    /// # Errors
+    ///
+    /// Propagates the selected policy slot error, including a missing-policy selection.
     fn email_provider(&self) -> Result<&Self::Provider, IdentityError>;
 }
 /// Borrow the selected external protocol verifier.
@@ -37,6 +53,10 @@ pub trait ExternalSelection {
     /// Actual application-owned external evidence verifier.
     type Verifier: Send + Sync;
     /// Verification configuration is retained once by D18.
+    ///
+    /// # Errors
+    ///
+    /// Propagates the selected policy slot error, including a missing-policy selection.
     fn external_verifier(&self) -> Result<&Self::Verifier, IdentityError>;
 }
 /// Borrow the selected server-backed browser context service.
@@ -44,6 +64,10 @@ pub trait BrowserSelection {
     /// Actual native origin/CSRF/pending context implementation.
     type Browser: Send + Sync;
     /// Preserve explicit browser-mode selection.
+    ///
+    /// # Errors
+    ///
+    /// Propagates the selected policy slot error, including a missing-policy selection.
     fn browser_security(&self) -> Result<&Self::Browser, IdentityError>;
 }
 /// Borrow the selected native cookie/ticket service.
@@ -51,6 +75,10 @@ pub trait TicketSelection {
     /// Actual native session service, selected independently of stored mode.
     type Service: Send + Sync;
     /// Native services remain retained provider generations.
+    ///
+    /// # Errors
+    ///
+    /// Propagates the selected policy slot error, including a missing-policy selection.
     fn ticket_service(&self) -> Result<&Self::Service, IdentityError>;
 }
 /// Borrow the selected native factor verifier for verified enrollment.
@@ -58,6 +86,10 @@ pub trait AuthenticatorSelection {
     /// Actual native provider over a current borrowed authenticator context.
     type Provider: Send + Sync;
     /// Missing factor selection never silently enables MFA.
+    ///
+    /// # Errors
+    ///
+    /// Propagates the selected policy slot error, including a missing-policy selection.
     fn authenticator_provider(&self) -> Result<&Self::Provider, IdentityError>;
 }
 /// Borrow the selected native principal construction policy.
@@ -65,6 +97,10 @@ pub trait PrincipalSelection {
     /// Actual factory composition over scoped native current-user sources.
     type Principal: Send + Sync;
     /// Preserve the retained claim mapping and actual native sources.
+    ///
+    /// # Errors
+    ///
+    /// Propagates the selected policy slot error, including a missing-policy selection.
     fn principal_policy(&self) -> Result<&Self::Principal, IdentityError>;
 }
 impl<Pw, At: PolicySlot, Ex, Pk, Em, Br, Re, Va, No, Pr, To, Ti, Kr> AuthenticatorSelection
@@ -72,6 +108,7 @@ impl<Pw, At: PolicySlot, Ex, Pk, Em, Br, Re, Va, No, Pr, To, Ti, Kr> Authenticat
 where
     At::Service: Send + Sync,
 {
+    /// The explicitly selected authenticator provider type.
     type Provider = At::Service;
     /// Borrow the original selected native factor provider or preserve typed absence.
     fn authenticator_provider(&self) -> Result<&Self::Provider, IdentityError> {
@@ -83,6 +120,7 @@ impl<Pw, At, Ex, Pk, Em, Br, Re, Va, No, Pr: PolicySlot, To, Ti, Kr> PrincipalSe
 where
     Pr::Service: Send + Sync,
 {
+    /// The explicitly selected principal factory type.
     type Principal = Pr::Service;
     /// Borrow the retained native principal configuration or preserve typed absence.
     fn principal_policy(&self) -> Result<&Self::Principal, IdentityError> {
@@ -94,6 +132,7 @@ impl<Pw, At, Ex, Pk, Em, Br, Re, Va, No, Pr, To: PolicySlot, Ti, Kr> TokenSelect
 where
     To::Service: Send + Sync,
 {
+    /// The explicitly selected purpose-bound token provider type.
     type Provider = To::Service;
     /// Borrow the retained native purpose-bound provider or preserve typed absence.
     fn token_provider(&self) -> Result<&Self::Provider, IdentityError> {
@@ -105,6 +144,7 @@ impl<Pw, At, Ex, Pk: PolicySlot, Em, Br, Re, Va, No, Pr, To, Ti, Kr> PasskeySele
 where
     Pk::Service: Send + Sync,
 {
+    /// The explicitly selected native passkey policy type.
     type Policy = Pk::Service;
     /// Borrow the original trusted RP/origin/verification policy or preserve typed absence.
     fn passkey_policy(&self) -> Result<&Self::Policy, IdentityError> {
@@ -116,6 +156,7 @@ impl<Pw, At, Ex, Pk, Em: PolicySlot, Br, Re, Va, No, Pr, To, Ti, Kr> EmailSelect
 where
     Em::Service: Send + Sync,
 {
+    /// The explicitly selected email confirmation provider type.
     type Provider = Em::Service;
     /// Borrow the retained native confirmation provider or preserve typed absence.
     fn email_provider(&self) -> Result<&Self::Provider, IdentityError> {
@@ -127,6 +168,7 @@ impl<Pw, At, Ex: PolicySlot, Pk, Em, Br, Re, Va, No, Pr, To, Ti, Kr> ExternalSel
 where
     Ex::Service: Send + Sync,
 {
+    /// The explicitly selected external evidence verifier type.
     type Verifier = Ex::Service;
     /// Borrow the original trusted external evidence verifier or preserve typed absence.
     fn external_verifier(&self) -> Result<&Self::Verifier, IdentityError> {
@@ -138,6 +180,7 @@ impl<Pw, At, Ex, Pk, Em, Br: PolicySlot, Re, Va, No, Pr, To, Ti, Kr> BrowserSele
 where
     Br::Service: Send + Sync,
 {
+    /// The explicitly selected browser security policy type.
     type Browser = Br::Service;
     /// Borrow selected server-backed browser configuration or preserve typed absence.
     fn browser_security(&self) -> Result<&Self::Browser, IdentityError> {
@@ -149,6 +192,7 @@ impl<Pw, At, Ex, Pk, Em, Br, Re, Va, No, Pr, To, Ti: PolicySlot, Kr> TicketSelec
 where
     Ti::Service: Send + Sync,
 {
+    /// The explicitly selected native ticket service type.
     type Service = Ti::Service;
     /// Borrow selected native cookie/ticket configuration or preserve typed absence.
     fn ticket_service(&self) -> Result<&Self::Service, IdentityError> {
@@ -156,6 +200,7 @@ where
     }
 }
 impl PolicySlot for Missing {
+    /// Uninhabited service type representing an absent policy selection.
     type Service = std::convert::Infallible;
     /// Never manufacture a default policy/crypto/provider as fallback.
     fn selected_policy(&self, name: &'static str) -> Result<&Self::Service, IdentityError> {
@@ -163,6 +208,7 @@ impl PolicySlot for Missing {
     }
 }
 impl<T> PolicySlot for Selected<T> {
+    /// The exact application-selected policy service type.
     type Service = T;
     /// Borrow the actual selected service without reacquiring defaults.
     fn selected_policy(&self, _: &'static str) -> Result<&T, IdentityError> {
@@ -228,7 +274,7 @@ pub trait PolicySelections {
     type External<Next>;
     /// Exact builder result after replacing Passkeys; every other slot retains its type.
     type Passkeys<Next>;
-    /// Exact builder result after replacing EmailConfirmation; every other slot retains its type.
+    /// Exact builder result after replacing `EmailConfirmation`; every other slot retains its type.
     type EmailConfirmation<Next>;
     /// Exact builder result after replacing Browser; every other slot retains its type.
     type Browser<Next>;
@@ -238,13 +284,13 @@ pub trait PolicySelections {
     type Validators<Next>;
     /// Exact builder result after replacing Normalizer; every other slot retains its type.
     type Normalizer<Next>;
-    /// Exact builder result after replacing PrincipalFactory; every other slot retains its type.
+    /// Exact builder result after replacing `PrincipalFactory`; every other slot retains its type.
     type PrincipalFactory<Next>;
     /// Exact builder result after replacing Tokens; every other slot retains its type.
     type Tokens<Next>;
     /// Exact builder result after replacing Tickets; every other slot retains its type.
     type Tickets<Next>;
-    /// Exact builder result after replacing KeyRing; every other slot retains its type.
+    /// Exact builder result after replacing `KeyRing`; every other slot retains its type.
     type KeyRing<Next>;
 }
 impl<Pw, At, Ex, Pk, Em, Br, Re, Va, No, Pr, To, Ti, Kr> PolicySelections
@@ -262,7 +308,7 @@ impl<Pw, At, Ex, Pk, Em, Br, Re, Va, No, Pr, To, Ti, Kr> PolicySelections
     /// Preserve the concrete bag and its existing slots when replacing Passkeys.
     type Passkeys<Next> =
         IdentityPolicies<Pw, At, Ex, Selected<Next>, Em, Br, Re, Va, No, Pr, To, Ti, Kr>;
-    /// Preserve the concrete bag and its existing slots when replacing EmailConfirmation.
+    /// Preserve the concrete bag and its existing slots when replacing `EmailConfirmation`.
     type EmailConfirmation<Next> =
         IdentityPolicies<Pw, At, Ex, Pk, Selected<Next>, Br, Re, Va, No, Pr, To, Ti, Kr>;
     /// Preserve the concrete bag and its existing slots when replacing Browser.
@@ -277,7 +323,7 @@ impl<Pw, At, Ex, Pk, Em, Br, Re, Va, No, Pr, To, Ti, Kr> PolicySelections
     /// Preserve the concrete bag and its existing slots when replacing Normalizer.
     type Normalizer<Next> =
         IdentityPolicies<Pw, At, Ex, Pk, Em, Br, Re, Va, Selected<Next>, Pr, To, Ti, Kr>;
-    /// Preserve the concrete bag and its existing slots when replacing PrincipalFactory.
+    /// Preserve the concrete bag and its existing slots when replacing `PrincipalFactory`.
     type PrincipalFactory<Next> =
         IdentityPolicies<Pw, At, Ex, Pk, Em, Br, Re, Va, No, Selected<Next>, To, Ti, Kr>;
     /// Preserve the concrete bag and its existing slots when replacing Tokens.
@@ -286,7 +332,7 @@ impl<Pw, At, Ex, Pk, Em, Br, Re, Va, No, Pr, To, Ti, Kr> PolicySelections
     /// Preserve the concrete bag and its existing slots when replacing Tickets.
     type Tickets<Next> =
         IdentityPolicies<Pw, At, Ex, Pk, Em, Br, Re, Va, No, Pr, To, Selected<Next>, Kr>;
-    /// Preserve the concrete bag and its existing slots when replacing KeyRing.
+    /// Preserve the concrete bag and its existing slots when replacing `KeyRing`.
     type KeyRing<Next> =
         IdentityPolicies<Pw, At, Ex, Pk, Em, Br, Re, Va, No, Pr, To, Ti, Selected<Next>>;
 }
@@ -334,7 +380,7 @@ pub type WithKeyRing<Current, Next> = <Current as PolicySelections>::KeyRing<Nex
 impl IdentityPolicies {
     /// Start with explicit absence; selection never performs provider work.
     #[must_use]
-    pub fn new() -> Self {
+    pub const fn new() -> Self {
         Self {
             passwords: Missing,
             authenticator: Missing,
@@ -392,6 +438,10 @@ impl<Pw, At, Ex, Pk, Em, Br, Re, Va, No, Pr, To, Ti, Kr>
         }
     }
     /// Borrow selected passwords or a typed missing-selection result.
+    ///
+    /// # Errors
+    ///
+    /// Propagates the selected policy slot error, including a missing-policy selection.
     pub fn passwords(&self) -> Result<&<Pw as PolicySlot>::Service, IdentityError>
     where
         Pw: PolicySlot,
@@ -435,6 +485,10 @@ impl<Pw, At, Ex, Pk, Em, Br, Re, Va, No, Pr, To, Ti, Kr>
         }
     }
     /// Borrow selected authenticator or a typed missing-selection result.
+    ///
+    /// # Errors
+    ///
+    /// Propagates the selected policy slot error, including a missing-policy selection.
     pub fn authenticator(&self) -> Result<&<At as PolicySlot>::Service, IdentityError>
     where
         At: PolicySlot,
@@ -478,6 +532,10 @@ impl<Pw, At, Ex, Pk, Em, Br, Re, Va, No, Pr, To, Ti, Kr>
         }
     }
     /// Borrow selected external or a typed missing-selection result.
+    ///
+    /// # Errors
+    ///
+    /// Propagates the selected policy slot error, including a missing-policy selection.
     pub fn external(&self) -> Result<&<Ex as PolicySlot>::Service, IdentityError>
     where
         Ex: PolicySlot,
@@ -521,6 +579,10 @@ impl<Pw, At, Ex, Pk, Em, Br, Re, Va, No, Pr, To, Ti, Kr>
         }
     }
     /// Borrow selected passkeys or a typed missing-selection result.
+    ///
+    /// # Errors
+    ///
+    /// Propagates the selected policy slot error, including a missing-policy selection.
     pub fn passkeys(&self) -> Result<&<Pk as PolicySlot>::Service, IdentityError>
     where
         Pk: PolicySlot,
@@ -564,6 +626,10 @@ impl<Pw, At, Ex, Pk, Em, Br, Re, Va, No, Pr, To, Ti, Kr>
         }
     }
     /// Borrow selected email confirmation or a typed missing-selection result.
+    ///
+    /// # Errors
+    ///
+    /// Propagates the selected policy slot error, including a missing-policy selection.
     pub fn email_confirmation(&self) -> Result<&<Em as PolicySlot>::Service, IdentityError>
     where
         Em: PolicySlot,
@@ -605,6 +671,10 @@ impl<Pw, At, Ex, Pk, Em, Br, Re, Va, No, Pr, To, Ti, Kr>
         }
     }
     /// Borrow selected browser or a typed missing-selection result.
+    ///
+    /// # Errors
+    ///
+    /// Propagates the selected policy slot error, including a missing-policy selection.
     pub fn browser(&self) -> Result<&<Br as PolicySlot>::Service, IdentityError>
     where
         Br: PolicySlot,
@@ -648,6 +718,10 @@ impl<Pw, At, Ex, Pk, Em, Br, Re, Va, No, Pr, To, Ti, Kr>
         }
     }
     /// Borrow selected renderers or a typed missing-selection result.
+    ///
+    /// # Errors
+    ///
+    /// Propagates the selected policy slot error, including a missing-policy selection.
     pub fn renderers(&self) -> Result<&<Re as PolicySlot>::Service, IdentityError>
     where
         Re: PolicySlot,
@@ -691,6 +765,10 @@ impl<Pw, At, Ex, Pk, Em, Br, Re, Va, No, Pr, To, Ti, Kr>
         }
     }
     /// Borrow selected validators or a typed missing-selection result.
+    ///
+    /// # Errors
+    ///
+    /// Propagates the selected policy slot error, including a missing-policy selection.
     pub fn validators(&self) -> Result<&<Va as PolicySlot>::Service, IdentityError>
     where
         Va: PolicySlot,
@@ -734,6 +812,10 @@ impl<Pw, At, Ex, Pk, Em, Br, Re, Va, No, Pr, To, Ti, Kr>
         }
     }
     /// Borrow selected normalizer or a typed missing-selection result.
+    ///
+    /// # Errors
+    ///
+    /// Propagates the selected policy slot error, including a missing-policy selection.
     pub fn normalizer(&self) -> Result<&<No as PolicySlot>::Service, IdentityError>
     where
         No: PolicySlot,
@@ -777,6 +859,10 @@ impl<Pw, At, Ex, Pk, Em, Br, Re, Va, No, Pr, To, Ti, Kr>
         }
     }
     /// Borrow selected principal factory or a typed missing-selection result.
+    ///
+    /// # Errors
+    ///
+    /// Propagates the selected policy slot error, including a missing-policy selection.
     pub fn principal_factory(&self) -> Result<&<Pr as PolicySlot>::Service, IdentityError>
     where
         Pr: PolicySlot,
@@ -817,6 +903,10 @@ impl<Pw, At, Ex, Pk, Em, Br, Re, Va, No, Pr, To, Ti, Kr>
         }
     }
     /// Borrow selected tokens or a typed missing-selection result.
+    ///
+    /// # Errors
+    ///
+    /// Propagates the selected policy slot error, including a missing-policy selection.
     pub fn tokens(&self) -> Result<&<To as PolicySlot>::Service, IdentityError>
     where
         To: PolicySlot,
@@ -857,6 +947,10 @@ impl<Pw, At, Ex, Pk, Em, Br, Re, Va, No, Pr, To, Ti, Kr>
         }
     }
     /// Borrow selected tickets or a typed missing-selection result.
+    ///
+    /// # Errors
+    ///
+    /// Propagates the selected policy slot error, including a missing-policy selection.
     pub fn tickets(&self) -> Result<&<Ti as PolicySlot>::Service, IdentityError>
     where
         Ti: PolicySlot,
@@ -900,6 +994,10 @@ impl<Pw, At, Ex, Pk, Em, Br, Re, Va, No, Pr, To, Ti, Kr>
         }
     }
     /// Borrow selected key ring or a typed missing-selection result.
+    ///
+    /// # Errors
+    ///
+    /// Propagates the selected policy slot error, including a missing-policy selection.
     pub fn key_ring(&self) -> Result<&<Kr as PolicySlot>::Service, IdentityError>
     where
         Kr: PolicySlot,

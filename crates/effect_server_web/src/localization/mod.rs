@@ -21,8 +21,8 @@ pub use preferences::{
     PreferenceStatus, PreferenceSubmission, PreparedLocalePreferences,
 };
 pub use reload::{
-    CatalogRuntime, CatalogSelection, CatalogStatus, IntoLocalization, Localization, PinnedCatalog,
-    PreparedCatalogGenerations,
+    CatalogRuntime, CatalogSelection, CatalogStatus, IntoLocalization, Localization,
+    LocalizationRuntimeMemory, PinnedCatalog, PreparedCatalogGenerations,
 };
 
 /// Protected localization error categories, excluding resource contents and user values.
@@ -30,23 +30,47 @@ pub use reload::{
 #[must_use]
 pub enum LocalizationError {
     /// Malformed culture/catalogue/message/selection configuration.
-    Definition(String),
+    Definition(
+        /// Diagnostic describing the invalid localization definition.
+        String,
+    ),
     /// Caller-selected encoded byte/depth/key/value limit exceeded.
-    Limit(String),
+    Limit(
+        /// Diagnostic identifying the exceeded localization limit.
+        String,
+    ),
     /// Duplicate or ambiguous flattened resource key.
-    Key(String),
+    Key(
+        /// Invalid catalog key or its diagnostic.
+        String,
+    ),
     /// Resource syntax rejected; text/source details stay application-owned.
-    Resource(String),
+    Resource(
+        /// Diagnostic describing the invalid translation resource.
+        String,
+    ),
     /// Malformed template or contract mismatch for a named key.
-    Template(String),
+    Template(
+        /// Diagnostic describing the invalid message template.
+        String,
+    ),
     /// Selected missing-message policy rejects this absent key.
-    Missing(String),
+    Missing(
+        /// Identity of the missing translation entry.
+        String,
+    ),
     /// Owned reload/preference worker could not obtain its core resource.
     Admission,
     /// The selected catalogue, resource or message workspace refused admission or output.
-    Memory(effect::memory::MemoryError),
+    Memory(
+        /// Prepared memory or ownership refusal.
+        effect::memory::MemoryError,
+    ),
     /// A resource loader failed; identity is safe but provider details are not public.
-    Load(String),
+    Load(
+        /// Diagnostic from loading the translation resource.
+        String,
+    ),
     /// Catalogue generation counter exhausted; old generation remains retained.
     GenerationOverflow,
 }

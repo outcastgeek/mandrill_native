@@ -30,19 +30,30 @@ use std::{
 
 // Three flush failures, and at most one deadline + one SDK failure for each
 // shutdown. Startup rollback is strictly narrower (one acquisition + two closes).
+/// Maximum ordered native lifecycle failures retained by one prepared report.
 const FAILURE_RECORDS: usize = 9;
+/// Number of panic records reserved before invoking native cleanup callbacks.
 const NATIVE_PANICS: usize = 6;
+/// Panic reservations retained across the complete prepared shutdown command.
 const PARKED_SHUTDOWN_PANICS: usize = NATIVE_PANICS + 1;
+/// Bounded ordered storage of native provider lifecycle failures.
 type Failures = FixedVector<'static, PreparedLifecycleFailure>;
+/// Terminal result of prepared native provider shutdown.
 type ShutdownExit = Exit<(), PreparedLifecycleError>;
+/// Mutex-protected state shared between shutdown command and completion publication.
 type Staging = Mutex<Stage>;
+/// Fixed-worker provider executing the admitted native shutdown job.
 type Worker<D> = PreparedProvider<ShutdownJob, (), WorkingSet<D>>;
+/// Uncommitted physical reservation for one native shutdown job.
 type Submission<D> = PreparedSubmission<ShutdownJob, (), WorkingSet<D>>;
+/// Mutex-protected slot retaining the native provider working set through report retirement.
 type WorkingSetSlot<D> = Mutex<Option<D>>;
 
-struct WorkingSet<D: ProviderWorkingSet>(Option<SharedSlot<'static, WorkingSetSlot<D>>>);
+/// Shared working-set lease whose last owner releases the admitted native allocation domain.
+struct WorkingSet<D: ProviderWorkingSet>(#[doc = "Optional shared slot retaining the admitted native working-set domain."] Option<SharedSlot<'static, WorkingSetSlot<D>>>);
 
 impl<D: ProviderWorkingSet> WorkingSet<D> {
+    /// Retain another handle to the same backing, propagating refusal before publishing an alias.
     fn try_clone(&self) -> Result<Self, MemoryError> {
         Ok(Self(
             self.0.as_ref().map(SharedSlot::try_clone).transpose()?,
@@ -51,6 +62,7 @@ impl<D: ProviderWorkingSet> WorkingSet<D> {
 }
 
 impl<D: ProviderWorkingSet> Drop for WorkingSet<D> {
+    /// Retire this owner’s resources, releasing retained payloads when their last owner leaves.
     fn drop(&mut self) {
         if let Some(mut slot) = self.0.take().and_then(SharedSlot::into_last) {
             let working_set = slot
@@ -66,15 +78,20 @@ impl<D: ProviderWorkingSet> Drop for WorkingSet<D> {
 // original admitted D, with no additional transitive working allocation. Only
 // the final owner drops D, after its actual native report payload has retired.
 unsafe impl<D: ProviderWorkingSet> ProviderWorkingSet for WorkingSet<D> {
+    /// Native allocation-domain contract inherited or declared for this provider working set.
     const CONTRACT: &'static str = D::CONTRACT;
 }
 
+/// Retained failure records and execution lease kept alive until all report owners retire.
 struct ReportStorage {
+    /// Ordered bounded native lifecycle failure records.
     failures: Failures,
+    /// Native allocation-domain lease retained through payload and report retirement.
     working_set: Mutex<Option<PreparedExecutionLease>>,
 }
 
 impl ReportStorage {
+    /// Clear retained payloads before releasing their native execution or ownership lease.
     fn retire(&mut self) {
         self.failures.clear();
         drop(
@@ -90,9 +107,9 @@ impl ReportStorage {
 #[derive(Debug)]
 pub enum PreparedLifecycleCause {
     /// The SDK error stays in its original typed representation.
-    Sdk(OTelSdkError),
+    Sdk(#[doc = "Original typed cause retained for this failure."] OTelSdkError),
     /// A native acquisition failure or a panic captured in prepared diagnostics.
-    Native(NativeError),
+    Native(#[doc = "Original typed cause retained for this failure."] NativeError),
     /// The shared shutdown budget expired before this operation.
     BudgetExpired,
 }
@@ -110,8 +127,11 @@ pub struct PreparedLifecycleFailure {
 
 /// The actual bounded report retained across all prepared close observers.
 pub struct PreparedLifecycleError {
+    /// Prepared record pool or retained ordered lifecycle report.
     records: Option<SharedSlot<'static, ReportStorage>>,
+    /// Number of failures beyond the retained report’s bounded capacity.
     discarded: usize,
+    /// Physical command-admission refusal retained when native work could not start.
     refusal: Option<ProviderRefusal>,
 }
 
@@ -136,6 +156,7 @@ impl PreparedLifecycleError {
         self.refusal
     }
 
+    /// Construct a shutdown report containing physical command-admission refusal.
     pub(super) const fn refusal(refusal: ProviderRefusal) -> Self {
         Self {
             records: None,
@@ -145,6 +166,9 @@ impl PreparedLifecycleError {
     }
 
     /// Retain the same batch without cloning native errors or their payloads.
+    ///
+    /// # Errors
+    /// Returns the actual memory refusal if the retained report cannot be shared.
     pub fn try_clone(&self) -> Result<Self, MemoryError> {
         Ok(Self {
             records: self
@@ -159,6 +183,7 @@ impl PreparedLifecycleError {
 }
 
 impl Drop for PreparedLifecycleError {
+    /// Retire this owner’s resources, releasing retained payloads when their last owner leaves.
     fn drop(&mut self) {
         if let Some(mut owner) = self.records.take().and_then(SharedSlot::into_last) {
             owner.retire();
@@ -167,17 +192,19 @@ impl Drop for PreparedLifecycleError {
 }
 
 impl fmt::Debug for PreparedLifecycleError {
+    /// Format this adapter value while preserving its retained diagnostic and ownership state.
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter
             .debug_struct("PreparedLifecycleError")
             .field("failures", &self.failures())
             .field("discarded", &self.discarded)
             .field("refusal", &self.refusal)
-            .finish()
+            .finish_non_exhaustive()
     }
 }
 
 impl fmt::Display for PreparedLifecycleError {
+    /// Format this adapter value while preserving its retained diagnostic and ownership state.
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         if let Some(first) = self.failures().first() {
             write!(
@@ -201,17 +228,23 @@ impl fmt::Display for PreparedLifecycleError {
 
 impl std::error::Error for PreparedLifecycleError {}
 
+/// Mutable bounded lifecycle report owning failure storage and preadmitted panic slots.
 pub(super) struct PreparedShutdownReport {
+    /// Prepared record pool or retained ordered lifecycle report.
     records: Option<SlotLease<'static, ReportStorage>>,
+    /// Preadmitted panic records consumed when native callbacks unwind.
     panics: [Option<PreparedPanicReservation>; PARKED_SHUTDOWN_PANICS],
+    /// Number of failures beyond the retained report’s bounded capacity.
     discarded: usize,
 }
 
 impl PreparedShutdownReport {
+    /// Take the next reserved panic slot before invoking a native lifecycle callback.
     fn next_panic(&mut self) -> Option<PreparedPanicReservation> {
         self.panics.iter_mut().find_map(Option::take)
     }
 
+    /// Record native tracing fields or lifecycle failure details in the selected retained storage.
     fn record(&mut self, signal: Signal, phase: LifecyclePhase, cause: PreparedLifecycleCause) {
         if let Some(records) = &mut self.records
             && records
@@ -228,19 +261,21 @@ impl PreparedShutdownReport {
         self.discarded = self.discarded.saturating_add(1);
     }
 
+    /// Invoke a native callback under panic capture using a preadmitted diagnostic reservation.
     pub(super) fn catch_native<T>(
         &mut self,
         action: impl FnOnce() -> Result<T, NativeError>,
     ) -> Result<T, NativeError> {
         catch_unwind(AssertUnwindSafe(action)).unwrap_or_else(|panic| {
-            let defect = match self.next_panic() {
-                Some(slot) => slot.capture(panic),
-                None => LibraryDefect::ProviderCapacityFull.into(),
-            };
+            let defect = self.next_panic().map_or_else(
+                || LibraryDefect::ProviderCapacityFull.into(),
+                |slot| slot.capture(panic),
+            );
             Err(NativeError::Native(defect))
         })
     }
 
+    /// Append a native lifecycle failure to the bounded ordered report.
     pub(super) fn record_native(
         &mut self,
         signal: Signal,
@@ -250,6 +285,7 @@ impl PreparedShutdownReport {
         self.record(signal, phase, PreparedLifecycleCause::Native(cause));
     }
 
+    /// Append an SDK lifecycle error while preserving its native typed payload.
     pub(super) fn record_sdk(
         &mut self,
         signal: Signal,
@@ -263,6 +299,7 @@ impl PreparedShutdownReport {
         }
     }
 
+    /// Record that the shared shutdown deadline expired before the selected signal could finish.
     pub(super) fn budget_expired(&mut self, signal: Signal) {
         self.record(
             signal,
@@ -271,6 +308,7 @@ impl PreparedShutdownReport {
         );
     }
 
+    /// Publish retained failures as the shared lifecycle error, or report successful shutdown.
     pub(super) fn finish(mut self) -> Result<(), PreparedLifecycleError> {
         let Some(mut records) = self.records.take() else {
             return Ok(());
@@ -287,6 +325,7 @@ impl PreparedShutdownReport {
     }
 }
 impl Drop for PreparedShutdownReport {
+    /// Retire this owner’s resources, releasing retained payloads when their last owner leaves.
     fn drop(&mut self) {
         if let Some(records) = &mut self.records {
             records.retire();
@@ -298,35 +337,48 @@ impl Drop for PreparedShutdownReport {
 #[derive(Debug)]
 pub enum PreparedShutdownRefusal {
     /// The selected report, frame, or diagnostic working set could not be admitted.
-    Memory(MemoryError),
+    Memory(#[doc = "Original typed cause retained for this failure."] MemoryError),
     /// The pre-started provider refused the physical command reservation.
-    Provider(ProviderRefusal),
+    Provider(#[doc = "Original typed cause retained for this failure."] ProviderRefusal),
 }
 impl From<MemoryError> for PreparedShutdownRefusal {
+    /// Preserve the source error in the corresponding typed adapter failure.
     fn from(error: MemoryError) -> Self {
         Self::Memory(error)
     }
 }
 impl From<ProviderRefusal> for PreparedShutdownRefusal {
+    /// Preserve the source error in the corresponding typed adapter failure.
     fn from(error: ProviderRefusal) -> Self {
         Self::Provider(error)
     }
 }
 
-/// A startup-prepared blocking worker pool dedicated to managed OTel shutdown.
+/// A startup-prepared blocking worker pool dedicated to managed `OTel` shutdown.
 pub struct PreparedShutdownWorkers<D: ProviderWorkingSet> {
+    /// Prepared fixed-worker execution capability selected for native cleanup.
     worker: Worker<D>,
+    /// Pool of lifecycle report records available before shutdown starts.
     reports: SlotPool<'static, ReportStorage>,
+    /// Prepared slots retaining admitted native working-set budgets.
     working_sets: SlotPool<'static, WorkingSetSlot<D>>,
+    /// Prepared frames retaining native report execution leases.
     report_guards: FramePool<'static>,
+    /// Configured staging path or shared shutdown-publication state.
     staging: SlotPool<'static, Staging>,
+    /// Completion publication capability retained until the native command settles.
     publisher: FramePool<'static>,
+    /// Preadmitted panic records consumed when native callbacks unwind.
     panics: PreparedPanicPool,
 }
 
 impl<D: ProviderWorkingSet> PreparedShutdownWorkers<D> {
     /// Checked owner layouts, excluding allocator headers and separately budgeted native storage.
     /// Each installation additionally holds up to seven slots from the selected panic pool.
+    ///
+    /// # Errors
+    /// Returns a layout or arithmetic error if worker, report, working-set,
+    /// staging, or publisher backing cannot be represented.
     pub fn storage_bytes(
         installations: NonZeroUsize,
         workers: usize,
@@ -351,6 +403,10 @@ impl<D: ProviderWorkingSet> PreparedShutdownWorkers<D> {
 
     /// Prepare an independent native blocking lane and its typed report backing.
     /// The supplied native envelope and working-set witness cover the SDK and worker domains.
+    ///
+    /// # Errors
+    /// Returns a regional memory refusal or an error starting the selected
+    /// physical shutdown workers.
     pub fn prepare(
         memory: &PreparedMemory<'static>,
         region: RegionId,
@@ -384,6 +440,10 @@ impl<D: ProviderWorkingSet> PreparedShutdownWorkers<D> {
     }
 
     /// Reserve a real worker command, report, completion frame, and diagnostics before SDK setup.
+    ///
+    /// # Errors
+    /// Returns the actual worker, report, working-set, staging, publication,
+    /// or panic-storage refusal before SDK setup.
     pub fn reserve(
         &self,
         budget: ProviderBudget<D>,
@@ -449,24 +509,33 @@ impl<D: ProviderWorkingSet> PreparedShutdownWorkers<D> {
 
     /// Inspect any native worker failures after the worker owner joins.
     #[must_use]
-    pub fn worker_panics(&self) -> &ProviderWorkerPanics {
+    pub const fn worker_panics(&self) -> &ProviderWorkerPanics {
         self.worker.worker_panics()
     }
 }
 
 /// One physical close command held independently of all measurement and export admission.
 pub struct PreparedShutdown<D: ProviderWorkingSet> {
+    /// Uncommitted prepared native worker reservation.
     submission: Submission<D>,
+    /// Admitted native working-set budget retained for this operation.
     budget: ProviderBudget<WorkingSet<D>>,
+    /// Bounded lifecycle report retaining native cleanup outcomes.
     report: PreparedShutdownReport,
+    /// Packed staged metadata not yet committed to its native destination.
     staged: SharedSlot<'static, Staging>,
+    /// Shared completion stage retained by the publisher guard.
     publisher_stage: SharedSlot<'static, Staging>,
+    /// Shared completion state retained by the worker command.
     worker_stage: SharedSlot<'static, Staging>,
+    /// Prepared frame retaining the completion publisher.
     publisher_frame: FrameReservation<'static, Publish>,
+    /// Test counter for callbacks that should remain unreachable after refusal.
     unexpected: PreparedPanicReservation,
 }
 
 impl<D: ProviderWorkingSet> PreparedShutdown<D> {
+    /// Transfer the admitted shutdown command and its execution lease to the prepared worker.
     pub(super) fn submit(
         self,
         providers: BorrowedProviders,
@@ -520,13 +589,19 @@ impl<D: ProviderWorkingSet> PreparedShutdown<D> {
 }
 
 #[derive(Default)]
+/// Shutdown command state retaining its selected providers, report, and eventual terminal outcome.
 struct Stage {
+    /// Shared terminal result observed after native work settles.
     completion: Option<PreparedDeferred<(), PreparedLifecycleError>>,
+    /// Retained operation outcome waiting for completion publication.
     result: Option<ShutdownExit>,
+    /// Whether this shared lifecycle state already has a terminal decision.
     decided: bool,
+    /// Whether this owner’s native payload has already been retired.
     retired: bool,
 }
 
+/// Update shutdown publication state under its mutex, recovering poisoned ownership for cleanup.
 fn update_stage(stage: &Staging, update: impl FnOnce(&mut Stage)) {
     let ready = {
         let mut stage = stage
@@ -552,27 +627,35 @@ fn update_stage(stage: &Staging, update: impl FnOnce(&mut Stage)) {
 
 // Core drops this frame only after actual command, result, budget and provider
 // entry retirement. The submitter independently commits the handoff decision.
-struct Publish(SharedSlot<'static, Staging>);
+/// Drop guard publishing the shutdown command’s completion even during unwinding.
+struct Publish(#[doc = "Shared shutdown stage published when this completion guard leaves scope."] SharedSlot<'static, Staging>);
 
 impl Drop for Publish {
+    /// Retire this owner’s resources, releasing retained payloads when their last owner leaves.
     fn drop(&mut self) {
         update_stage(&self.0, |stage| stage.retired = true);
     }
 }
 
+/// Prepared future that runs native cleanup and publishes its retained completion result.
 struct ShutdownJob {
+    /// Accepted-work drain retained until native shutdown can proceed.
     drain: Option<PreparedProviderDrain>,
+    /// Admitted native work owned by the prepared shutdown command.
     job: Option<(
         BorrowedProviders,
         ShutdownPolicy,
         PreparedShutdownReport,
         PreparedPanicReservation,
     )>,
+    /// Packed staged metadata not yet committed to its native destination.
     staged: SharedSlot<'static, Staging>,
 }
 
 impl Future for ShutdownJob {
+    /// Terminal value returned when this operation finishes polling.
     type Output = ();
+    /// Advance the admitted operation, retaining its owned resources until completion or retirement.
     fn poll(self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<()> {
         let this = self.get_mut();
         if let Some(drain) = &mut this.drain
@@ -605,6 +688,7 @@ impl Future for ShutdownJob {
     }
 }
 
+/// Flush the selected output or native signal providers and retain any reported failure.
 fn flush(providers: &BorrowedProviders, report: &mut PreparedShutdownReport) {
     for signal in TERMINAL_SIGNALS {
         report.record_sdk(signal, LifecyclePhase::Flush, || {
@@ -613,6 +697,7 @@ fn flush(providers: &BorrowedProviders, report: &mut PreparedShutdownReport) {
     }
 }
 
+/// Shut down the acquired providers in the established order within one shared budget.
 fn shutdown(
     providers: &BorrowedProviders,
     started: Instant,

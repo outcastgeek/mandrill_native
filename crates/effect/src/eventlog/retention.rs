@@ -52,12 +52,15 @@ pub enum RetentionError {
 
 #[derive(Default)]
 /// Typed retention state used by eventlog retention.
-pub(crate) struct RetentionState {
+pub struct RetentionState {
+    /// Consumer checkpoints indexed by journal stream and stable consumer identity.
     pub consumers: BTreeMap<JournalStream, BTreeMap<RetentionConsumerId, JournalCursor>>,
+    /// Replay-retention policy currently selected for each journal stream.
     pub replay: BTreeMap<JournalStream, ReplayRetention>,
 }
 
 /// Registration is authoritative for this memory journal's compaction gate.
+///
 /// Every projection and replica that needs old entries must register before
 /// compaction; a future consumer starts from an acknowledged snapshot or gets
 /// an explicit truncated-history result.
@@ -96,6 +99,9 @@ impl MemoryRetentionAuthority {
     ///
     /// # Returns
     /// Type: `Result<(), RetentionError>`.
+    ///
+    /// # Errors
+    /// Returns `RetentionError::ConsumerRegression` if the consumer checkpoint would move backward.
     pub fn register(
         &self,
         stream: JournalStream,
@@ -114,6 +120,7 @@ impl MemoryRetentionAuthority {
             return Err(RetentionError::ConsumerRegression);
         }
         registered.insert(consumer, checkpoint);
+        drop(state);
         Ok(())
     }
 
@@ -125,6 +132,9 @@ impl MemoryRetentionAuthority {
     ///
     /// # Returns
     /// Type: `Result<(), RetentionError>`.
+    ///
+    /// # Errors
+    /// Returns `RetentionError::SnapshotRegression` if the selected replay snapshot would move backward.
     pub fn replay_policy(
         &self,
         stream: JournalStream,
@@ -141,6 +151,7 @@ impl MemoryRetentionAuthority {
             return Err(RetentionError::SnapshotRegression);
         }
         state.replay.insert(stream, policy);
+        drop(state);
         Ok(())
     }
 

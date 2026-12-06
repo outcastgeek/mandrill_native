@@ -3,48 +3,81 @@ use crate::memory::{Bytes, MemoryError, PreparedMemory, RegionId, SlotLease, Slo
 use crate::{
     Exit, PreparedChunk, PreparedChunkPool, PreparedChunkValues, PreparedStream, PreparedStreamPull,
 };
+use std::mem::{ManuallyDrop, MaybeUninit};
 
 /// Startup storage for the actual mutable accumulator of each admitted fold.
 pub struct PreparedFoldPool<S: Send + 'static> {
-    slots: SlotPool<'static, Option<S>>,
+    /// Reusable slots whose values are initialized only by an admitted sink.
+    slots: SlotPool<'static, MaybeUninit<S>>,
 }
 
 impl<S: Send + 'static> PreparedFoldPool<S> {
     /// Regional payload and slot bookkeeping. Captured pointees are separate.
+    ///
+    /// # Errors
+    /// Returns a memory error if the accumulator-slot layout or storage demand overflows.
     pub fn storage_bytes(folds: usize) -> Result<Bytes, MemoryError> {
-        SlotPool::<Option<S>>::storage_bytes(folds)
+        SlotPool::<MaybeUninit<S>>::storage_bytes(folds)
     }
 
     /// Prepare empty accumulator slots before running a fold.
+    ///
+    /// # Errors
+    /// Returns a memory error if the selected region cannot provide the accumulator slots.
     pub fn prepare(
         memory: &PreparedMemory<'static>,
         region: RegionId,
         folds: usize,
     ) -> Result<Self, MemoryError> {
         Ok(Self {
-            slots: memory.slots(region, folds, |_| Ok(None))?,
+            slots: memory.slots(region, folds, |_| Ok(MaybeUninit::uninit()))?,
         })
     }
 }
 
 /// The completed accumulator and the regional slot that backs it.
 pub struct PreparedFoldValue<S: Send + 'static> {
-    state: SlotLease<'static, Option<S>>,
+    /// Checked-out slot that must be returned after destroying its initialized state.
+    state: ManuallyDrop<SlotLease<'static, MaybeUninit<S>>>,
 }
 
 impl<S: Send + 'static> PreparedFoldValue<S> {
+    /// Initialize the exclusive slot and install its retirement guard.
+    fn new(mut state: SlotLease<'static, MaybeUninit<S>>, value: S) -> Self {
+        state.write(value);
+        Self {
+            state: ManuallyDrop::new(state),
+        }
+    }
+
     /// Borrow the accumulator while retaining its actual fold slot.
     #[must_use]
-    #[expect(clippy::expect_used, reason = "a published fold value always has an initialized accumulator")]
     pub fn value(&self) -> &S {
-        self.state.as_ref().expect("prepared fold value is initialized")
+        // SAFETY: new initializes the unique lease before constructing this
+        // value, and only its destructor consumes the initialized accumulator.
+        unsafe { self.state.assume_init_ref() }
+    }
+
+    /// Borrow the initialized state under the slot's exclusive lease.
+    fn value_mut(&mut self) -> &mut S {
+        // SAFETY: the accumulator is initialized by new; this exclusive owner
+        // borrow prevents any overlapping access or retirement.
+        unsafe { self.state.assume_init_mut() }
     }
 }
 
 impl<S: Send + 'static> Drop for PreparedFoldValue<S> {
+    /// Drop initialized sink state and return backing even when its destructor unwinds.
     fn drop(&mut self) {
-        // Clear before releasing the actual slot, even if S::drop unwinds.
-        drop(self.state.take());
+        // SAFETY: this destructor takes the one live lease exactly once;
+        // ManuallyDrop prevents a second field destructor.
+        let state = unsafe { ManuallyDrop::take(&mut self.state) };
+        // SAFETY: new initialized S, and no prior consuming read is exposed.
+        let value = unsafe { state.assume_init_read() };
+        let mut failures = crate::defect::CleanupUnwinds::new();
+        failures.capture(|| drop(value));
+        failures.capture(|| drop(state));
+        failures.finish();
     }
 }
 
@@ -96,8 +129,8 @@ impl<P: PreparedStreamPull> PreparedStream<P> {
             Ok(state) => state,
             Err(error) => return Exit::Fail(on_capacity(error)),
         };
-        let mut output = PreparedFoldValue { state };
-        let accumulator = output.state.insert(initial());
+        let mut output = PreparedFoldValue::new(state, initial());
+        let accumulator = output.value_mut();
         loop {
             let chunk = match self.pull().await.into_failure() {
                 Ok(chunk) => chunk,

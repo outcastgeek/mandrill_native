@@ -40,9 +40,9 @@ pub enum RepresentationError {
     /// The configured definition limit was reached.
     DefinitionLimit,
     /// A schema reference names no available definition. Retains the `Arc<str>` detail.
-    UnresolvedReference(Arc<str>),
+    UnresolvedReference(/** Reference name for which no target schema could be resolved. */ Arc<str>),
     /// The schema reference name was bound to a different definition. Retains the `Arc<str>` detail.
-    ConflictingReference(Arc<str>),
+    ConflictingReference(/** Reference name associated with incompatible target definitions. */ Arc<str>),
     /// The range failed validation.
     InvalidRange,
     /// The definition violates required construction rules.
@@ -52,7 +52,9 @@ pub enum RepresentationError {
 /// `Approximate` means the document may accept more than the matching codec,
 /// never that the document may reject values that codec accepts.
 pub struct JsonSchemaDocument {
+    /// Stored typed value or constraint operand borrowed by this operation.
     value: JsonValue,
+    /// Export policy controlling rejection of structures whose semantics cannot be represented exactly.
     precision: RepresentationPrecision,
 }
 
@@ -62,7 +64,7 @@ impl JsonSchemaDocument {
     ///
     /// # Returns
     /// Type: `&JsonValue`.
-    pub fn value(&self) -> &JsonValue {
+    pub const fn value(&self) -> &JsonValue {
         &self.value
     }
 
@@ -85,10 +87,15 @@ impl JsonSchemaDocument {
 
 /// Typed exporter used by schema json schema.
 struct Exporter {
+    /// Logical byte, node, depth, collection, and issue bounds checked independently of physical backing.
     limits: RepresentationLimits,
+    /// Visited schema identities used to prevent unbounded recursive export traversal.
     visited: usize,
+    /// Named reusable definitions accumulated for JSON-schema references.
     definitions: BTreeMap<Arc<str>, JsonValue>,
+    /// Reference targets already resolved during schema export.
     targets: BTreeMap<Arc<str>, usize>,
+    /// Export policy controlling rejection of structures whose semantics cannot be represented exactly.
     precision: RepresentationPrecision,
 }
 
@@ -126,8 +133,180 @@ impl Exporter {
     ///
     /// # Returns
     /// Type: `()`.
-    fn approximate(&mut self) {
+    const fn approximate(&mut self) {
         self.precision = RepresentationPrecision::Approximate;
+    }
+
+    /// Exports positional child schemas under the selected JSON-schema precision and resource policy.
+    fn tuple(
+        &mut self,
+        items: &[SchemaAst],
+        depth: usize,
+    ) -> Result<Map<String, JsonValue>, RepresentationError> {
+        let next = Self::child_depth(depth)?;
+        let count = u64::try_from(items.len()).map_err(|_| RepresentationError::InvalidRange)?;
+        let mut prefix = Vec::with_capacity(items.len());
+        for item in items {
+            prefix.push(self.shape(item, next)?);
+        }
+        Ok(Map::from_iter([
+            ("type".into(), JsonValue::String("array".into())),
+            ("prefixItems".into(), JsonValue::Array(prefix)),
+            ("minItems".into(), JsonValue::Number(Number::from(count))),
+            ("maxItems".into(), JsonValue::Number(Number::from(count))),
+        ]))
+    }
+
+    /// Exports one primitive representation and its supported checked constraints.
+    fn primitive(&mut self, primitive: PrimitiveShape) -> Map<String, JsonValue> {
+        let mut value = Map::new();
+        let kind = match primitive {
+            PrimitiveShape::Any => None,
+            PrimitiveShape::Null => Some("null"),
+            PrimitiveShape::Boolean => Some("boolean"),
+            PrimitiveShape::String => Some("string"),
+            PrimitiveShape::Integer => {
+                // JSON Schema treats 1.0 as an integer, while the
+                // borrowed serde_json integer codecs use as_i64/u64.
+                self.approximate();
+                Some("integer")
+            }
+            PrimitiveShape::Number => Some("number"),
+            PrimitiveShape::Binary => {
+                self.approximate();
+                None
+            }
+        };
+        if let Some(kind) = kind {
+            value.insert("type".into(), JsonValue::String(kind.into()));
+        }
+        value
+    }
+
+    /// Starts an empty object accumulator in the selected backend.
+    fn object(
+        &mut self,
+        properties: &[super::SchemaProperty],
+        unknown_fields: UnknownFields,
+        depth: usize,
+    ) -> Result<Map<String, JsonValue>, RepresentationError> {
+        let next = Self::child_depth(depth)?;
+        let mut fields = Map::new();
+        let mut required = Vec::new();
+        let mut names = BTreeSet::new();
+        for property in properties {
+            if !names.insert(property.name()) {
+                return Err(RepresentationError::InvalidDefinition);
+            }
+            let mut value = self.shape(property.schema(), next)?;
+            if let Some(default) = property.pure_default()
+                && let Some(object) = value.as_object_mut()
+            {
+                object.insert("default".into(), default.clone());
+            }
+            fields.insert(property.name().into(), value);
+            if property.required() {
+                required.push(JsonValue::String(property.name().into()));
+            }
+        }
+        let mut result = Map::from_iter([
+            ("type".into(), JsonValue::String("object".into())),
+            ("properties".into(), JsonValue::Object(fields)),
+            ("required".into(), JsonValue::Array(required)),
+        ]);
+        if unknown_fields == UnknownFields::Reject {
+            result.insert("additionalProperties".into(), JsonValue::Bool(false));
+        }
+        Ok(result)
+    }
+
+    /// Resolves and exports a named schema target, rejecting unresolved or conflicting definitions.
+    fn reference(
+        &mut self,
+        reference: &super::SchemaReference,
+        depth: usize,
+    ) -> Result<Map<String, JsonValue>, RepresentationError> {
+        let name: Arc<str> = Arc::from(reference.name());
+        let target = reference
+            .resolve()
+            .ok_or_else(|| RepresentationError::UnresolvedReference(Arc::clone(&name)))?;
+        let identity = target.identity();
+        if let Some(previous) = self.targets.get(&name) {
+            if *previous != identity {
+                return Err(RepresentationError::ConflictingReference(name));
+            }
+        } else {
+            if self.definitions.len() >= self.limits.definitions.get() {
+                return Err(RepresentationError::DefinitionLimit);
+            }
+            self.targets.insert(Arc::clone(&name), identity);
+            self.definitions.insert(Arc::clone(&name), JsonValue::Null);
+            let definition = self.shape(&target, Self::child_depth(depth)?)?;
+            self.definitions.insert(Arc::clone(&name), definition);
+        }
+        let escaped = name.replace('~', "~0").replace('/', "~1");
+        Ok(Map::from_iter([(
+            "$ref".into(),
+            JsonValue::String(format!("#/$defs/{escaped}")),
+        )]))
+    }
+
+    /// Exports supported string length constraints without changing their selected semantics.
+    fn string_length(
+        &mut self,
+        source: &SchemaAst,
+        minimum: usize,
+        maximum: usize,
+        unit: StringLengthUnit,
+        depth: usize,
+    ) -> Result<Map<String, JsonValue>, RepresentationError> {
+        if minimum > maximum {
+            return Err(RepresentationError::InvalidRange);
+        }
+        let mut value = into_object(self.shape(source, Self::child_depth(depth)?)?);
+        if unit == StringLengthUnit::UnicodeScalars {
+            let minimum = u64::try_from(minimum).map_err(|_| RepresentationError::InvalidRange)?;
+            let maximum = u64::try_from(maximum).map_err(|_| RepresentationError::InvalidRange)?;
+            value.insert("minLength".into(), JsonValue::Number(Number::from(minimum)));
+            value.insert("maxLength".into(), JsonValue::Number(Number::from(maximum)));
+        } else {
+            self.approximate();
+        }
+        Ok(value)
+    }
+
+    /// Exports a supported string predicate/pattern or reports the selected lossy/unsupported representation.
+    fn string_pattern(
+        &mut self,
+        source: &SchemaAst,
+        pattern: &StringPattern,
+        depth: usize,
+    ) -> Result<Map<String, JsonValue>, RepresentationError> {
+        let mut value = into_object(self.shape(source, Self::child_depth(depth)?)?);
+        let literal = match pattern {
+            StringPattern::Prefix(value)
+            | StringPattern::Contains(value)
+            | StringPattern::Suffix(value)
+            | StringPattern::Exact(value) => value,
+        };
+        if let Some(escaped) = ecma_literal(literal) {
+            let expression = match pattern {
+                StringPattern::Prefix(_) => format!("^{escaped}"),
+                StringPattern::Contains(_) => escaped,
+                StringPattern::Suffix(_) => {
+                    self.approximate();
+                    format!("{escaped}$")
+                }
+                StringPattern::Exact(_) => {
+                    self.approximate();
+                    format!("^{escaped}$")
+                }
+            };
+            value.insert("pattern".into(), JsonValue::String(expression));
+        } else {
+            self.approximate();
+        }
+        Ok(value)
     }
 
     ///
@@ -148,30 +327,7 @@ impl Exporter {
                 self.approximate();
                 Map::new()
             }
-            SchemaShape::Primitive(primitive) => {
-                let mut value = Map::new();
-                let kind = match primitive {
-                    PrimitiveShape::Any => None,
-                    PrimitiveShape::Null => Some("null"),
-                    PrimitiveShape::Boolean => Some("boolean"),
-                    PrimitiveShape::String => Some("string"),
-                    PrimitiveShape::Integer => {
-                        // JSON Schema treats 1.0 as an integer, while the
-                        // borrowed serde_json integer codecs use as_i64/u64.
-                        self.approximate();
-                        Some("integer")
-                    }
-                    PrimitiveShape::Number => Some("number"),
-                    PrimitiveShape::Binary => {
-                        self.approximate();
-                        None
-                    }
-                };
-                if let Some(kind) = kind {
-                    value.insert("type".into(), JsonValue::String(kind.into()));
-                }
-                value
-            }
+            SchemaShape::Primitive(primitive) => self.primitive(*primitive),
             SchemaShape::Literal(literal) => {
                 Map::from_iter([("const".into(), literal.as_ref().clone())])
             }
@@ -190,54 +346,11 @@ impl Exporter {
                 }
                 value
             }
-            SchemaShape::Tuple(items) => {
-                let next = Self::child_depth(depth)?;
-                let count =
-                    u64::try_from(items.len()).map_err(|_| RepresentationError::InvalidRange)?;
-                let mut prefix = Vec::with_capacity(items.len());
-                for item in items {
-                    prefix.push(self.shape(item, next)?);
-                }
-                Map::from_iter([
-                    ("type".into(), JsonValue::String("array".into())),
-                    ("prefixItems".into(), JsonValue::Array(prefix)),
-                    ("minItems".into(), JsonValue::Number(Number::from(count))),
-                    ("maxItems".into(), JsonValue::Number(Number::from(count))),
-                ])
-            }
+            SchemaShape::Tuple(items) => self.tuple(items, depth)?,
             SchemaShape::Object {
                 properties,
                 unknown_fields,
-            } => {
-                let next = Self::child_depth(depth)?;
-                let mut fields = Map::new();
-                let mut required = Vec::new();
-                let mut names = BTreeSet::new();
-                for property in properties {
-                    if !names.insert(property.name()) {
-                        return Err(RepresentationError::InvalidDefinition);
-                    }
-                    let mut value = self.shape(property.schema(), next)?;
-                    if let Some(default) = property.pure_default()
-                        && let Some(object) = value.as_object_mut()
-                    {
-                        object.insert("default".into(), default.clone());
-                    }
-                    fields.insert(property.name().into(), value);
-                    if property.required() {
-                        required.push(JsonValue::String(property.name().into()));
-                    }
-                }
-                let mut result = Map::from_iter([
-                    ("type".into(), JsonValue::String("object".into())),
-                    ("properties".into(), JsonValue::Object(fields)),
-                    ("required".into(), JsonValue::Array(required)),
-                ]);
-                if *unknown_fields == UnknownFields::Reject {
-                    result.insert("additionalProperties".into(), JsonValue::Bool(false));
-                }
-                result
-            }
+            } => self.object(properties, *unknown_fields, depth)?,
             SchemaShape::Union(variants) => {
                 if variants.is_empty() {
                     return Err(RepresentationError::InvalidDefinition);
@@ -249,31 +362,7 @@ impl Exporter {
                 }
                 Map::from_iter([("anyOf".into(), JsonValue::Array(branches))])
             }
-            SchemaShape::Reference(reference) => {
-                let name: Arc<str> = Arc::from(reference.name());
-                let target = reference
-                    .resolve()
-                    .ok_or_else(|| RepresentationError::UnresolvedReference(Arc::clone(&name)))?;
-                let identity = target.identity();
-                if let Some(previous) = self.targets.get(&name) {
-                    if *previous != identity {
-                        return Err(RepresentationError::ConflictingReference(name));
-                    }
-                } else {
-                    if self.definitions.len() >= self.limits.definitions.get() {
-                        return Err(RepresentationError::DefinitionLimit);
-                    }
-                    self.targets.insert(Arc::clone(&name), identity);
-                    self.definitions.insert(Arc::clone(&name), JsonValue::Null);
-                    let definition = self.shape(&target, Self::child_depth(depth)?)?;
-                    self.definitions.insert(Arc::clone(&name), definition);
-                }
-                let escaped = name.replace('~', "~0").replace('/', "~1");
-                Map::from_iter([(
-                    "$ref".into(),
-                    JsonValue::String(format!("#/$defs/{escaped}")),
-                )])
-            }
+            SchemaShape::Reference(reference) => self.reference(reference, depth)?,
             SchemaShape::Checked { source, .. } => {
                 self.approximate();
                 into_object(self.shape(source, Self::child_depth(depth)?)?)
@@ -309,49 +398,9 @@ impl Exporter {
                 minimum,
                 maximum,
                 unit,
-            } => {
-                if minimum > maximum {
-                    return Err(RepresentationError::InvalidRange);
-                }
-                let mut value = into_object(self.shape(source, Self::child_depth(depth)?)?);
-                if *unit == StringLengthUnit::UnicodeScalars {
-                    let minimum =
-                        u64::try_from(*minimum).map_err(|_| RepresentationError::InvalidRange)?;
-                    let maximum =
-                        u64::try_from(*maximum).map_err(|_| RepresentationError::InvalidRange)?;
-                    value.insert("minLength".into(), JsonValue::Number(Number::from(minimum)));
-                    value.insert("maxLength".into(), JsonValue::Number(Number::from(maximum)));
-                } else {
-                    self.approximate();
-                }
-                value
-            }
+            } => self.string_length(source, *minimum, *maximum, *unit, depth)?,
             SchemaShape::StringPattern { source, pattern } => {
-                let mut value = into_object(self.shape(source, Self::child_depth(depth)?)?);
-                let literal = match pattern {
-                    StringPattern::Prefix(value)
-                    | StringPattern::Contains(value)
-                    | StringPattern::Suffix(value)
-                    | StringPattern::Exact(value) => value,
-                };
-                if let Some(escaped) = ecma_literal(literal) {
-                    let expression = match pattern {
-                        StringPattern::Prefix(_) => format!("^{escaped}"),
-                        StringPattern::Contains(_) => escaped,
-                        StringPattern::Suffix(_) => {
-                            self.approximate();
-                            format!("{escaped}$")
-                        }
-                        StringPattern::Exact(_) => {
-                            self.approximate();
-                            format!("^{escaped}$")
-                        }
-                    };
-                    value.insert("pattern".into(), JsonValue::String(expression));
-                } else {
-                    self.approximate();
-                }
-                value
+                self.string_pattern(source, pattern, depth)?
             }
             SchemaShape::EncodedView(source) => {
                 // A typed transform may reject an encoded value accepted by
@@ -433,6 +482,8 @@ fn into_object(value: JsonValue) -> Map<String, JsonValue> {
 ///
 /// # Returns
 /// Type: `Result<JsonSchemaDocument, RepresentationError>`.
+/// # Errors
+/// Returns representation traversal/limit or unsupported-schema errors encountered while exporting the AST.
 pub fn export_json_schema(
     schema: &SchemaAst,
     limits: RepresentationLimits,

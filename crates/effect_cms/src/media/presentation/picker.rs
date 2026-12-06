@@ -5,13 +5,12 @@ use super::view_text;
 use effect_server::{ByteFormData, Request};
 
 use crate::attachments::{
-    MediaAttachmentFormItem, MEDIA_ATTACHMENT_ROLE_HERO, normalize_media_attachment_role,
+    MEDIA_ATTACHMENT_ROLE_HERO, MediaAttachmentFormItem, normalize_media_attachment_role,
 };
 use crate::localization::TranslateKeyFunc;
 use crate::media::assets::{
     MEDIA_KIND_IMAGE, MediaAssetListResult, MediaAssetRecord, MediaAssetURLResolver,
-    media_asset_display_name, media_asset_preview_url,
-    normalize_media_kind,
+    media_asset_display_name, media_asset_preview_url, normalize_media_kind,
 };
 use crate::media::presentation::actions::js_string;
 use crate::media::presentation::contracts::{
@@ -19,13 +18,10 @@ use crate::media::presentation::contracts::{
     MediaPickerPageOptions, MediaPickerPageStateOptions, MediaPickerPageVM,
     MediaPickerPaginationProps,
 };
-use crate::media::presentation::labels::{media_status_label};
-use crate::media::surface::media_create_fragment_path;
+use crate::media::presentation::labels::media_status_label;
+use crate::media::surface::{MediaFragmentTarget, media_create_fragment_path};
 use crate::queries::{first_non_blank, request_query_value};
-use crate::rendering::{
-    ResourceListItemState,
-    resource_list_current_page,
-};
+use crate::rendering::{ResourceListItemState, resource_list_current_page};
 
 /// The newest sort value.
 pub const MEDIA_PICKER_SORT_NEWEST: &str = "newest";
@@ -35,13 +31,29 @@ pub const MEDIA_PICKER_SORT_OLDEST: &str = "oldest";
 pub const MEDIA_PICKER_SORT_ALPHA: &str = "alpha";
 
 /// Build the picker page from explicit options.
-#[must_use]
-pub fn build_media_picker_page_vm(options: &MediaPickerPageOptions) -> MediaPickerPageVM {
+///
+/// # Errors
+/// Returns a memory error if the optional request cannot be retained before building the view model.
+pub fn build_media_picker_page_vm(
+    options: &MediaPickerPageOptions,
+) -> Result<MediaPickerPageVM, effect::memory::MemoryError> {
+    let request = options
+        .request
+        .as_ref()
+        .map(effect_server::Request::try_clone)
+        .transpose()?;
+    Ok(build_media_picker_page_ready(options, request))
+}
+
+/// Apply surface, page-size, signal, filter, and element-ID defaults to admitted picker options.
+fn build_media_picker_page_ready(
+    options: &MediaPickerPageOptions,
+    request: Option<effect_server::Request>,
+) -> MediaPickerPageVM {
     let mut surface = options.surface.clone();
-    surface.root_id = first_input(&surface.root_id,&options.default_root_id);
-    surface.create_root_id =
-        first_input(&surface.create_root_id,&options.default_create_root_id);
-    surface.role = first_input(&surface.role,&options.default_role);
+    surface.root_id = first_input(&surface.root_id, &options.default_root_id);
+    surface.create_root_id = first_input(&surface.create_root_id, &options.default_create_root_id);
+    surface.role = first_input(&surface.role, &options.default_role);
     let mut limit = options.query.limit;
     if limit <= 0 {
         limit = options.default_page_size;
@@ -52,16 +64,24 @@ pub fn build_media_picker_page_vm(options: &MediaPickerPageOptions) -> MediaPick
     let total_pages = options
         .total_pages
         .as_ref()
-        .map(|resolve| resolve(options.total, limit))
-        .unwrap_or(0);
+        .map_or(0, |resolve| resolve(options.total, limit));
     let filter_form_id = format!("{}-filters", view_text(surface.root_id.trim()));
-    let request = options.request.clone();
-    let pills = match request.as_ref() {
-        Some(request) => media_picker_filter_pills(options.translate_key.as_ref(), request, &view_text(&options.query.kind)),
-        None => picker_filter_pills(&view_text(&options.query.kind), |key| key.to_owned()),
-    };
+    let pills = request.as_ref().map_or_else(
+        || {
+            picker_filter_pills(
+                &view_text(&options.query.kind),
+                std::borrow::ToOwned::to_owned,
+            )
+        },
+        |request| {
+            media_picker_filter_pills(
+                options.translate_key.as_ref(),
+                request,
+                &view_text(&options.query.kind),
+            )
+        },
+    );
     MediaPickerPageVM {
-        request: request.clone(),
         root_id: view_text(&surface.root_id),
         create_root_id: view_text(&surface.create_root_id),
         scope: view_text(&surface.scope),
@@ -88,41 +108,66 @@ pub fn build_media_picker_page_vm(options: &MediaPickerPageOptions) -> MediaPick
         filter_pills: pills,
         items: options.items.clone(),
         current_attachments: options.current_attachments.clone(),
-        page: resource_list_current_page(
-            options.query.offset,
-            limit,
-            options.default_page_size,
-        ),
+        page: resource_list_current_page(options.query.offset, limit, options.default_page_size),
         page_size: limit,
         total: options.total,
         pages: total_pages,
+        request,
     }
 }
 
 /// Build the picker page from state options.
-#[must_use]
+///
+/// # Errors
+/// Returns a memory error if the optional request cannot be retained before building the view model.
 pub fn build_media_picker_page_from_state(
     options: &MediaPickerPageStateOptions,
+) -> Result<MediaPickerPageVM, effect::memory::MemoryError> {
+    let request = options
+        .request
+        .as_ref()
+        .map(effect_server::Request::try_clone)
+        .transpose()?;
+    let mut selected = picker_options_from_state(options, request);
+    let request = selected.request.take();
+    Ok(build_media_picker_page_ready(&selected, request))
+}
+
+/// Move the optional retained request out of owned state and build picker props without another request clone.
+pub fn build_media_picker_page_from_owned_state(
+    mut options: MediaPickerPageStateOptions,
 ) -> MediaPickerPageVM {
+    let request = options.request.take();
+    let mut selected = picker_options_from_state(&options, request);
+    let request = selected.request.take();
+    build_media_picker_page_ready(&selected, request)
+}
+
+/// Project state into explicit picker options, building creation URL and filter form submission behavior.
+fn picker_options_from_state(
+    options: &MediaPickerPageStateOptions,
+    request: Option<effect_server::Request>,
+) -> MediaPickerPageOptions {
     let mut surface = options.surface.clone();
-    surface.root_id = first_input(&surface.root_id,&options.default_root_id);
-    surface.create_root_id =
-        first_input(&surface.create_root_id,&options.default_create_root_id);
-    surface.role = first_input(&surface.role,&options.default_role);
+    surface.root_id = first_input(&surface.root_id, &options.default_root_id);
+    surface.create_root_id = first_input(&surface.create_root_id, &options.default_create_root_id);
+    surface.role = first_input(&surface.role, &options.default_role);
     let filter_form_id = format!("{}-filters", view_text(surface.root_id.trim()));
     let create_url = media_create_fragment_path(
         &options.create_base_path,
         &options.inline_surface,
         &surface.create_root_id,
         &surface.root_id,
-        &surface.scope,
-        &surface.target_id,
-        &surface.owner_form_id,
-        &surface.owner_content_id,
-        &surface.role,
+        MediaFragmentTarget {
+            scope: surface.scope.as_bytes(),
+            section_id: surface.target_id.as_bytes(),
+            owner_form_id: surface.owner_form_id.as_bytes(),
+            owner_content_id: surface.owner_content_id.as_bytes(),
+            role: surface.role.as_bytes(),
+        },
     );
-    build_media_picker_page_vm(&MediaPickerPageOptions {
-        request: options.request.clone(),
+    MediaPickerPageOptions {
+        request,
         surface,
         query: options.query.clone(),
         error_msg: options.error_msg.clone(),
@@ -144,7 +189,7 @@ pub fn build_media_picker_page_from_state(
         items: options.items.clone(),
         total_pages: options.total_pages.clone(),
         translate_key: options.translate_key.clone(),
-    })
+    }
 }
 
 /// Build the picker filter-submit Datastar action.
@@ -182,6 +227,7 @@ pub fn media_picker_sort_options(
     ]
 }
 
+/// Resolve one picker sort label through the canonical media translator.
 fn media_kind_sort_label(
     translate: Option<&TranslateKeyFunc<Request>>,
     request: &Request,
@@ -207,10 +253,16 @@ pub fn media_picker_filter_pills(
     request: &Request,
     selected_kind: &str,
 ) -> Vec<MediaPickerFilterPillVM> {
-    picker_filter_pills(selected_kind, |key| crate::media::presentation::labels::media_translate(translate, request, key))
+    picker_filter_pills(selected_kind, |key| {
+        crate::media::presentation::labels::media_translate(translate, request, key)
+    })
 }
 
-fn picker_filter_pills(selected_kind: &str, translate: impl Fn(&str) -> String) -> Vec<MediaPickerFilterPillVM> {
+/// Build all/image/video/document pills, styling the trimmed selected kind as active.
+fn picker_filter_pills(
+    selected_kind: &str,
+    translate: impl Fn(&str) -> String,
+) -> Vec<MediaPickerFilterPillVM> {
     let mut pills = Vec::with_capacity(4);
     for value in ["", "image", "video", "document"] {
         let key = match value {
@@ -240,11 +292,7 @@ fn picker_filter_pills(selected_kind: &str, translate: impl Fn(&str) -> String) 
 pub fn media_picker_selection_config(role: &str, hero_role: &str) -> (String, String, bool) {
     let hero = role.trim() == hero_role.trim();
     if hero {
-        (
-            "radio".to_owned(),
-            "selected_asset_id".to_owned(),
-            true,
-        )
+        ("radio".to_owned(), "selected_asset_id".to_owned(), true)
     } else {
         (
             "checkbox".to_owned(),
@@ -294,8 +342,7 @@ pub fn build_media_picker_items(
     if assets.is_empty() {
         return Vec::new();
     }
-    let (selection_type, selection_name, hero) =
-        media_picker_selection_config(role, hero_role);
+    let (selection_type, selection_name, hero) = media_picker_selection_config(role, hero_role);
     let mut items = Vec::with_capacity(assets.len());
     for asset in assets {
         let id = asset.id.trim();
@@ -347,8 +394,17 @@ pub fn media_picker_item_meta(
 #[must_use]
 pub fn media_picker_short_id(id: impl AsRef<[u8]>, max_length: i64) -> crate::commands::InputBytes {
     let id = crate::validation::trim_unicode_whitespace(id.as_ref());
-    if max_length > 0 && id.len() > max_length as usize {
-        return [id[..max_length as usize].to_vec(), b"...".to_vec()].concat().into();
+    if let Ok(limit) = usize::try_from(max_length)
+        && limit > 0
+        && id.len() > limit
+    {
+        return id
+            .iter()
+            .take(limit)
+            .copied()
+            .chain(b"...".iter().copied())
+            .collect::<Vec<_>>()
+            .into();
     }
     id.into()
 }
@@ -371,7 +427,11 @@ pub fn media_picker_item_card_class(checked: bool, disabled: bool) -> String {
 /// Resolve the selected attribute value.
 #[must_use]
 pub fn media_picker_selected_attr(checked: bool) -> String {
-    if checked { "true".to_owned() } else { "false".to_owned() }
+    if checked {
+        "true".to_owned()
+    } else {
+        "false".to_owned()
+    }
 }
 
 /// Build picker asset records from stored records.
@@ -398,18 +458,35 @@ pub fn media_picker_asset_records(
     out
 }
 
+/// Selection state and asset presentation policy for picker items.
+pub struct MediaPickerItemOptions<'a> {
+    /// Current attachment items used to compute checked and disabled picker state.
+    pub current_attachments: &'a [MediaAttachmentFormItem],
+    /// Role requested by the picker, determining single-hero or multiple selection.
+    pub role: &'a str,
+    /// Asset kind treated as an image during preview URL projection.
+    pub image_kind: &'a str,
+    /// Optional asset URL resolver used for picker preview records.
+    pub resolve: Option<&'a MediaAssetURLResolver>,
+    /// Role spelling identifying single-selection hero attachments.
+    pub hero_role: &'a str,
+}
+
 /// Build picker items from a store result.
 #[must_use]
 pub fn media_picker_items_from_result(
     translate: Option<&TranslateKeyFunc<Request>>,
     request: &Request,
     result: Option<&MediaAssetListResult>,
-    current_attachments: &[MediaAttachmentFormItem],
-    role: &str,
-    image_kind: &str,
-    resolve: Option<&MediaAssetURLResolver>,
-    hero_role: &str,
+    options: &MediaPickerItemOptions<'_>,
 ) -> Vec<MediaPickerItemVM> {
+    let &MediaPickerItemOptions {
+        current_attachments,
+        role,
+        image_kind,
+        resolve,
+        hero_role,
+    } = options;
     let Some(result) = result else {
         return Vec::new();
     };
@@ -435,12 +512,30 @@ pub fn media_asset_list_item_states(
     records: &[MediaAssetRecord],
     options: &MediaAssetListItemOptions,
 ) -> Vec<ResourceListItemState> {
-    let detail = options.detail_href.clone().map(|resolve| std::sync::Arc::new(move |_request: &Request, asset: &MediaAssetRecord| resolve(asset)) as crate::media::management::MediaAssetDetailHref);
-    let delete = options.delete_href.clone().map(|resolve| std::sync::Arc::new(move |_request: &Request, asset: &MediaAssetRecord| resolve(asset)) as crate::media::management::MediaAssetDetailHref);
-    crate::media::management::media_asset_list_item_states(request,
-        &MediaAssetListResult { items: records.to_vec(), total: 0 }, detail.as_ref(), delete.as_ref(),
-        if options.image_kind.trim().is_empty() { MEDIA_KIND_IMAGE } else { &options.image_kind },
-        options.resolve_url.as_ref(), translate)
+    let detail = options.detail_href.clone().map(|resolve| {
+        std::sync::Arc::new(move |_request: &Request, asset: &MediaAssetRecord| resolve(asset))
+            as crate::media::management::MediaAssetDetailHref
+    });
+    let delete = options.delete_href.clone().map(|resolve| {
+        std::sync::Arc::new(move |_request: &Request, asset: &MediaAssetRecord| resolve(asset))
+            as crate::media::management::MediaAssetDetailHref
+    });
+    crate::media::management::media_asset_list_item_states(
+        request,
+        &MediaAssetListResult {
+            items: records.to_vec(),
+            total: 0,
+        },
+        detail.as_ref(),
+        delete.as_ref(),
+        if options.image_kind.trim().is_empty() {
+            MEDIA_KIND_IMAGE
+        } else {
+            &options.image_kind
+        },
+        options.resolve_url.as_ref(),
+        translate,
+    )
 }
 
 /// Build pagination props from a picker page.
@@ -478,9 +573,7 @@ pub fn media_form_or_query_value(
     {
         return view_text(crate::validation::trim_unicode_whitespace(value));
     }
-    request
-        .map(|request| view_text(request_query_value(request, key)))
-        .unwrap_or_default()
+    request.map_or_default(|request| view_text(request_query_value(request, key)))
 }
 
 /// Resolve the normalized kind for a picker kind filter.
@@ -496,24 +589,68 @@ pub fn media_picker_default_hero_role() -> String {
 }
 
 /// Bind the source picker card, payload and pagination components.
-pub fn default_media_picker_render_options<'a>(context: super::MediaRenderContext<'a>,token:&str,field:&str)->super::MediaPickerRenderOptions<'a> {
+pub fn default_media_picker_render_options<'a>(
+    context: super::MediaRenderContext<'a>,
+    token: &str,
+    field: &str,
+) -> super::MediaPickerRenderOptions<'a> {
     super::MediaPickerRenderOptions {
-        csrf_token:token.into(),csrf_field_name:field.into(),
-        attachment_payload_inputs:Some(std::sync::Arc::new(super::media_attachment_payload_inputs)),
-        item_card:Some(std::sync::Arc::new(move|item|super::media_library_card(context,&super::MediaLibraryCardProps{
-            title:item.title.clone(),meta:item.meta,preview_url:item.resolved_preview,alt:item.title,kind:item.kind,..Default::default()
-        }))),
-        pagination:Some(std::sync::Arc::new(move|props|super::media_library_pagination(context,&super::MediaLibraryPaginationProps{
-            form_id:props.form_id,page:props.page,page_size:props.page_size,total:props.total,pages:props.pages,item_count:props.item_count,
-            previous_label:props.previous_label,next_label:props.next_label,class:props.class,
-        }))),
+        csrf_token: token.into(),
+        csrf_field_name: field.into(),
+        attachment_payload_inputs: Some(std::sync::Arc::new(
+            super::media_attachment_payload_inputs,
+        )),
+        item_card: Some(std::sync::Arc::new(move |item| {
+            super::media_library_card(
+                context,
+                &super::MediaLibraryCardProps {
+                    title: item.title.clone(),
+                    meta: item.meta,
+                    preview_url: item.resolved_preview,
+                    alt: item.title,
+                    kind: item.kind,
+                    ..Default::default()
+                },
+            )
+        })),
+        pagination: Some(std::sync::Arc::new(move |props| {
+            super::media_library_pagination(
+                context,
+                &super::MediaLibraryPaginationProps {
+                    form_id: props.form_id,
+                    page: props.page,
+                    page_size: props.page_size,
+                    total: props.total,
+                    pages: props.pages,
+                    item_count: props.item_count,
+                    previous_label: props.previous_label,
+                    next_label: props.next_label,
+                    class: props.class,
+                },
+            )
+        })),
     }
 }
 /// Render the picker with the canonical library components.
-pub fn default_media_picker(context:super::MediaRenderContext<'_>,page:&MediaPickerPageVM,token:&str,field:&str)->maud::Markup {
-    super::media_picker(context,page,&default_media_picker_render_options(context,token,field))
+#[must_use]
+pub fn default_media_picker(
+    context: super::MediaRenderContext<'_>,
+    page: &MediaPickerPageVM,
+    token: &str,
+    field: &str,
+) -> maud::Markup {
+    super::media_picker(
+        context,
+        page,
+        &default_media_picker_render_options(context, token, field),
+    )
 }
 
-fn first_input(value:&crate::commands::InputBytes,fallback:&str)->crate::commands::InputBytes {
-    if value.trim().is_empty(){fallback.trim().into()}else{value.trim()}
+/// Choose the trimmed byte value, falling back to trimmed static text when blank.
+fn first_input(value: &crate::commands::InputBytes, fallback: &str) -> crate::commands::InputBytes {
+    if value.trim().is_empty() {
+        fallback.trim().into()
+    } else {
+        value.trim()
+    }
 }

@@ -11,7 +11,11 @@ use std::{
 };
 
 #[derive(Clone)]
-pub(crate) struct SharedAllocator(Arc<dyn Allocator + Send + Sync>);
+/// Cloneable allocator authority retained by each prepared vector and owner header.
+pub struct SharedAllocator(
+    /// The allocator handle shared by vectors and ownership headers.
+    Arc<dyn Allocator + Send + Sync>,
+);
 // SAFETY: every operation delegates to the same retained allocator owner.
 unsafe impl Allocator for SharedAllocator {
     fn allocate(&self, layout: Layout) -> Result<NonNull<[u8]>, AllocError> {
@@ -38,10 +42,22 @@ unsafe impl Allocator for SharedAllocator {
     }
 }
 
+/// Immutable result metadata and allocator-backed counted ownership for retained rows.
+pub mod metadata;
+use metadata::{ColumnStorage, Metadata, Owner};
+
+/// Vector whose storage is charged to the retained allocator selected at preparation.
 type Buffer<T> = Vec<T, SharedAllocator>;
-pub(crate) struct RowBytes(pub(crate) Buffer<u8>);
-pub(crate) struct RowValues {
+/// Frozen byte backing shared by text and blob projections from one captured row.
+pub struct RowBytes(
+    /// Immutable regional byte storage for one row's text and blob values.
+    pub(crate) Buffer<u8>,
+);
+/// Prepared cell and staging descriptor vectors retained while a row or value remains live.
+pub struct RowValues {
+    /// Fixed-capacity initialized adapter cells retained by an immutable captured row.
     pub(crate) values: Buffer<TursoValue>,
+    /// Preallocated descriptors staging cell payload ranges before publication.
     pending: Buffer<Pending>,
 }
 impl std::fmt::Debug for RowValues {
@@ -49,43 +65,89 @@ impl std::fmt::Debug for RowValues {
         f.debug_list().entries(&self.values).finish()
     }
 }
+/// Staging descriptor recorded before immutable payload spans can be published.
 enum PendingKind {
+    /// Stage a SQL null without claiming payload bytes.
     Null,
-    Integer(i64),
-    Real(f64),
-    Text(std::ops::Range<usize>),
-    Blob(std::ops::Range<usize>),
+    /// Stage a native signed integer inline.
+    Integer(
+        /// The decoded SQL integer.
+        i64,
+    ),
+    /// Stage a native floating-point value inline.
+    Real(
+        /// The decoded SQL real value.
+        f64,
+    ),
+    /// Stage the range for a text value in the common buffer.
+    Text(
+        /// Byte bounds whose contents must be interpreted as UTF-8.
+        std::ops::Range<usize>,
+    ),
+    /// Stage the range for a blob value in the common buffer.
+    Blob(
+        /// Byte bounds for a binary SQL value.
+        std::ops::Range<usize>,
+    ),
 }
+/// One staged native cell and the type metadata to install after capture succeeds.
 struct Pending {
+    /// Native storage-class payload or byte range awaiting immutable row publication.
     kind: PendingKind,
+    /// Captured declared type metadata installed with the staged cell.
     info: TursoTypeInfo,
 }
+/// Registry entry bundling independently retained row, byte, and metadata allocations.
 struct Cell {
-    row: Arc<RowValues>,
-    bytes: Arc<RowBytes>,
+    /// Counted row-cell backing retained for capture and escaped row ownership.
+    row: Owner<RowValues>,
+    /// Counted byte backing retained by captured text/blob cells.
+    bytes: Owner<RowBytes>,
+    /// Counted immutable metadata backing retained by rows and escaped columns.
+    metadata: Owner<Metadata>,
 }
+/// Synchronized reusable cell registry; checked-out cells are absent until returned.
 type Registry = Mutex<Buffer<Option<Cell>>>;
 
 /// Explicit physical capacities of the retained-row pool.
 #[derive(Clone, Copy, Debug)]
 pub struct PreparedTursoRowsCapacity {
+    /// Number of independently retained row backing cells.
     pub rows: usize,
+    /// Maximum cells and metadata entries captured in any one row.
     pub max_columns: usize,
+    /// Combined `TEXT` and `BLOB` payload capacity per retained row.
     pub bytes_per_row: usize,
+    /// Total UTF-8 column-name bytes in each independently retained snapshot.
+    pub column_name_bytes: usize,
+    /// Independent total declared-type bytes in each retained snapshot.
+    pub column_type_bytes: usize,
 }
 /// Scalar backing admission failures.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum PreparedTursoRowMemoryError {
+    /// Every backing cell is currently retained by another cursor, row, or value.
     NoSlot,
+    /// A captured row exceeds its fixed cell, payload, or metadata capacity.
     Capacity,
+    /// Requested backing layout or byte accounting cannot be represented.
     ArithmeticOverflow,
+    /// The selected allocator could not prepare or retain required backing.
     Allocation,
 }
 /// Failure to copy an SDK row into its reserved backing.
 #[derive(Debug)]
 pub enum PreparedTursoRowError {
-    Memory(PreparedTursoRowMemoryError),
-    Native(turso::Error),
+    /// Fixed backing admission, capacity, or allocation failure.
+    Memory(
+        /// Reason prepared row capture could not reserve or fill its backing.
+        PreparedTursoRowMemoryError,
+    ),
+    /// The native row failed while exposing a column or cell.
+    Native(
+        /// Native error from reading a column or cell.
+        turso::Error,
+    ),
 }
 impl std::fmt::Display for PreparedTursoRowMemoryError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -109,41 +171,60 @@ impl std::error::Error for PreparedTursoRowError {
         }
     }
 }
-/// Checked layouts for region-backed vectors. Arc control allocations and allocator rounding are separate.
+/// Checked region backing and native allocator control demand.
 #[derive(Clone, Copy, Debug)]
 pub struct PreparedTursoRowsDemand {
+    /// Vector layout for optional reusable registry entries.
     pub registry: Layout,
+    /// Cell vector layout for one retained row.
     pub values_per_row: Layout,
+    /// Temporary capture descriptor vector layout per row.
     pub descriptors_per_row: Layout,
+    /// `TEXT`/`BLOB` byte backing layout per row.
     pub bytes_per_row: Layout,
+    /// Allocator-owned counted header containing the row vectors.
     pub row_payload: Layout,
+    /// Allocator-owned counted header containing the byte vector.
     pub byte_payload: Layout,
+    /// Startup shared registry payload layout.
     pub registry_payload: Layout,
+    /// Startup shared allocator payload layout.
     pub allocator_payload: Layout,
+    /// Number of standard `Arc` control allocations prepared at startup.
     pub startup_arc_controls: usize,
+    /// Requested region bytes for vectors, metadata and their owner headers.
     pub requested_vector_bytes: usize,
+    /// Per-snapshot column/name vectors and both allocator-owned control headers.
+    pub metadata_bytes_per_row: usize,
 }
 impl PreparedTursoRowsCapacity {
     /// Computes requested vector and startup payload layouts before preparation.
+    ///
+    /// # Errors
+    /// Returns `ArithmeticOverflow` if any requested layout or combined byte count cannot be represented.
     pub fn demand<A: Allocator + Send + Sync + 'static>(
         self,
     ) -> Result<PreparedTursoRowsDemand, PreparedTursoRowMemoryError> {
         let err = |_| PreparedTursoRowMemoryError::ArithmeticOverflow;
-        let startup_arc_controls = self
-            .rows
-            .checked_mul(2)
-            .and_then(|n| n.checked_add(2))
-            .ok_or(PreparedTursoRowMemoryError::ArithmeticOverflow)?;
         let registry = Layout::array::<Option<Cell>>(self.rows).map_err(err)?;
         let values_per_row = Layout::array::<TursoValue>(self.max_columns).map_err(err)?;
         let descriptors_per_row = Layout::array::<Pending>(self.max_columns).map_err(err)?;
         let bytes_per_row = Layout::array::<u8>(self.bytes_per_row).map_err(err)?;
+        let metadata_bytes_per_row = Metadata::demand(
+            self.max_columns,
+            self.column_name_bytes,
+            self.column_type_bytes,
+        )?;
         let requested_vector_bytes = values_per_row
             .size()
             .checked_add(descriptors_per_row.size())
             .and_then(|n| n.checked_add(bytes_per_row.size()))
+            .and_then(|n| n.checked_add(metadata_bytes_per_row))
+            .and_then(|n| n.checked_add(Owner::<RowValues>::layout().size()))
+            .and_then(|n| n.checked_add(Owner::<RowBytes>::layout().size()))
             .and_then(|n| n.checked_mul(self.rows))
             .and_then(|n| n.checked_add(registry.size()))
+            .and_then(|n| n.checked_add(Owner::<Registry>::layout().size()))
             .ok_or(PreparedTursoRowMemoryError::ArithmeticOverflow)?;
         Ok(PreparedTursoRowsDemand {
             registry,
@@ -153,12 +234,14 @@ impl PreparedTursoRowsCapacity {
             registry_payload: Layout::new::<Registry>(),
             allocator_payload: Layout::new::<A>(),
             requested_vector_bytes,
+            metadata_bytes_per_row,
             row_payload: Layout::new::<RowValues>(),
             byte_payload: Layout::new::<RowBytes>(),
-            startup_arc_controls,
+            startup_arc_controls: 1,
         })
     }
 }
+/// Prepare an empty allocator-backed vector with its complete fixed capacity reserved up front.
 fn vector<T>(
     allocator: SharedAllocator,
     cap: usize,
@@ -168,15 +251,21 @@ fn vector<T>(
         .map_err(|_| PreparedTursoRowMemoryError::Allocation)?;
     Ok(v)
 }
-/// Startup-prepared retained row owners. Allocator and per-row Arc controls are native startup allocations.
+/// Startup-prepared retained row owners, backed by the selected allocator.
+#[derive(Clone)]
 pub struct PreparedTursoRowsPool {
-    registry: Arc<Registry>,
+    /// Shared reusable backing registry retaining checked-in cells.
+    registry: Owner<Registry>,
+    /// Physical row, column, and byte limits selected during preparation.
     capacity: PreparedTursoRowsCapacity,
 }
 impl PreparedTursoRowsPool {
     /// Allocates all registry, value, descriptor and byte backing using the supplied allocator.
-    /// The allocator owner adds one startup Arc with payload `Layout::new::<A>()`;
-    /// Arc control overhead and allocator rounding are separate from requested vector bytes.
+    /// The allocator owner adds one startup `Arc` with payload `Layout::new::<A>()`;
+    /// `Arc` control overhead and allocator rounding are separate from requested vector bytes.
+    ///
+    /// # Errors
+    /// Returns a row memory error if demand overflows or any selected allocator reservation fails.
     pub fn prepare<A: Allocator + Send + Sync + 'static>(
         allocator: A,
         capacity: PreparedTursoRowsCapacity,
@@ -186,26 +275,76 @@ impl PreparedTursoRowsPool {
         let mut cells = vector(allocator.clone(), capacity.rows)?;
         for _ in 0..capacity.rows {
             cells.push(Some(Cell {
-                row: Arc::new(RowValues {
-                    values: vector(allocator.clone(), capacity.max_columns)?,
-                    pending: vector(allocator.clone(), capacity.max_columns)?,
-                }),
-                bytes: Arc::new(RowBytes(vector(allocator.clone(), capacity.bytes_per_row)?)),
+                row: Owner::try_new(
+                    RowValues {
+                        values: vector(allocator.clone(), capacity.max_columns)?,
+                        pending: vector(allocator.clone(), capacity.max_columns)?,
+                    },
+                    allocator.clone(),
+                )?,
+                bytes: Owner::try_new(
+                    RowBytes(vector(allocator.clone(), capacity.bytes_per_row)?),
+                    allocator.clone(),
+                )?,
+                metadata: Metadata::prepare(
+                    allocator.clone(),
+                    capacity.max_columns,
+                    capacity.column_name_bytes,
+                    capacity.column_type_bytes,
+                )?,
             }));
         }
         Ok(Self {
-            registry: Arc::new(Mutex::new(cells)),
+            registry: Owner::try_new(Mutex::new(cells), allocator)?,
             capacity,
         })
     }
     /// Reserve the first row backing before native cursor construction.
+    ///
+    /// # Errors
+    /// Returns a row memory error if no reusable row backing is available.
     pub fn reserve_cursor(
-        self: &Arc<Self>,
+        &self,
     ) -> Result<PreparedTursoCursorReservation, PreparedTursoRowMemoryError> {
         Ok(PreparedTursoCursorReservation {
             permit: self.reserve()?,
-            pool: self.clone(),
+            pool: Self {
+                registry: self.registry.try_clone()?,
+                capacity: self.capacity,
+            },
         })
+    }
+    /// Capture immutable column names and types into this reservation's prepared metadata.
+    pub(crate) fn capture_columns(
+        &self,
+        native: &[turso::Column],
+        first: Option<&mut PreparedTursoRowReservation>,
+    ) -> Result<ColumnStorage, PreparedTursoRowMemoryError> {
+        self.check_columns(native.len())?;
+        if let Some(first) = first {
+            let cell = first
+                .cell
+                .as_mut()
+                .ok_or(PreparedTursoRowMemoryError::NoSlot)?;
+            match Metadata::capture(&mut cell.metadata, native) {
+                Ok(columns) => return Ok(columns),
+                Err(PreparedTursoRowMemoryError::NoSlot) => (),
+                Err(error) => return Err(error),
+            }
+        }
+        let mut cells = self
+            .registry
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for cell in cells.iter_mut().flatten() {
+            match Metadata::capture(&mut cell.metadata, native) {
+                Ok(columns) => return Ok(columns),
+                Err(PreparedTursoRowMemoryError::NoSlot) => (),
+                Err(error) => return Err(error),
+            }
+        }
+        drop(cells);
+        Err(PreparedTursoRowMemoryError::NoSlot)
     }
     /// Claims backing only if the known column count fits.
     pub(crate) fn reserve_columns(
@@ -215,51 +354,63 @@ impl PreparedTursoRowsPool {
         self.check_columns(columns)?;
         self.reserve()
     }
-    pub(crate) fn check_columns(&self, columns: usize) -> Result<(), PreparedTursoRowMemoryError> {
+    /// Verify the column count fits this reservation before copying row payloads.
+    pub(crate) const fn check_columns(
+        &self,
+        columns: usize,
+    ) -> Result<(), PreparedTursoRowMemoryError> {
         if columns > self.capacity.max_columns {
             return Err(PreparedTursoRowMemoryError::Capacity);
         }
         Ok(())
     }
     /// Claims an actually reusable row and byte owner. Escaped values prevent byte reuse.
-    #[expect(
-        clippy::unreachable,
-        reason = "the fixed registry index exists and the taken row has no other owners"
-    )]
+    ///
+    /// # Errors
+    /// Returns a row memory error if no reusable row backing is available.
     pub fn reserve(&self) -> Result<PreparedTursoRowReservation, PreparedTursoRowMemoryError> {
         for index in 0..self.capacity.rows {
             let cell = {
-                let mut cells = self.registry.lock().unwrap_or_else(|e| e.into_inner());
+                let mut cells = self
+                    .registry
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
                 let slot = cells
                     .get_mut(index)
-                    .unwrap_or_else(|| unreachable!("fixed registry index"));
-                if slot
+                    .ok_or(PreparedTursoRowMemoryError::NoSlot)?;
+                let cell = if slot
                     .as_mut()
-                    .is_some_and(|cell| Arc::get_mut(&mut cell.row).is_some())
+                    .is_some_and(|cell| cell.row.get_mut().is_some())
                 {
                     slot.take()
                 } else {
                     None
-                }
+                };
+                drop(cells);
+                cell
             };
-            if let Some(mut cell) = cell {
-                let row = Arc::get_mut(&mut cell.row)
-                    .unwrap_or_else(|| unreachable!("claimed row is unique"));
+            if let Some(cell) = cell {
+                // Protect the same cell without retaining another registry
+                // owner while checking whether its byte backing is reusable.
+                let mut cell = std::mem::DropGuard::new(cell, |cell| {
+                    return_cell(&self.registry, index, cell);
+                });
+                let row = cell
+                    .row
+                    .get_mut()
+                    .ok_or(PreparedTursoRowMemoryError::NoSlot)?;
                 row.values.clear();
                 row.pending.clear();
-                if let Some(bytes) = Arc::get_mut(&mut cell.bytes) {
+                if let Some(bytes) = cell.bytes.get_mut() {
                     bytes.0.clear();
+                    let registry = self.registry.try_clone()?;
                     return Ok(PreparedTursoRowReservation {
-                        registry: self.registry.clone(),
+                        registry,
                         index,
-                        cell: Some(cell),
+                        cell: Some(std::mem::DropGuard::dismiss(cell)),
                         capacity: self.capacity,
                     });
                 }
-                let mut cells = self.registry.lock().unwrap_or_else(|e| e.into_inner());
-                *cells
-                    .get_mut(index)
-                    .unwrap_or_else(|| unreachable!("fixed registry index")) = Some(cell);
             }
         }
         Err(PreparedTursoRowMemoryError::NoSlot)
@@ -268,22 +419,33 @@ impl PreparedTursoRowsPool {
 /// Exclusive permit for one row; dropping it returns the backing.
 #[must_use]
 pub struct PreparedTursoRowReservation {
-    registry: Arc<Registry>,
+    /// Shared reusable backing registry retaining checked-in cells.
+    registry: Owner<Registry>,
+    /// Registry position to which the checked-out backing returns.
     index: usize,
+    /// Exclusively checked-out backing not available to another cursor.
     cell: Option<Cell>,
+    /// Physical row, column, and byte limits selected during preparation.
     capacity: PreparedTursoRowsCapacity,
 }
 impl PreparedTursoRowReservation {
-    /// Copies one SDK row with existing shared metadata. SDK get_value may allocate transient native text/blob values.
-    #[expect(
-        clippy::unreachable,
-        reason = "the exclusive permit owns both unique backing Arcs until publication"
-    )]
+    /// Copies one SDK row with existing shared metadata. SDK `get_value` may allocate transient native text/blob values.
+    ///
+    /// # Errors
+    /// Returns a native row access or prepared row capacity error while copying the row.
     pub fn copy_native(
-        mut self,
+        self,
         raw: &turso::Row,
         columns: Arc<[TursoColumn]>,
         names: Arc<HashMap<UStr, usize>>,
+    ) -> Result<TursoRow, PreparedTursoRowError> {
+        self.copy_native_with_metadata(raw, ColumnStorage::External { columns, names })
+    }
+    /// Copy one SDK row into fixed backing while retaining the supplied immutable metadata snapshot.
+    pub(crate) fn copy_native_with_metadata(
+        mut self,
+        raw: &turso::Row,
+        columns: ColumnStorage,
     ) -> Result<TursoRow, PreparedTursoRowError> {
         use PreparedTursoRowMemoryError as M;
         if columns.len() > self.capacity.max_columns {
@@ -292,11 +454,15 @@ impl PreparedTursoRowReservation {
         let cell = self
             .cell
             .as_mut()
-            .unwrap_or_else(|| unreachable!("reservation owns cell"));
-        let row =
-            Arc::get_mut(&mut cell.row).unwrap_or_else(|| unreachable!("reservation owns row"));
-        let bytes =
-            Arc::get_mut(&mut cell.bytes).unwrap_or_else(|| unreachable!("reservation owns bytes"));
+            .ok_or(PreparedTursoRowError::Memory(M::NoSlot))?;
+        let row = cell
+            .row
+            .get_mut()
+            .ok_or(PreparedTursoRowError::Memory(M::NoSlot))?;
+        let bytes = cell
+            .bytes
+            .get_mut()
+            .ok_or(PreparedTursoRowError::Memory(M::NoSlot))?;
         for (index, column) in columns.iter().enumerate() {
             let value = raw
                 .get_value(index)
@@ -334,20 +500,30 @@ impl PreparedTursoRowReservation {
             };
             row.pending.push(Pending {
                 kind,
-                info: column.type_info().clone(),
+                info: column
+                    .type_info()
+                    .try_clone_prepared()
+                    .map_err(PreparedTursoRowError::Memory)?,
             });
         }
+        let retain_bytes = || {
+            cell.bytes
+                .try_clone()
+                .map_err(PreparedTursoRowError::Memory)
+        };
         while let Some(pending) = row.pending.pop() {
             let kind = match pending.kind {
                 PendingKind::Null => TursoValueKind::Null,
                 PendingKind::Integer(v) => TursoValueKind::Integer(v),
                 PendingKind::Real(v) => TursoValueKind::Real(v),
-                PendingKind::Text(range) => {
-                    TursoValueKind::Text(TextValue::Prepared(cell.bytes.clone(), range))
-                }
-                PendingKind::Blob(range) => {
-                    TursoValueKind::Blob(BlobValue::Prepared(cell.bytes.clone(), range))
-                }
+                PendingKind::Text(range) => TursoValueKind::Text(
+                    TextValue::prepared(retain_bytes()?, range)
+                        .ok_or(PreparedTursoRowError::Memory(M::Capacity))?,
+                ),
+                PendingKind::Blob(range) => TursoValueKind::Blob(
+                    BlobValue::prepared(retain_bytes()?, range)
+                        .ok_or(PreparedTursoRowError::Memory(M::Capacity))?,
+                ),
             };
             let info = if pending.info == TursoTypeInfo::NULL {
                 match &kind {
@@ -363,28 +539,39 @@ impl PreparedTursoRowReservation {
             row.values.push(TursoValue::prepared(kind, info));
         }
         row.values.reverse();
-        let result = TursoRow::prepared(columns, names, cell.row.clone());
+        let result = TursoRow::prepared(
+            columns,
+            cell.row
+                .try_clone()
+                .map_err(PreparedTursoRowError::Memory)?,
+        );
         Ok(result)
     }
 }
+#[expect(
+    clippy::unreachable,
+    reason = "the permit retains its fixed registry and claimed index"
+)]
+/// Return reusable row backing to its registry after all escaped owners permit exclusive reuse.
+fn return_cell(registry: &Registry, index: usize, cell: Cell) {
+    let mut cells = registry
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    *cells
+        .get_mut(index)
+        .unwrap_or_else(|| unreachable!("fixed registry index")) = Some(cell);
+}
 impl Drop for PreparedTursoRowReservation {
-    #[expect(
-        clippy::unreachable,
-        reason = "the permit retains its fixed registry and claimed index"
-    )]
     fn drop(&mut self) {
         if let Some(mut cell) = self.cell.take() {
-            if let Some(row) = Arc::get_mut(&mut cell.row) {
+            if let Some(row) = cell.row.get_mut() {
                 row.values.clear();
                 row.pending.clear();
-                if let Some(bytes) = Arc::get_mut(&mut cell.bytes) {
+                if let Some(bytes) = cell.bytes.get_mut() {
                     bytes.0.clear();
                 }
             }
-            let mut cells = self.registry.lock().unwrap_or_else(|e| e.into_inner());
-            *cells
-                .get_mut(self.index)
-                .unwrap_or_else(|| unreachable!("fixed registry index")) = Some(cell);
+            return_cell(&self.registry, self.index, cell);
         }
     }
 }
@@ -392,11 +579,17 @@ impl Drop for PreparedTursoRowReservation {
 /// First row permit and the exact pool used by a prepared incremental cursor.
 #[must_use]
 pub struct PreparedTursoCursorReservation {
+    /// Initial row reservation retained before cursor capture begins.
     pub(crate) permit: PreparedTursoRowReservation,
-    pub(crate) pool: Arc<PreparedTursoRowsPool>,
+    /// Retained registry authority needed to return checked-out backing.
+    pub(crate) pool: PreparedTursoRowsPool,
 }
 impl PreparedTursoRowReservation {
-    pub(crate) fn check_columns(&self, columns: usize) -> Result<(), PreparedTursoRowMemoryError> {
+    /// Verify the column count fits this reservation before copying row payloads.
+    pub(crate) const fn check_columns(
+        &self,
+        columns: usize,
+    ) -> Result<(), PreparedTursoRowMemoryError> {
         if columns > self.capacity.max_columns {
             Err(PreparedTursoRowMemoryError::Capacity)
         } else {

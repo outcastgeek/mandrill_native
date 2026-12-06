@@ -1,11 +1,14 @@
 //! Explicit distributed contexts and native propagation without global state.
 
+/// Prepared native span records and checked metadata redaction backing.
 mod prepared;
 
 pub use prepared::{PreparedPropagationCapacity, PreparedPropagationCarriers};
 
 use crate::NativeError;
-use effect::http::{HttpRequest, HttpResponse, HttpTransport, TransportFuture};
+use effect::http::{
+    HttpRequest, HttpResponse, HttpResponseStorage, HttpTransport, TransportFuture,
+};
 use effect::{Cancellation, Defect};
 use opentelemetry::baggage::BaggageExt;
 use opentelemetry::propagation::{Extractor, Injector, TextMapPropagator};
@@ -28,7 +31,13 @@ impl OtelContext {
     /// Baggage remains immutable; no ambient context is changed.
     #[must_use]
     pub fn from_native(context: &opentelemetry::Context) -> Self {
-        let baggage = context.baggage().iter().map(|(key, (value, metadata))| {
+        let detached = opentelemetry::Context::new()
+            .with_remote_span_context(context.span().span_context().clone());
+        let baggage = context.baggage();
+        if baggage.is_empty() {
+            return Self { native: detached };
+        }
+        let baggage = baggage.iter().map(|(key, (value, metadata))| {
             opentelemetry::baggage::KeyValueMetadata::new(
                 key.clone(),
                 value.clone(),
@@ -36,15 +45,13 @@ impl OtelContext {
             )
         });
         Self {
-            native: opentelemetry::Context::new()
-                .with_remote_span_context(context.span().span_context().clone())
-                .with_baggage(baggage),
+            native: detached.with_baggage(baggage),
         }
     }
 
     /// Borrow the exact native context for a custom carrier or host adapter.
     #[must_use]
-    pub fn native(&self) -> &opentelemetry::Context {
+    pub const fn native(&self) -> &opentelemetry::Context {
         &self.native
     }
 
@@ -89,32 +96,78 @@ impl std::fmt::Debug for OtelContext {
 }
 
 /// Caller-selected official propagator; no process-global propagator is read.
-#[derive(Clone)]
 pub struct Propagation {
     /// SDK implementation supplies wire syntax and custom carrier semantics.
-    native: Arc<dyn TextMapPropagator + Send + Sync>,
-    carriers: Option<Arc<PreparedPropagationCarriers>>,
+    native: effect::memory::ErasedSharedFrame,
+    /// Selected tracing dispatch retained while native telemetry is emitted.
+    dispatch: fn(&effect::memory::ErasedSharedFrame) -> Option<&dyn TextMapPropagator>,
+    /// Reusable propagation-carrier storage provisioned before runtime use.
+    carriers: Option<effect::memory::SharedFrameValue<PreparedPropagationCarriers>>,
 }
 
 impl Propagation {
-    /// Retain a W3C/composite or other native propagator selected by the caller.
-    #[must_use]
-    pub fn new(propagator: impl TextMapPropagator + Send + Sync + 'static) -> Self {
-        Self {
-            native: Arc::new(propagator),
+    /// Retain the selected native propagator in caller-provided construction storage.
+    ///
+    /// # Errors
+    /// Returns the actual frame reservation refusal for the selected propagator.
+    pub fn new<P: TextMapPropagator + Send + Sync + 'static>(
+        frames: &effect::memory::FramePool<'static>,
+        propagator: P,
+    ) -> Result<Self, effect::memory::MemoryError> {
+        Ok(Self {
+            native: frames
+                .reserve()?
+                .initialize_shared(propagator)
+                .into_erased(),
+            dispatch: |owner| {
+                owner
+                    .downcast_ref::<P>()
+                    .map(|value| value as &dyn TextMapPropagator)
+            },
             carriers: None,
-        }
+        })
+    }
+
+    /// Retain the same regional propagator through its last actual consumer.
+    ///
+    /// # Errors
+    /// Returns the actual memory refusal if propagator or carrier ownership
+    /// cannot be retained.
+    pub fn try_clone(&self) -> Result<Self, effect::memory::MemoryError> {
+        Ok(Self {
+            native: self.native.try_clone()?,
+            dispatch: self.dispatch,
+            carriers: self
+                .carriers
+                .as_ref()
+                .map(effect::memory::SharedFrameValue::try_clone)
+                .transpose()?,
+        })
+    }
+
+    /// Native runtime boundary exposed by the example application.
+    fn native(&self) -> Result<&dyn TextMapPropagator, NativeError> {
+        (self.dispatch)(&self.native).ok_or(NativeError::Memory(
+            effect::memory::MemoryError::UnsupportedRunContract,
+        ))
     }
 
     /// Select regional outbound staging and incoming Server HTTP carrier snapshots.
     #[must_use]
-    pub fn with_prepared_carriers(mut self, carriers: Arc<PreparedPropagationCarriers>) -> Self {
+    pub fn with_prepared_carriers(
+        mut self,
+        carriers: effect::memory::SharedFrameValue<PreparedPropagationCarriers>,
+    ) -> Self {
         self.carriers = Some(carriers);
         self
     }
 
     /// Inject the explicit snapshot into a borrowed custom carrier.
     /// A propagator panic is returned as a checked native error.
+    ///
+    /// # Errors
+    /// Returns a memory error for refused carrier storage or unsupported
+    /// propagator ownership, or a native error if the propagator panics.
     pub fn inject(
         &self,
         context: &OtelContext,
@@ -125,6 +178,7 @@ impl Propagation {
         })
     }
 
+    /// Stage propagation fields before committing them to the destination injector.
     fn inject_with(
         &self,
         carrier: &mut dyn Injector,
@@ -132,11 +186,11 @@ impl Propagation {
     ) -> Result<(), NativeError> {
         catch_unwind(AssertUnwindSafe(|| {
             if let Some(carriers) = &self.carriers {
-                let mut staging = carriers.reserve()?;
-                inject(self.native.as_ref(), &mut staging);
+                let mut staging = carriers.value().reserve()?;
+                inject(self.native()?, &mut staging);
                 staging.emit(carrier)?;
             } else {
-                inject(self.native.as_ref(), carrier);
+                inject(self.native()?, carrier);
             }
             Ok(())
         }))
@@ -146,25 +200,32 @@ impl Propagation {
     /// Extract a carrier against an explicit base (including its baggage).
     /// Malformed/absent values follow the selected propagator's native behavior.
     /// Custom extractors own their carrier storage.
+    ///
+    /// # Errors
+    /// Returns a memory error for unsupported propagator ownership, or a native
+    /// error if the propagator or extractor panics.
     pub fn extract(
         &self,
         base: &OtelContext,
         carrier: &dyn Extractor,
     ) -> Result<OtelContext, NativeError> {
         catch_unwind(AssertUnwindSafe(|| {
-            OtelContext::from_native(&self.native.extract_with_context(base.native(), carrier))
+            Ok(OtelContext::from_native(
+                &self.native()?.extract_with_context(base.native(), carrier),
+            ))
         }))
-        .map_err(|panic| NativeError::Native(Defect::from_panic(panic)))
+        .map_err(|panic| NativeError::Native(Defect::from_panic(panic)))?
     }
 
     #[cfg(feature = "server")]
+    /// Extract native propagation context from HTTP headers through the selected carrier policy.
     pub(crate) fn extract_headers(
         &self,
         base: &OtelContext,
         headers: &http::HeaderMap,
     ) -> Result<OtelContext, NativeError> {
         if let Some(carriers) = &self.carriers {
-            let mut snapshot = carriers.reserve()?;
+            let mut snapshot = carriers.value().reserve()?;
             snapshot.capture_headers(headers)?;
             self.extract(base, &snapshot)
         } else {
@@ -174,15 +235,20 @@ impl Propagation {
 }
 
 /// Core HTTP carrier; writes only propagated metadata, never request payloads.
-struct CoreHeaders<'a> {
-    /// Fresh mutable headers owned by this outbound request invocation.
-    headers: &'a mut Arc<effect::http::HttpHeaders>,
+struct CoreHeaders {
+    /// Staged or captured request headers used by propagation.
+    headers: effect::HttpHeadersBuilder,
+    /// First retained staging failure, preventing later partial publication.
+    failure: Option<effect::memory::MemoryError>,
 }
-
-impl Injector for CoreHeaders<'_> {
-    /// Replace the selected protocol field using the native propagator's value.
+impl Injector for CoreHeaders {
+    /// Stage a propagation field, retaining refusal rather than partially committing the destination.
     fn set(&mut self, key: &str, value: String) {
-        Arc::make_mut(self.headers).insert(Arc::from(key), Arc::from(value));
+        if self.failure.is_none()
+            && let Err(error) = self.headers.insert(key, &value)
+        {
+            self.failure = Some(error);
+        }
     }
 }
 
@@ -196,16 +262,25 @@ pub struct PropagatingTransport<T: HttpTransport + ?Sized> {
     transport: Arc<T>,
     /// Explicit native propagation policy for this transport.
     propagation: Propagation,
+    /// Staged or captured request headers used by propagation.
+    headers: effect::HttpHeadersMemory,
 }
 
 impl<T: HttpTransport + ?Sized> PropagatingTransport<T> {
     /// Retain the transport without constructing a client or runtime.
-    #[must_use]
-    pub fn new(transport: Arc<T>, propagation: Propagation) -> Self {
-        Self {
+    ///
+    /// # Errors
+    /// Returns the actual memory refusal if header storage cannot be retained.
+    pub fn new(
+        transport: Arc<T>,
+        propagation: Propagation,
+        headers: &effect::HttpHeadersMemory,
+    ) -> Result<Self, effect::memory::MemoryError> {
+        Ok(Self {
             transport,
             propagation,
-        }
+            headers: headers.try_clone()?,
+        })
     }
 }
 
@@ -216,20 +291,259 @@ impl<T: HttpTransport + ?Sized> HttpTransport for PropagatingTransport<T> {
         &self,
         mut request: HttpRequest,
         cancellation: Cancellation,
-    ) -> TransportFuture<HttpResponse> {
+        response_storage: HttpResponseStorage,
+        frames: &effect::memory::FramePool<'static>,
+    ) -> Result<
+        TransportFuture<HttpResponse, effect::HttpTransportError>,
+        effect::memory::MemoryError,
+    > {
         let mut carrier = CoreHeaders {
-            headers: &mut request.options.headers,
+            headers: self.headers.copy(&request.options.headers)?,
+            failure: None,
         };
+        let error_future = effect::PreparedTransportFuture::reserve(frames, std::future::ready)?;
         if let Err(error) = self
             .propagation
             .inject_with(&mut carrier, |native, carrier| {
-                // Drop the native thread-local borrow before invoking a user propagator.
                 let context = OtelContext::from_native(&opentelemetry::Context::current());
                 native.inject_context(context.native(), carrier);
             })
         {
-            return Box::pin(async move { Err(error.into_defect()) });
+            return match error {
+                NativeError::Memory(error) => Err(error),
+                error @ (NativeError::NoActiveSpan
+                | NativeError::Parent(_)
+                | NativeError::ProviderClosed
+                | NativeError::Native(_)) => {
+                    Ok(error_future
+                        .bind(Err(effect::HttpTransportError::Defect(error.into_defect()))))
+                }
+            };
         }
-        self.transport.send(request, cancellation)
+        if let Some(error) = carrier.failure {
+            return Err(error);
+        }
+        let committed = carrier.headers.finish()?;
+        request.options.headers = committed;
+        drop(error_future);
+        self.transport
+            .send(request, cancellation, response_storage, frames)
+    }
+}
+
+#[cfg(test)]
+/// Tests for atomic propagation-header commit and refusal behavior.
+mod http_header_tests {
+    use super::*;
+    use effect::http::{
+        HttpHeadersCapacity, HttpHeadersMemory, HttpMethod, HttpResponseMemory,
+        HttpResponseMemoryCapacity,
+    };
+    use effect::memory::{Bytes, MemoryError, MemoryPlan, Partition, RegionId};
+    use std::future::Future;
+    use std::pin::Pin;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::task::{Context, Poll, Waker};
+    #[derive(Debug)]
+    /// Test propagator emitting configured headers to exercise bounded carrier staging.
+    struct Writer {
+        /// Additional staged metadata retained with the primary signal record.
+        extra: bool,
+        /// Test counter of observed native callback invocations.
+        calls: Arc<AtomicUsize>,
+    }
+    impl TextMapPropagator for Writer {
+        /// Emit the propagator’s fields into the supplied injector.
+        fn inject_context(&self, _: &opentelemetry::Context, injector: &mut dyn Injector) {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            injector.set("original", "new".to_owned());
+            if self.extra {
+                injector.set("extra", "overflow".to_owned());
+            }
+        }
+        /// Return the extracted context while preserving the caller-supplied parent context.
+        fn extract_with_context(
+            &self,
+            base: &opentelemetry::Context,
+            _: &dyn Extractor,
+        ) -> opentelemetry::Context {
+            base.clone()
+        }
+        /// List the propagation field names understood by this propagator.
+        fn fields(&self) -> opentelemetry::propagation::text_map_propagator::FieldIter<'_> {
+            opentelemetry::propagation::text_map_propagator::FieldIter::new(&[])
+        }
+    }
+    /// Test HTTP transport retaining the request headers observed after propagation.
+    struct Transport {
+        /// Test counter of observed native callback invocations.
+        calls: AtomicUsize,
+    }
+    impl HttpTransport for Transport {
+        /// Capture or send the request after its propagation fields have been staged.
+        fn send(
+            &self,
+            request: HttpRequest,
+            _: Cancellation,
+            _: HttpResponseStorage,
+            frames: &effect::memory::FramePool<'static>,
+        ) -> Result<TransportFuture<HttpResponse, effect::HttpTransportError>, MemoryError>
+        {
+            let admitted = effect::PreparedTransportFuture::reserve(frames, std::future::ready)?;
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            assert_eq!(request.options.headers.get("original"), Some("new"));
+            Ok(admitted.bind(Err(effect::HttpTransportError::Defect(
+                effect::LibraryDefect::ProviderClosed.into(),
+            ))))
+        }
+    }
+    #[test]
+    /// Verify that outbound core headers commit once or refuse without changing original.
+    fn outbound_core_headers_commit_once_or_refuse_without_changing_original()
+    -> Result<(), Box<dyn std::error::Error>> {
+        for extra in [true, false] {
+            let region = RegionId(0);
+            let bytes = Bytes::new(2 * 1024 * 1024);
+            let memory = MemoryPlan::new(
+                bytes,
+                &[Partition {
+                    id: region,
+                    capacity: bytes,
+                }],
+            )?
+            .metadata(region)?
+            .alignment(64)?
+            .prepare()?;
+            let frames =
+                memory.frames(region, 16, std::alloc::Layout::from_size_align(4096, 64)?)?;
+            let headers = HttpHeadersMemory::prepare(
+                &memory,
+                region,
+                HttpHeadersCapacity {
+                    tables: 2,
+                    headers: 1,
+                    key_bytes: 8,
+                    value_bytes: 8,
+                },
+            )?;
+            let response_headers = HttpHeadersMemory::prepare(
+                &memory,
+                region,
+                HttpHeadersCapacity {
+                    tables: 1,
+                    headers: 1,
+                    key_bytes: 8,
+                    value_bytes: 8,
+                },
+            )?;
+            let response_panics = effect::PreparedPanicPool::prepare(
+                &memory,
+                region,
+                effect::PreparedPanicConfig {
+                    slots: 16,
+                    bytes_per_message: Bytes::new(128),
+                    overflow: effect::PanicMessageOverflow::Utf8Prefix,
+                },
+            )?;
+            let response_utf8 = effect::PreparedUtf8DiagnosticPool::prepare(&memory, region, 1)?;
+            let bodies = effect::http::HttpBodyMemory::prepare(
+                &memory,
+                region,
+                effect::http::HttpBodyMemoryCapacity {
+                    retained_bodies: 1,
+                    body_bytes: 256,
+                },
+            )?;
+            let responses = HttpResponseMemory::prepare(
+                &memory,
+                region,
+                HttpResponseMemoryCapacity {
+                    responses: 1,
+                    concurrent_reads: std::num::NonZeroUsize::MIN,
+                    drain_listeners: 1,
+                    cancellation_listeners: 1,
+                },
+                &response_headers,
+                &response_panics,
+                &response_utf8,
+                &bodies,
+            )?;
+            let failures = effect::PreparedCleanupConfig::new(
+                effect::PreparedCleanupPool::<std::convert::Infallible>::prepare(
+                    &memory, region, 4, 4,
+                )?,
+                memory.frames(
+                    region,
+                    4,
+                    effect::PreparedCleanupPool::<std::convert::Infallible>::frame_layout(),
+                )?,
+            );
+            let mut input = headers.builder()?;
+            input.insert("original", "old")?;
+            let original = input.finish()?;
+            let requests = effect::HttpRequestMemory::prepare(
+                &memory,
+                region,
+                effect::HttpRequestMemoryCapacity {
+                    urls: 1,
+                    url_bytes: 128,
+                    extension_methods: 0,
+                    extension_method_bytes: 0,
+                    bodies: 0,
+                    body_bytes: 0,
+                },
+            )?;
+            let request = requests.request(
+                "http://fixture.invalid/propagation",
+                HttpMethod::Get,
+                original.try_clone()?,
+                None,
+            )?;
+            let called = Arc::new(AtomicUsize::new(0));
+            let transport = Arc::new(Transport {
+                calls: AtomicUsize::new(0),
+            });
+            let decorated = PropagatingTransport::new(
+                transport.clone(),
+                Propagation::new(
+                    &frames,
+                    Writer {
+                        extra,
+                        calls: called.clone(),
+                    },
+                )?,
+                &headers,
+            )?;
+            let _sealed = memory.seal();
+            let storage = HttpResponseStorage::reserve(&frames, &failures, &responses)?;
+            match (
+                extra,
+                decorated.send(request, Cancellation::try_new()?, storage, &frames),
+            ) {
+                (true, Err(MemoryError::NoSlot)) => (),
+                (false, Ok(mut future)) => assert!(matches!(
+                    Pin::new(&mut future).poll(&mut Context::from_waker(Waker::noop())),
+                    Poll::Ready(Err(effect::HttpTransportError::Defect(_)))
+                )),
+                (_, Err(error)) => return Err(error.into()),
+                (true, Ok(_)) => return Err("overflowed injection reached transport".into()),
+            }
+            assert_eq!(called.load(Ordering::SeqCst), 1);
+            assert_eq!(transport.calls.load(Ordering::SeqCst), usize::from(!extra));
+            assert_eq!(original.get("original"), Some("old"));
+            assert_eq!(original.get("extra"), None);
+            assert_eq!(
+                frames.active(),
+                1,
+                "decorator retains its regional propagator owner"
+            );
+            drop(decorated);
+            assert_eq!(frames.active(), 0);
+            assert!(headers.builder().is_ok());
+            drop(HttpResponseStorage::reserve(
+                &frames, &failures, &responses,
+            )?);
+        }
+        Ok(())
     }
 }

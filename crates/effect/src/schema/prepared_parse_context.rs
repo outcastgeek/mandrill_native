@@ -1,4 +1,4 @@
-//! Finite backing for existing ParseContext roots and immutable path snapshots.
+//! Finite backing for existing `ParseContext` roots and immutable path snapshots.
 use super::{IssueBudget, IssueSegment, ParseContext, SchemaPolicy};
 use crate::memory::{
     Bytes, FixedVector, MemoryError, PreparedMemory, RegionId, SharedSlot, SlotPool,
@@ -27,28 +27,42 @@ pub struct PreparedParseContextDemand {
     pub startup_arc_payload_bytes: Bytes,
 }
 #[derive(Default)]
+/// Invocation counters shared by prepared root references and all nested context snapshots.
 pub(super) struct Counts {
+    /// Nodes visited across the invocation sharing this root.
     pub nodes: usize,
+    /// Pattern work charged against this invocation root.
     pub pattern: usize,
+    /// Schema issues charged against this invocation root.
     pub issues: usize,
 }
+/// Registry-owned root counter cell retained for the full invocation lifetime.
 struct RootControl {
+    /// Shared prepared invocation counters retained by this root owner.
     counts: SharedSlot<'static, Mutex<Counts>>,
 }
+/// Provisioned root-control registry guarded during independent invocation admission.
 type RootRegistry = Mutex<FixedVector<'static, Arc<RootControl>>>;
 #[derive(Clone)]
+/// Retained invocation counter identity and selected issue/validation pools.
 pub(super) struct RootRef {
+    /// Retained root/path control identifying its physical backing generation.
     control: Arc<RootControl>,
+    /// Selected prepared representation and issue-counting scratch, admitted independently of output backing.
     validation: Option<Arc<super::PreparedJsonValidationPool>>,
+    /// Selected diagnostic backing or pre-admitted issue collection retained for this invocation.
     issues: Option<Arc<super::PreparedIssueMemory>>,
 }
 impl RootRef {
+    /// Borrow diagnostic storage selected for this parse invocation.
     pub fn issue_memory(&self) -> Option<&super::PreparedIssueMemory> {
         self.issues.as_deref()
     }
+    /// Borrow prepared representation-validation scratch selected for this root.
     pub fn validation(&self) -> Option<&super::PreparedJsonValidationPool> {
         self.validation.as_deref()
     }
+    /// Lock shared invocation counters, recovering poisoned state.
     pub fn lock(&self) -> MutexGuard<'_, Counts> {
         self.control
             .counts
@@ -56,29 +70,44 @@ impl RootRef {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 }
+/// Immutable published path segments protected by a reader-loan count.
 struct PathPayload {
+    /// Number of live immutable path readers preventing mutation or final cleanup.
     loans: Mutex<usize>,
+    /// Ordered child values or immutable path segments retained by this owner.
     values: UnsafeCell<FixedVector<'static, IssueSegment>>,
 }
 // SAFETY: only an exclusive unpublished vacancy writes; after publication every
 // reader retains a loan. Last-loan cleanup starts only after all readers retire.
 unsafe impl Sync for PathPayload {}
+/// Registry-owned path payload allowing reuse only after its final immutable loan leaves.
 struct PathControl {
+    /// Typed array, path, or diagnostic payload installed in its selected backing.
     payload: SharedSlot<'static, PathPayload>,
 }
+/// Distinguishes logical path-depth refusal from physical path-storage admission refusal.
 pub(super) enum PathError {
-    Resource(super::SchemaResource),
-    Memory(MemoryError),
+    /// Logical path-depth or resource admission limit was reached.
+    Resource(/** Specific logical resource whose selected bound was exhausted. */ super::SchemaResource),
+    /// Physical storage or retained-owner admission refused.
+    Memory(/** Exact physical admission or retained-owner refusal reason. */ MemoryError),
 }
+/// Provisioned path-control registry selecting unpublished segment-vector vacancies.
 type PathRegistry = Mutex<FixedVector<'static, Arc<PathControl>>>;
+/// Provisioned registry selecting exclusive unpublished vacancies for new path snapshots.
 struct Paths {
+    /// Provisioned registry retaining reusable physical root or path controls.
     registry: SharedSlot<'static, PathRegistry>,
 }
+/// Immutable path loan retaining both its physical segment vector and registry.
 pub(super) struct PathRef {
+    /// Retained root/path control identifying its physical backing generation.
     control: Arc<PathControl>,
+    /// Physical issue-path storage or registry retained by this owner.
     paths: Arc<Paths>,
 }
 impl Clone for PathRef {
+    /// Retains or copies the same semantic value while preserving the documented native/prepared ownership behavior.
     fn clone(&self) -> Self {
         let control = Arc::clone(&self.control);
         *control
@@ -93,10 +122,12 @@ impl Clone for PathRef {
     }
 }
 impl PathRef {
+    /// Borrows immutable path segments while this reader loan prevents mutation or reclamation.
     fn values(&self) -> &[IssueSegment] {
         // SAFETY: a live loan prevents any mutation or final cleanup of this snapshot.
         unsafe { (&*self.control.payload.values.get()).as_slice() }
     }
+    /// Retain a new immutable path snapshot with the supplied child segment appended.
     pub fn child(&self, segment: IssueSegment) -> Result<Self, PathError> {
         let capacity = self
             .values()
@@ -145,16 +176,21 @@ impl Drop for PathRef {
         }
     }
 }
+/// Exclusive unpublished path storage that must be filled before becoming a shared immutable snapshot.
 struct PathVacancy {
+    /// Retained root/path control identifying its physical backing generation.
     control: Arc<PathControl>,
+    /// Whether the unpublished exclusive path vacancy has become a shared immutable snapshot.
     published: bool,
 }
 impl PathVacancy {
+    /// Appends one admitted value/frame to its selected backing; bounded refusal remains a structured memory issue.
     fn push(&mut self, value: IssueSegment) -> Result<(), IssueSegment> {
         // SAFETY: the sole unpublished vacancy owns this initialized fixed backing.
         let values = unsafe { &mut *self.control.payload.values.get() };
         values.push(value)
     }
+    /// Installs initialized state/output into its already-admitted backing and transfers retained ownership to the returned handle.
     fn publish(mut self, paths: Arc<Paths>) -> PathRef {
         *self
             .control
@@ -181,6 +217,7 @@ impl Drop for PathVacancy {
     }
 }
 impl Paths {
+    /// Checks out physical operation or builder ownership before invoking child codecs or constructors.
     fn reserve(&self) -> Result<PathVacancy, MemoryError> {
         let mut registry = self
             .registry
@@ -188,27 +225,38 @@ impl Paths {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         for control in registry.as_mut_slice() {
             if Arc::get_mut(control).is_some() {
-                return Ok(PathVacancy {
+                let vacancy = PathVacancy {
                     control: Arc::clone(control),
                     published: false,
-                });
+                };
+                drop(registry);
+                return Ok(vacancy);
             }
         }
+        drop(registry);
         Err(MemoryError::NoSlot)
     }
 }
 /// Caller-prepared roots and paths; context clones allocate no control blocks.
+///
 /// Pass an admitted context to `PureCodec::decode_ref_in` or `encode_ref_in`.
-/// Path segments retain their existing owners; SchemaIssue payloads and JSON
+/// Path segments retain their existing owners; `SchemaIssue` payloads and JSON
 /// representation traversal remain separately allocated by ordinary paths.
 pub struct PreparedParseContextPool {
+    /// Provisioned invocation-root counters checked out for independent parse runs.
     roots: SharedSlot<'static, RootRegistry>,
+    /// Physical issue-path storage or registry retained by this owner.
     paths: Arc<Paths>,
+    /// Selected prepared representation and issue-counting scratch, admitted independently of output backing.
     validation: Option<Arc<super::PreparedJsonValidationPool>>,
+    /// Selected diagnostic backing or pre-admitted issue collection retained for this invocation.
     issues: Option<Arc<super::PreparedIssueMemory>>,
 }
 impl PreparedParseContextCapacity {
     /// Physical selected-region bytes and separately requested startup Arc payloads.
+    ///
+    /// # Errors
+    /// Returns a memory error if a registry/path layout or combined storage demand overflows.
     pub fn demand(self) -> Result<PreparedParseContextDemand, MemoryError> {
         let root_index = std::alloc::Layout::array::<Arc<RootControl>>(self.roots)
             .map_err(|_| MemoryError::InvalidLayout)?;
@@ -241,6 +289,9 @@ impl PreparedParseContextCapacity {
 }
 impl PreparedParseContextPool {
     /// Prepare all selected-region records before allocating startup Arc controls.
+    ///
+    /// # Errors
+    /// Returns a memory error if the selected region cannot prepare every root, path and registry.
     pub fn prepare(
         memory: &PreparedMemory<'static>,
         region: RegionId,
@@ -318,6 +369,9 @@ impl PreparedParseContextPool {
         self
     }
     /// Admit a context only when prepared JSON representation validation was selected.
+    ///
+    /// # Errors
+    /// Returns `UnsupportedRunContract` when no JSON validation pool is selected, or a context admission error.
     pub fn try_json_context(&self, policy: SchemaPolicy) -> Result<ParseContext, MemoryError> {
         if self.validation.is_none() {
             return Err(MemoryError::UnsupportedRunContract);
@@ -325,13 +379,16 @@ impl PreparedParseContextPool {
         self.try_context(policy)
     }
     /// Admit both a physical root and initial immutable path before publication.
+    ///
+    /// # Errors
+    /// Returns a memory error if root/path capacity or ownership retention cannot be admitted.
     pub fn try_context(&self, policy: SchemaPolicy) -> Result<ParseContext, MemoryError> {
         let root = {
             let mut roots = self
                 .roots
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let root = roots
+            roots
                 .as_mut_slice()
                 .iter_mut()
                 .find_map(|control| {
@@ -341,12 +398,12 @@ impl PreparedParseContextPool {
                         None
                     }
                 })
-                .ok_or(MemoryError::NoSlot)?;
-            RootRef {
-                control: root,
-                validation: self.validation.clone(),
-                issues: self.issues.clone(),
-            }
+                .ok_or(MemoryError::NoSlot)?
+        };
+        let root = RootRef {
+            control: root,
+            validation: self.validation.clone(),
+            issues: self.issues.clone(),
         };
         *root.lock() = Counts::default();
         let path = self.paths.reserve()?.publish(Arc::clone(&self.paths));

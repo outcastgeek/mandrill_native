@@ -5,22 +5,26 @@ use effect::eventlog::{
     JournalCursor, JournalStream, MemoryEventJournal, MemoryJournalCapacity,
 };
 use effect::reactivity::{
-    InvalidationKey, InvalidationRegistry, RpcMiddlewareMutationAtom, RpcMiddlewareMutationError,
-    RpcMutationAtom, RpcMutationError,
+    InvalidationKey, RpcMiddlewareMutationAtom, RpcMiddlewareMutationError, RpcMutationAtom,
+    RpcMutationError,
 };
 use effect::rpc::{
     InProcessRpcChannel, OperationId, RpcCallId, RpcClient, RpcClientMiddleware, RpcEnvelopePolicy,
     RpcServerError, RpcUnaryServer, RpcVersion,
 };
 use effect::{
-    Effect, Exit, KeyDomain, KeyNamespace, KeySegment, ParseLimits, PubSubOptions, PubSubOverflow,
-    ReplayPolicy, StableKey, SubscriptionEvent, UtcMillis, json_i64,
+    Effect, Exit, KeyDomain, KeyNamespace, KeySegment, ParseLimits, StableKey, SubscriptionEvent,
+    UtcMillis, json_i64,
 };
-use effect::{effect, effect_map_error, effect_sync, effect_try_sync, event, rpc_operation};
+use effect::{effect_sync, effect_try_future, effect_try_sync, event, rpc_operation};
 use futures_executor::block_on;
 use std::collections::BTreeMap;
 use std::num::{NonZeroU32, NonZeroU64, NonZeroUsize};
 use std::sync::Arc;
+
+#[path = "support/rpc_memory.rs"]
+mod rpc_memory;
+use rpc_memory::RpcMemory;
 
 struct Domain;
 impl KeyDomain for Domain {
@@ -36,7 +40,9 @@ impl HasEventJournal for ServerEnvironment {
 }
 
 #[test]
-fn rpc_mutation_invalidates_only_after_event_append_is_acknowledged() -> Result<(), String> {
+/// Verify RPC mutation publishes invalidation only after its journal append is acknowledged.
+fn rpc_mutation_invalidates_only_after_event_append_is_acknowledged()
+-> Result<(), Box<dyn std::error::Error>> {
     let limit = NonZeroUsize::MIN.saturating_add(511);
     let limits = ParseLimits {
         bytes: limit,
@@ -86,76 +92,90 @@ fn rpc_mutation_invalidates_only_after_event_append_is_acknowledged() -> Result<
     .map_err(|error| format!("event group: {error:?}"))?, tag: EventTag::new("changed").map_err(|error| format!("event tag: {error:?}"))?, version: EventVersion::new(NonZeroU32::MIN), payload: json_i64(), success: json_i64(), error: json_i64(), payload_identity: identity("request")?, success_identity: identity("result")?, error_identity: identity("error")?, limits: binary_limits, };
     let event_log = EventLog::new(event_definition, EventCommitPolicy::SuccessOnly);
     let operation = rpc_operation! { id: OperationId::new("change-order").map_err(|error| format!("RPC operation: {error:?}"))?, version: RpcVersion::new(NonZeroU32::MIN), request: json_i64(), success: json_i64(), error: json_i64(), limits: limits,  };
+    let memory = RpcMemory::<ServerEnvironment>::prepare()?;
+    let handler_storage = memory.handler.try_clone()?;
+    let handler_frames = memory.frames.try_clone()?;
     let client_operation = operation.clone();
     let handler = rpc_operation! { operation: operation, handler: move |request| {
-           if request < 0 {
-               return effect_try_sync! { body: { let __dsl_error = || -1; move || Err(__dsl_error()) }, on_error: ::core::convert::identity, };
-           }
-           effect! {
-    bind;
-    program: effect_map_error! { program: event_log
-               .execute(
-                   EventInvocation {
-                       journal: journal_id.clone(),
-                       aggregate: aggregate.clone(),
-                       event: event_id.clone(),
-                       expected: JournalCursor::new(0),
-                       occurred_at: UtcMillis::new(1),
-                       payload: Arc::new(request),
-                   },
-                   move |_| {
-                       { let __dsl_program: Effect < Result < i64 , i64 > , () , ServerEnvironment > = effect_sync! { once; body: move || {
-                           Ok(request + 1)
-                       }, }; __dsl_program }
-                   },
-               ), map: |_| -2, },
-    body: |outcome| match outcome {
-                   EventRunOutcome::Committed {
-                       result: Ok(value), ..
-                   }
-                   | EventRunOutcome::Duplicate {
-                       result: Ok(value), ..
-                   } => effect_sync! { once; body: move || value, },
-                   EventRunOutcome::Committed { result: Err(_), .. }
-                   | EventRunOutcome::Duplicate { result: Err(_), .. }
-                   | EventRunOutcome::Accepted
-                   | EventRunOutcome::Rejected(_)
-                   | EventRunOutcome::ConflictingEventId
-                   | EventRunOutcome::CompactedEventId
-                   | EventRunOutcome::StaleCursor { .. } => effect_try_sync! { body: { let __dsl_error = || -3; move || Err(__dsl_error()) }, on_error: ::core::convert::identity, },
-               },
-    }
-       }, };
+        if request < 0 {
+            return effect_try_sync! { once; storage: &handler_storage,
+                body: move || Err(-1), on_error: std::convert::identity,
+            };
+        }
+        let log = event_log.clone();
+        let journal = journal_id.clone();
+        let aggregate = aggregate.clone();
+        let event = event_id.clone();
+        let frames = handler_frames.try_clone();
+        // This fixture's journal and handler are synchronous and register no
+        // releases. Any other termination must fail the fixture visibly.
+        effect_try_future! { with_env; storage: &handler_storage, body: move |environment, _| {
+            let frames = frames.as_ref().map_err(|_| -100).and_then(|frames| frames.try_clone().map_err(|_| -100));
+            let invocation = EventInvocation {
+                journal: journal.clone(),
+                aggregate: aggregate.clone(),
+                event: event.clone(),
+                expected: JournalCursor::new(0),
+                occurred_at: UtcMillis::new(1),
+                payload: Arc::new(request),
+            };
+            let log = log.clone();
+            async move {
+                let event = log.execute::<ServerEnvironment, ()>(invocation, move |_| {
+                    effect_sync! { once; body: move || Ok::<_, i64>(request + 1), }
+                });
+                match event.run_with_frames(environment, frames?).await {
+                    Exit::Success(EventRunOutcome::Committed { result: Ok(value), .. })
+                    | Exit::Success(EventRunOutcome::Duplicate { result: Ok(value), .. }) => Ok(value),
+                    Exit::Success(_) => Err(-3),
+                    Exit::Fail(_) => Err(-2),
+                    _ => panic!("unexpected event handler termination"),
+                }
+            }
+        }, }
+    }, };
     let server = RpcUnaryServer::new(handler, policy);
-    let channel = Arc::new(InProcessRpcChannel::new(server, server_environment));
+    let channel = Arc::new(InProcessRpcChannel::new_with_storage(
+        server,
+        server_environment,
+        &memory.channel,
+        &memory.server,
+        &memory.server_cleanup,
+    )?);
     let client = RpcClient::<i64, i64, i64, RpcServerError<i64>>::new(
         client_operation,
         policy,
         NonZeroUsize::MIN,
-    );
-    let middleware_client = client.clone();
-    let registry = InvalidationRegistry::new(PubSubOptions {
-        capacity: limit,
-        overflow: PubSubOverflow::Backpressure,
-        replay: ReplayPolicy::None,
-    })
-    .map_err(|error| format!("invalidation registry: {error:?}"))?;
+        &memory.admission,
+    )
+    .map_err(|error| format!("RPC client: {error:?}"))?;
+    let middleware_client = client.try_clone()?;
+    let registry = &memory.registry;
     let invalidation = InvalidationKey::from_stable(key("query")?);
-    let mutation = RpcMutationAtom::new(client, registry.clone(), [invalidation.clone()]);
-    let client_environment = Arc::new(Arc::clone(&channel));
-    let Exit::Success(subscriber) =
-        block_on(registry.subscribe().run(Arc::clone(&client_environment)))
-    else {
-        return Err(String::from("invalidation subscription must succeed"));
+    let mutation = RpcMutationAtom::new(
+        client,
+        registry.try_clone()?,
+        [invalidation.clone()],
+        memory.keys.try_checkout()?,
+    )?;
+    let client_environment = Arc::new(channel);
+    let frames = || memory.frames.try_clone();
+    let Exit::Success(subscriber) = block_on(
+        registry
+            .subscribe()
+            .run_with_frames(Arc::clone(&client_environment), frames()?),
+    ) else {
+        return Err("invalidation subscription must succeed".into());
     };
 
     let failed = mutation.execute(
+        &memory.mutation,
         -1,
         RpcCallId::new("rejected").map_err(|error| format!("rejected call: {error:?}"))?,
         BTreeMap::new(),
     );
     assert!(matches!(
-        block_on(failed.run(Arc::clone(&client_environment))),
+        block_on(failed.run_with_frames(Arc::clone(&client_environment), frames()?)),
         Exit::Fail(RpcMutationError::Client(_))
     ));
     assert!(
@@ -163,66 +183,77 @@ fn rpc_mutation_invalidates_only_after_event_append_is_acknowledged() -> Result<
     );
 
     let committed = mutation.execute(
+        &memory.mutation,
         7,
         RpcCallId::new("committed").map_err(|error| format!("committed call: {error:?}"))?,
         BTreeMap::new(),
     );
     assert!(matches!(
-        block_on(committed.run(Arc::clone(&client_environment))),
+        block_on(committed.run_with_frames(Arc::clone(&client_environment), frames()?)),
         Exit::Success(8)
     ));
     assert!(
         matches!(block_on(journal.cursor(stream.clone()).run(Arc::new(()))), Exit::Success(cursor) if cursor.value() == 1)
     );
     assert!(
-        matches!(block_on(subscriber.take().run(Arc::clone(&client_environment))), Exit::Success(SubscriptionEvent::Item(batch)) if batch.keys.as_ref() == [invalidation.clone()])
+        matches!(block_on(subscriber.take_with_storage(&memory.subscription).run_with_frames(Arc::clone(&client_environment), frames()?)), Exit::Success(SubscriptionEvent::Item(batch)) if batch.keys.as_ref() == [invalidation.clone()])
     );
 
     type ClientEnvironment = Arc<InProcessRpcChannel<i64, i64, i64, ServerEnvironment>>;
+    let before = memory.callback.try_clone()?;
+    let after = memory.callback.try_clone()?;
     let middleware = RpcClientMiddleware::new(
+        &memory.callback,
         middleware_client,
-        |request| {
-            let __dsl_program: Effect<i64, &'static str, ClientEnvironment> =
-                effect_sync! { once; body: move || request, };
-            __dsl_program
+        move |request| {
+            let program: Effect<i64, &'static str, ClientEnvironment> =
+                effect_sync! { once; storage: &before, body: move || request, };
+            program
         },
-        |_| {
-            let __dsl_program: Effect<i64, &'static str, ClientEnvironment> = effect_try_sync! { body: { let __dsl_error = || "after failed"; move || Err(__dsl_error()) }, on_error: ::core::convert::identity, };
-            __dsl_program
+        move |_| {
+            effect_try_sync! { once; storage: &after,
+                body: || Err::<i64, _>("after failed"), on_error: std::convert::identity,
+            }
         },
-    );
-    let middleware_mutation =
-        RpcMiddlewareMutationAtom::new(middleware, registry.clone(), [invalidation.clone()]);
+    )?;
+    let middleware_mutation = RpcMiddlewareMutationAtom::new(
+        middleware,
+        registry.try_clone()?,
+        [invalidation.clone()],
+        memory.keys.try_checkout()?,
+    )?;
     let after_failed = middleware_mutation.execute(
+        &memory.middleware_mutation,
         7,
         RpcCallId::new("after-failed").map_err(|error| format!("middleware call: {error:?}"))?,
         BTreeMap::new(),
     );
     assert!(matches!(
-        block_on(after_failed.run(Arc::clone(&client_environment))),
+        block_on(after_failed.run_with_frames(Arc::clone(&client_environment), frames()?)),
         Exit::Fail(RpcMiddlewareMutationError::CommittedWithMiddlewareFailure(
             "after failed"
         ))
     ));
     assert!(
-        matches!(block_on(subscriber.take().run(Arc::clone(&client_environment))), Exit::Success(SubscriptionEvent::Item(batch)) if batch.keys.as_ref() == [invalidation.clone()])
+        matches!(block_on(subscriber.take_with_storage(&memory.subscription).run_with_frames(Arc::clone(&client_environment), frames()?)), Exit::Success(SubscriptionEvent::Item(batch)) if batch.keys.as_ref() == [invalidation.clone()])
     );
 
     assert!(matches!(
         block_on(
             registry
                 .shutdown(effect::PubSubShutdown::Discard)
-                .run(Arc::clone(&client_environment))
+                .run_with_frames(Arc::clone(&client_environment), frames()?)
         ),
         Exit::Success(true)
     ));
     let acknowledged_without_notification = mutation.execute(
+        &memory.mutation,
         7,
         RpcCallId::new("retry").map_err(|error| format!("retry call: {error:?}"))?,
         BTreeMap::new(),
     );
     assert!(matches!(
-        block_on(acknowledged_without_notification.run(client_environment)),
+        block_on(acknowledged_without_notification.run_with_frames(client_environment, frames()?)),
         Exit::Fail(RpcMutationError::CommittedWithoutInvalidation(_))
     ));
     assert!(

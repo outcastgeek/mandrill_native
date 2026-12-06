@@ -3,8 +3,8 @@ use effect::cluster::{
     ClusterActivationStore, ClusterAddress, ClusterEntityId, ClusterEntityType, ClusterExecutor,
     ClusterMessageStore, ClusterRequestId, ClusterRunner, ClusterRunnerError,
     ClusterWorkflowEngine, EntityDispatcher, HasClusterExecutor, HasClusterMessageStore,
-    MemoryClusterMessageStore, MessageAcceptance, MessageStoreCapacity, PayloadConflictPolicy,
-    ReplyKind, SavedMessageState, SavedReply, StoreCompletion,
+    MemoryClusterMessageStore, MessageAcceptance, PayloadConflictPolicy, ReplyKind,
+    SavedMessageState, SavedReply, StoreCompletion,
 };
 use effect::encoding::{FrameDecoder, FramePolicy};
 use effect::rpc::{
@@ -26,16 +26,28 @@ use futures_executor::block_on;
 use std::collections::BTreeMap;
 use std::num::{NonZeroU32, NonZeroUsize};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
+
+extern crate effect as fx;
+#[allow(dead_code)]
+#[path = "support/scope_memory.rs"]
+mod scope_memory;
 
 struct Domain;
 impl KeyDomain for Domain {
     const TAG: &'static str = "cluster-runner-test";
 }
 
-struct Threads;
+#[derive(Default)]
+struct Threads {
+    refuse: AtomicBool,
+}
 impl TaskSpawner for Threads {
     fn spawn(&self, task: ScheduledTask) -> Result<(), Defect> {
+        if self.refuse.load(Ordering::SeqCst) {
+            return Err(Defect::from(effect::LibraryDefect::ProviderClosed));
+        }
         std::thread::Builder::new()
             .spawn(move || block_on(task))
             .map(|_| ())
@@ -45,20 +57,24 @@ impl TaskSpawner for Threads {
 
 struct WorkflowExecutor {
     handle: WorkflowHandle,
+    calls: AtomicUsize,
 }
 impl ClusterExecutor<Environment> for WorkflowExecutor {
     type Error = effect::cluster::ClusterWorkflowError<WorkflowEngineError>;
     fn execute(
         &self,
         address: ClusterAddress,
-        encoded_request: Arc<[u8]>,
+        encoded_request: effect::memory::BufferView<'static>,
     ) -> Effect<SavedReply, Self::Error, Environment> {
+        let call = self.calls.fetch_add(1, Ordering::SeqCst);
+        let input = encoded_request.as_ref();
+        assert_eq!(input.first().copied().map(usize::from), Some(call + 1));
         if address.entity.as_bytes() != self.handle.run.as_bytes() {
             return effect_try_sync! { body: { let __dsl_error = || effect::cluster::ClusterWorkflowError::InputConsumed; move || Err(__dsl_error()) }, on_error: ::core::convert::identity, };
         }
         effect_map! { program: ClusterWorkflowEngine::dispatch(WorkflowCommand::Start {
             handle: self.handle.clone(),
-            input: encoded_request,
+            input: Arc::from(&input[1..]),
         }), map: |_| SavedReply {
             kind: ReplyKind::Success,
             payload: Arc::from(&b"accepted"[..]),
@@ -72,6 +88,7 @@ struct Environment {
     executor: Arc<WorkflowExecutor>,
     tasks: Threads,
     clock: TestWallClock,
+    workflow_replies: effect::memory::FramePool<'static>,
 }
 
 impl HasClusterMessageStore for Environment {
@@ -84,6 +101,11 @@ impl HasClusterExecutor for Environment {
     type Executor = WorkflowExecutor;
     fn cluster_executor(&self) -> Arc<Self::Executor> {
         Arc::clone(&self.executor)
+    }
+}
+impl effect::workflow::HasWorkflowReplyStorage for Environment {
+    fn workflow_reply_storage(&self) -> &effect::memory::FramePool<'static> {
+        &self.workflow_replies
     }
 }
 impl HasWorkflowEngine for Environment {
@@ -111,6 +133,7 @@ struct EncodedEnvironment {
     executor: Arc<EntityDispatcher<EncodedEnvironment>>,
     tasks: Threads,
     clock: TestWallClock,
+    workflow_replies: effect::memory::FramePool<'static>,
 }
 
 impl HasClusterMessageStore for EncodedEnvironment {
@@ -123,6 +146,11 @@ impl HasClusterExecutor for EncodedEnvironment {
     type Executor = EntityDispatcher<Self>;
     fn cluster_executor(&self) -> Arc<Self::Executor> {
         Arc::clone(&self.executor)
+    }
+}
+impl effect::workflow::HasWorkflowReplyStorage for EncodedEnvironment {
+    fn workflow_reply_storage(&self) -> &effect::memory::FramePool<'static> {
+        &self.workflow_replies
     }
 }
 impl HasWorkflowEngine for EncodedEnvironment {
@@ -144,6 +172,7 @@ impl HasWallClock for EncodedEnvironment {
     }
 }
 
+/// Builds the typed RPC operation used to encode and dispatch workflow cancellation.
 fn cancel_operation(
     id: OperationId,
     version: RpcVersion,
@@ -216,8 +245,16 @@ fn cancel_operation(
 }
 
 #[test]
+/// Verify an accepted cluster request executes its workflow and records the resulting reply.
 fn accepted_cluster_request_drives_workflow_and_records_reply() -> Result<(), String> {
-    let limit = NonZeroUsize::MIN;
+    let limit = NonZeroUsize::MIN.saturating_add(1);
+    let parallelism = NonZeroUsize::MIN;
+    let scopes =
+        scope_memory::ScopeMemory::prepare_parallel(4, 2).map_err(|error| error.to_string())?;
+    let storage = scopes
+        .construction(ClusterRunnerError::Memory)
+        .map_err(|error| error.to_string())?;
+    let frames = || scopes.frames.try_clone().map_err(|error| error.to_string());
     let namespace = KeyNamespace::<Domain>::new("workflow")
         .map_err(|error| format!("workflow namespace: {error:?}"))?;
     let key = |name: &'static str| {
@@ -239,16 +276,56 @@ fn accepted_cluster_request_drives_workflow_and_records_reply() -> Result<(), St
         entity: ClusterEntityId::from_stable(key("run")?),
         shard: effect::cluster::ClusterShardId::from_stable(key("shard")?),
     };
-    let store = Arc::new(MemoryClusterMessageStore::new(
-        MessageStoreCapacity::Bounded(limit),
-    ));
+    let store = Arc::new(
+        (|| -> Result<_, effect::memory::MemoryError> {
+            use effect::memory::{Bytes, MemoryPlan, Partition, RegionId};
+            let records = limit;
+            let capacity = effect::cluster::PreparedClusterStoreCapacity {
+                activation: effect::cluster::PreparedClusterActivationCapacity {
+                    addresses: records,
+                    identity_bytes_per_address: Bytes::new(1024),
+                },
+                records,
+                chunks_per_record: NonZeroUsize::MIN,
+                observers_per_record: NonZeroUsize::MIN,
+                identity_bytes_per_record: Bytes::new(1024),
+                identity_bytes_per_observer: Bytes::new(256),
+                payloads: records.saturating_mul(NonZeroUsize::MIN.saturating_add(7)),
+                bytes_per_payload: Bytes::new(4096),
+                snapshots: NonZeroUsize::MIN.saturating_add(3),
+                records_per_page: records,
+            };
+            let region = RegionId::named("cluster-store");
+            let bytes = capacity
+                .storage_bytes()?
+                .checked_add(Bytes::new(64 * 1024))?;
+            let memory = MemoryPlan::new(
+                bytes,
+                &[Partition {
+                    id: region,
+                    capacity: bytes,
+                }],
+            )?
+            .metadata(region)?
+            .prepare()?;
+            effect::cluster! { memory: &memory, region: region, store_capacity: capacity, }
+        })()
+        .map_err(|error| format!("cluster store preparation: {error:?}"))?,
+    );
     let engine = Arc::new(MemoryWorkflowEngine::new());
     let environment = Arc::new(Environment {
         store: Arc::clone(&store),
         engine: Arc::clone(&engine),
-        executor: Arc::new(WorkflowExecutor { handle }),
-        tasks: Threads,
+        executor: Arc::new(WorkflowExecutor {
+            handle,
+            calls: AtomicUsize::new(0),
+        }),
+        tasks: Threads::default(),
         clock: TestWallClock::new(UtcMillis::new(1)),
+        workflow_replies: scopes
+            .callbacks
+            .try_clone()
+            .map_err(|error| error.to_string())?,
     });
     let registration = WorkflowRegistration {
         id: definition,
@@ -256,23 +333,29 @@ fn accepted_cluster_request_drives_workflow_and_records_reply() -> Result<(), St
         compatibility: Arc::from(&b"v1"[..]),
     };
     let request_id = ClusterRequestId::from_stable(key("request")?);
-    let accepted = AcceptedRequest {
-        address: address.clone(),
-        id: request_id.clone(),
-        payload: Arc::from(&b"workflow input"[..]),
-        idempotency_key: None,
-        accepted_at: UtcMillis::new(1),
-        policy: AcceptancePolicy {
-            dedup_retention: Duration::ZERO,
-            reply_retention: Duration::ZERO,
-            payload_conflict: PayloadConflictPolicy::Reject,
-            maximum_attempts: NonZeroU32::MIN.saturating_add(1),
-        },
-    };
-    assert!(matches!(
-        block_on(store.accept(accepted).run(Arc::new(()))),
-        Exit::Success(MessageAcceptance::Accepted { .. })
-    ));
+    let next_request_id = ClusterRequestId::from_stable(key("next-request")?);
+    for (id, payload) in [
+        (&request_id, &b"\x01workflow input"[..]),
+        (&next_request_id, &b"\x02workflow input"[..]),
+    ] {
+        let accepted = AcceptedRequest {
+            address: address.clone(),
+            id: id.clone(),
+            payload: Arc::from(payload),
+            idempotency_key: None,
+            accepted_at: UtcMillis::new(1),
+            policy: AcceptancePolicy {
+                dedup_retention: Duration::ZERO,
+                reply_retention: Duration::ZERO,
+                payload_conflict: PayloadConflictPolicy::Reject,
+                maximum_attempts: NonZeroU32::MIN.saturating_add(1),
+            },
+        };
+        assert!(matches!(
+            block_on(store.accept(accepted).run(Arc::new(()))),
+            Exit::Success(MessageAcceptance::Accepted { .. })
+        ));
+    }
     let Exit::Success(ActivationOutcome::Activated { lease, .. }) = block_on(
         store
             .activate(
@@ -291,13 +374,18 @@ fn accepted_cluster_request_drives_workflow_and_records_reply() -> Result<(), St
         lease_until: UtcMillis::new(5),
         limit,
     };
-    let result = ClusterRunner::run_once(claim, limit);
+    environment.tasks.refuse.store(true, Ordering::SeqCst);
+    let result = ClusterRunner::run_once(&storage, &scopes.execution, claim, parallelism);
     assert!(
-        matches!(block_on(result.run(Arc::clone(&environment))), Exit::Success(outcomes) if matches!(outcomes.as_slice(), [Err(ClusterRunnerError::Execution { source: effect::cluster::ClusterWorkflowError::Engine(WorkflowEngineError::DefinitionMismatch), .. })]))
+        matches!(block_on(result.run_with_frames(Arc::clone(&environment), frames()?)), Exit::Die(defect) if defect.kind() == effect::DefectKind::Library(effect::LibraryDefect::ProviderClosed))
     );
-    assert!(
-        matches!(block_on(store.inspect(address.clone(), request_id.clone()).run(Arc::new(()))), Exit::Success(Some(message)) if matches!(message.state, SavedMessageState::Claimed(_)))
-    );
+    assert_eq!(environment.executor.calls.load(Ordering::SeqCst), 0);
+    for id in [&request_id, &next_request_id] {
+        assert!(
+            matches!(block_on(store.inspect(address.clone(), id.clone()).run(Arc::new(()))), Exit::Success(Some(message))
+                if matches!(&message.state, SavedMessageState::Claimed(token) if token.attempt == NonZeroU32::MIN))
+        );
+    }
     assert!(matches!(
         block_on(engine.register(registration).run(Arc::new(()))),
         Exit::Success(())
@@ -309,10 +397,17 @@ fn accepted_cluster_request_drives_workflow_and_records_reply() -> Result<(), St
         lease_until: UtcMillis::new(9),
         limit,
     };
-    let result = ClusterRunner::run_once(claim, limit);
-    assert!(
-        matches!(block_on(result.run(Arc::clone(&environment))), Exit::Success(outcomes) if matches!(outcomes.as_slice(), [Ok(outcome)] if outcome.completion == StoreCompletion::Completed && outcome.request == request_id))
-    );
+    environment.tasks.refuse.store(false, Ordering::SeqCst);
+    let result = ClusterRunner::run_once(&storage, &scopes.execution, claim, parallelism);
+    let Exit::Success(outcomes) =
+        block_on(result.run_with_frames(Arc::clone(&environment), frames()?))
+    else {
+        return Err("fenced claims did not retry successfully".into());
+    };
+    assert!(matches!(outcomes.as_slice(), [Ok(first), Ok(second)]
+        if first.completion == StoreCompletion::Completed && first.request == request_id
+        && second.completion == StoreCompletion::Completed && second.request == next_request_id));
+    assert_eq!(environment.executor.calls.load(Ordering::SeqCst), 2);
     assert!(
         matches!(block_on(engine.inspect(run.clone()).run(Arc::new(()))), Exit::Success(Some(snapshot)) if snapshot.status == WorkflowStatus::Ready)
     );
@@ -360,15 +455,52 @@ fn accepted_cluster_request_drives_workflow_and_records_reply() -> Result<(), St
         operation,
     )
     .map_err(|error| format!("workflow dispatcher: {error:?}"))?;
-    let encoded_store = Arc::new(MemoryClusterMessageStore::new(
-        MessageStoreCapacity::Bounded(limit),
-    ));
+    let encoded_store = Arc::new(
+        (|| -> Result<_, effect::memory::MemoryError> {
+            use effect::memory::{Bytes, MemoryPlan, Partition, RegionId};
+            let records = limit;
+            let capacity = effect::cluster::PreparedClusterStoreCapacity {
+                activation: effect::cluster::PreparedClusterActivationCapacity {
+                    addresses: records,
+                    identity_bytes_per_address: Bytes::new(1024),
+                },
+                records,
+                chunks_per_record: NonZeroUsize::MIN,
+                observers_per_record: NonZeroUsize::MIN,
+                identity_bytes_per_record: Bytes::new(1024),
+                identity_bytes_per_observer: Bytes::new(256),
+                payloads: records.saturating_mul(NonZeroUsize::MIN.saturating_add(7)),
+                bytes_per_payload: Bytes::new(4096),
+                snapshots: NonZeroUsize::MIN.saturating_add(3),
+                records_per_page: records,
+            };
+            let region = RegionId::named("cluster-store");
+            let bytes = capacity
+                .storage_bytes()?
+                .checked_add(Bytes::new(64 * 1024))?;
+            let memory = MemoryPlan::new(
+                bytes,
+                &[Partition {
+                    id: region,
+                    capacity: bytes,
+                }],
+            )?
+            .metadata(region)?
+            .prepare()?;
+            effect::cluster! { memory: &memory, region: region, store_capacity: capacity, }
+        })()
+        .map_err(|error| format!("cluster store preparation: {error:?}"))?,
+    );
     let encoded_environment = Arc::new(EncodedEnvironment {
         store: Arc::clone(&encoded_store),
         engine: Arc::clone(&engine),
         executor: Arc::new(dispatcher),
-        tasks: Threads,
+        tasks: Threads::default(),
         clock: TestWallClock::new(UtcMillis::new(1)),
+        workflow_replies: scopes
+            .callbacks
+            .try_clone()
+            .map_err(|error| error.to_string())?,
     });
     let cancel_request = ClusterRequestId::from_stable(key("cancel-request")?);
     assert!(matches!(
@@ -413,8 +545,14 @@ fn accepted_cluster_request_drives_workflow_and_records_reply() -> Result<(), St
         lease_until: UtcMillis::new(5),
         limit,
     };
+    let encoded_scopes =
+        scope_memory::ScopeMemory::prepare_parallel(4, 2).map_err(|error| error.to_string())?;
+    let encoded_storage = encoded_scopes
+        .construction(ClusterRunnerError::Memory)
+        .map_err(|error| error.to_string())?;
     assert!(matches!(
-        block_on(ClusterRunner::run_once(cancel_claim, limit).run(encoded_environment)),
+        block_on(ClusterRunner::run_once(&encoded_storage, &encoded_scopes.execution, cancel_claim, parallelism)
+            .run_with_frames(encoded_environment, encoded_scopes.frames.try_clone().map_err(|error| error.to_string())?)),
         Exit::Success(outcomes) if matches!(outcomes.as_slice(), [Ok(outcome)] if outcome.completion == StoreCompletion::Completed && outcome.request == cancel_request)
     ));
     let Exit::Success(Some(saved)) = block_on(

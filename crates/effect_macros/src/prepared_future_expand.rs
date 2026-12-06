@@ -4,7 +4,8 @@ use crate::domain_expand::BodyCategory;
 use proc_macro2::TokenStream;
 use quote::quote;
 
-pub(crate) fn expand(name: &str, input: Input, path: &TokenStream) -> syn::Result<TokenStream> {
+/// Lower native future callbacks to concrete prepared descriptions, including explicit error mapping.
+pub fn expand(name: &str, input: Input, path: &TokenStream) -> syn::Result<TokenStream> {
     if is_prepared_operation(&input) {
         return operation(name, input, path);
     }
@@ -70,7 +71,7 @@ pub(crate) fn expand(name: &str, input: Input, path: &TokenStream) -> syn::Resul
 
 /// CPU/blocking bodies remain synchronous native code on their selected real
 /// prepared worker; the async wrapper has no native await or erased spawn.
-pub(crate) fn job(name: &str, input: Input, path: &TokenStream) -> syn::Result<TokenStream> {
+pub fn job(name: &str, input: Input, path: &TokenStream) -> syn::Result<TokenStream> {
     let mode = input.mode(&["once", "with_context", "once_with_context"], "reusable")?;
     let fallible = name.starts_with("effect_try_");
     if fallible && mode == "once_with_context" {
@@ -120,7 +121,8 @@ pub(crate) fn job(name: &str, input: Input, path: &TokenStream) -> syn::Result<T
     }
 }
 
-pub(crate) fn is_prepared_operation(input: &Input) -> bool {
+/// Recognize prepared queue, pubsub and subscription operation modes.
+pub fn is_prepared_operation(input: &Input) -> bool {
     input.mode.as_ref().is_some_and(|mode| {
         matches!(
             mode.to_string().as_str(),
@@ -133,7 +135,7 @@ pub(crate) fn is_prepared_operation(input: &Input) -> bool {
     })
 }
 /// Typed native operations retain the selected prepared owner across every await.
-pub(crate) fn operation(name: &str, input: Input, path: &TokenStream) -> syn::Result<TokenStream> {
+pub fn operation(name: &str, input: Input, path: &TokenStream) -> syn::Result<TokenStream> {
     if name != "effect_future" {
         return Err(syn::Error::new(
             proc_macro2::Span::call_site(),
@@ -173,26 +175,80 @@ pub(crate) fn operation(name: &str, input: Input, path: &TokenStream) -> syn::Re
         None
     };
     let graph = quote!(#path::__private::prepared_graph);
-    let (selected, domain, value, state_bound, operation) = match mode.as_str() {
+    let (selected, domain, value, state_bound, operation) =
+        operation_tokens(&mode, candidate.as_ref(), &selector, &capacity, path)?;
+    let mut input_types = vec![
+        (selection, quote!(S)),
+        ("cleanup", quote!(C)),
+        ("on_capacity", quote!(K)),
+        ("on_error", quote!(M)),
+    ];
+    let (generics, candidate_bound) = if candidate.is_some() {
+        input_types.push(("body", quote!(F)));
+        (
+            quote!(S, C, K, M, F, T, E, R),
+            quote!(F: FnOnce(&R)->T + Send + 'static,),
+        )
+    } else {
+        (quote!(S, C, K, M, T, E, R), quote!())
+    };
+    fields.finish_inferred(generics, &input_types, quote!(impl #graph::Description<Value=#value,Error=E,Env=R>),
+        quote!(#state_bound E: Send + 'static, R: Send + Sync + 'static, S: for<'a> FnOnce(&'a R)-> &'a #selected + Send + 'static, C: for<'a> FnOnce(&'a R)-> &'a #path::PreparedCleanupConfig<E> + Send + 'static, K: FnOnce(#path::memory::MemoryError)->E + Send + 'static, M: FnMut(#domain)->E + Send + 'static, #candidate_bound),
+        quote!(#graph::native_future(move |environment: #graph::Environment<R>, context: #graph::FutureContext<E>| async move {
+            let target = match environment.with(|env| #path::PreparedExitMapper::admit((#cleanup)(env))) {
+                Ok(Ok(target)) => target, Ok(Err(error)) => return #path::Exit::Fail((#capacity)(error)), Err(defect) => return #path::Exit::Die(defect),
+            };
+            let outcome = { #operation };
+            target.map(outcome, #mapper)
+        })))
+}
+
+/// Selected owner, domain, value, state bound and native operation token bundle.
+type PreparedOperationTokens = (
+    TokenStream,
+    TokenStream,
+    TokenStream,
+    TokenStream,
+    TokenStream,
+);
+
+/// Emit a prepared queue offer using the selected owner and capacity mapper.
+fn queue_offer_tokens(
+    body: &TokenStream,
+    selector: &TokenStream,
+    capacity: &TokenStream,
+    path: &TokenStream,
+) -> PreparedOperationTokens {
+    (
+        quote!(#path::PreparedQueue<T>),
+        quote!(#path::QueueError),
+        quote!(()),
+        quote!(T: Send + 'static,),
+        quote! {
+            let queue = match environment.with(|env| (#selector)(env).try_clone()) {
+                Ok(Ok(queue)) => queue, Ok(Err(error)) => return #path::Exit::Fail((#capacity)(error)), Err(defect) => return #path::Exit::Die(defect),
+            };
+            let candidate_env = match environment.try_clone() { Ok(env) => env, Err(error) => return #path::Exit::Fail((#capacity)(error)) };
+            let factory = move || candidate_env.with(|env| (#body)(env));
+            let pending = match queue.offer_try_with_context(context, factory) { Ok(pending) => pending, Err((error, _context, _factory)) => return #path::Exit::Fail((#capacity)(error)) };
+            pending.await
+        },
+    )
+}
+
+/// Select the owner and typed operation tokens for a prepared communication mode.
+fn operation_tokens(
+    mode: &str,
+    candidate: Option<&TokenStream>,
+    selector: &TokenStream,
+    capacity: &TokenStream,
+    path: &TokenStream,
+) -> syn::Result<PreparedOperationTokens> {
+    Ok(match mode {
         "prepared_queue_offer" => {
             let body = candidate
-                .as_ref()
                 .ok_or_else(|| syn::Error::new(proc_macro2::Span::call_site(), "missing body"))?;
-            (
-                quote!(#path::PreparedQueue<T>),
-                quote!(#path::QueueError),
-                quote!(()),
-                quote!(T: Send + 'static,),
-                quote! {
-                    let queue = match environment.with(|env| (#selector)(env).try_clone()) {
-                        Ok(Ok(queue)) => queue, Ok(Err(error)) => return #path::Exit::Fail((#capacity)(error)), Err(defect) => return #path::Exit::Die(defect),
-                    };
-                    let candidate_env = match environment.try_clone() { Ok(env) => env, Err(error) => return #path::Exit::Fail((#capacity)(error)) };
-                    let factory = move || candidate_env.with(|env| (#body)(env));
-                    let pending = match queue.offer_try_with_context(context, factory) { Ok(pending) => pending, Err((error, _context, _factory)) => return #path::Exit::Fail((#capacity)(error)) };
-                    pending.await
-                },
-            )
+            queue_offer_tokens(body, selector, capacity, path)
         }
         "prepared_queue_take" => (
             quote!(#path::PreparedQueue<T>),
@@ -208,7 +264,6 @@ pub(crate) fn operation(name: &str, input: Input, path: &TokenStream) -> syn::Re
         ),
         "prepared_pubsub_publish" => {
             let body = candidate
-                .as_ref()
                 .ok_or_else(|| syn::Error::new(proc_macro2::Span::call_site(), "missing body"))?;
             (
                 quote!(#path::PreparedPubSub<T>),
@@ -239,7 +294,6 @@ pub(crate) fn operation(name: &str, input: Input, path: &TokenStream) -> syn::Re
         ),
         "prepared_subscription_set" => {
             let body = candidate
-                .as_ref()
                 .ok_or_else(|| syn::Error::new(proc_macro2::Span::call_site(), "missing body"))?;
             (
                 quote!(#path::PreparedSubscriptionRef<T>),
@@ -262,29 +316,5 @@ pub(crate) fn operation(name: &str, input: Input, path: &TokenStream) -> syn::Re
                 "invalid prepared operation mode",
             ));
         }
-    };
-    let mut input_types = vec![
-        (selection, quote!(S)),
-        ("cleanup", quote!(C)),
-        ("on_capacity", quote!(K)),
-        ("on_error", quote!(M)),
-    ];
-    let (generics, candidate_bound) = if candidate.is_some() {
-        input_types.push(("body", quote!(F)));
-        (
-            quote!(S, C, K, M, F, T, E, R),
-            quote!(F: FnOnce(&R)->T + Send + 'static,),
-        )
-    } else {
-        (quote!(S, C, K, M, T, E, R), quote!())
-    };
-    fields.finish_inferred(generics, &input_types, quote!(impl #graph::Description<Value=#value,Error=E,Env=R>),
-        quote!(#state_bound E: Send + 'static, R: Send + Sync + 'static, S: for<'a> FnOnce(&'a R)-> &'a #selected + Send + 'static, C: for<'a> FnOnce(&'a R)-> &'a #path::PreparedCleanupConfig<E> + Send + 'static, K: FnOnce(#path::memory::MemoryError)->E + Send + 'static, M: FnMut(#domain)->E + Send + 'static, #candidate_bound),
-        quote!(#graph::native_future(move |environment: #graph::Environment<R>, context: #graph::FutureContext<E>| async move {
-            let target = match environment.with(|env| #path::PreparedExitMapper::admit((#cleanup)(env))) {
-                Ok(Ok(target)) => target, Ok(Err(error)) => return #path::Exit::Fail((#capacity)(error)), Err(defect) => return #path::Exit::Die(defect),
-            };
-            let outcome = { #operation };
-            target.map(outcome, #mapper)
-        })))
+    })
 }

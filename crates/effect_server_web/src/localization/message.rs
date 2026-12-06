@@ -23,9 +23,15 @@ pub trait MessageContract: Send + Sync + 'static {
 /// application formatter; generic Debug/stringification is never a fallback.
 pub trait ArgumentValue: Send + 'static {
     /// Produce finite display text for the selected formatting culture.
+    ///
+    /// # Errors
+    /// Returns the selected argument formatter's localization failure.
     fn format(&self, culture: &super::CultureId) -> Result<String, LocalizationError>;
     /// Write a typed argument to a checked destination.
     /// Custom formatters can override this to avoid their ordinary String result.
+    ///
+    /// # Errors
+    /// Returns an argument-formatting failure or the checked output callback's error.
     fn write(
         &self,
         culture: &super::CultureId,
@@ -39,6 +45,7 @@ impl ArgumentValue for String {
     fn format(&self, _: &super::CultureId) -> Result<String, LocalizationError> {
         Ok(self.clone())
     }
+    /// Write typed text directly to the checked append destination without an intermediate owned String.
     fn write(
         &self,
         _: &super::CultureId,
@@ -52,6 +59,7 @@ impl ArgumentValue for Arc<str> {
     fn format(&self, _: &super::CultureId) -> Result<String, LocalizationError> {
         Ok(self.to_string())
     }
+    /// Write typed text directly to the checked append destination without an intermediate owned String.
     fn write(
         &self,
         _: &super::CultureId,
@@ -65,6 +73,7 @@ impl ArgumentValue for &'static str {
     fn format(&self, _: &super::CultureId) -> Result<String, LocalizationError> {
         Ok((*self).to_owned())
     }
+    /// Write typed text directly to the checked append destination without an intermediate owned String.
     fn write(
         &self,
         _: &super::CultureId,
@@ -110,11 +119,15 @@ macro_rules! floating_arguments { ($($ty:ty),* $(,)?) => { $(impl ArgumentValue 
 })* }; }
 floating_arguments!(f32, f64);
 
+/// Formatter adapter retaining the first checked append failure for typed error restoration.
 struct ArgumentFormat<'a> {
+    /// Checked destination receiving typed formatted text fragments.
     append: &'a mut dyn FnMut(&str) -> Result<(), LocalizationError>,
+    /// First destination failure retained for restoration after `fmt::Error`.
     failure: Option<LocalizationError>,
 }
 impl fmt::Write for ArgumentFormat<'_> {
+    /// Append one formatted fragment, retaining the first destination refusal as the original localization error.
     fn write_str(&mut self, text: &str) -> fmt::Result {
         if self.failure.is_some() {
             return Err(fmt::Error);
@@ -130,6 +143,7 @@ impl ArgumentValue for bool {
     fn format(&self, _: &super::CultureId) -> Result<String, LocalizationError> {
         Ok(self.to_string())
     }
+    /// Write typed text directly to the checked append destination without an intermediate owned String.
     fn write(
         &self,
         _: &super::CultureId,
@@ -148,8 +162,14 @@ pub trait ArgumentList: Send + 'static {
         self.names() == expected
     }
     /// Format one requested field, rejecting unknown identities.
+    ///
+    /// # Errors
+    /// Returns a template error for unknown fields or the selected argument formatter's error.
     fn value(&self, field: &str, culture: &super::CultureId) -> Result<String, LocalizationError>;
     /// Send the selected field to a checked writer.
+    ///
+    /// # Errors
+    /// Returns an unknown-field or argument-formatting failure, or the checked output callback's error.
     fn write_value(
         &self,
         field: &str,
@@ -164,6 +184,7 @@ impl ArgumentList for () {
     fn names(&self) -> Vec<&str> {
         Vec::new()
     }
+    /// Compare the exact argument names and order against the static message contract.
     fn matches_names(&self, expected: &[&str]) -> bool {
         expected.is_empty()
     }
@@ -225,6 +246,9 @@ impl<M: MessageContract> Message<M> {
     }
     /// Move exactly the contract's argument type and check names/order without
     /// stringifying unknown values. Duplicate fields are never silently overwritten.
+    ///
+    /// # Errors
+    /// Returns a template error if argument names or ordering do not match the message contract.
     pub fn bind(self, arguments: M::Arguments) -> Result<BoundMessage<M>, LocalizationError> {
         if !arguments.matches_names(M::FIELDS) {
             return Err(LocalizationError::Template(M::KEY.into()));
@@ -308,6 +332,9 @@ pub struct Template {
 impl Template {
     /// Parse `{name}` with doubled brace escapes. Every field must occur in the
     /// provided contract; missing/repeated argument uses remain contract-valid.
+    ///
+    /// # Errors
+    /// Returns a template error for invalid brace syntax or fields outside the declared contract.
     pub fn parse(text: &str, fields: &[&str]) -> Result<Self, LocalizationError> {
         let mut literal = String::new();
         let mut parts = Vec::new();
@@ -331,6 +358,9 @@ impl Template {
     }
     /// Render only the already checked typed argument list under explicit culture
     /// and a caller-supplied byte bound. No raw template execution fallback exists.
+    ///
+    /// # Errors
+    /// Returns an argument-formatting error or a limit error if rendered text exceeds the selected byte bound.
     pub fn render(
         &self,
         arguments: &impl ArgumentList,
@@ -345,6 +375,8 @@ impl Template {
         Ok(output)
     }
 
+    /// Write validated literal and named-field operations through the checked
+    /// append destination while enforcing the aggregate output byte ceiling.
     pub(super) fn write(
         &self,
         arguments: &impl ArgumentList,
@@ -364,8 +396,10 @@ impl Template {
     }
 }
 
+/// Borrowed checked append callback used by bounded typed message formatting.
 type Append<'a> = dyn FnMut(&str) -> Result<(), LocalizationError> + 'a;
 
+/// Write a checked message while enforcing the aggregate encoded-output byte ceiling.
 pub(super) fn write_bounded(
     maximum_bytes: usize,
     mut emit: impl FnMut(&str) -> Result<(), LocalizationError>,
@@ -392,10 +426,7 @@ pub(super) fn write_bounded(
         result
     };
     write(&mut append)?;
-    match failure {
-        Some(error) => Err(error),
-        None => Ok(()),
-    }
+    failure.map_or(Ok(()), Err)
 }
 
 /// Recursive typed named argument list, supporting any application-defined arity
@@ -408,8 +439,8 @@ pub struct NamedArgument<V: ArgumentValue, Tail: ArgumentList> {
     tail: Tail,
 }
 impl<V: ArgumentValue, Tail: ArgumentList> NamedArgument<V, Tail> {
-    /// Construct one owned field node; Message::bind validates the complete contract.
-    pub fn new(field: (&'static str, V), tail: Tail) -> Self {
+    /// Construct one owned field node; `Message::bind` validates the complete contract.
+    pub const fn new(field: (&'static str, V), tail: Tail) -> Self {
         Self { field, tail }
     }
 }
@@ -420,6 +451,7 @@ impl<V: ArgumentValue, Tail: ArgumentList> ArgumentList for NamedArgument<V, Tai
         names.extend(self.tail.names());
         names
     }
+    /// Compare the exact argument names and order against the static message contract.
     fn matches_names(&self, expected: &[&str]) -> bool {
         expected
             .split_first()
@@ -433,6 +465,7 @@ impl<V: ArgumentValue, Tail: ArgumentList> ArgumentList for NamedArgument<V, Tai
             self.tail.value(field, culture)
         }
     }
+    /// Find the exact named typed argument and write it through its selected formatter.
     fn write_value(
         &self,
         field: &str,

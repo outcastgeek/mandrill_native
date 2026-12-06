@@ -73,6 +73,9 @@ impl<E: Send + 'static, R: Send + Sync + 'static> RpcProtocol<E, R> {
     ///
     /// # Returns
     /// Type: `Result<Self, RpcRegistryError>`.
+    ///
+    /// # Errors
+    /// Returns duplicate-operation or operation-kind conflict while registering the handler.
     pub fn from_handler<Q: Send + 'static, A: Send + 'static>(
         policy: RpcEnvelopePolicy,
         handler: RpcHandler<Q, A, E, R>,
@@ -99,6 +102,9 @@ impl<E: Send + 'static, R: Send + Sync + 'static> RpcProtocol<E, R> {
     ///
     /// # Returns
     /// Type: `Result<(), RpcRegistryError>`.
+    ///
+    /// # Errors
+    /// Returns duplicate-operation or operation-kind conflict for an already registered operation/version.
     pub fn register<Q: Send + 'static, A: Send + 'static>(
         &mut self,
         handler: RpcHandler<Q, A, E, R>,
@@ -167,13 +173,10 @@ impl<E: Send + 'static, R: Send + Sync + 'static> RpcProtocol<E, R> {
                     RpcEnvelope::decode(&first, policy).map_err(RpcProtocolError::Wire)?;
                 Ok(((envelope.operation.clone(), envelope.version), envelope))
             }, on_error: std::convert::identity, };
-            effect! { let handlers = handlers.clone(); let (key , envelope) = __dsl_program.clone()?; match handlers.get(&key) {
-                Some(handler) => handler(envelope),
-                None => crate::effect_from_result! { once; result: Err(RpcProtocolError::UnknownOperation {
-                    id: key.0,
-                    version: key.1,
-                }), },
-            }? }
+            effect! { let handlers = handlers.clone(); let (key , envelope) = __dsl_program.clone()?; if let Some(handler) = handlers.get(&key) { handler(envelope) } else { crate::effect_from_result! { once; result: Err(RpcProtocolError::UnknownOperation {
+                id: key.0,
+                version: key.1,
+            }), } }? }
         }
     }
 }
@@ -202,7 +205,7 @@ impl<E: Send + 'static, R: Send + Sync + 'static> InProcessRpcProtocolChannel<E,
     ///
     /// # Returns
     /// Type: `Self`.
-    pub fn new(protocol: Arc<RpcProtocol<E, R>>, environment: Arc<R>) -> Self {
+    pub const fn new(protocol: Arc<RpcProtocol<E, R>>, environment: Arc<R>) -> Self {
         Self {
             protocol,
             environment,

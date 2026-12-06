@@ -15,6 +15,7 @@ impl KeyDomain for Domain {
 }
 
 #[test]
+/// Verify skip policy discards missed occurrences while retaining the one due now.
 fn skip_ignores_missed_work_but_keeps_the_occurrence_due_now() -> Result<(), String> {
     let cron = Cron::parse("0 * * * * *", DayMatch::Both)
         .map_err(|error| format!("minute schedule: {error:?}"))?;

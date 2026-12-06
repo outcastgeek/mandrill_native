@@ -67,7 +67,9 @@ pub const SEARCH_QUERY_PARAM: &str = "search";
 pub const SORT_QUERY_PARAM: &str = "sort";
 
 /// Caps repeated filter values.
-pub const DEFAULT_MAX_FILTER_VALUES: i64 = 12;
+pub const DEFAULT_MAX_FILTER_VALUES: i64 = DEFAULT_MAX_FILTER_VALUES_COUNT as i64;
+
+const DEFAULT_MAX_FILTER_VALUES_COUNT: u8 = 12;
 
 /// Repeated query values keyed by parameter name.
 pub type QueryValues = BTreeMap<InputBytes, Vec<InputBytes>>;
@@ -99,7 +101,7 @@ impl ResourceListQuery {
         if let Some(value) = self.filters.get(key) {
             let trimmed = value.trim();
             if !trimmed.is_empty() {
-                return trimmed.to_owned();
+                return trimmed;
             }
         }
         self.values_for_filter(key)
@@ -117,7 +119,7 @@ impl ResourceListQuery {
         match self.filter_values.get(key) {
             Some(values) if !values.is_empty() => values.clone(),
             _ => match self.filters.get(key) {
-                Some(value) if !value.trim().is_empty() => vec![value.trim().to_owned()],
+                Some(value) if !value.trim().is_empty() => vec![value.trim()],
                 _ => Vec::new(),
             },
         }
@@ -242,7 +244,10 @@ impl ListService {
     {
         let resources = Arc::clone(&self.resources);
         let options = self.options.clone();
-        let request = request.clone();
+        let request = match request.try_clone() {
+            Ok(request) => request,
+            Err(error) => return effect::effect_die! { defect: effect::Defect::from(error), },
+        };
         let kind = kind.clone();
         effect_sync! { body: move || admit_list_query(resources.as_ref(), &options, &request, &kind), }
     }
@@ -258,7 +263,10 @@ impl ListService {
         limits: PreparedListLimits,
     ) -> Effect<ResourceListQuery, ServerError, R> {
         let service = self.clone();
-        let request = request.clone();
+        let request = match request.try_clone() {
+            Ok(request) => request,
+            Err(error) => return effect::effect_die! { defect: effect::Defect::from(error), },
+        };
         let kind = kind.clone();
         effect_try_sync! {
             body: move || {
@@ -308,7 +316,11 @@ impl ListService {
     }
 }
 
-pub(crate) fn check_request_bytes(request: &Request, maximum: Bytes) -> Result<(), ServerError> {
+/// Checks the combined request path and query against the selected byte budget.
+///
+/// # Errors
+/// Returns a memory error when the path and query exceed the budget.
+pub fn check_request_bytes(request: &Request, maximum: Bytes) -> Result<(), ServerError> {
     check_capacity(
         request
             .uri()
@@ -318,7 +330,7 @@ pub(crate) fn check_request_bytes(request: &Request, maximum: Bytes) -> Result<(
     )
 }
 
-pub(super) fn check_capacity(requested: usize, capacity: usize) -> Result<(), ServerError> {
+pub(super) const fn check_capacity(requested: usize, capacity: usize) -> Result<(), ServerError> {
     if requested > capacity {
         return Err(ServerError::Memory(MemoryError::ValueTooLarge {
             requested: Bytes::new(requested),
@@ -328,7 +340,7 @@ pub(super) fn check_capacity(requested: usize, capacity: usize) -> Result<(), Se
     Ok(())
 }
 
-fn check_count(requested: usize, capacity: usize) -> Result<(), ServerError> {
+const fn check_count(requested: usize, capacity: usize) -> Result<(), ServerError> {
     if requested > capacity {
         return Err(ServerError::Memory(MemoryError::NoSlot));
     }
@@ -365,7 +377,7 @@ pub fn new_list_service(
 }
 
 /// The effective page size for the configured options.
-fn page_size(options: &ListOptions) -> i64 {
+const fn page_size(options: &ListOptions) -> i64 {
     if options.default_page_size < 1 {
         1
     } else {
@@ -421,8 +433,7 @@ impl QueryValuesRef<'_> {
         };
         value
             .map(crate::validation::trim_unicode_whitespace)
-            .map(InputBytes::from)
-            .unwrap_or_default()
+            .map_or_default(InputBytes::from)
     }
 }
 
@@ -483,7 +494,7 @@ fn apply_list_filter(
 }
 
 fn prepared_filter_values(request: &PreparedMergedForm, param: &str) -> Vec<InputBytes> {
-    const MAXIMUM: usize = DEFAULT_MAX_FILTER_VALUES as usize;
+    const MAXIMUM: usize = DEFAULT_MAX_FILTER_VALUES_COUNT as usize;
     let mut smallest: [&[u8]; MAXIMUM] = [&[]; MAXIMUM];
     let mut len = 0;
     for value in request
@@ -745,7 +756,11 @@ fn append_component(value: &[u8], encoded: &mut String) {
     }
 }
 
-pub(crate) fn append_url_component_into(
+/// Appends the form URL encoding of a byte slice to a bounded buffer.
+///
+/// # Errors
+/// Returns a memory error when an encoded chunk cannot fit. Any prefix written before the failure remains in the buffer.
+pub fn append_url_component_into(
     value: &[u8],
     encoded: &mut effect::memory::Buffer<'_>,
 ) -> Result<(), MemoryError> {
@@ -757,7 +772,7 @@ pub(crate) fn append_url_component_into(
     Ok(())
 }
 
-fn encode_byte(byte: u8) -> ([u8; 3], usize) {
+const fn encode_byte(byte: u8) -> ([u8; 3], usize) {
     match byte {
         b' ' => ([b'+', 0, 0], 1),
         b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => ([byte, 0, 0], 1),
@@ -766,7 +781,7 @@ fn encode_byte(byte: u8) -> ([u8; 3], usize) {
 }
 
 /// The uppercase hexadecimal digit for a nibble.
-fn hex_digit(nibble: u8) -> u8 {
+const fn hex_digit(nibble: u8) -> u8 {
     match nibble {
         0..=9 => b'0' + nibble,
         _ => b'A' + nibble - 10,

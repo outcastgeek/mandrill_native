@@ -9,13 +9,15 @@ use super::{
     WorkflowSignalId, WorkflowSnapshot, WorkflowStatus, WorkflowVersion, WorkflowWait,
     WorkflowWakeReason,
 };
-use crate::memory::{Bytes, MemoryError, PreparedMemory, RegionId};
-use crate::{Defect, Effect, Exit, UtcMillis, effect_sync};
+use crate::memory::{Bytes, FixedVector, MemoryError, PreparedMemory, RegionId};
+use crate::{Defect, Effect, Exit, LibraryDefect, UtcMillis, effect_sync};
 use std::collections::{BTreeMap, BTreeSet};
 use std::marker::PhantomData;
 use std::num::NonZeroU32;
+use std::ops::Bound::{Excluded, Unbounded};
 use std::sync::{Arc, Mutex, MutexGuard};
 
+/// Fixed resident workflow tables and independently retained replay pages.
 mod prepared;
 use prepared::{History, PreparedWorkflowHistories, PreparedWorkflowStorage, Table};
 pub use prepared::{
@@ -125,7 +127,7 @@ impl Run {
         Ok((bytes, revision))
     }
 
-    fn publish_history(&mut self, (bytes, revision): (Bytes, u64)) {
+    const fn publish_history(&mut self, (bytes, revision): (Bytes, u64)) {
         self.retained_bytes = bytes;
         self.history_revision = revision;
     }
@@ -172,7 +174,7 @@ impl State {
     ///
     /// # Returns
     /// Type: `Result<(), WorkflowEngineError>`.
-    fn ensure_live(&self) -> Result<(), WorkflowEngineError> {
+    const fn ensure_live(&self) -> Result<(), WorkflowEngineError> {
         if self.shutdown {
             Err(WorkflowEngineError::EngineShutdown)
         } else {
@@ -265,7 +267,7 @@ fn validate_records(snapshot: &WorkflowSnapshot) -> Result<(), WorkflowEngineErr
             return Err(WorkflowEngineError::RaceConflict);
         }
         if !snapshot.activities.iter().any(|activity| {
-            activity.identity == record.winner && activity.attempt == record.attempt
+            (&activity.identity, activity.attempt) == (&record.winner, record.attempt)
         }) {
             return Err(WorkflowEngineError::RaceWinnerMissing);
         }
@@ -339,7 +341,7 @@ pub enum WorkflowReplayPolicy {
     Migrate(Vec<WorkflowMigration>),
 }
 
-/// Reconstructible in-process implementation of the WorkflowEngine contract.
+/// Reconstructible in-process implementation of the `WorkflowEngine` contract.
 /// Its records can be copied to a different provider, but this type itself
 /// makes no claim of surviving process loss.
 pub struct MemoryWorkflowEngine<P = OrdinaryWorkflowStorage> {
@@ -351,8 +353,11 @@ pub struct MemoryWorkflowEngine<P = OrdinaryWorkflowStorage> {
 pub type PreparedMemoryWorkflowEngine = MemoryWorkflowEngine<PreparedWorkflowPolicy>;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+/// Workflow lifecycle failure preserving prepared physical storage refusal separately.
 pub enum PreparedWorkflowError {
+    /// Registration, history, claim, or workflow lifecycle validation failure.
     Engine(WorkflowEngineError),
+    /// Prepared history or retained-ownership admission failure.
     Memory(MemoryError),
 }
 
@@ -369,29 +374,35 @@ impl From<MemoryError> for PreparedWorkflowError {
 }
 
 #[doc(hidden)]
+/// Storage policy exposing ordinary workflow engine failures through the public contract.
 pub struct OrdinaryWorkflowStorage;
 
 #[doc(hidden)]
+/// Storage policy preserving prepared workflow storage failures as typed exits.
 pub struct PreparedWorkflowPolicy;
 
 #[doc(hidden)]
+/// Policy translating internal workflow outcomes into the backend's public exit type.
 pub trait WorkflowStoragePolicy: Send + Sync + 'static {
+    /// Error type exposed by the selected workflow storage policy.
     type Error: Send + 'static;
 
+    /// Translate an internal prepared workflow outcome into the selected public exit.
     fn publish<A>(outcome: Result<A, PreparedWorkflowError>) -> Exit<A, Self::Error>;
 }
 
 impl WorkflowStoragePolicy for OrdinaryWorkflowStorage {
     type Error = WorkflowEngineError;
 
+    /// Translate an internal prepared workflow outcome into the selected public exit.
     fn publish<A>(outcome: Result<A, PreparedWorkflowError>) -> Exit<A, Self::Error> {
         match outcome {
             Ok(value) => Exit::Success(value),
             Err(PreparedWorkflowError::Engine(error)) => Exit::Fail(error),
             // Only the prepared state can produce this failure.
-            Err(PreparedWorkflowError::Memory(_)) => Exit::Die(Defect::new(
-                "ordinary workflow state returned a prepared storage refusal",
-            )),
+            Err(PreparedWorkflowError::Memory(_)) => {
+                Exit::Die(Defect::library(LibraryDefect::RuntimeStorageRefused))
+            }
         }
     }
 }
@@ -399,6 +410,7 @@ impl WorkflowStoragePolicy for OrdinaryWorkflowStorage {
 impl WorkflowStoragePolicy for PreparedWorkflowPolicy {
     type Error = PreparedWorkflowError;
 
+    /// Translate an internal prepared workflow outcome into the selected public exit.
     fn publish<A>(outcome: Result<A, PreparedWorkflowError>) -> Exit<A, Self::Error> {
         match outcome {
             Ok(value) => Exit::Success(value),
@@ -427,6 +439,8 @@ impl MemoryWorkflowEngine {
     }
 
     /// Prepare the shared engine's physical run, history, and replay storage.
+    /// # Errors
+    /// Returns invalid demand or actual selected-region storage preparation errors.
     pub fn prepare(
         memory: &PreparedMemory<'static>,
         region: RegionId,
@@ -452,6 +466,8 @@ impl MemoryWorkflowEngine {
     ///
     /// # Returns
     /// Type: `Result<Self, WorkflowEngineError>`.
+    /// # Errors
+    /// Returns definition, migration, run, child or recorded-history conflicts; configured migration failures are preserved.
     pub fn restore(
         definitions: impl IntoIterator<Item = WorkflowRegistration>,
         snapshots: impl IntoIterator<Item = WorkflowSnapshot>,
@@ -469,6 +485,8 @@ impl MemoryWorkflowEngine {
     ///
     /// # Returns
     /// Type: `Result<Self, WorkflowEngineError>`.
+    /// # Errors
+    /// Returns definition, migration, run, child or recorded-history conflicts; configured migration failures are preserved.
     pub fn restore_at(
         definitions: impl IntoIterator<Item = WorkflowRegistration>,
         snapshots: impl IntoIterator<Item = WorkflowSnapshot>,
@@ -486,6 +504,8 @@ impl MemoryWorkflowEngine {
     ///
     /// # Returns
     /// Type: `Result<Self, WorkflowEngineError>`.
+    /// # Errors
+    /// Returns definition, migration, run, child or recorded-history conflicts; configured migration failures are preserved.
     pub fn restore_with_policy(
         definitions: impl IntoIterator<Item = WorkflowRegistration>,
         snapshots: impl IntoIterator<Item = WorkflowSnapshot>,
@@ -504,6 +524,8 @@ impl MemoryWorkflowEngine {
     ///
     /// # Returns
     /// Type: `Result<Self, WorkflowEngineError>`.
+    /// # Errors
+    /// Returns definition, migration, run, child or recorded-history conflicts; configured migration failures are preserved.
     pub fn restore_with_policy_at(
         definitions: impl IntoIterator<Item = WorkflowRegistration>,
         snapshots: impl IntoIterator<Item = WorkflowSnapshot>,
@@ -620,49 +642,7 @@ impl MemoryWorkflowEngine {
                 current = *parent;
             }
         }
-        let ready: Vec<_> = runs
-            .iter()
-            .filter_map(|(run, snapshot)| {
-                if snapshot.status != WorkflowStatus::Suspended {
-                    return None;
-                }
-                let reason = match &snapshot.waiting_on {
-                    Some(WorkflowWait::Signal { identity, version })
-                        if snapshot.signals.iter().any(|signal| {
-                            signal.identity == *identity && signal.version == *version
-                        }) =>
-                    {
-                        Some(WorkflowWakeReason::Signal(identity.clone()))
-                    }
-                    Some(WorkflowWait::Child(child)) => match runs.get(child) {
-                        None => Some(WorkflowWakeReason::Child(child.clone())),
-                        Some(child_snapshot)
-                            if matches!(
-                                child_snapshot.status,
-                                WorkflowStatus::Completed(_)
-                                    | WorkflowStatus::Cancelled
-                                    | WorkflowStatus::Abandoned
-                            ) =>
-                        {
-                            Some(WorkflowWakeReason::Child(child.clone()))
-                        }
-                        Some(_) => None,
-                    },
-                    Some(WorkflowWait::Deadline(due)) if now.is_some_and(|now| due.at <= now) => {
-                        Some(WorkflowWakeReason::Deadline(due.clone()))
-                    }
-                    _ => None,
-                };
-                reason.map(|reason| (run.clone(), reason))
-            })
-            .collect();
-        for (run, reason) in ready {
-            if let Some(snapshot) = runs.get_mut(&run) {
-                snapshot.status = WorkflowStatus::Ready;
-                snapshot.waiting_on = None;
-                snapshot.wake_reason = Some(reason);
-            }
-        }
+        recover_waiting_runs(&mut runs, now);
         Ok(Self {
             state: Arc::new(Mutex::new(State {
                 definitions: Table::Ordinary(registered),
@@ -675,39 +655,103 @@ impl MemoryWorkflowEngine {
     }
 }
 
+/// Recover replay-eligible waits after run and child ownership validation.
+fn recover_waiting_runs(runs: &mut BTreeMap<WorkflowRunId, Run>, now: Option<UtcMillis>) {
+    // A recovered wait changes Suspended to Ready. Neither state satisfies
+    // another run's child wait, so applying a wake cannot affect later checks.
+    let mut previous = None;
+    while let Some((run, reason)) = runs
+        .range::<WorkflowRunId, _>((previous.as_ref().map_or(Unbounded, Excluded), Unbounded))
+        .find_map(|(run, snapshot)| {
+            if snapshot.status != WorkflowStatus::Suspended {
+                return None;
+            }
+            let reason = match &snapshot.waiting_on {
+                Some(WorkflowWait::Signal { identity, version })
+                    if snapshot.signals.iter().any(|signal| {
+                        signal.identity == *identity && signal.version == *version
+                    }) =>
+                {
+                    Some(WorkflowWakeReason::Signal(identity.clone()))
+                }
+                Some(WorkflowWait::Child(child)) => match runs.get(child) {
+                    None => Some(WorkflowWakeReason::Child(child.clone())),
+                    Some(child_snapshot)
+                        if matches!(
+                            child_snapshot.status,
+                            WorkflowStatus::Completed(_)
+                                | WorkflowStatus::Cancelled
+                                | WorkflowStatus::Abandoned
+                        ) =>
+                    {
+                        Some(WorkflowWakeReason::Child(child.clone()))
+                    }
+                    Some(_) => None,
+                },
+                Some(WorkflowWait::Deadline(due)) if now.is_some_and(|now| due.at <= now) => {
+                    Some(WorkflowWakeReason::Deadline(due.clone()))
+                }
+                _ => None,
+            };
+            reason.map(|reason| (run.clone(), reason))
+        })
+    {
+        if let Some(snapshot) = runs.get_mut(&run) {
+            snapshot.status = WorkflowStatus::Ready;
+            snapshot.waiting_on = None;
+            snapshot.wake_reason = Some(reason);
+        }
+        previous = Some(run);
+    }
+}
+
 impl<P> MemoryWorkflowEngine<P> {
-    #[must_use]
-    /// Capture every registered run’s current replayable state.
-    ///
-    /// # Returns
-    /// Type: `Vec<WorkflowSnapshot>`.
-    pub fn snapshot_all(&self) -> Vec<WorkflowSnapshot> {
-        self.state
+    /// Append every registered run’s replayable state to caller-owned storage.
+    /// Insufficient capacity leaves the output unchanged.
+    /// # Errors
+    /// Returns `NoSlot` before writing if the output cannot hold every run snapshot.
+    pub fn snapshot_all(
+        &self,
+        output: &mut FixedVector<'_, WorkflowSnapshot>,
+    ) -> Result<(), MemoryError> {
+        let state = self
+            .state
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .runs
-            .values()
-            .map(Run::snapshot)
-            .collect()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if state.runs.len() > output.capacity() - output.len() {
+            return Err(MemoryError::NoSlot);
+        }
+        for run in state.runs.values() {
+            output.push_reserved(run.snapshot());
+        }
+        drop(state);
+        Ok(())
     }
 
-    #[must_use]
-    /// Borrow the workflow definitions registered with this engine.
-    ///
-    /// # Returns
-    /// Type: `Vec<WorkflowRegistration>`.
-    pub fn definitions(&self) -> Vec<WorkflowRegistration> {
-        self.state
+    /// Append the registered workflow definitions to caller-owned storage.
+    /// Insufficient capacity leaves the output unchanged.
+    /// # Errors
+    /// Returns `NoSlot` before writing if the output cannot hold every registered definition.
+    pub fn definitions(
+        &self,
+        output: &mut FixedVector<'_, WorkflowRegistration>,
+    ) -> Result<(), MemoryError> {
+        let state = self
+            .state
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .definitions
-            .iter()
-            .map(|((id, version), compatibility)| WorkflowRegistration {
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if state.definitions.len() > output.capacity() - output.len() {
+            return Err(MemoryError::NoSlot);
+        }
+        for ((id, version), compatibility) in state.definitions.iter() {
+            output.push_reserved(WorkflowRegistration {
                 id: id.clone(),
                 version: *version,
                 compatibility: Arc::clone(compatibility),
-            })
-            .collect()
+            });
+        }
+        drop(state);
+        Ok(())
     }
 
     /// Stop this process-local engine atomically. Recovery keeps retained
@@ -755,6 +799,7 @@ impl<P> MemoryWorkflowEngine<P> {
                 }
             }
         }
+        drop(state);
         WorkflowShutdownReport {
             already_shutdown: false,
             abandoned,
@@ -830,7 +875,7 @@ impl<P: WorkflowStoragePolicy> MemoryWorkflowEngine<P> {
     fn storage_effect<A: Send + 'static>(
         work: impl Fn() -> Result<A, PreparedWorkflowError> + Send + Sync + 'static,
     ) -> Effect<A, P::Error> {
-        Effect::ready(move |_, _| P::publish(work()))
+        Effect::ready(move |(), _| P::publish(work()))
     }
 
     fn start_projected<O: Send + 'static>(
@@ -899,6 +944,7 @@ impl<P: WorkflowStoragePolicy> MemoryWorkflowEngine<P> {
             };
             let output = project(&snapshot);
             state.runs.try_insert(handle.run.clone(), snapshot)?;
+            drop(state);
             Ok(output)
         })
     }
@@ -931,9 +977,11 @@ impl<P: WorkflowStoragePolicy> MemoryWorkflowEngine<P> {
             if !matches!(
                 (&snapshot.status, &next),
                 (WorkflowStatus::Ready, WorkflowStatus::Running)
-                    | (WorkflowStatus::Running, WorkflowStatus::Ready)
+                    | (
+                        WorkflowStatus::Running | WorkflowStatus::Suspended,
+                        WorkflowStatus::Ready
+                    )
                     | (WorkflowStatus::Running, WorkflowStatus::Suspended)
-                    | (WorkflowStatus::Suspended, WorkflowStatus::Ready)
             ) {
                 return Err(WorkflowEngineError::InvalidTransition.into());
             }
@@ -952,7 +1000,9 @@ impl<P: WorkflowStoragePolicy> MemoryWorkflowEngine<P> {
                     snapshot.wake_reason = Some(WorkflowWakeReason::Manual);
                 }
             }
-            Ok(project(snapshot))
+            let output = project(snapshot);
+            drop(state);
+            Ok(output)
         })
     }
 
@@ -984,7 +1034,7 @@ impl<P: WorkflowStoragePolicy> MemoryWorkflowEngine<P> {
             if child_runs.iter().any(|child| {
                 !matches!(
                     state.runs.get(child).map(|snapshot| &snapshot.status),
-                    Some(WorkflowStatus::Completed(_)) | Some(WorkflowStatus::Cancelled)
+                    Some(WorkflowStatus::Completed(_) | WorkflowStatus::Cancelled)
                 )
             }) {
                 return Err(WorkflowEngineError::StateConflict.into());
@@ -1004,6 +1054,7 @@ impl<P: WorkflowStoragePolicy> MemoryWorkflowEngine<P> {
             snapshot.wake_reason = None;
             let completed = project(snapshot);
             wake_parent(&mut state.runs, &run);
+            drop(state);
             Ok(completed)
         })
     }
@@ -1045,6 +1096,7 @@ impl<P: WorkflowStoragePolicy> WorkflowEngine for MemoryWorkflowEngine<P> {
             state
                 .definitions
                 .try_insert(key, Arc::clone(&definition.compatibility))?;
+            drop(state);
             Ok(())
         })
     }
@@ -1193,6 +1245,7 @@ impl<P: WorkflowStoragePolicy> WorkflowEngine for MemoryWorkflowEngine<P> {
             )?;
             snapshot.activities.try_push(record.clone())?;
             snapshot.publish_history(charge);
+            drop(state);
             Ok(record)
         })
     }
@@ -1221,11 +1274,13 @@ impl<P: WorkflowStoragePolicy> WorkflowEngine for MemoryWorkflowEngine<P> {
                 .runs
                 .get(&run)
                 .ok_or(WorkflowEngineError::MissingRun)?;
-            Ok(snapshot
+            let output = snapshot
                 .activities
                 .iter()
                 .find(|record| record.identity == activity && record.attempt == attempt)
-                .cloned())
+                .cloned();
+            drop(state);
+            Ok(output)
         })
     }
 
@@ -1320,6 +1375,7 @@ impl<P: WorkflowStoragePolicy> WorkflowEngine for MemoryWorkflowEngine<P> {
             )?;
             snapshot.children.try_push(child.clone())?;
             snapshot.publish_history(charge);
+            drop(state);
             Ok(child.clone())
         })
     }
@@ -1380,11 +1436,13 @@ impl<P: WorkflowStoragePolicy> WorkflowEngine for MemoryWorkflowEngine<P> {
                 if parent_snapshot.status == WorkflowStatus::Suspended {
                     parent_snapshot.status = WorkflowStatus::Ready;
                 }
+                drop(state);
                 return Ok(ChildWait::Terminal(status));
             }
             parent_snapshot.status = WorkflowStatus::Suspended;
             parent_snapshot.waiting_on = Some(WorkflowWait::Child(child.clone()));
             parent_snapshot.wake_reason = None;
+            drop(state);
             Ok(ChildWait::Waiting)
         })
     }
@@ -1430,7 +1488,9 @@ impl<P: WorkflowStoragePolicy> WorkflowEngine for MemoryWorkflowEngine<P> {
                 snapshot.waiting_on = Some(WorkflowWait::Deadline(deadline.clone()));
             }
             snapshot.deadline = Some(deadline.clone());
-            Ok(snapshot.snapshot())
+            let output = snapshot.snapshot();
+            drop(state);
+            Ok(output)
         })
     }
 
@@ -1473,7 +1533,9 @@ impl<P: WorkflowStoragePolicy> WorkflowEngine for MemoryWorkflowEngine<P> {
                 snapshot.status = WorkflowStatus::Ready;
                 snapshot.wake_reason = Some(WorkflowWakeReason::Manual);
             }
-            Ok(DeadlineClear::Cleared(snapshot.snapshot()))
+            let output = snapshot.snapshot();
+            drop(state);
+            Ok(DeadlineClear::Cleared(output))
         })
     }
 
@@ -1502,6 +1564,7 @@ impl<P: WorkflowStoragePolicy> WorkflowEngine for MemoryWorkflowEngine<P> {
                     woken.push(run.clone());
                 }
             }
+            drop(state);
             Ok(woken)
         })
     }
@@ -1537,9 +1600,13 @@ impl<P: WorkflowStoragePolicy> WorkflowEngine for MemoryWorkflowEngine<P> {
                 snapshot.status = WorkflowStatus::Ready;
                 snapshot.waiting_on = None;
                 snapshot.wake_reason = Some(WorkflowWakeReason::Deadline(expected.clone()));
-                Ok(DeadlineWake::Woken(snapshot.snapshot()))
+                let output = snapshot.snapshot();
+                drop(state);
+                Ok(DeadlineWake::Woken(output))
             } else {
-                Ok(DeadlineWake::Unchanged(snapshot.snapshot()))
+                let output = snapshot.snapshot();
+                drop(state);
+                Ok(DeadlineWake::Unchanged(output))
             }
         })
     }
@@ -1582,7 +1649,7 @@ impl<P: WorkflowStoragePolicy> WorkflowEngine for MemoryWorkflowEngine<P> {
                 )?;
             }
             snapshot.deadline = Some(deadline.clone());
-            if deadline.at <= now {
+            let result = if deadline.at <= now {
                 if snapshot.status == WorkflowStatus::Suspended {
                     snapshot.status = WorkflowStatus::Ready;
                 }
@@ -1594,7 +1661,9 @@ impl<P: WorkflowStoragePolicy> WorkflowEngine for MemoryWorkflowEngine<P> {
                 snapshot.waiting_on = Some(WorkflowWait::Deadline(deadline.clone()));
                 snapshot.wake_reason = None;
                 Ok(DeadlineWait::Waiting)
-            }
+            };
+            drop(state);
+            result
         })
     }
 
@@ -1656,6 +1725,7 @@ impl<P: WorkflowStoragePolicy> WorkflowEngine for MemoryWorkflowEngine<P> {
                 snapshot.waiting_on = None;
                 snapshot.wake_reason = Some(WorkflowWakeReason::Signal(signal.identity.clone()));
             }
+            drop(state);
             Ok(signal.clone())
         })
     }
@@ -1687,11 +1757,13 @@ impl<P: WorkflowStoragePolicy> WorkflowEngine for MemoryWorkflowEngine<P> {
             if snapshot.handle.version != version {
                 return Err(WorkflowEngineError::DefinitionMismatch.into());
             }
-            Ok(snapshot
+            let output = snapshot
                 .signals
                 .iter()
                 .find(|entry| entry.identity == signal)
-                .cloned())
+                .cloned();
+            drop(state);
+            Ok(output)
         })
     }
 
@@ -1736,6 +1808,7 @@ impl<P: WorkflowStoragePolicy> WorkflowEngine for MemoryWorkflowEngine<P> {
                     snapshot.waiting_on = None;
                     snapshot.wake_reason = Some(WorkflowWakeReason::Signal(signal.clone()));
                 }
+                drop(state);
                 return Ok(SignalWait::Ready(recorded));
             }
             if matches!(
@@ -1758,6 +1831,7 @@ impl<P: WorkflowStoragePolicy> WorkflowEngine for MemoryWorkflowEngine<P> {
                 version,
             });
             snapshot.wake_reason = None;
+            drop(state);
             Ok(SignalWait::Waiting)
         })
     }
@@ -1818,6 +1892,7 @@ impl<P: WorkflowStoragePolicy> WorkflowEngine for MemoryWorkflowEngine<P> {
             let charge = snapshot.prepare_history(capacity, &[identity.as_bytes().len()], &[])?;
             snapshot.compensations.try_push(entry.clone())?;
             snapshot.publish_history(charge);
+            drop(state);
             Ok(entry)
         })
     }
@@ -1871,6 +1946,7 @@ impl<P: WorkflowStoragePolicy> WorkflowEngine for MemoryWorkflowEngine<P> {
             entry.state = CompensationState::Completed(outcome.clone());
             let output = entry.clone();
             snapshot.publish_history(charge);
+            drop(state);
             Ok(output)
         })
     }
@@ -1901,6 +1977,7 @@ impl<P: WorkflowStoragePolicy> WorkflowEngine for MemoryWorkflowEngine<P> {
                 .filter(|entry| entry.state == CompensationState::Pending)
                 .cloned()
                 .collect();
+            drop(state);
             entries.sort_by_key(|entry| std::cmp::Reverse(entry.order));
             Ok(entries)
         })
@@ -1928,11 +2005,13 @@ impl<P: WorkflowStoragePolicy> WorkflowEngine for MemoryWorkflowEngine<P> {
                 .runs
                 .get(&run)
                 .ok_or(WorkflowEngineError::MissingRun)?;
-            Ok(snapshot
+            let output = snapshot
                 .races
                 .iter()
                 .find(|entry| entry.identity == race)
-                .cloned())
+                .cloned();
+            drop(state);
+            Ok(output)
         })
     }
 
@@ -1979,7 +2058,7 @@ impl<P: WorkflowStoragePolicy> WorkflowEngine for MemoryWorkflowEngine<P> {
             if !snapshot
                 .activities
                 .iter()
-                .any(|entry| entry.identity == race.winner && entry.attempt == race.attempt)
+                .any(|entry| (&entry.identity, entry.attempt) == (&race.winner, race.attempt))
             {
                 return Err(WorkflowEngineError::RaceWinnerMissing.into());
             }
@@ -1990,6 +2069,7 @@ impl<P: WorkflowStoragePolicy> WorkflowEngine for MemoryWorkflowEngine<P> {
             )?;
             snapshot.races.try_push(race.clone())?;
             snapshot.publish_history(charge);
+            drop(state);
             Ok(race.clone())
         })
     }
@@ -2055,7 +2135,7 @@ impl<P: WorkflowStoragePolicy> WorkflowEngine for MemoryWorkflowEngine<P> {
                 }
             };
             if matches!(outcome, CancellationOutcome::Cancelled) {
-                for child in child_runs.iter() {
+                for child in &child_runs {
                     if let Some(snapshot) = state.runs.get_mut(child)
                         && !matches!(snapshot.status, WorkflowStatus::Completed(_))
                     {
@@ -2069,6 +2149,7 @@ impl<P: WorkflowStoragePolicy> WorkflowEngine for MemoryWorkflowEngine<P> {
             if matches!(outcome, CancellationOutcome::Cancelled) {
                 wake_parent(&mut state.runs, &run);
             }
+            drop(state);
             Ok(outcome)
         })
     }
@@ -2104,7 +2185,7 @@ impl<P: WorkflowStoragePolicy> WorkflowEngine for MemoryWorkflowEngine<P> {
                 }
             };
             if matches!(outcome, CancellationOutcome::Cancelled) {
-                for child in child_runs.iter() {
+                for child in &child_runs {
                     if let Some(snapshot) = state.runs.get_mut(child)
                         && !matches!(snapshot.status, WorkflowStatus::Completed(_))
                     {
@@ -2118,6 +2199,7 @@ impl<P: WorkflowStoragePolicy> WorkflowEngine for MemoryWorkflowEngine<P> {
             if matches!(outcome, CancellationOutcome::Cancelled) {
                 wake_parent(&mut state.runs, &run);
             }
+            drop(state);
             Ok(outcome)
         })
     }

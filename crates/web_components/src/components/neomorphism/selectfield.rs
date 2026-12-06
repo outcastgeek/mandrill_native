@@ -1,3 +1,5 @@
+//! Neomorphic selectfield markup built on the unstyled component contracts.
+
 #![allow(non_snake_case)]
 #![allow(clippy::needless_pass_by_value)]
 
@@ -8,6 +10,7 @@ use maud::Markup;
 
 pub use base::{SelectOption, SelectOptionGroup, SelectProps};
 
+/// Registry entries identifying the renderers exported by this module.
 pub const COMPONENTS: &[ComponentInfo] = &[
     ComponentInfo {
         family: "neomorphism",
@@ -42,11 +45,12 @@ pub const COMPONENTS: &[ComponentInfo] = &[
 ];
 
 #[must_use]
+/// Clones the base properties and merges component classes with the caller's classes.
 fn addNeomorphClasses(props: &SelectProps) -> SelectProps {
     let mut props = props.clone();
     props.class = shared::build_classes(&[
         "neomorph-input pr-10",
-        if props.error {
+        if props.validation.error {
             "border-destructive"
         } else {
             ""
@@ -57,18 +61,21 @@ fn addNeomorphClasses(props: &SelectProps) -> SelectProps {
 }
 
 #[must_use]
+/// Renders `Select` using the base markup with this family's styling applied.
 pub fn Select(props: &SelectProps, options: &[SelectOption]) -> Markup {
     let neo_props = addNeomorphClasses(props);
     base::Select(&neo_props, options)
 }
 
 #[must_use]
+/// Renders `SelectWithGroups` using the base markup with this family's styling applied.
 pub fn SelectWithGroups(props: &SelectProps, groups: &[SelectOptionGroup]) -> Markup {
     let neo_props = addNeomorphClasses(props);
     base::SelectWithGroups(&neo_props, groups)
 }
 
 #[must_use]
+/// Renders `SelectWithLabel` using the base markup with this family's styling applied.
 pub fn SelectWithLabel(
     props: &SelectProps,
     options: &[SelectOption],
@@ -80,6 +87,7 @@ pub fn SelectWithLabel(
 }
 
 #[must_use]
+/// Renders `SelectWithGroupsAndLabel` using the base markup with this family's styling applied.
 pub fn SelectWithGroupsAndLabel(
     props: &SelectProps,
     groups: &[SelectOptionGroup],
@@ -91,6 +99,7 @@ pub fn SelectWithGroupsAndLabel(
 }
 
 #[must_use]
+/// Renders country select markup.
 pub fn CountrySelect(id: &str, name: &str, required: bool) -> Markup {
     SelectWithLabel(
         &SelectProps::default()
@@ -115,6 +124,7 @@ pub fn CountrySelect(id: &str, name: &str, required: bool) -> Markup {
 }
 
 #[must_use]
+/// Renders language select markup.
 pub fn LanguageSelect(id: &str, name: &str, required: bool) -> Markup {
     SelectWithLabel(
         &SelectProps::default()
@@ -139,8 +149,10 @@ pub fn LanguageSelect(id: &str, name: &str, required: bool) -> Markup {
 }
 
 #[cfg(test)]
+/// Rendering and property contract checks for this module.
 mod tests {
     use super::*;
+    /// Asserts no placeholder markers in rendered HTML, reporting the output on failure.
     fn assert_no_placeholder_markers(html: &str) {
         assert!(
             !html.contains("data-family="),
@@ -157,6 +169,7 @@ mod tests {
     }
 
     #[test]
+    /// Verifies registry matches neomorphism source components.
     fn registry_matches_neomorphism_source_components() {
         assert_eq!(COMPONENTS.len(), 6);
         assert!(COMPONENTS.iter().all(
@@ -195,6 +208,7 @@ mod tests {
     }
 
     #[test]
+    /// Verifies neomorphism only components render html without generated stub markers.
     fn neomorphism_only_components_render_html_without_generated_stub_markers() {
         let options = vec![
             SelectOption::new("one", "One"),

@@ -54,17 +54,24 @@ fn borrow_media_parameter(raw: &[u8]) -> Option<MediaParameter<'_>> {
         if value.is_empty() {
             return None;
         }
-        return Some(MediaParameter { name, value, quoted: false, tail });
+        return Some(MediaParameter {
+            name,
+            value,
+            quoted: false,
+            tail,
+        });
     }
     let mut index = 1;
     while let Some(&byte) = rest.get(index) {
         match byte {
-            b'"' => return Some(MediaParameter {
-                name,
-                value: rest.get(1..index)?,
-                quoted: true,
-                tail: rest.get(index + 1..)?,
-            }),
+            b'"' => {
+                return Some(MediaParameter {
+                    name,
+                    value: rest.get(1..index)?,
+                    quoted: true,
+                    tail: rest.get(index + 1..)?,
+                });
+            }
             b'\r' | b'\n' => return None,
             b'\\' => {
                 if let Some(&next) = rest.get(index + 1)
@@ -90,13 +97,16 @@ fn take_media_parameter(raw: &[u8]) -> Option<(Vec<u8>, Vec<u8>, &[u8])> {
     ))
 }
 
-/// Parse the media type needed by ParseForm, retaining ordinary parameter errors.
-pub(crate) fn form_media_type(raw: &[u8]) -> (bool, Option<&'static str>) {
+/// Parse the media type needed by `ParseForm`, retaining ordinary parameter errors.
+pub fn form_media_type(raw: &[u8]) -> (bool, Option<&'static str>) {
     if raw.is_empty() {
         return (false, None);
     }
     let end = raw.iter().position(|b| *b == b';').unwrap_or(raw.len());
-    let base = trim_unicode_whitespace(&raw[..end]);
+    let Some((head, tail)) = raw.split_at_checked(end) else {
+        return (false, Some("mime: invalid media type"));
+    };
+    let base = trim_unicode_whitespace(head);
     let mut parts = base.split(|b| *b == b'/');
     let first = parts.next().unwrap_or_default();
     let second = parts.next();
@@ -109,7 +119,7 @@ pub(crate) fn form_media_type(raw: &[u8]) -> (bool, Option<&'static str>) {
     }
     let urlencoded = base.eq_ignore_ascii_case(b"application/x-www-form-urlencoded");
     let mut parameters = BTreeMap::new();
-    let mut rest = &raw[end..];
+    let mut rest = tail;
     loop {
         rest = trim_unicode_whitespace(rest);
         if rest.is_empty() || rest == b";" {
@@ -129,17 +139,21 @@ pub(crate) fn form_media_type(raw: &[u8]) -> (bool, Option<&'static str>) {
     }
 }
 
-pub(crate) fn recognizes_urlencoded(raw: &[u8]) -> bool {
+/// Checks whether a content type uses URL-encoded form data.
+pub fn recognizes_urlencoded(raw: &[u8]) -> bool {
     let end = raw
         .iter()
         .position(|byte| *byte == b';')
         .unwrap_or(raw.len());
-    let base = trim_unicode_whitespace(&raw[..end]);
+    let Some((head, tail)) = raw.split_at_checked(end) else {
+        return false;
+    };
+    let base = trim_unicode_whitespace(head);
     if !base.eq_ignore_ascii_case(b"application/x-www-form-urlencoded") {
         return false;
     }
     let mut parameters: BTreeMap<Vec<u8>, Vec<u8>> = BTreeMap::new();
-    let mut rest = &raw[end..];
+    let mut rest = tail;
     loop {
         rest = trim_unicode_whitespace(rest);
         if rest.is_empty() {
@@ -161,24 +175,31 @@ pub(crate) fn recognizes_urlencoded(raw: &[u8]) -> bool {
 /// Check the meaning of URL-encoded Content-Type on the prepared path using the
 /// admitted header bytes. Compare previous parameters in place to preserve
 /// duplicate-name behavior without a detached parameter map.
-pub(crate) fn recognizes_prepared_urlencoded(raw: &[u8]) -> bool {
+pub fn recognizes_prepared_urlencoded(raw: &[u8]) -> bool {
     let (base, parameters) = raw.split_at(
-        raw.iter().position(|byte| *byte == b';').unwrap_or(raw.len()),
+        raw.iter()
+            .position(|byte| *byte == b';')
+            .unwrap_or(raw.len()),
     );
     if !trim_unicode_whitespace(base).eq_ignore_ascii_case(b"application/x-www-form-urlencoded") {
         return false;
     }
-    !matches!(prepared_media_parameters(parameters), Err(MediaParameterIssue::Duplicate))
+    !matches!(
+        prepared_media_parameters(parameters),
+        Err(MediaParameterIssue::Duplicate)
+    )
 }
 
 /// Inspect prepared header bytes with the same syntax and duplicate rules as
 /// `form_media_type`, using borrowed parameter names and decoded value iterators.
-pub(crate) fn prepared_form_media_type(raw: &[u8]) -> (bool, Option<&'static str>) {
+pub fn prepared_form_media_type(raw: &[u8]) -> (bool, Option<&'static str>) {
     if raw.is_empty() {
         return (false, None);
     }
     let (base, parameters) = raw.split_at(
-        raw.iter().position(|byte| *byte == b';').unwrap_or(raw.len()),
+        raw.iter()
+            .position(|byte| *byte == b';')
+            .unwrap_or(raw.len()),
     );
     let base = trim_unicode_whitespace(base);
     let mut parts = base.split(|byte| *byte == b'/');
@@ -214,7 +235,9 @@ fn prepared_media_parameters(parameters: &[u8]) -> Result<(), MediaParameterIssu
         let current = borrow_media_parameter(rest).ok_or(MediaParameterIssue::Malformed)?;
         let mut previous = parameters;
         while previous.len() > rest.len() {
-            let Some(parameter) = borrow_media_parameter(previous) else { break };
+            let Some(parameter) = borrow_media_parameter(previous) else {
+                break;
+            };
             if current.name.eq_ignore_ascii_case(parameter.name)
                 && !current.value_bytes().eq(parameter.value_bytes())
             {
@@ -273,17 +296,21 @@ where
     E: Send + 'static,
     R: Send + Sync + 'static,
 {
-    let request = request.clone();
+    let request = request.try_clone();
     effect_try_future! {
         body: move |_| {
-            let request = request.clone();
-            async move { initialize_merged_form_inner(&request, policy, mode).await }
+            let request = request.as_ref().map_err(|error| *error).and_then(Request::try_clone);
+            async move { let request = request.map_err(ServerError::Memory)?; initialize_merged_form_inner(&request, policy, mode).await }
         },
-        on_error: move |error| on_error(error),
+        on_error: on_error,
     }
 }
 
-pub(crate) async fn initialize_merged_form_inner(
+/// Parses query values and merges selected form body values under the supplied policy.
+///
+/// # Errors
+/// Returns body acquisition or form-policy errors that prevent initialization. Recoverable parse diagnostics accompany the values already decoded.
+pub async fn initialize_merged_form_inner(
     request: &Request,
     policy: MergedFormPolicy,
     mode: InitializeForm,

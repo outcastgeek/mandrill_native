@@ -40,13 +40,13 @@ pub enum StringLengthUnit {
 /// A compiled or declarative constraint applied to encoded strings.
 pub enum StringPattern {
     /// Match the beginning of the supplied string. Contains `Arc<str>`.
-    Prefix(Arc<str>),
+    Prefix(/** Text that must occur at the beginning of the input string. */ Arc<str>),
     /// The selected value is present. Contains `Arc<str>`.
-    Contains(Arc<str>),
+    Contains(/** Text that must occur somewhere within the input string. */ Arc<str>),
     /// Match the end of the supplied string. Contains `Arc<str>`.
-    Suffix(Arc<str>),
+    Suffix(/** Text that must occur at the end of the input string. */ Arc<str>),
     /// The exported representation preserves the source constraint exactly. Contains `Arc<str>`.
-    Exact(Arc<str>),
+    Exact(/** Complete string spelling required by the predicate. */ Arc<str>),
 }
 
 impl StringPattern {
@@ -72,11 +72,14 @@ impl StringPattern {
 #[derive(Clone)]
 /// A named reference to a schema node used to represent recursive structure.
 pub struct SchemaReference {
+    /// Encoded field/property name used for selection, omission, and diagnostic paths.
     name: Arc<str>,
+    /// Original text compared with emitted fragments during normalized number or string checking.
     target: Weak<SchemaShape>,
 }
 
 impl SchemaReference {
+    /// Retains the encoded shape owner; weak recursive references upgrade only while their original schema graph remains live.
     pub(crate) fn shape_owner(&self) -> Option<Arc<SchemaShape>> {
         self.target.upgrade()
     }
@@ -107,13 +110,18 @@ impl SchemaReference {
 #[derive(Clone)]
 /// One named field and its representation constraints in a record schema.
 pub struct SchemaProperty {
+    /// Encoded field/property name used for selection, omission, and diagnostic paths.
     name: Arc<str>,
+    /// Encoded-side child schema metadata used by preparation, validation, and export.
     schema: SchemaAst,
+    /// Required prefix width or checked field obligation used before child decoding.
     required: bool,
+    /// Optional independently validated encoded default retained in schema metadata.
     pure_default: Option<Arc<JsonValue>>,
 }
 
 impl SchemaProperty {
+    /// Retains the stable field/reference name without copying its text.
     pub(crate) fn shared_name(&self) -> Arc<str> {
         Arc::clone(&self.name)
     }
@@ -127,6 +135,9 @@ impl SchemaProperty {
     ///
     /// # Returns
     /// Type: `Result<Self, SchemaIssue>`.
+    ///
+    /// # Errors
+    /// Returns `InvalidDefinition` if the property name is empty.
     pub fn new(
         name: impl Into<Arc<str>>,
         schema: SchemaAst,
@@ -159,7 +170,7 @@ impl SchemaProperty {
     ///
     /// # Returns
     /// Type: `&SchemaAst`.
-    pub fn schema(&self) -> &SchemaAst {
+    pub const fn schema(&self) -> &SchemaAst {
         &self.schema
     }
 
@@ -188,9 +199,9 @@ pub enum SchemaShape {
     /// The representation cannot be exported as a structural schema.
     Opaque,
     /// The schema represents one primitive encoded value. Contains `PrimitiveShape`.
-    Primitive(PrimitiveShape),
+    Primitive(/** Primitive encoded representation kind described by this schema. */ PrimitiveShape),
     /// The encoded value must equal a declared literal. Contains `Arc<JsonValue>`.
-    Literal(Arc<JsonValue>),
+    Literal(/** Exact native JSON literal required by the encoded representation. */ Arc<JsonValue>),
     /// The encoded value is an ordered sequence.
     Sequence {
         /// Schema applied to each sequence element. Type: `SchemaAst`.
@@ -199,7 +210,7 @@ pub enum SchemaShape {
         maximum: Option<NonZeroUsize>,
     },
     /// The encoded value is a fixed-size ordered tuple. Contains `Vec<SchemaAst>`.
-    Tuple(Vec<SchemaAst>),
+    Tuple(/** Positional child schemas retained in index order. */ Vec<SchemaAst>),
     /// The encoded value is a record or JSON object.
     Object {
         /// Named properties accepted by this object schema. Type: `Vec<SchemaProperty>`.
@@ -208,9 +219,9 @@ pub enum SchemaShape {
         unknown_fields: UnknownFields,
     },
     /// The schema accepts one of several declared alternatives. Contains `Vec<SchemaAst>`.
-    Union(Vec<SchemaAst>),
+    Union(/** Alternative child schemas retained in declaration order. */ Vec<SchemaAst>),
     /// The schema node refers to another named definition. Contains `SchemaReference`.
-    Reference(SchemaReference),
+    Reference(/** Named reference retaining its selected weak target identity. */ SchemaReference),
     /// The value passed its validation checks.
     Checked {
         /// The underlying failure or provider cause. Type: `SchemaAst`.
@@ -255,19 +266,25 @@ pub enum SchemaShape {
         pattern: StringPattern,
     },
     /// The value is represented by already encoded data. Contains `SchemaAst`.
-    EncodedView(SchemaAst),
+    EncodedView(/** Encoded-side schema metadata that does not construct the typed application value. */ SchemaAst),
 }
 
 #[derive(Clone)]
 /// The representation tree used for validation and export, separate from constructing application values.
 pub struct SchemaAst {
+    /// Encoded-side schema representation retained independently of application constructors.
     shape: Arc<SchemaShape>,
+    /// Descriptive/default metadata attached to this encoded schema node.
     annotations: Arc<BTreeMap<Arc<str>, Arc<str>>>,
+    /// Optional actual prepared backing or checked compiled representation selected at construction.
     prepared: Arc<Mutex<Option<PreparedStructure>>>,
 }
 
 impl SchemaAst {
-    pub(crate) fn shape_owner(&self) -> Arc<SchemaShape> { Arc::clone(&self.shape) }
+    /// Retains the encoded shape owner; weak recursive references upgrade only while their original schema graph remains live.
+    pub(crate) fn shape_owner(&self) -> Arc<SchemaShape> {
+        Arc::clone(&self.shape)
+    }
     #[must_use]
     /// Describe a value whose structure cannot be exported as a schema AST.
     ///
@@ -328,6 +345,9 @@ impl SchemaAst {
     ///
     /// # Returns
     /// Type: `Result<Self, SchemaIssue>`.
+    ///
+    /// # Errors
+    /// Returns `InvalidDefinition` if the annotation name is empty.
     pub fn annotate(
         &self,
         name: impl Into<Arc<str>>,
@@ -354,6 +374,9 @@ impl SchemaAst {
     ///
     /// # Returns
     /// Type: `Result<Self, SchemaIssue>`.
+    ///
+    /// # Errors
+    /// Returns a duplicate-field issue if property names repeat.
     pub fn object(
         fields: Vec<SchemaProperty>,
         unknown_fields: UnknownFields,
@@ -380,6 +403,9 @@ impl SchemaAst {
     ///
     /// # Returns
     /// Type: `Result<Self, SchemaIssue>`.
+    ///
+    /// # Errors
+    /// Returns a recursive definition issue if the name is empty or the shape cannot be initialized.
     pub fn recursive(
         name: impl Into<Arc<str>>,
         build: impl FnOnce(SchemaReference) -> SchemaShape,
@@ -411,19 +437,22 @@ impl SchemaAst {
     ///
     /// # Returns
     /// Type: `Result<(), SchemaIssue>`.
+    ///
+    /// # Errors
+    /// Returns an invalid/cyclic schema definition issue or a schema preparation limit issue.
     pub fn prepare(&self, limits: ParseLimits) -> Result<(), SchemaIssue> {
         let mut cached = self
             .prepared
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let structure = match *cached {
-            Some(structure) => structure,
-            None => {
-                let structure = prepare_structure(self, limits)?;
-                *cached = Some(structure);
-                structure
-            }
+        let structure = if let Some(structure) = *cached {
+            structure
+        } else {
+            let structure = prepare_structure(self, limits)?;
+            *cached = Some(structure);
+            structure
         };
+        drop(cached);
         structure.within(limits)
     }
 

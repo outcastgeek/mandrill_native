@@ -1,9 +1,12 @@
+//! Bottomnav markup, configuration, and rendering helpers.
+
 #![allow(non_snake_case)]
 
 use crate::components::{ComponentInfo, shared};
 use maud::{Markup, html};
 use std::collections::BTreeMap;
 
+/// Registry entries identifying the renderers exported by this module.
 pub const COMPONENTS: &[ComponentInfo] = &[
     ComponentInfo {
         family: "unstyled",
@@ -28,60 +31,76 @@ pub const COMPONENTS: &[ComponentInfo] = &[
 ];
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
+/// Configuration for rendering bottom nav item markup.
 pub struct BottomNavItemProps {
+    /// Navigation destination emitted on the rendered link.
     pub href: String,
+    /// Visible label displayed alongside the component's value or control.
     pub label: String,
+    /// Icon used when rendering this component.
     pub icon: String,
+    /// Whether this item is active.
     pub is_active: bool,
+    /// Badge used when rendering this component.
     pub badge: String,
+    /// Additional CSS classes merged into the rendered element's class list.
     pub class: String,
+    /// Additional named HTML attributes available to the renderer.
     pub attributes: BTreeMap<String, String>,
 }
 
 impl BottomNavItemProps {
     #[must_use]
+    /// Sets `href` and returns the updated properties. Navigation destination emitted on the rendered link.
     pub fn with_href(mut self, value: impl Into<String>) -> Self {
         self.href = value.into();
         self
     }
 
     #[must_use]
+    /// Sets `label` and returns the updated properties. Visible label displayed alongside the component's value or control.
     pub fn with_label(mut self, value: impl Into<String>) -> Self {
         self.label = value.into();
         self
     }
 
     #[must_use]
+    /// Sets `icon` and returns the updated properties.
     pub fn with_icon(mut self, value: impl Into<String>) -> Self {
         self.icon = value.into();
         self
     }
 
     #[must_use]
+    /// Sets `is_active` and returns the updated properties.
     pub const fn with_active(mut self, value: bool) -> Self {
         self.is_active = value;
         self
     }
 
     #[must_use]
+    /// Sets `badge` and returns the updated properties.
     pub fn with_badge(mut self, value: impl Into<String>) -> Self {
         self.badge = value.into();
         self
     }
 
     #[must_use]
+    /// Sets `class` and returns the updated properties. Additional CSS classes merged into the rendered element's class list.
     pub fn with_class(mut self, value: impl Into<String>) -> Self {
         self.class = value.into();
         self
     }
 
     #[must_use]
+    /// Adds or replaces one named attribute and returns the updated properties.
     pub fn with_attribute(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
         self.attributes.insert(name.into(), value.into());
         self
     }
 
     #[must_use]
+    /// Computes classes from `is_active`, `class`.
     pub fn build_classes(&self) -> String {
         shared::build_classes(&[
             "flex flex-col items-center justify-center gap-1 py-2 px-3 text-xs transition-colors duration-150",
@@ -95,38 +114,47 @@ impl BottomNavItemProps {
     }
 
     #[must_use]
+    /// Builds attributes from component configuration and supplied attribute values.
     pub fn build_attributes(&self) -> BTreeMap<String, String> {
         self.attributes.clone()
     }
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
+/// Configuration for rendering bottom nav markup.
 pub struct BottomNavProps {
+    /// Ordered items rendered by this component.
     pub items: Vec<BottomNavItemProps>,
+    /// Additional CSS classes merged into the rendered element's class list.
     pub class: String,
+    /// Additional named HTML attributes available to the renderer.
     pub attributes: BTreeMap<String, String>,
 }
 
 impl BottomNavProps {
     #[must_use]
+    /// Sets `items` and returns the updated properties.
     pub fn with_items(mut self, value: Vec<BottomNavItemProps>) -> Self {
         self.items = value;
         self
     }
 
     #[must_use]
+    /// Sets `class` and returns the updated properties. Additional CSS classes merged into the rendered element's class list.
     pub fn with_class(mut self, value: impl Into<String>) -> Self {
         self.class = value.into();
         self
     }
 
     #[must_use]
+    /// Adds or replaces one named attribute and returns the updated properties.
     pub fn with_attribute(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
         self.attributes.insert(name.into(), value.into());
         self
     }
 
     #[must_use]
+    /// Computes classes from `class`.
     pub fn build_classes(&self) -> String {
         shared::build_classes(&[
             "fixed bottom-0 left-0 right-0 bg-background border-t border-border safe-area-inset-bottom",
@@ -135,13 +163,19 @@ impl BottomNavProps {
     }
 
     #[must_use]
+    /// Builds attributes from component configuration and supplied attribute values.
     pub fn build_attributes(&self) -> BTreeMap<String, String> {
         self.attributes.clone()
     }
 }
 
 #[must_use]
-pub fn BottomNavItem(props: &BottomNavItemProps, children: Markup) -> Markup {
+/// Renders bottom nav item markup.
+pub fn BottomNavItem(
+    props: &BottomNavItemProps,
+    children: impl std::borrow::Borrow<Markup>,
+) -> Markup {
+    let children = children.borrow();
     let attrs = props.build_attributes();
     html! {
         a
@@ -171,7 +205,9 @@ pub fn BottomNavItem(props: &BottomNavItemProps, children: Markup) -> Markup {
 }
 
 #[must_use]
-pub fn BottomNav(props: &BottomNavProps, children: Markup) -> Markup {
+/// Renders bottom nav markup.
+pub fn BottomNav(props: &BottomNavProps, children: impl std::borrow::Borrow<Markup>) -> Markup {
+    let children = children.borrow();
     let attrs = props.build_attributes();
     html! {
         nav
@@ -192,6 +228,7 @@ pub fn BottomNav(props: &BottomNavProps, children: Markup) -> Markup {
 }
 
 #[must_use]
+/// Renders simple bottom nav markup.
 pub fn SimpleBottomNav(items: Vec<BottomNavItemProps>, class: &str) -> Markup {
     BottomNav(
         &BottomNavProps::default()
@@ -202,6 +239,7 @@ pub fn SimpleBottomNav(items: Vec<BottomNavItemProps>, class: &str) -> Markup {
 }
 
 #[must_use]
+/// Renders simple bottom nav item markup.
 pub fn SimpleBottomNavItem(icon: &str, label: &str, href: &str, is_active: bool) -> Markup {
     BottomNavItem(
         &BottomNavItemProps::default()
@@ -214,10 +252,12 @@ pub fn SimpleBottomNavItem(icon: &str, label: &str, href: &str, is_active: bool)
 }
 
 #[cfg(test)]
+/// Rendering and property contract checks for this module.
 mod tests {
     use super::*;
 
     #[test]
+    /// Verifies helpers cover item and nav classes attrs.
     fn helpers_cover_item_and_nav_classes_attrs() {
         assert_eq!(
             BottomNavItemProps::default().build_classes(),
@@ -249,6 +289,7 @@ mod tests {
     }
 
     #[test]
+    /// Verifies bottom nav item renders active badge icon child and escaped text.
     fn bottom_nav_item_renders_active_badge_icon_child_and_escaped_text() {
         let active = BottomNavItem(
             &BottomNavItemProps::default()
@@ -282,6 +323,7 @@ mod tests {
     }
 
     #[test]
+    /// Verifies bottom nav and simple variants render expected html.
     fn bottom_nav_and_simple_variants_render_expected_html() {
         let item = BottomNavItemProps::default()
             .with_href("/search")

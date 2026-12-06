@@ -5,7 +5,7 @@ use std::num::NonZeroU8;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 /// A validated random sample between zero and one for schedule jitter.
-pub struct UnitInterval(f64);
+pub struct UnitInterval(/** Finite sample validated within the inclusive unit interval. */ f64);
 impl UnitInterval {
     /// Smallest value in the unit interval.
     pub const MIN: f64 = u8::MIN as f64;
@@ -16,6 +16,9 @@ impl UnitInterval {
     ///
     /// # Returns
     /// Type: `Result<Self, LibraryDefect>`.
+    ///
+    /// # Errors
+    /// Returns `InvalidRandomSample` if the value is non-finite or outside the inclusive unit interval.
     pub const fn new(value: f64) -> Result<Self, LibraryDefect> {
         if value.is_finite() && value >= Self::MIN && value <= Self::MAX {
             Ok(Self(value))
@@ -34,6 +37,9 @@ impl UnitInterval {
 pub trait Random: Send + Sync + 'static {
     /// # Returns
     /// Type: `Result<UnitInterval, Defect>`.
+    ///
+    /// # Errors
+    /// Returns the selected provider's defect if obtaining a validated random sample fails.
     fn sample(&self) -> Result<UnitInterval, Defect>;
 }
 /// Selects the random-value provider in an application environment.
@@ -48,7 +54,7 @@ pub trait HasRandom {
 ///
 /// # Type parameters
 /// - `F`: Callback or field-definition type.
-pub struct RandomFn<F>(F);
+pub struct RandomFn<F>(/** Caller-supplied random sampling callback. */ F);
 impl<F> RandomFn<F> {
     #[must_use]
     /// # Type parameters

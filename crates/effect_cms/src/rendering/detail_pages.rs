@@ -69,36 +69,34 @@ where
     E: Send + 'static,
     R: Send + Sync + 'static,
 {
-    let queries = options.queries.clone();
+    let queries = options.queries;
     let rendering = options
         .rendering
         .as_ref()
         .and_then(|callbacks| callbacks.detail_page.clone());
-    let request = request.clone();
+    let request = match request.try_clone() {
+        Ok(request) => request,
+        Err(error) => return effect::effect_die! { defect: effect::Defect::from(error), },
+    };
     let kind = kind.clone();
     let current_title = current_title.to_owned();
     effect! {
-        let request = request.clone();
         let kind = kind.clone();
         let current_title = current_title.clone();
         let queries = queries.clone();
         let rendering = rendering.clone();
-        let query = match queries.as_ref() {
-            Some(source) => source.detail_query::<E, R>(&request, &kind),
-            None => effect_sync! {
-                body { ResourceDetailQuery::default() }
-            },
-        }?;
-        let page_vm = match rendering.as_ref() {
-            Some(source) => {
-                let selected = effect! { either; program: source(&request, &kind, query), }?;
+        let request = match request.try_clone() { Ok(request) => request, Err(error) => effect::effect_die! { defect: effect::Defect::from(error), }? };
+        let query_program = queries.as_ref().map_or_else(|| effect_sync! {
+            body { ResourceDetailQuery::default() }
+        }, |source| source.detail_query::<E, R>(&request, &kind));
+        let query = query_program?;
+        let render_program = rendering.as_ref().map(|source| source(&request, &kind, query));
+        let page_vm = match render_program {
+            Some(program) => {
+                let selected = effect! { either; program: program, }?;
                 match selected {
                     Ok(page) => {
-                        let mut page = page;
-                        if !current_title.is_empty() {
-                            page.title = current_title;
-                        }
-                        page
+                        page_with_current_title(page, current_title)
                     }
                     Err(_expected) => PageVM::default(),
                 }
@@ -126,16 +124,19 @@ where
     R: Send + Sync + 'static,
 {
     let frames = options.frames;
-    let request = request.clone();
+    let request = match request.try_clone() {
+        Ok(request) => request,
+        Err(error) => return effect::effect_die! { defect: effect::Defect::from(error), },
+    };
     let kind = kind.clone();
     let current_title = current_title.to_owned();
     effect! {
-        let request = request.clone();
         let kind = kind.clone();
         let current_title = current_title.clone();
         let frames = frames.clone();
         let state = state.clone();
         let route_path = frames.route_path.clone();
+        let request = match request.try_clone() { Ok(request) => request, Err(error) => effect::effect_die! { defect: effect::Defect::from(error), }? };
         let frame = build_resource_detail_frame(
             &request,
             &kind,
@@ -187,20 +188,28 @@ where
     E: Send + 'static,
     R: Send + Sync + 'static,
 {
-    let request = request.clone();
+    let request = match request.try_clone() {
+        Ok(request) => request,
+        Err(error) => return effect::effect_die! { defect: effect::Defect::from(error), },
+    };
     let kind = kind.clone();
     let current_title = current_title.to_owned();
     effect! {
-        let request = request.clone();
         let kind = kind.clone();
         let current_title = current_title.clone();
         let options = options.clone();
         let mut state = state.clone();
-        if state.seo_view.is_none()
-            && let Some(resolve) = options.detail_seo.as_ref()
-        {
-            state.seo_view = resolve(&request, &kind)?;
-        }
+        let request = match request.try_clone() { Ok(request) => request, Err(error) => effect::effect_die! { defect: effect::Defect::from(error), }? };
+        let pending_seo = match (state.seo_view.is_none(), options.detail_seo.as_ref()) {
+            (true, Some(resolve)) => Some(resolve(&request, &kind)),
+            _ => None,
+        };
+        let current_seo = state.seo_view.clone();
+        let seo_view = match pending_seo {
+            Some(resolve) => resolve?,
+            None => current_seo,
+        };
+        state.seo_view = seo_view;
         apply_detail_hreflangs(
             &state.seo_view,
             &request,
@@ -262,14 +271,17 @@ where
     let Some(view) = seo_view.shared_handle() else {
         return effect_sync! { body { () } };
     };
-    let request = request.clone();
+    let request = match request.try_clone() {
+        Ok(request) => request,
+        Err(error) => return effect::effect_die! { defect: effect::Defect::from(error), },
+    };
     let hreflang_path = hreflang_path.to_owned();
     let hreflangs_for_path = hreflangs_for_path.cloned();
     effect! {
         let view = view.clone();
-        let request = request.clone();
         let hreflang_path = hreflang_path.clone();
         let hreflangs_for_path = hreflangs_for_path.clone();
+        let request = match request.try_clone() { Ok(request) => request, Err(error) => effect::effect_die! { defect: effect::Defect::from(error), }? };
         let empty = effect! {
             either;
             program: effect_ref! {
@@ -283,12 +295,12 @@ where
             && let Some(resolve) = hreflangs_for_path.as_ref()
         {
             let hreflangs = resolve(&request, &hreflang_path);
-            let _ = effect_ref! {
+            let () = effect_ref! {
                 in_place;
                 reference: view.clone(),
                 modify: move |props| {
                     if props.hreflangs.is_empty() {
-                        props.hreflangs = hreflangs.clone();
+                        props.hreflangs.clone_from(&hreflangs);
                     }
                 },
             }?;
@@ -299,7 +311,7 @@ where
 /// Pair the flat route parameter names and values for the path builder.
 fn detail_params(values: &[String]) -> Vec<(String, String)> {
     let mut params = Vec::with_capacity(values.len() / 2);
-    for pair in values.chunks_exact(2) {
+    for pair in values.as_chunks::<2>().0 {
         let Some(name) = pair.first() else {
             continue;
         };
@@ -309,4 +321,12 @@ fn detail_params(values: &[String]) -> Vec<(String, String)> {
         params.push((name.clone(), value.clone()));
     }
     params
+}
+
+fn page_with_current_title(page: PageVM, current_title: String) -> PageVM {
+    let mut page = page;
+    if !current_title.is_empty() {
+        page.title = current_title;
+    }
+    page
 }

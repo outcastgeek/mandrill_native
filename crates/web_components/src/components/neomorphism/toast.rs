@@ -1,3 +1,5 @@
+//! Neomorphic toast markup built on the unstyled component contracts.
+
 #![allow(non_snake_case)]
 #![allow(clippy::needless_pass_by_value)]
 
@@ -11,6 +13,7 @@ pub use base::{
     ToastProps, ToastTitle, ToastTitleProps, ToastWithIcon, WarningToast,
 };
 
+/// Registry entries identifying the renderers exported by this module.
 pub const COMPONENTS: &[ComponentInfo] = &[
     ComponentInfo {
         family: "neomorphism",
@@ -75,6 +78,7 @@ pub const COMPONENTS: &[ComponentInfo] = &[
 ];
 
 #[must_use]
+/// Clones the base properties and merges component classes with the caller's classes.
 fn addNeomorphClasses(props: &ToastProps) -> ToastProps {
     let mut props = props.clone();
     props.class = shared::build_classes(&[
@@ -86,16 +90,19 @@ fn addNeomorphClasses(props: &ToastProps) -> ToastProps {
 }
 
 #[must_use]
+/// Renders `Toast` using the base markup with this family's styling applied.
 pub fn Toast(props: &ToastProps, children: Markup) -> Markup {
     let neo_props = addNeomorphClasses(props);
     base::Toast(&neo_props, children)
 }
 
 #[cfg(test)]
+/// Rendering and property contract checks for this module.
 mod tests {
     use super::*;
     use maud::html;
     #[test]
+    /// Verifies registry matches neomorphism source components.
     fn registry_matches_neomorphism_source_components() {
         assert_eq!(COMPONENTS.len(), 12);
         assert!(
@@ -162,6 +169,7 @@ mod tests {
     }
 
     #[test]
+    /// Verifies toast helper adds neomorph classes and rendered html.
     fn toast_helper_adds_neomorph_classes_and_rendered_html() {
         let props = addNeomorphClasses(
             &ToastProps::default()

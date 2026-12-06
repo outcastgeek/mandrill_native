@@ -1,9 +1,8 @@
 //! In-memory atomic rate-limit accounting.
 
 use super::super::rate_limiter::{
-    AdaptiveFeedback, AdaptiveSignal, AdaptiveWindowPolicy, FeedbackOutcome,
-    MemoryRateLimitError, RateLimitDecision, RateLimitPolicy, RateLimitStore,
-    RateLimitStoreCapacity,
+    AdaptiveFeedback, AdaptiveSignal, AdaptiveWindowPolicy, FeedbackOutcome, MemoryRateLimitError,
+    RateLimitDecision, RateLimitPolicy, RateLimitStore, RateLimitStoreCapacity,
 };
 use crate::effect_try_sync;
 use crate::{Effect, Layer, UtcMillis};
@@ -32,6 +31,7 @@ enum Counter {
 }
 
 /// Typed token bucket spec used by persistence internal rate limit.
+#[derive(Clone, Copy)]
 struct TokenBucketSpec {
     capacity: NonZeroU64,
     refill: NonZeroU64,
@@ -434,7 +434,8 @@ impl RateLimitStore for MemoryRateLimitStore {
             }
             let mut entry = Entry::new(policy, now);
             let decision = entry.acquire(now, cost)?;
-            state.entries.insert(key, entry);
+            let _previous = state.entries.insert(key, entry);
+            drop(state);
             Ok(decision)
         }, on_error: std::convert::identity, }
     }
@@ -471,7 +472,8 @@ impl RateLimitStore for MemoryRateLimitStore {
             }
             let mut entry = Entry::new(expected, report.instant);
             let outcome = entry.feedback(report)?;
-            state.entries.insert(key, entry);
+            let _previous = state.entries.insert(key, entry);
+            drop(state);
             Ok(outcome)
         }, on_error: std::convert::identity, }
     }

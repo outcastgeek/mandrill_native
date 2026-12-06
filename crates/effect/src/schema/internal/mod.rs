@@ -1,4 +1,6 @@
 //! Private schema parsing and preparation machinery.
 
-pub(crate) mod parser;
-pub(crate) mod preparation;
+/// Ordinary and physically prepared JSON parsing and representation access.
+pub mod parser;
+/// Selected schema representation preparation helpers.
+pub mod preparation;

@@ -1,22 +1,20 @@
 //! Explicit startup controls for the existing public response-header handle.
-use effect::memory::{
-    Bytes, FixedVector, MemoryError, PreparedMemory, RegionId, SharedSlot, SlotPool,
-};
+use effect::memory::{Bytes, FixedVector, MemoryError, PreparedMemory, RegionId, SlotPool};
 use http::HeaderMap;
 use std::sync::{Arc, Mutex};
 
-type Registry = Mutex<FixedVector<'static, Arc<Mutex<HeaderMap>>>>;
+type Registry = FixedVector<'static, Arc<Mutex<HeaderMap>>>;
 
 /// Physical registry and startup native control demand, excluding Arc headers,
-/// allocator rounding, and mutable HeaderMap buckets or values.
+/// allocator rounding, and mutable `HeaderMap` buckets or values.
 pub struct PreparedResponseHeadersDemand {
     /// Region-backed registry and fixed index payload.
     pub region_bytes: Bytes,
     /// Startup Arc controls owned by the registry.
     pub startup_controls: usize,
-    /// Mutex and empty HeaderMap payload bytes, excluding Arc headers.
+    /// Mutex and empty `HeaderMap` payload bytes, excluding Arc headers.
     pub startup_payload_bytes: Bytes,
-    /// Additional caller-owned pool Arc required by PreparedServer selection.
+    /// Additional caller-owned pool Arc required by `PreparedServer` selection.
     pub caller_pool_arc_controls: usize,
     /// Pool value payload within that Arc, excluding its control header.
     pub caller_pool_arc_payload_bytes: Bytes,
@@ -26,12 +24,17 @@ pub struct PreparedResponseHeadersDemand {
 ///
 /// The registry keeps a strong Arc owner while it lives. Consequently public
 /// Arc uniqueness and `try_unwrap` observe that owner, and old Weak handles
-/// remain upgradeable and prevent reuse. No mutable HeaderMap growth is bounded.
+/// remain upgradeable and prevent reuse. No mutable `HeaderMap` growth is bounded.
 pub struct PreparedResponseHeadersPool {
-    registry: SharedSlot<'static, Registry>,
+    registry: SlotPool<'static, Registry>,
 }
 impl PreparedResponseHeadersPool {
     /// Calculate actual region/index and startup native payload demand.
+    ///
+    /// # Errors
+    ///
+    /// Returns arithmetic overflow or invalid layout when the selected registry
+    /// and native-control demand cannot be represented.
     pub fn demand(controls: usize) -> Result<PreparedResponseHeadersDemand, MemoryError> {
         let index = std::alloc::Layout::array::<Arc<Mutex<HeaderMap>>>(controls)
             .map_err(|_| MemoryError::InvalidLayout)?;
@@ -47,6 +50,11 @@ impl PreparedResponseHeadersPool {
     }
 
     /// Prepare the fixed region registry and its startup native Arc controls.
+    ///
+    /// # Errors
+    ///
+    /// Propagates selected-region allocation, layout and registry construction
+    /// failures. Native HTTP header growth retains its separate allocation contract.
     pub fn prepare(
         memory: &PreparedMemory<'static>,
         region: RegionId,
@@ -54,30 +62,28 @@ impl PreparedResponseHeadersPool {
     ) -> Result<Self, MemoryError> {
         let _ = Self::demand(controls)?;
         let registry = memory.slots(region, 1, |_| {
-            Ok(Mutex::new(FixedVector::prepare(
-                memory.allocator(region)?,
-                controls,
-            )?))
-        })?;
-        let registry = registry.checkout()?.share();
-        for _ in 0..controls {
-            let control = Arc::new(Mutex::new(HeaderMap::new()));
-            let result = registry
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .push(control);
-            if let Err(control) = result {
-                drop(control);
-                return Err(MemoryError::NoSlot);
+            let mut registry = FixedVector::prepare(memory.allocator(region)?, controls)?;
+            for _ in 0..controls {
+                registry
+                    .push(Arc::new(Mutex::new(HeaderMap::new())))
+                    .map_err(|_| MemoryError::NoSlot)?;
             }
-        }
+            Ok(registry)
+        })?;
         Ok(Self { registry })
     }
 
     /// Claim a control only after all previous strong and Weak aliases retire.
     pub(crate) fn reserve(&self) -> Result<crate::ResponseHeaders, MemoryError> {
         let control = {
-            let mut registry = crate::try_admission_lock(&self.registry)?;
+            let mut registry = self.registry.try_checkout().map_err(|error| {
+                // The single registry cell is leased only during the scan.
+                if matches!(error, MemoryError::NoSlot) {
+                    MemoryError::Busy
+                } else {
+                    error
+                }
+            })?;
             registry
                 .as_mut_slice()
                 .iter_mut()
@@ -117,5 +123,47 @@ impl PreparedResponseHeadersPool {
         };
         drop(displaced);
         Ok(crate::ResponseHeaders(control))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use effect::memory::{MemoryPlan, Partition};
+    use http::HeaderValue;
+
+    #[test]
+    fn response_header_scan_preserves_busy_and_last_weak_owner() -> Result<(), MemoryError> {
+        let region = RegionId::named("response-header-registry");
+        let bytes = Bytes::new(64 * 1024);
+        let memory = MemoryPlan::new(
+            bytes,
+            &[Partition {
+                id: region,
+                capacity: bytes,
+            }],
+        )?
+        .metadata(region)?
+        .prepare()?;
+        let pool = PreparedResponseHeadersPool::prepare(&memory, region, 1)?;
+        let _sealed = memory.seal();
+
+        let scanning = pool.registry.checkout()?;
+        assert!(matches!(pool.reserve(), Err(MemoryError::Busy)));
+        drop(scanning);
+        let headers = pool.reserve()?.0;
+        headers
+            .lock()
+            .unwrap()
+            .insert("x-fixed", HeaderValue::from_static("previous"));
+        let weak = Arc::downgrade(&headers);
+        drop(headers);
+
+        assert!(weak.upgrade().is_some());
+        assert!(matches!(pool.reserve(), Err(MemoryError::NoSlot)));
+        drop(weak);
+        let reused = pool.reserve()?.0;
+        assert!(reused.lock().unwrap().is_empty());
+        Ok(())
     }
 }

@@ -19,6 +19,7 @@ pub type PreparedScheduleTransition<State, Output> =
 /// One reusable native attempt, sharing the series' preadmitted cancellation
 /// authority. It settles its own cleanup before returning an outcome.
 pub trait PreparedScheduleAttempt<A, E: Send + 'static>: Send {
+    /// Run one native attempt with the series cancellation context and settle its cleanup.
     fn attempt(
         &mut self,
         context: &mut FutureContext<E>,
@@ -31,27 +32,37 @@ where
     F: FnMut() -> P + Send,
     P: Future<Output = Exit<A, E>> + Send,
 {
+    /// Invoke the pending attempt callback with the active future context.
     fn attempt(&mut self, _: &mut FutureContext<E>) -> impl Future<Output = Exit<A, E>> + Send {
         self()
     }
 }
 
 /// A startup-selected state pool and reusable synchronous transition.
+///
 /// Each admitted series holds an exclusive cell throughout its attempts and
 /// waits. The calling native frame retains previous outcomes during waits.
 pub struct PreparedSchedule<State: Send + 'static, Transition> {
+    /// Exclusive series state retained across attempt and transition futures.
     slots: SlotPool<'static, Option<State>>,
+    /// Caller-published transition policy used after completed attempts.
     transition: Transition,
 }
 
 impl<State: Send + 'static, Transition> PreparedSchedule<State, Transition> {
     /// Regional state cells and slot bookkeeping, excluding allocator
     /// overhead and separate pointees retained by state or captures.
+    ///
+    /// # Errors
+    /// Returns a memory error if the state-slot layout or storage demand overflows.
     pub fn storage_bytes(series: NonZeroUsize) -> Result<Bytes, MemoryError> {
         SlotPool::<Option<State>>::storage_bytes(series.get())
     }
 
     /// Provision all concurrent series before running the schedule.
+    ///
+    /// # Errors
+    /// Returns a memory error if the selected region cannot provide the concurrent state slots.
     pub fn prepare(
         memory: &PreparedMemory<'static>,
         region: RegionId,
@@ -88,7 +99,7 @@ impl<State: Send + 'static, Transition> PreparedSchedule<State, Transition> {
     }
 
     /// Repeat only successful attempts under the same prepared storage policy
-    /// as [Self::retry]. Terminal defects and cleanup outcomes pass through.
+    /// as [`Self::retry`]. Terminal defects and cleanup outcomes pass through.
     pub async fn repeat<A, E, O>(
         &self,
         clock: &PreparedTestClock,
@@ -107,6 +118,7 @@ impl<State: Send + 'static, Transition> PreparedSchedule<State, Transition> {
             .await
     }
 
+    /// Execute one series against admitted state and retain the final outcome across retirement.
     async fn run<A, E, O, Mode>(
         &self,
         clock: &PreparedTestClock,
@@ -227,14 +239,17 @@ impl<State: Send + 'static, Transition> PreparedSchedule<State, Transition> {
     }
 }
 
-struct SeriesState<State: Send + 'static>(SlotLease<'static, Option<State>>);
+/// Retirement guard that clears initialized transition state before the slot returns.
+struct SeriesState<State: Send + 'static>(/** Exclusive lease holding the current series state, if initialized. */ SlotLease<'static, Option<State>>);
 
 impl<State: Send + 'static> Drop for SeriesState<State> {
+    /// Clear the state while the slot is still exclusively held.
     fn drop(&mut self) {
         drop(self.0.take());
     }
 }
 
+/// Record a cleanup defect after the previous series outcome.
 fn append_defect<A, E>(previous: Exit<A, E>, defect: Defect) -> Exit<A, E> {
     // Every series failure appends one cause; an existing compound outcome
     // never enters the schedule transition.

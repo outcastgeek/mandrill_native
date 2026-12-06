@@ -1,4 +1,4 @@
-//! Startup-owned PikeVM caches for one compiled checked pattern.
+//! Startup-owned `PikeVM` caches for one compiled checked pattern.
 use crate::memory::{Bytes, MemoryError, PreparedMemory, RegionId, SlotPool};
 use regex_automata::nfa::thompson::{
     self, State,
@@ -6,6 +6,7 @@ use regex_automata::nfa::thompson::{
 };
 
 /// Region record bytes and checked logical native cache entry counts.
+///
 /// Native cache arrays, temporary NFA storage, Arc headers and allocator
 /// rounding are separate and their exact bytes are not established here.
 #[derive(Clone, Copy, Debug)]
@@ -29,10 +30,13 @@ pub struct PreparedPatternCacheDemand {
     /// Separately allocated startup Arc control for the cache service.
     pub startup_arc_controls: usize,
 }
+/// Caller-provisioned pattern execution caches shared by prepared constraint descriptions.
 pub(super) struct PreparedPatternCaches {
+    /// Prepared slots retaining reusable compiled pattern cache state.
     pub pool: SlotPool<'static, Cache>,
 }
 
+/// Computes the selected logical resource demand or concrete prepared scratch requirement before additional work.
 pub(super) fn demand(
     vm: &PikeVM,
     caches: usize,
@@ -87,6 +91,7 @@ pub(super) fn demand(
     })
 }
 
+/// Provisions the selected actual pattern, prefix-diagnostic, or other typed backing before input callbacks run.
 pub(super) fn prepare(
     memory: &PreparedMemory<'static>,
     region: RegionId,

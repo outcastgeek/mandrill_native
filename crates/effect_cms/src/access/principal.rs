@@ -65,37 +65,37 @@ impl AccessPrincipal {
 
     /// The user identifier.
     #[must_use]
-    pub fn user_id(&self) -> &str {
+    pub const fn user_id(&self) -> &str {
         self.user_id.as_str()
     }
 
     /// The user name.
     #[must_use]
-    pub fn user_name(&self) -> &str {
+    pub const fn user_name(&self) -> &str {
         self.user_name.as_str()
     }
 
     /// The user's email.
     #[must_use]
-    pub fn email(&self) -> &str {
+    pub const fn email(&self) -> &str {
         self.email.as_str()
     }
 
     /// The user's roles, in source order.
     #[must_use]
-    pub fn roles(&self) -> &[String] {
+    pub const fn roles(&self) -> &[String] {
         self.roles.as_slice()
     }
 
     /// The user's security stamp.
     #[must_use]
-    pub fn security_stamp(&self) -> &str {
+    pub const fn security_stamp(&self) -> &str {
         self.security_stamp.as_str()
     }
 
     /// How the user authenticated.
     #[must_use]
-    pub fn authentication_method(&self) -> &str {
+    pub const fn authentication_method(&self) -> &str {
         self.authentication_method.as_str()
     }
 }

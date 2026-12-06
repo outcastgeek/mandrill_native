@@ -1,9 +1,12 @@
+//! Textarea markup, configuration, and rendering helpers.
+
 #![allow(non_snake_case)]
 
 use crate::components::{ComponentInfo, shared};
 use maud::{Markup, html};
 use std::collections::BTreeMap;
 
+/// Registry entries identifying the renderers exported by this module.
 pub const COMPONENTS: &[ComponentInfo] = &[
     ComponentInfo {
         family: "unstyled",
@@ -32,39 +35,93 @@ pub const COMPONENTS: &[ComponentInfo] = &[
     },
 ];
 
+/// Token selecting resize none (`none`).
 pub const RESIZE_NONE: &str = "none";
+/// Token selecting resize vertical (`vertical`).
 pub const RESIZE_VERTICAL: &str = "vertical";
+/// Token selecting resize horizontal (`horizontal`).
 pub const RESIZE_HORIZONTAL: &str = "horizontal";
+/// Token selecting resize both (`both`).
 pub const RESIZE_BOTH: &str = "both";
 
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct TextareaProps {
-    pub name: String,
-    pub id: String,
-    pub placeholder: String,
-    pub value: String,
-    pub rows: i32,
-    pub cols: i32,
-    pub resize: &'static str,
-    pub max_length: i32,
-    pub size: &'static str,
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+/// Value describing textarea input state in component rendering.
+pub struct TextareaInputState {
+    /// Whether the control is rendered in its disabled state.
     pub disabled: bool,
+    /// Whether the input value is displayed without allowing edits.
     pub read_only: bool,
+    /// Whether the form control requires a value for submission.
     pub required: bool,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+/// Value describing textarea validation in component rendering.
+pub struct TextareaValidation {
+    /// Error content or state displayed by the component.
     pub error: bool,
-    pub error_message: String,
+    /// Whether to display error.
     pub show_error: bool,
-    pub auto_grow: bool,
-    pub show_char_count: bool,
-    pub full_width: bool,
-    pub class: String,
-    pub attributes: BTreeMap<String, String>,
-    pub aria_label: String,
-    pub aria_described_by: String,
+    /// Whether assistive technology should treat the field value as invalid.
     pub aria_invalid: bool,
 }
 
+impl Default for TextareaValidation {
+    /// Creates the initial property values with `error = false`, `show_error = true`, `aria_invalid = false`.
+    fn default() -> Self {
+        Self {
+            error: false,
+            show_error: true,
+            aria_invalid: false,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+/// Configuration for rendering textarea markup.
+pub struct TextareaProps {
+    /// Name used to identify this value in forms or component state.
+    pub name: String,
+    /// DOM identifier used to associate this element with labels and controls.
+    pub id: String,
+    /// Prompt displayed while the input has no value.
+    pub placeholder: String,
+    /// Current value used to render the component.
+    pub value: String,
+    /// Rows used when rendering this component.
+    pub rows: i32,
+    /// Cols used when rendering this component.
+    pub cols: i32,
+    /// Resize used when rendering this component.
+    pub resize: &'static str,
+    /// Upper limit for length.
+    pub max_length: i32,
+    /// Size token used to choose dimensions, spacing, or typography.
+    pub size: &'static str,
+    /// Input used when rendering this component.
+    pub input: TextareaInputState,
+    /// Validation configuration used by the form or field.
+    pub validation: TextareaValidation,
+    /// Validation message displayed for an invalid value.
+    pub error_message: String,
+    /// Whether the textarea resizes as its content changes.
+    pub auto_grow: bool,
+    /// Whether to display char count.
+    pub show_char_count: bool,
+    /// Whether the component stretches to the full width of its container.
+    pub full_width: bool,
+    /// Additional CSS classes merged into the rendered element's class list.
+    pub class: String,
+    /// Additional named HTML attributes available to the renderer.
+    pub attributes: BTreeMap<String, String>,
+    /// Accessible name supplied to assistive technology.
+    pub aria_label: String,
+    /// IDs of elements that provide an accessible description.
+    pub aria_described_by: String,
+}
+
 impl Default for TextareaProps {
+    /// Creates the initial property values with `cols = 0`, `max_length = 0`, `size = shared::SIZE_MD`, `auto_grow = false`, `show_char_count = false`.
     fn default() -> Self {
         Self {
             name: String::new(),
@@ -76,12 +133,9 @@ impl Default for TextareaProps {
             resize: RESIZE_VERTICAL,
             max_length: 0,
             size: shared::SIZE_MD,
-            disabled: false,
-            read_only: false,
-            required: false,
-            error: false,
+            input: TextareaInputState::default(),
+            validation: TextareaValidation::default(),
             error_message: String::new(),
-            show_error: true,
             auto_grow: false,
             show_char_count: false,
             full_width: true,
@@ -89,147 +143,168 @@ impl Default for TextareaProps {
             attributes: BTreeMap::new(),
             aria_label: String::new(),
             aria_described_by: String::new(),
-            aria_invalid: false,
         }
     }
 }
 
 impl TextareaProps {
     #[must_use]
+    /// Sets `name` and returns the updated properties. Name used to identify this value in forms or component state.
     pub fn with_name(mut self, name: impl Into<String>) -> Self {
         self.name = name.into();
         self
     }
 
     #[must_use]
+    /// Sets `id` and returns the updated properties. DOM identifier used to associate this element with labels and controls.
     pub fn with_id(mut self, id: impl Into<String>) -> Self {
         self.id = id.into();
         self
     }
 
     #[must_use]
+    /// Sets `placeholder` and returns the updated properties. Prompt displayed while the input has no value.
     pub fn with_placeholder(mut self, placeholder: impl Into<String>) -> Self {
         self.placeholder = placeholder.into();
         self
     }
 
     #[must_use]
+    /// Sets `value` and returns the updated properties. Current value used to render the component.
     pub fn with_value(mut self, value: impl Into<String>) -> Self {
         self.value = value.into();
         self
     }
 
     #[must_use]
+    /// Sets `rows` and returns the updated properties.
     pub const fn with_rows(mut self, rows: i32) -> Self {
         self.rows = rows;
         self
     }
 
     #[must_use]
+    /// Sets `cols` and returns the updated properties.
     pub const fn with_cols(mut self, cols: i32) -> Self {
         self.cols = cols;
         self
     }
 
     #[must_use]
+    /// Sets `resize` and returns the updated properties.
     pub const fn with_resize(mut self, resize: &'static str) -> Self {
         self.resize = resize;
         self
     }
 
     #[must_use]
+    /// Sets `max_length` and returns the updated properties.
     pub const fn with_max_length(mut self, max_length: i32) -> Self {
         self.max_length = max_length;
         self
     }
 
     #[must_use]
+    /// Sets `size` and returns the updated properties. Size token used to choose dimensions, spacing, or typography.
     pub const fn with_size(mut self, size: &'static str) -> Self {
         self.size = size;
         self
     }
 
     #[must_use]
+    /// Sets `input.disabled` and returns the updated properties.
     pub const fn with_disabled(mut self, disabled: bool) -> Self {
-        self.disabled = disabled;
+        self.input.disabled = disabled;
         self
     }
 
     #[must_use]
+    /// Sets `input.read_only` and returns the updated properties.
     pub const fn with_read_only(mut self, read_only: bool) -> Self {
-        self.read_only = read_only;
+        self.input.read_only = read_only;
         self
     }
 
     #[must_use]
+    /// Sets `input.required` and returns the updated properties.
     pub const fn with_required(mut self, required: bool) -> Self {
-        self.required = required;
+        self.input.required = required;
         self
     }
 
     #[must_use]
+    /// Sets `error_message` and returns the updated properties. Validation message displayed for an invalid value.
     pub fn with_error(mut self, error: bool, message: impl Into<String>) -> Self {
-        self.error = error;
+        self.validation.error = error;
         self.error_message = message.into();
-        self.aria_invalid = error;
+        self.validation.aria_invalid = error;
         self
     }
 
     #[must_use]
+    /// Sets `validation.show_error` and returns the updated properties.
     pub const fn with_show_error(mut self, show_error: bool) -> Self {
-        self.show_error = show_error;
+        self.validation.show_error = show_error;
         self
     }
 
     #[must_use]
+    /// Sets `auto_grow` and returns the updated properties. Whether the textarea resizes as its content changes.
     pub const fn with_auto_grow(mut self, auto_grow: bool) -> Self {
         self.auto_grow = auto_grow;
         self
     }
 
     #[must_use]
+    /// Sets `show_char_count` and returns the updated properties.
     pub const fn with_show_char_count(mut self, show: bool) -> Self {
         self.show_char_count = show;
         self
     }
 
     #[must_use]
+    /// Sets `full_width` and returns the updated properties. Whether the component stretches to the full width of its container.
     pub const fn with_full_width(mut self, full_width: bool) -> Self {
         self.full_width = full_width;
         self
     }
 
     #[must_use]
+    /// Sets `class` and returns the updated properties. Additional CSS classes merged into the rendered element's class list.
     pub fn with_class(mut self, class: impl Into<String>) -> Self {
         self.class = class.into();
         self
     }
 
     #[must_use]
+    /// Adds or replaces one named attribute and returns the updated properties.
     pub fn with_attribute(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
         self.attributes.insert(name.into(), value.into());
         self
     }
 
     #[must_use]
+    /// Sets `aria_label` and returns the updated properties. Accessible name supplied to assistive technology.
     pub fn with_aria_label(mut self, label: impl Into<String>) -> Self {
         self.aria_label = label.into();
         self
     }
 
     #[must_use]
+    /// Sets `aria_described_by` and returns the updated properties. IDs of elements that provide an accessible description.
     pub fn with_aria_described_by(mut self, described_by: impl Into<String>) -> Self {
         self.aria_described_by = described_by.into();
         self
     }
 
     #[must_use]
+    /// Computes classes from `size`, `get_resize_classes`, `validation`, `full_width`, `auto_grow`.
     pub fn build_classes(&self) -> String {
         shared::build_classes(&[
             "w-full border-0 bg-transparent focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 placeholder:text-muted-foreground disabled:cursor-not-allowed disabled:opacity-50 transition-all duration-150",
             shared::textarea_size_classes(self.size),
             self.get_resize_classes(),
-            if self.error {
+            if self.validation.error {
                 "border-destructive focus-visible:ring-destructive"
             } else {
                 ""
@@ -241,6 +316,7 @@ impl TextareaProps {
     }
 
     #[must_use]
+    /// Computes resize classes from `resize`.
     pub fn get_resize_classes(&self) -> &'static str {
         match self.resize {
             RESIZE_NONE => "resize-none",
@@ -251,11 +327,13 @@ impl TextareaProps {
     }
 
     #[must_use]
+    /// Computes wrapper classes from `full_width`.
     pub fn build_wrapper_classes(&self) -> String {
         shared::build_classes(&["relative", if self.full_width { "w-full" } else { "" }])
     }
 
     #[must_use]
+    /// Builds attributes from component configuration and supplied attribute values.
     pub fn build_attributes(&self) -> BTreeMap<String, String> {
         let mut attrs = self.attributes.clone();
         if !self.aria_label.is_empty() {
@@ -267,13 +345,14 @@ impl TextareaProps {
                 self.aria_described_by.clone(),
             );
         }
-        if self.aria_invalid {
+        if self.validation.aria_invalid {
             attrs.insert("aria-invalid".to_string(), "true".to_string());
         }
         attrs
     }
 
     #[must_use]
+    /// Returns error id for the current component configuration.
     pub fn get_error_id(&self) -> String {
         if self.id.is_empty() {
             String::new()
@@ -283,6 +362,7 @@ impl TextareaProps {
     }
 
     #[must_use]
+    /// Returns char count id for the current component configuration.
     pub fn get_char_count_id(&self) -> String {
         if self.id.is_empty() {
             String::new()
@@ -292,29 +372,34 @@ impl TextareaProps {
     }
 
     #[must_use]
-    pub fn get_current_char_count(&self) -> usize {
+    /// Returns current char count for the current component configuration.
+    pub const fn get_current_char_count(&self) -> usize {
         self.value.len()
     }
 
     #[must_use]
-    pub fn is_at_max_length(&self) -> bool {
-        self.max_length > 0 && self.get_current_char_count() >= self.max_length as usize
+    /// Reports whether at max length for the current configuration.
+    pub const fn is_at_max_length(&self) -> bool {
+        self.max_length > 0
+            && self.get_current_char_count() >= self.max_length.cast_unsigned() as usize
     }
 }
 
+/// Computes textarea described by for the component's markup or client-side bindings.
 fn textarea_described_by(
     props: &TextareaProps,
     attrs: &BTreeMap<String, String>,
 ) -> Option<String> {
     if props.show_char_count && !props.get_char_count_id().is_empty() {
         Some(props.get_char_count_id())
-    } else if props.error && !props.get_error_id().is_empty() {
+    } else if props.validation.error && !props.get_error_id().is_empty() {
         Some(props.get_error_id())
     } else {
         shared::attr_value(attrs, "aria-describedby").map(str::to_string)
     }
 }
 
+/// Computes textarea element for the component's markup or client-side bindings.
 fn textarea_element(props: &TextareaProps, auto_grow_style: bool) -> Markup {
     let attrs = props.build_attributes();
     html! {
@@ -323,9 +408,9 @@ fn textarea_element(props: &TextareaProps, auto_grow_style: bool) -> Markup {
             id=[shared::optional_attr(&props.id)]
             placeholder=[if props.placeholder.is_empty() { None } else { Some(props.placeholder.as_str()) }]
             class=(props.build_classes())
-            disabled[props.disabled]
-            readonly[props.read_only]
-            required[props.required]
+            disabled[props.input.disabled]
+            readonly[props.input.read_only]
+            required[props.input.required]
             rows=[if props.rows > 0 { Some(props.rows.to_string()) } else { None }]
             cols=[if props.cols > 0 { Some(props.cols.to_string()) } else { None }]
             maxlength=[if props.max_length > 0 { Some(props.max_length.to_string()) } else { None }]
@@ -342,6 +427,7 @@ fn textarea_element(props: &TextareaProps, auto_grow_style: bool) -> Markup {
 }
 
 #[must_use]
+/// Renders textarea markup.
 pub fn Textarea(props: &TextareaProps) -> Markup {
     html! {
         div class=(props.build_wrapper_classes()) {
@@ -356,7 +442,7 @@ pub fn Textarea(props: &TextareaProps) -> Markup {
                 }
             }
         }
-        @if props.error && props.show_error && !props.error_message.is_empty() {
+        @if props.validation.error && props.validation.show_error && !props.error_message.is_empty() {
             p id=(props.get_error_id()) class="mt-1 text-sm text-destructive" role="alert" {
                 (&props.error_message)
             }
@@ -365,6 +451,7 @@ pub fn Textarea(props: &TextareaProps) -> Markup {
 }
 
 #[must_use]
+/// Renders textarea with label markup.
 pub fn TextareaWithLabel(
     props: &TextareaProps,
     label: impl Into<String>,
@@ -380,7 +467,7 @@ pub fn TextareaWithLabel(
                     class="text-sm font-medium leading-none peer-disabled:cursor-not-allowed peer-disabled:opacity-70"
                 {
                     (&label)
-                    @if props.required {
+                    @if props.input.required {
                         span class="text-destructive ml-1" aria-label=(shared::default_strings().input_required_aria_label) {
                             (shared::default_strings().input_required_symbol)
                         }
@@ -393,7 +480,7 @@ pub fn TextareaWithLabel(
                 }
             }
             (Textarea(props))
-            @if !helper_text.is_empty() && !props.error {
+            @if !helper_text.is_empty() && !props.validation.error {
                 p class="text-sm text-muted-foreground" { (&helper_text) }
             }
         }
@@ -401,12 +488,13 @@ pub fn TextareaWithLabel(
 }
 
 #[must_use]
+/// Renders auto grow textarea markup.
 pub fn AutoGrowTextarea(props: &TextareaProps) -> Markup {
     html! {
         div class=(props.build_wrapper_classes()) data-auto-grow="true" {
             (textarea_element(props, true))
         }
-        @if props.error && props.show_error && !props.error_message.is_empty() {
+        @if props.validation.error && props.validation.show_error && !props.error_message.is_empty() {
             p id=(props.get_error_id()) class="mt-1 text-sm text-destructive" role="alert" {
                 (&props.error_message)
             }
@@ -415,6 +503,7 @@ pub fn AutoGrowTextarea(props: &TextareaProps) -> Markup {
 }
 
 #[must_use]
+/// Renders textarea with char count markup.
 pub fn TextareaWithCharCount(props: &TextareaProps, label: impl Into<String>) -> Markup {
     let label = label.into();
     html! {
@@ -426,7 +515,7 @@ pub fn TextareaWithCharCount(props: &TextareaProps, label: impl Into<String>) ->
                         class="text-sm font-medium leading-none peer-disabled:cursor-not-allowed peer-disabled:opacity-70"
                     {
                         (&label)
-                        @if props.required {
+                        @if props.input.required {
                             span class="text-destructive ml-1" aria-label=(shared::default_strings().input_required_aria_label) {
                                 (shared::default_strings().input_required_symbol)
                             }
@@ -448,6 +537,7 @@ pub fn TextareaWithCharCount(props: &TextareaProps, label: impl Into<String>) ->
 }
 
 #[must_use]
+/// Renders rich textarea markup.
 pub fn RichTextarea(
     props: &TextareaProps,
     label: impl Into<String>,
@@ -462,7 +552,7 @@ pub fn RichTextarea(
                     class="text-sm font-medium leading-none peer-disabled:cursor-not-allowed peer-disabled:opacity-70"
                 {
                     (&label)
-                    @if props.required {
+                    @if props.input.required {
                         span class="text-destructive ml-1" aria-label=(shared::default_strings().input_required_aria_label) {
                             (shared::default_strings().input_required_symbol)
                         }
@@ -484,25 +574,28 @@ pub fn RichTextarea(
 }
 
 #[cfg(test)]
+/// Rendering and property contract checks for this module.
 mod tests {
     use super::*;
 
     #[test]
+    /// Verifies defaults match go defaults.
     fn defaults_match_go_defaults() {
         let props = TextareaProps::default();
         assert_eq!(props.size, shared::SIZE_MD);
         assert_eq!(props.rows, 4);
         assert_eq!(props.cols, 0);
         assert_eq!(props.resize, RESIZE_VERTICAL);
-        assert!(props.show_error);
+        assert!(props.validation.show_error);
         assert!(props.full_width);
-        assert!(!props.disabled);
-        assert!(!props.read_only);
-        assert!(!props.required);
-        assert!(!props.error);
+        assert!(!props.input.disabled);
+        assert!(!props.input.read_only);
+        assert!(!props.input.required);
+        assert!(!props.validation.error);
     }
 
     #[test]
+    /// Verifies helpers cover resize classes wrapper attrs ids counts and builders.
     fn helpers_cover_resize_classes_wrapper_attrs_ids_counts_and_builders() {
         for (resize, expected) in [
             (RESIZE_NONE, "resize-none"),
@@ -566,6 +659,7 @@ mod tests {
     }
 
     #[test]
+    /// Verifies textarea renders boolean attrs char count error and escaped value.
     fn textarea_renders_boolean_attrs_char_count_error_and_escaped_value() {
         let html = Textarea(
             &TextareaProps::default()
@@ -606,6 +700,7 @@ mod tests {
     }
 
     #[test]
+    /// Verifies textarea variants render labels autogrow char count and rich toolbar.
     fn textarea_variants_render_labels_autogrow_char_count_and_rich_toolbar() {
         let props = TextareaProps::default()
             .with_id("body")

@@ -11,20 +11,27 @@ use sqlx::ConnectOptions;
 use sqlx::{Executor, Row};
 use sqlx_turso::Turso;
 
+/// Shared fallible result type for checked-macro integration cases.
 type TestResult = Result<(), Box<dyn std::error::Error + Send + Sync>>;
 
 #[derive(Debug, sqlx::FromRow)]
+/// Output record used by typed checked queries after facade path rewriting.
 struct User {
+    /// Identifier column decoded into the fixture record.
     id: i64,
+    /// Text column decoded into the fixture record.
     name: String,
 }
 
 #[derive(Debug)]
+/// Single-column record fixture used for checked macro output mapping.
 struct MacroValue {
+    /// Scalar output column decoded by the macro fixture.
     value: i64,
 }
 
 #[tokio::test]
+/// Exercise runtime typed-row mapping through the facade query API.
 async fn test_query_as_runtime() -> TestResult {
     let mut conn = sqlx_turso::TursoConnectOptions::from_str("turso::memory:")?
         .connect()
@@ -49,6 +56,7 @@ async fn test_query_as_runtime() -> TestResult {
 }
 
 #[tokio::test]
+/// Verify that facade query macros select Turso for their metadata and execution path.
 async fn facade_query_macros_select_turso() -> TestResult {
     let mut conn = sqlx_turso::TursoConnectOptions::from_str("turso::memory:")?
         .connect()
@@ -114,10 +122,20 @@ async fn facade_query_macros_select_turso() -> TestResult {
         .await?;
     assert_eq!(value, 43);
 
+    let value = query_scalar_unchecked!(
+        "SELECT CAST(? AS INTEGER) - CAST(? AS INTEGER) AS `value!: i64`",
+        49_i64,
+        7_i64,
+    )
+    .fetch_one(&mut conn)
+    .await?;
+    assert_eq!(value, 42);
+
     Ok(())
 }
 
 #[tokio::test]
+/// Exercise runtime scalar decoding through the facade query API.
 async fn test_query_scalar_runtime() -> TestResult {
     let mut conn = sqlx_turso::TursoConnectOptions::from_str("turso::memory:")?
         .connect()
@@ -132,6 +150,7 @@ async fn test_query_scalar_runtime() -> TestResult {
 }
 
 #[tokio::test]
+/// Exercise runtime parameter binding through the facade query API.
 async fn test_query_bind_runtime() -> TestResult {
     let mut conn = sqlx_turso::TursoConnectOptions::from_str("turso::memory:")?
         .connect()

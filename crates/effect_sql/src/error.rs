@@ -13,32 +13,44 @@ pub enum RowError {
     MissingBorrowedDecoder,
     /// A selected row projection could not acquire its prepared storage.
     #[effect_error_label("SQL row projection memory admission failed")]
-    Memory(effect::memory::MemoryError),
+    Memory(
+        /// Reason the row projection could not acquire storage.
+        effect::memory::MemoryError,
+    ),
     /// A requested name or ordinal is absent.
     #[effect_error_label("SQL column is absent")]
-    MissingColumn(String),
-    /// A required cell is SQL NULL; this is distinct from no row.
+    MissingColumn(
+        /// Requested column name or ordinal.
+        crate::ColumnKey,
+    ),
+    /// A required cell is SQL `NULL`; this is distinct from no row.
     #[effect_error_label("required SQL cell is NULL")]
-    NullColumn(String),
-    /// SQLx rejected the native representation for the requested Rust type.
+    NullColumn(
+        /// Requested column containing SQL `NULL`.
+        crate::ColumnKey,
+    ),
+    /// `SQLx` rejected the native representation for the requested Rust type.
     #[effect_error_label("SQL cell representation is invalid")]
     Native {
         /// Requested column identity.
-        column: String,
-        /// Original SQLx diagnostic; do not expose to HTTP clients.
+        column: crate::ColumnKey,
+        /// Original `SQLx` diagnostic; do not expose to HTTP clients.
         source: sqlx::Error,
     },
     /// A native-cell codec or refinement rejected the value.
     #[effect_error_label("SQL cell validation failed")]
     Schema {
         /// Requested column identity.
-        column: String,
+        column: crate::ColumnKey,
         /// Structured validation issue including its path.
         issue: effect::SchemaIssue,
     },
     /// A caller's projection failed with an explicitly mapped reason.
     #[effect_error_label("SQL row projection failed")]
-    Validation(String),
+    Validation(
+        /// Caller-supplied diagnostic for the failed projection.
+        String,
+    ),
 }
 
 impl std::error::Error for RowError {
@@ -83,59 +95,89 @@ pub enum MigrationPhase {
 pub enum SqlError {
     /// An inert description or selected provider configuration is invalid.
     #[effect_error_label("invalid SQL configuration")]
-    Configuration(String),
+    Configuration(
+        /// Diagnostic for the invalid configuration.
+        String,
+    ),
     /// Identifier syntax cannot represent a native identifier.
     #[effect_error_label("invalid SQL identifier")]
-    Identifier(String),
-    /// SQLx could not encode a bound native value.
+    Identifier(
+        /// Diagnostic for the rejected identifier.
+        String,
+    ),
+    /// `SQLx` could not encode a bound native value.
     #[effect_error_label("SQL binding failed")]
-    Binding(Box<dyn std::error::Error + Send + Sync>),
+    Binding(
+        /// Source error from native value encoding.
+        Box<dyn std::error::Error + Send + Sync>,
+    ),
     /// Native provider failure before a durable acknowledgment boundary.
     #[effect_error_label("SQL provider failed")]
-    Provider(sqlx::Error),
+    Provider(
+        /// Original provider failure.
+        sqlx::Error,
+    ),
     /// No row exists for an operation requiring one.
     #[effect_error_label("required SQL row is absent")]
     RowAbsent,
     /// A present native row failed typed decoding.
     #[effect_error_label("SQL row decoding failed")]
-    Decode(RowError),
+    Decode(
+        /// Structured row decoding failure.
+        RowError,
+    ),
     /// An actual prepared SQL resource could not be acquired.
     #[effect_error_label("SQL memory admission failed")]
-    Memory(effect::memory::MemoryError),
+    Memory(
+        /// Reason the SQL operation could not acquire storage.
+        effect::memory::MemoryError,
+    ),
     /// Prepared native row backing refused an actual request.
     #[effect_error_label("SQL prepared row backing failed")]
-    PreparedRow(sqlx::PreparedTursoRowMemoryError),
+    PreparedRow(
+        /// Reason native row backing was refused.
+        sqlx::PreparedTursoRowMemoryError,
+    ),
     /// The selected output's physical row or batch-item limit was exceeded.
     #[effect_error_label("SQL row limit exceeded")]
-    RowLimit { limit: usize },
+    RowLimit {
+        /// Maximum number of rows or batch items admitted by the selected output.
+        limit: usize,
+    },
     /// Prepared SQL description validation failed without dynamic diagnostics.
     #[effect_error_label("invalid prepared SQL statement")]
-    PreparedStatement(crate::PreparedSqlStatementError),
+    PreparedStatement(
+        /// Failure from preparing the statement description.
+        crate::PreparedSqlStatementError,
+    ),
     /// A scoped handle was released, outside its frame, or reentered while its cursor owns native access.
     #[effect_error_label("SQL session is inactive")]
     InactiveSession,
     /// Native commit was attempted but its durable result is unknown. Never retry blindly.
     #[effect_error_label("SQL commit outcome is unknown")]
-    CommitOutcomeUnknown(sqlx::Error),
+    CommitOutcomeUnknown(
+        /// Native commit failure that leaves durability uncertain.
+        sqlx::Error,
+    ),
     /// Cleanup failed separately from the primary native operation.
     #[effect_error_label("SQL cleanup failed")]
     Cleanup {
         /// Original failure, if the body failed before cleanup.
-        primary: Option<Box<SqlError>>,
+        primary: Option<Box<Self>>,
         /// Failure observed while resolving the connection.
-        cleanup: Box<SqlError>,
+        cleanup: Box<Self>,
     },
     /// Migration failure retains phase, identity and uncertainty.
     #[effect_error_label("SQL migration failed")]
     Migration {
         /// Failed acknowledgment boundary.
         phase: MigrationPhase,
-        /// Stable SQLx version when one step is implicated.
+        /// Stable `SQLx` version when one step is implicated.
         version: Option<i64>,
         /// Whether the schema/history may already have committed.
         uncertain: bool,
         /// Underlying diagnostic without public payload serialization.
-        source: Box<SqlError>,
+        source: Box<Self>,
     },
     /// A nontransactional schema step requires explicit exclusive maintenance.
     #[effect_error_label("exclusive maintenance authority is required")]
@@ -146,7 +188,10 @@ pub enum SqlError {
     /// Invocation-local complete failure retained when a native trait narrows its error type.
     /// Outer Effect adapters restore these channels; no process-global side channel is used.
     #[effect_error_label("native SQL invocation failed")]
-    NativeInvocation(Box<effect::Exit<(), SqlError>>),
+    NativeInvocation(
+        /// Complete outcome retained for the outer Effect boundary.
+        Box<effect::Exit<(), Self>>,
+    ),
     /// An owned one-shot payload has already been consumed.
     #[effect_error_label("SQL payload already consumed")]
     Consumed,
@@ -155,10 +200,16 @@ pub enum SqlError {
 /// Failure to validate or acquire the selected SQL provider at startup.
 #[derive(Debug)]
 pub enum SqlStartupError {
-    /// The SQLx/Turso backend has no verified native memory envelope for this policy.
-    MissingNativeMemoryEnvelope(effect::memory::MemoryPolicy),
+    /// The `SQLx`/Turso backend has no verified native memory envelope for this policy.
+    MissingNativeMemoryEnvelope(
+        /// Selected policy requiring a verified native memory envelope.
+        effect::memory::MemoryPolicy,
+    ),
     /// Original SQL failure from provider or startup work.
-    Sql(SqlError),
+    Sql(
+        /// Original provider or startup SQL failure.
+        SqlError,
+    ),
 }
 
 impl From<SqlError> for SqlStartupError {
@@ -189,7 +240,7 @@ impl std::error::Error for SqlStartupError {
 }
 
 impl std::error::Error for SqlError {
-    /// Retain native diagnostics for trusted callers while safe Display stays redacted.
+    /// Retain native diagnostics for trusted callers while safe `Display` stays redacted.
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Binding(source) => Some(source.as_ref()),
@@ -254,10 +305,8 @@ impl SqlError {
                 source: Box::new(source),
             }),
             Self::Cleanup { primary, cleanup } => {
-                let outcome = match primary {
-                    Some(primary) => primary.into_exit(),
-                    None => effect::Exit::Success(()),
-                };
+                let outcome = primary
+                    .map_or_else(|| effect::Exit::Success(()), |primary| primary.into_exit());
                 match crate::client::append_cleanup(outcome, Err(*cleanup)) {
                     effect::Exit::FinalizationFailed(details) => {
                         effect::Exit::FinalizationFailed(details)

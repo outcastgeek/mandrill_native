@@ -53,6 +53,7 @@ pub enum OutputLimit {
     TrailerBytes,
 }
 impl OutputLimit {
+    /// Encodes the limit in the reserved range of completion-state values.
     pub(crate) const fn code(self) -> u8 {
         match self {
             Self::HeadFields => 4,
@@ -62,6 +63,7 @@ impl OutputLimit {
             Self::TrailerBytes => 8,
         }
     }
+    /// Decodes a recorded limit and ignores values reserved for other body outcomes.
     pub(crate) const fn from_code(code: u8) -> Option<Self> {
         match code {
             4 => Some(Self::HeadFields),
@@ -73,7 +75,12 @@ impl OutputLimit {
         }
     }
 }
-pub(crate) fn check_output_headers(
+///
+/// # Errors
+///
+/// Returns the supplied field or byte limit error when counting overflows or
+/// exceeds the corresponding selected bound.
+pub fn check_output_headers(
     headers: &HeaderMap,
     fields: usize,
     bytes: usize,
@@ -82,12 +89,13 @@ pub(crate) fn check_output_headers(
 ) -> Result<(), OutputLimit> {
     let mut count = 0usize;
     let mut total = 0usize;
-    for (name, value) in headers.iter() {
+    for (name, value) in headers {
         count = count.checked_add(1).ok_or(field_error)?;
         if count > fields {
             return Err(field_error);
         }
-        total = total.checked_add(name.as_str().len())
+        total = total
+            .checked_add(name.as_str().len())
             .and_then(|n| n.checked_add(value.as_bytes().len()))
             .ok_or(byte_error)?;
         if total > bytes {
@@ -114,24 +122,36 @@ pub struct BodyCompletion {
     /// Last boundary state plus loss-free wait notification.
     state: watch::Sender<BodyOutcome>,
     /// Request cancellation is signaled by disconnect, never async cleanup in Drop.
-    cancellation: Cancellation,
     /// Only the actual committed transport body may signal request disconnection.
     armed: Arc<OrdinaryBodyState>,
 }
-struct OrdinaryBodyState { armed: std::sync::atomic::AtomicBool, limit: std::sync::atomic::AtomicU8 }
+/// Shared cancellation and output-limit state for the ordinary delivery path.
+struct OrdinaryBodyState {
+    /// Request cancellation capability exercised by an armed disconnection.
+    cancellation: Cancellation,
+    /// Whether the actual transport body may signal request cancellation.
+    armed: std::sync::atomic::AtomicBool,
+    /// Atomic code for the first recorded output-limit failure.
+    limit: std::sync::atomic::AtomicU8,
+}
 impl BodyCompletion {
     /// Create one completion signal for a native response.
     pub(crate) fn new(cancellation: Cancellation) -> Self {
         let (state, _) = watch::channel(BodyOutcome::Open);
         Self {
             state,
-            cancellation,
-            armed: Arc::new(OrdinaryBodyState { armed: std::sync::atomic::AtomicBool::new(false), limit: std::sync::atomic::AtomicU8::new(0) }),
+            armed: Arc::new(OrdinaryBodyState {
+                cancellation,
+                armed: std::sync::atomic::AtomicBool::new(false),
+                limit: std::sync::atomic::AtomicU8::new(0),
+            }),
         }
     }
     /// Arm cancellation when response ownership reaches the actual transport boundary.
     pub(crate) fn arm(&self) {
-        self.armed.armed.store(true, std::sync::atomic::Ordering::Release);
+        self.armed
+            .armed
+            .store(true, std::sync::atomic::Ordering::Release);
     }
     /// Borrow the acknowledged delivery state without waiting.
     #[must_use]
@@ -155,16 +175,24 @@ impl BodyCompletion {
     pub(crate) fn fail(&self) {
         self.settle(BodyOutcome::Failed);
     }
+    /// Settles as failed with a limit code if the ordinary body is still open.
     fn fail_limit(&self, limit: OutputLimit) {
         self.state.send_if_modified(|current| {
             if *current == BodyOutcome::Open {
-                self.armed.limit.store(limit.code(), std::sync::atomic::Ordering::Release);
+                self.armed
+                    .limit
+                    .store(limit.code(), std::sync::atomic::Ordering::Release);
                 *current = BodyOutcome::Failed;
                 true
-            } else { false }
+            } else {
+                false
+            }
         });
     }
-    fn output_limit(&self) -> Option<OutputLimit> { OutputLimit::from_code(self.armed.limit.load(std::sync::atomic::Ordering::Acquire)) }
+    /// Returns the named limit when limit failure was recorded.
+    fn output_limit(&self) -> Option<OutputLimit> {
+        OutputLimit::from_code(self.armed.limit.load(std::sync::atomic::Ordering::Acquire))
+    }
     /// Publish one terminal transition; concurrent Drop cannot replace completion.
     fn settle(&self, outcome: BodyOutcome) {
         let changed = self.state.send_if_modified(|current| {
@@ -179,29 +207,66 @@ impl BodyCompletion {
             && outcome == BodyOutcome::Disconnected
             && self.armed.armed.load(std::sync::atomic::Ordering::Acquire)
         {
-            let _ = self.cancellation.request();
+            let _ = self.armed.cancellation.request();
         }
     }
 }
-/// Internal signal; the public ordinary BodyCompletion contract remains unchanged.
-#[derive(Clone)]
-pub(crate) enum BodySignal {
-    Ordinary(BodyCompletion),
-    Prepared(crate::prepared_body_completion::BodyRef),
+/// Internal signal; the public ordinary `BodyCompletion` contract remains unchanged.
+pub enum BodySignal {
+    /// Ordinary shared completion and cancellation state.
+    Ordinary(
+        /// Shared completion state with its native notification and cancellation handles.
+        BodyCompletion,
+    ),
+    /// Completion record admitted from the selected startup pool.
+    Prepared(
+        /// Counted reference to the selected prepared completion slot.
+        crate::prepared_body_completion::BodyRef,
+    ),
 }
-pub(crate) enum BodySignalWait {
-    Ordinary(BodyCompletion),
-    Prepared(crate::prepared_body_completion::BodyWait),
+/// Admitted waiter for either ordinary or prepared body completion.
+/// The prepared form retains its physical listener and completion record.
+pub enum BodySignalWait {
+    /// Ordinary completion owner used as its observation waiter.
+    Ordinary(
+        /// Shared completion handle used to wait for publication.
+        BodyCompletion,
+    ),
+    /// Preadmitted latch waiter retaining the prepared completion record.
+    Prepared(
+        /// Listener admitted for the selected prepared completion record.
+        crate::prepared_body_completion::BodyWait,
+    ),
 }
-pub(crate) struct BodyPoolAccess<E: Send + 'static>(pub(crate) Arc<crate::prepared_body_completion::BodyPool>, pub(crate) Arc<effect::PreparedCleanupConfig<E>>);
-impl<E: Send + 'static> Clone for BodyPoolAccess<E> { fn clone(&self) -> Self { Self(self.0.clone(), self.1.clone()) } }
+/// Request extension retaining the selected prepared completion pool and cleanup policy.
+/// A failed pool retention remains explicit through subsequent extension clones.
+pub struct BodyPoolAccess<E: Send + 'static>(
+    /// Selected body pool, or the error that prevented retaining it.
+    pub(crate) Result<crate::prepared_body_completion::BodyPoolOwner, effect::memory::MemoryError>,
+    /// Cleanup configuration shared with writers from the selected pool.
+    pub(crate) Arc<effect::PreparedCleanupConfig<E>>,
+);
+impl<E: Send + 'static> Clone for BodyPoolAccess<E> {
+    /// Retains the pool when possible and preserves the resulting retention error.
+    fn clone(&self) -> Self {
+        Self(
+            self.0
+                .as_ref()
+                .map_err(|error| *error)
+                .and_then(crate::prepared_body_completion::BodyPoolOwner::try_clone),
+            self.1.clone(),
+        )
+    }
+}
 impl BodySignalWait {
-    pub(crate) fn signal(&self) -> BodySignal {
+    /// Retains the underlying completion signal independently of this waiter.
+    pub(crate) fn signal(&self) -> Result<BodySignal, effect::memory::MemoryError> {
         match self {
-            Self::Ordinary(completion) => BodySignal::Ordinary(completion.clone()),
-            Self::Prepared(wait) => BodySignal::Prepared(wait.signal()),
+            Self::Ordinary(completion) => Ok(BodySignal::Ordinary(completion.clone())),
+            Self::Prepared(wait) => Ok(BodySignal::Prepared(wait.signal()?)),
         }
     }
+    /// Consumes the waiter and returns the observed terminal outcome.
     pub(crate) async fn wait(self) -> BodyOutcome {
         match self {
             Self::Ordinary(completion) => completion.wait().await,
@@ -210,35 +275,61 @@ impl BodySignalWait {
     }
 }
 impl BodySignal {
+    /// Shares ordinary ownership or fallibly retains the prepared record.
+    pub(crate) fn try_clone(&self) -> Result<Self, effect::memory::MemoryError> {
+        match self {
+            Self::Ordinary(completion) => Ok(Self::Ordinary(completion.clone())),
+            Self::Prepared(completion) => Ok(Self::Prepared(completion.try_clone()?)),
+        }
+    }
+
+    /// Creates a native completion signal using the request cancellation capability.
     pub(crate) fn ordinary(cancellation: Cancellation) -> Self {
         Self::Ordinary(BodyCompletion::new(cancellation))
     }
+    /// Admits an independent waiter from the selected completion mechanism.
     pub(crate) fn admit_wait(&self) -> Result<BodySignalWait, effect::memory::MemoryError> {
         match self {
             Self::Ordinary(completion) => Ok(BodySignalWait::Ordinary(completion.clone())),
             Self::Prepared(completion) => completion.admit_wait().map(BodySignalWait::Prepared),
         }
     }
+    /// Allows disconnection to request cancellation after response commitment.
     pub(crate) fn arm(&self) {
         match self {
             Self::Ordinary(completion) => completion.arm(),
             Self::Prepared(completion) => completion.arm(),
         }
     }
+    /// Observes the selected completion mechanism's current delivery outcome.
     pub(crate) fn outcome(&self) -> BodyOutcome {
         match self {
             Self::Ordinary(completion) => completion.outcome(),
             Self::Prepared(completion) => completion.outcome(),
         }
     }
+    /// Records producer failure if the body has yet to settle.
     pub(crate) fn fail(&self) {
         match self {
             Self::Ordinary(completion) => completion.fail(),
             Self::Prepared(completion) => completion.settle(BodyOutcome::Failed),
         }
     }
-    pub(crate) fn fail_limit(&self, limit: OutputLimit) { match self { Self::Ordinary(c) => c.fail_limit(limit), Self::Prepared(c) => c.fail_limit(limit) } }
-    pub(crate) fn output_limit(&self) -> Option<OutputLimit> { match self { Self::Ordinary(c) => c.output_limit(), Self::Prepared(c) => c.output_limit() } }
+    /// Records the named enforced output limit and signals completion failure.
+    pub(crate) fn fail_limit(&self, limit: OutputLimit) {
+        match self {
+            Self::Ordinary(c) => c.fail_limit(limit),
+            Self::Prepared(c) => c.fail_limit(limit),
+        }
+    }
+    /// Reads the first output-limit failure from the selected completion mechanism.
+    pub(crate) fn output_limit(&self) -> Option<OutputLimit> {
+        match self {
+            Self::Ordinary(c) => c.output_limit(),
+            Self::Prepared(c) => c.output_limit(),
+        }
+    }
+    /// Forwards a terminal outcome to the selected completion mechanism.
     fn settle(&self, outcome: BodyOutcome) {
         match self {
             Self::Ordinary(completion) => completion.settle(outcome),
@@ -246,25 +337,45 @@ impl BodySignal {
         }
     }
 }
-pub(crate) struct BodyAdmission<E: Send + 'static> {
+/// Preadmitted completion, waiter, optional channel and typed cleanup resources for one body.
+pub struct BodyAdmission<E: Send + 'static> {
+    /// Published prepared completion owner for the body.
     pub(crate) completion: crate::prepared_body_completion::BodyRef,
+    /// Preadmitted physical waiter to observe body settlement.
     pub(crate) wait: crate::prepared_body_completion::BodyWait,
+    /// Optional prepared channel reserved before producer startup.
     pub(crate) channel: Option<crate::prepared_streaming_channel::BodyChannelVacancy>,
+    /// Optional typed exit mapping and cleanup resources for channel settlement.
     pub(crate) resources: Option<crate::prepared_body_completion::PreparedBodyExitResources<E>>,
 }
-pub(crate) fn admitted_signal<E: Send + 'static>(
+#[must_use]
+/// Consume prepared admission into its completion signal and waiter.
+///
+/// Without admission, create an ordinary completion bound to the supplied cancellation;
+/// unused channel and exit resources retire before the pair is returned.
+pub fn admitted_signal<E: Send + 'static>(
     cancellation: Cancellation,
     admission: Option<BodyAdmission<E>>,
 ) -> (BodySignal, BodySignalWait) {
-    match admission {
-        Some(BodyAdmission { completion, wait, channel, resources }) => { drop(channel); drop(resources); (BodySignal::Prepared(completion), BodySignalWait::Prepared(wait)) },
-        None => {
-            let completion = BodyCompletion::new(cancellation);
-            (
-                BodySignal::Ordinary(completion.clone()),
-                BodySignalWait::Ordinary(completion),
-            )
-        }
+    if let Some(BodyAdmission {
+        completion,
+        wait,
+        channel,
+        resources,
+    }) = admission
+    {
+        drop(channel);
+        drop(resources);
+        (
+            BodySignal::Prepared(completion),
+            BodySignalWait::Prepared(wait),
+        )
+    } else {
+        let completion = BodyCompletion::new(cancellation);
+        (
+            BodySignal::Ordinary(completion.clone()),
+            BodySignalWait::Ordinary(completion),
+        )
     }
 }
 /// Pending native frame plus producer acknowledgment; no detached producer task exists.
@@ -290,12 +401,39 @@ pub struct BodyWriter<E: Send + 'static, R: Send + Sync + 'static> {
     /// R remains the sole application/provider selector.
     environment: PhantomData<fn() -> R>,
 }
+/// The native or prepared sink state selected for response streaming.
 enum WriterStorage<E: Send + 'static> {
-    Ordinary(Arc<WriterState>),
-    Prepared { writer: crate::prepared_streaming_channel::Writer, cleanup: Arc<effect::PreparedCleanupConfig<E>>, policy: BodyPolicy },
+    /// Uses the ordinary writer state and native delivery channel.
+    Ordinary(
+        /// Shared state retaining the writer's native delivery sender.
+        Arc<WriterState>,
+    ),
+    /// Writer using preadmitted delivery and cleanup storage.
+    Prepared {
+        /// Writer retaining the selected prepared channel.
+        writer: crate::prepared_streaming_channel::Writer,
+        /// Prepared cleanup configuration also used by sink adapters.
+        cleanup: Arc<effect::PreparedCleanupConfig<E>>,
+        /// Policy that limits accepted chunks for this writer.
+        policy: BodyPolicy,
+    },
 }
 impl<E: Send + 'static> Clone for WriterStorage<E> {
-    fn clone(&self) -> Self { match self { Self::Ordinary(state) => Self::Ordinary(state.clone()), Self::Prepared { writer, cleanup, policy } => Self::Prepared { writer: writer.clone(), cleanup: cleanup.clone(), policy: *policy } } }
+    /// Shares the selected writer state without moving queued body data.
+    fn clone(&self) -> Self {
+        match self {
+            Self::Ordinary(state) => Self::Ordinary(state.clone()),
+            Self::Prepared {
+                writer,
+                cleanup,
+                policy,
+            } => Self::Prepared {
+                writer: writer.clone(),
+                cleanup: cleanup.clone(),
+                policy: *policy,
+            },
+        }
+    }
 }
 impl<E: Send + 'static, R: Send + Sync + 'static> Clone for BodyWriter<E, R> {
     /// Share sink ownership without cloning E or body payloads.
@@ -308,9 +446,24 @@ impl<E: Send + 'static, R: Send + Sync + 'static> Clone for BodyWriter<E, R> {
     }
 }
 impl<E: Send + 'static, R: Send + Sync + 'static> BodyWriter<E, R> {
-    pub(crate) fn reserve_json_writer(&self, policy: effect::JsonWriterPolicy) -> Result<effect::PreparedJsonWriterSinkReservation<NativeJsonSink>, effect::memory::MemoryError> {
+    /// Reserves a JSON sink from a prepared writer with prepared byte backing.
+    pub(crate) fn reserve_json_writer(
+        &self,
+        policy: effect::JsonWriterPolicy,
+    ) -> Result<
+        effect::PreparedJsonWriterSinkReservation<NativeJsonSink>,
+        effect::memory::MemoryError,
+    > {
         match &self.state {
-            WriterStorage::Prepared { writer, .. } => writer.json_writers().ok_or(effect::memory::MemoryError::UnsupportedRunContract)?.reserve_sink(policy),
+            WriterStorage::Prepared { writer, .. } => {
+                writer
+                    .bytes_pool()
+                    .ok_or(effect::memory::MemoryError::MissingRuntimeStorage)?;
+                writer
+                    .json_writers()
+                    .ok_or(effect::memory::MemoryError::MissingRuntimeStorage)?
+                    .reserve_sink(policy)
+            }
             WriterStorage::Ordinary(_) => Err(effect::memory::MemoryError::UnsupportedRunContract),
         }
     }
@@ -318,22 +471,47 @@ impl<E: Send + 'static, R: Send + Sync + 'static> BodyWriter<E, R> {
     pub fn write(&self, bytes: Bytes) -> Effect<(), E, R> {
         match &self.state {
             WriterStorage::Ordinary(state) => {
-                let state = state.clone(); let map = self.map_error.clone();
+                let state = state.clone();
+                let map = self.map_error.clone();
                 effect_try_future! { once; body: move |_| async move {
                     if bytes.len() > state.policy.chunk_bytes.get() { return Err(ServerError::Limit("response chunk bytes".into())); }
                     send_frame(&state, Frame::data(bytes)).await
                 }, on_error: move |error| map(error), }
             }
-            WriterStorage::Prepared { writer, cleanup, policy } => {
-                let writer = writer.clone(); let cleanup = cleanup.clone(); let policy = *policy; let map = self.map_error.clone();
+            WriterStorage::Prepared {
+                writer,
+                cleanup,
+                policy,
+            } => {
+                let writer = writer.clone();
+                let cleanup = cleanup.clone();
+                let policy = *policy;
+                let map = self.map_error.clone();
                 crate::endpoint::native_once(move |_, _| async move {
-                    let mapper = match effect::PreparedExitMapper::admit(&cleanup) { Ok(mapper) => mapper, Err(error) => return Exit::Fail(map(ServerError::Memory(error))) };
-                    let permit = match writer.begin() { Ok(permit) => permit, Err(effect::memory::MemoryError::Closed) => return Exit::Fail(map(ServerError::Disconnected)), Err(error) => return Exit::Fail(map(ServerError::Memory(error))) };
-                    if bytes.len() > policy.chunk_bytes.get() { return Exit::Fail(map(ServerError::Limit("response chunk bytes".into()))); }
+                    let mapper = match effect::PreparedExitMapper::admit(&cleanup) {
+                        Ok(mapper) => mapper,
+                        Err(error) => return Exit::Fail(map(ServerError::Memory(error))),
+                    };
+                    let permit = match writer.begin() {
+                        Ok(permit) => permit,
+                        Err(effect::memory::MemoryError::Closed) => {
+                            return Exit::Fail(map(ServerError::Disconnected));
+                        }
+                        Err(error) => return Exit::Fail(map(ServerError::Memory(error))),
+                    };
+                    if bytes.len() > policy.chunk_bytes.get() {
+                        return Exit::Fail(map(ServerError::Limit("response chunk bytes".into())));
+                    }
                     match permit.send(Frame::data(bytes)).await {
-                        crate::prepared_streaming_channel::WriteStatus::Accepted => Exit::Success(()),
-                        crate::prepared_streaming_channel::WriteStatus::Disconnected => Exit::Fail(map(ServerError::Disconnected)),
-                        crate::prepared_streaming_channel::WriteStatus::QueueFailed(exit) => mapper.map(exit, |_| map(ServerError::Disconnected)),
+                        crate::prepared_streaming_channel::WriteStatus::Accepted => {
+                            Exit::Success(())
+                        }
+                        crate::prepared_streaming_channel::WriteStatus::Disconnected => {
+                            Exit::Fail(map(ServerError::Disconnected))
+                        }
+                        crate::prepared_streaming_channel::WriteStatus::QueueFailed(exit) => {
+                            mapper.map(exit, |_| map(ServerError::Disconnected))
+                        }
                     }
                 })
             }
@@ -358,38 +536,92 @@ impl<E: Send + 'static, R: Send + Sync + 'static> BodyWriter<E, R> {
             return effect_sync! { body: || (), };
         }
         match &self.state {
-            WriterStorage::Ordinary(state) => { let state = state.clone(); let map = self.map_error.clone(); effect_try_future! { once; body: move |_| async move { send_frame(&state, Frame::trailers(trailers)).await }, on_error: move |error| map(error), } }
-            WriterStorage::Prepared { writer, cleanup, .. } => { let writer = writer.clone(); let cleanup = cleanup.clone(); let map = self.map_error.clone(); crate::endpoint::native_once(move |_, _| async move {
-                let mapper = match effect::PreparedExitMapper::admit(&cleanup) { Ok(mapper) => mapper, Err(error) => return Exit::Fail(map(ServerError::Memory(error))) };
-                let permit = match writer.begin() { Ok(permit) => permit, Err(effect::memory::MemoryError::Closed) => return Exit::Fail(map(ServerError::Disconnected)), Err(error) => return Exit::Fail(map(ServerError::Memory(error))) };
-                match permit.send(Frame::trailers(trailers)).await {
-                    crate::prepared_streaming_channel::WriteStatus::Accepted => Exit::Success(()),
-                    crate::prepared_streaming_channel::WriteStatus::Disconnected => Exit::Fail(map(ServerError::Disconnected)),
-                    crate::prepared_streaming_channel::WriteStatus::QueueFailed(exit) => mapper.map(exit, |_| map(ServerError::Disconnected)),
-                }
-            }) }
+            WriterStorage::Ordinary(state) => {
+                let state = state.clone();
+                let map = self.map_error.clone();
+                effect_try_future! { once; body: move |_| async move { send_frame(&state, Frame::trailers(trailers)).await }, on_error: move |error| map(error), }
+            }
+            WriterStorage::Prepared {
+                writer, cleanup, ..
+            } => {
+                let writer = writer.clone();
+                let cleanup = cleanup.clone();
+                let map = self.map_error.clone();
+                crate::endpoint::native_once(move |_, _| async move {
+                    let mapper = match effect::PreparedExitMapper::admit(&cleanup) {
+                        Ok(mapper) => mapper,
+                        Err(error) => return Exit::Fail(map(ServerError::Memory(error))),
+                    };
+                    let permit = match writer.begin() {
+                        Ok(permit) => permit,
+                        Err(effect::memory::MemoryError::Closed) => {
+                            return Exit::Fail(map(ServerError::Disconnected));
+                        }
+                        Err(error) => return Exit::Fail(map(ServerError::Memory(error))),
+                    };
+                    match permit.send(Frame::trailers(trailers)).await {
+                        crate::prepared_streaming_channel::WriteStatus::Accepted => {
+                            Exit::Success(())
+                        }
+                        crate::prepared_streaming_channel::WriteStatus::Disconnected => {
+                            Exit::Fail(map(ServerError::Disconnected))
+                        }
+                        crate::prepared_streaming_channel::WriteStatus::QueueFailed(exit) => {
+                            mapper.map(exit, |_| map(ServerError::Disconnected))
+                        }
+                    }
+                })
+            }
         }
     }
     /// Emit a checked SSE record with LF framing and no injected field lines.
     pub fn sse(&self, record: SseRecord, policy: SsePolicy) -> Effect<(), E, R> {
-        if let WriterStorage::Prepared { writer, cleanup, policy: body_policy } = &self.state
-            && let Some(pool) = writer.bytes_pool()
+        if let WriterStorage::Prepared {
+            writer,
+            cleanup,
+            policy: body_policy,
+        } = &self.state
         {
-            let pool = Arc::clone(pool);
             let writer = writer.clone();
             let cleanup = cleanup.clone();
             let body_policy = *body_policy;
             let map = self.map_error.clone();
             return crate::endpoint::native_once(move |_, _| async move {
-                let len = match record.prepared_len(policy) { Ok(len) => len, Err(error) => return Exit::Fail(map(error)) };
-                let mapper = match effect::PreparedExitMapper::admit(&cleanup) { Ok(mapper) => mapper, Err(error) => return Exit::Fail(map(ServerError::Memory(error))) };
-                let permit = match writer.begin() { Ok(permit) => permit, Err(effect::memory::MemoryError::Closed) => return Exit::Fail(map(ServerError::Disconnected)), Err(error) => return Exit::Fail(map(ServerError::Memory(error))) };
-                if len > body_policy.chunk_bytes.get() { return Exit::Fail(map(ServerError::Limit("response chunk bytes".into()))); }
-                let bytes = match pool.try_fill(len, |output| record.prepared_encode(output)) { Ok(bytes) => bytes, Err(error) => return Exit::Fail(map(ServerError::Memory(error))) };
+                let Some(pool) = writer.bytes_pool() else {
+                    return Exit::Fail(map(ServerError::Memory(
+                        effect::memory::MemoryError::MissingRuntimeStorage,
+                    )));
+                };
+                let len = match record.prepared_len(policy) {
+                    Ok(len) => len,
+                    Err(error) => return Exit::Fail(map(error)),
+                };
+                let mapper = match effect::PreparedExitMapper::admit(&cleanup) {
+                    Ok(mapper) => mapper,
+                    Err(error) => return Exit::Fail(map(ServerError::Memory(error))),
+                };
+                let permit = match writer.begin() {
+                    Ok(permit) => permit,
+                    Err(effect::memory::MemoryError::Closed) => {
+                        return Exit::Fail(map(ServerError::Disconnected));
+                    }
+                    Err(error) => return Exit::Fail(map(ServerError::Memory(error))),
+                };
+                if len > body_policy.chunk_bytes.get() {
+                    return Exit::Fail(map(ServerError::Limit("response chunk bytes".into())));
+                }
+                let bytes = match pool.try_fill(len, |output| record.prepared_encode(output)) {
+                    Ok(bytes) => bytes,
+                    Err(error) => return Exit::Fail(map(ServerError::Memory(error))),
+                };
                 match permit.send(Frame::data(bytes)).await {
                     crate::prepared_streaming_channel::WriteStatus::Accepted => Exit::Success(()),
-                    crate::prepared_streaming_channel::WriteStatus::Disconnected => Exit::Fail(map(ServerError::Disconnected)),
-                    crate::prepared_streaming_channel::WriteStatus::QueueFailed(exit) => mapper.map(exit, |_| map(ServerError::Disconnected)),
+                    crate::prepared_streaming_channel::WriteStatus::Disconnected => {
+                        Exit::Fail(map(ServerError::Disconnected))
+                    }
+                    crate::prepared_streaming_channel::WriteStatus::QueueFailed(exit) => {
+                        mapper.map(exit, |_| map(ServerError::Disconnected))
+                    }
                 }
             });
         }
@@ -404,7 +636,14 @@ impl<E: Send + 'static, R: Send + Sync + 'static> BodyWriter<E, R> {
     /// Close producer access; the effect still awaits the native body's terminal poll.
     pub(crate) fn finish(&self) {
         match &self.state {
-            WriterStorage::Ordinary(state) => { let sender = state.sender.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take(); drop(sender); }
+            WriterStorage::Ordinary(state) => {
+                let sender = state
+                    .sender
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .take();
+                drop(sender);
+            }
             WriterStorage::Prepared { writer, .. } => writer.finish(),
         }
     }
@@ -483,50 +722,143 @@ impl Drop for DeliveryBody {
 /// Allocation-free marker for an already recorded native channel failure.
 #[derive(Debug)]
 struct PreparedBodyFailure;
-impl std::fmt::Display for PreparedBodyFailure { fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { f.write_str("prepared body failed") } }
+impl std::fmt::Display for PreparedBodyFailure {
+    /// Formats the marker for a body failure retained by the prepared channel.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("prepared body failed")
+    }
+}
 impl std::error::Error for PreparedBodyFailure {}
 /// The prepared receiver retains queue and acknowledgement owners through pull.
 struct PreparedDeliveryBody {
+    /// Native consumer side of the prepared channel, including pull acknowledgment.
     receiver: crate::prepared_streaming_channel::NativeReceiver,
+    /// Delivery outcome shared with the request owner.
     completion: BodySignal,
+    /// Whether the native body has already observed terminal channel state.
     ended: bool,
 }
 impl HttpBody for PreparedDeliveryBody {
+    /// Native frame payload pulled from the prepared channel.
     type Data = Bytes;
+    /// Marker for a failure whose details are held by the channel.
     type Error = PreparedBodyFailure;
-    fn poll_frame(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Result<Frame<Bytes>, Self::Error>>> {
-        if self.ended { return Poll::Ready(None); }
+    /// Pulls prepared frames and settles completion when the channel ends or fails.
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Bytes>, Self::Error>>> {
+        if self.ended {
+            return Poll::Ready(None);
+        }
         match self.receiver.poll_pull(cx) {
             Poll::Pending => Poll::Pending,
-            Poll::Ready(crate::prepared_streaming_channel::Pull::Item(frame)) => Poll::Ready(Some(Ok(frame))),
-            Poll::Ready(crate::prepared_streaming_channel::Pull::End) => { self.ended = true; if self.completion.outcome() == BodyOutcome::Failed { Poll::Ready(Some(Err(PreparedBodyFailure))) } else { self.completion.settle(BodyOutcome::Completed); Poll::Ready(None) } },
-            Poll::Ready(crate::prepared_streaming_channel::Pull::Failed) => { self.ended = true; self.completion.fail(); Poll::Ready(Some(Err(PreparedBodyFailure))) },
+            Poll::Ready(crate::prepared_streaming_channel::Pull::Item(frame)) => {
+                Poll::Ready(Some(Ok(frame)))
+            }
+            Poll::Ready(crate::prepared_streaming_channel::Pull::End) => {
+                self.ended = true;
+                if self.completion.outcome() == BodyOutcome::Failed {
+                    Poll::Ready(Some(Err(PreparedBodyFailure)))
+                } else {
+                    self.completion.settle(BodyOutcome::Completed);
+                    Poll::Ready(None)
+                }
+            }
+            Poll::Ready(crate::prepared_streaming_channel::Pull::Failed) => {
+                self.ended = true;
+                self.completion.fail();
+                Poll::Ready(Some(Err(PreparedBodyFailure)))
+            }
         }
     }
-    fn is_end_stream(&self) -> bool { self.ended }
-    fn size_hint(&self) -> SizeHint { SizeHint::default() }
+    /// Reports whether terminal channel state has been observed.
+    fn is_end_stream(&self) -> bool {
+        self.ended
+    }
+    /// Returns the default byte estimate for the incremental body.
+    fn size_hint(&self) -> SizeHint {
+        SizeHint::default()
+    }
 }
-impl Drop for PreparedDeliveryBody { fn drop(&mut self) { self.completion.settle(BodyOutcome::Disconnected); } }
-pub(crate) fn prepared_channel<E: Send + 'static, R: Send + Sync + 'static>(
-    policy: BodyPolicy, map_error: Arc<dyn Fn(ServerError) -> E + Send + Sync>, completion: BodySignal,
-    vacancy: crate::prepared_streaming_channel::BodyChannelVacancy, cleanup: Arc<effect::PreparedCleanupConfig<E>>,
-) -> (Body, BodyWriter<E, R>, crate::prepared_streaming_channel::Writer, crate::prepared_streaming_channel::SettlementWait) {
+impl Drop for PreparedDeliveryBody {
+    /// Signals disconnect while preserving any already recorded outcome.
+    fn drop(&mut self) {
+        self.completion.settle(BodyOutcome::Disconnected);
+    }
+}
+/// Split an admitted channel into its native body, Effect writer and settlement owners.
+/// Body polling acknowledges accepted frames; no producer is started here.
+pub fn prepared_channel<E: Send + 'static, R: Send + Sync + 'static>(
+    policy: BodyPolicy,
+    map_error: Arc<dyn Fn(ServerError) -> E + Send + Sync>,
+    completion: BodySignal,
+    vacancy: crate::prepared_streaming_channel::BodyChannelVacancy,
+    cleanup: Arc<effect::PreparedCleanupConfig<E>>,
+) -> (
+    Body,
+    BodyWriter<E, R>,
+    crate::prepared_streaming_channel::Writer,
+    crate::prepared_streaming_channel::SettlementWait,
+) {
     let (receiver, writer, settlement) = vacancy.split();
-    let body = Body::new(PreparedDeliveryBody { receiver, completion, ended: false });
-    let handle = BodyWriter { state: WriterStorage::Prepared { writer: writer.clone(), cleanup, policy }, map_error, environment: PhantomData };
+    let body = Body::new(PreparedDeliveryBody {
+        receiver,
+        completion,
+        ended: false,
+    });
+    let handle = BodyWriter {
+        state: WriterStorage::Prepared {
+            writer: writer.clone(),
+            cleanup,
+            policy,
+        },
+        map_error,
+        environment: PhantomData,
+    };
     (body, handle, writer, settlement)
 }
 #[derive(Debug)]
-pub(crate) enum ObservedBodyError { Native(axum::Error), Limit(OutputLimit) }
-impl std::fmt::Display for ObservedBodyError { fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { match self { Self::Native(error) => write!(f, "{error}"), Self::Limit(limit) => write!(f, "output limit exceeded: {limit:?}") } } }
-impl std::error::Error for ObservedBodyError { fn source(&self) -> Option<&(dyn std::error::Error + 'static)> { match self { Self::Native(error) => Some(error), Self::Limit(_) => None } } }
+/// Native body failure or an explicitly enforced response output limit.
+pub enum ObservedBodyError {
+    /// Original native response-body error.
+    Native(
+        /// Native body error retained for the caller.
+        axum::Error,
+    ),
+    /// Response byte or time bound reached by the observer.
+    Limit(
+        /// Configured byte or time limit reported by the observer.
+        OutputLimit,
+    ),
+}
+impl std::fmt::Display for ObservedBodyError {
+    /// Displays the native error or reports the configured output limit.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Native(error) => write!(f, "{error}"),
+            Self::Limit(limit) => write!(f, "output limit exceeded: {limit:?}"),
+        }
+    }
+}
+impl std::error::Error for ObservedBodyError {
+    /// Exposes the underlying error when failure came from the native body.
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Native(error) => Some(error),
+            Self::Limit(_) => None,
+        }
+    }
+}
 /// Wrap any native body so response construction cannot prematurely finalize its resources.
-pub(crate) struct ObservedBody {
+pub struct ObservedBody {
     /// Native body remains the authoritative data/trailer producer.
     pub(crate) body: Body,
     /// Shared lifecycle gate retained by the request owner.
     pub(crate) completion: BodySignal,
+    /// Optional limits checked on native response production.
     pub(crate) limits: Option<PreparedResponseLimits>,
+    /// Whether an output-limit failure already terminated delivery.
     pub(crate) failed: bool,
 }
 impl HttpBody for ObservedBody {
@@ -539,7 +871,9 @@ impl HttpBody for ObservedBody {
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
     ) -> Poll<Option<Result<Frame<Bytes>, Self::Error>>> {
-        if self.failed { return Poll::Ready(None); }
+        if self.failed {
+            return Poll::Ready(None);
+        }
         match Pin::new(&mut self.body).poll_frame(cx) {
             Poll::Ready(None) => {
                 self.completion.settle(BodyOutcome::Completed);
@@ -551,8 +885,22 @@ impl HttpBody for ObservedBody {
             }
             Poll::Ready(Some(Ok(frame))) => {
                 let error = self.limits.and_then(|limits| {
-                    if frame.data_ref().is_some_and(|data| data.len() > limits.data_frame_bytes) { return Some(OutputLimit::DataFrameBytes); }
-                    frame.trailers_ref().and_then(|headers| check_output_headers(headers, limits.trailer_fields, limits.trailer_bytes, OutputLimit::TrailerFields, OutputLimit::TrailerBytes).err())
+                    if frame
+                        .data_ref()
+                        .is_some_and(|data| data.len() > limits.data_frame_bytes)
+                    {
+                        return Some(OutputLimit::DataFrameBytes);
+                    }
+                    frame.trailers_ref().and_then(|headers| {
+                        check_output_headers(
+                            headers,
+                            limits.trailer_fields,
+                            limits.trailer_bytes,
+                            OutputLimit::TrailerFields,
+                            OutputLimit::TrailerBytes,
+                        )
+                        .err()
+                    })
                 });
                 if let Some(error) = error {
                     self.failed = true;
@@ -561,7 +909,9 @@ impl HttpBody for ObservedBody {
                     let body = std::mem::replace(&mut self.body, Body::empty());
                     drop(body);
                     Poll::Ready(Some(Err(ObservedBodyError::Limit(error))))
-                } else { Poll::Ready(Some(Ok(frame))) }
+                } else {
+                    Poll::Ready(Some(Ok(frame)))
+                }
             }
             Poll::Pending => Poll::Pending,
         }
@@ -586,11 +936,21 @@ impl Drop for ObservedBody {
     }
 }
 /// Build a native body and a bounded writer sharing one lifecycle gate.
-pub(crate) fn channel<E: Send + 'static, R: Send + Sync + 'static>(
+///
+/// # Errors
+///
+/// Returns the completion ownership refusal if its signal cannot be retained,
+/// or `CollectionReservationFailed` if the frame capacity exceeds Tokio's
+/// supported channel bound, before constructing the native body channel.
+pub fn channel<E: Send + 'static, R: Send + Sync + 'static>(
     policy: BodyPolicy,
     map_error: Arc<dyn Fn(ServerError) -> E + Send + Sync>,
     completion: BodySignal,
-) -> (Body, BodyWriter<E, R>, BodySignal) {
+) -> Result<(Body, BodyWriter<E, R>, BodySignal), effect::memory::MemoryError> {
+    let delivered = completion.try_clone()?;
+    if policy.frames.get() > tokio::sync::Semaphore::MAX_PERMITS {
+        return Err(effect::memory::MemoryError::CollectionReservationFailed);
+    }
     let (sender, receiver) = mpsc::channel(policy.frames.get());
     let writer = BodyWriter {
         state: WriterStorage::Ordinary(Arc::new(WriterState {
@@ -600,15 +960,15 @@ pub(crate) fn channel<E: Send + 'static, R: Send + Sync + 'static>(
         map_error,
         environment: PhantomData,
     };
-    (
+    Ok((
         Body::new(DeliveryBody {
             receiver,
             ended: false,
-            completion: completion.clone(),
+            completion: delivered,
         }),
         writer,
         completion,
-    )
+    ))
 }
 /// Deferred server-body program; native sink execution belongs to the enclosing request scope.
 pub struct BodyProgram<E: Send + 'static, R: Send + Sync + 'static> {
@@ -683,7 +1043,7 @@ impl<E: Send + 'static, R: Send + Sync + 'static> BodyProgram<E, R> {
                                                    program: effect::stream! { pull; reader: reader, },
                                                    environment: env.clone(),
                                                }.await {
-                                                   Exit::Success(effect::Chunk::Values(values)) => {
+                                                   Exit::Success(values @ (effect::Chunk::One(_) | effect::Chunk::Values(_))) => {
                                                        for value in values {
                                                            let result = effect::effect! {
                                                                run_in_context;
@@ -716,12 +1076,18 @@ impl<E: Send + 'static, R: Send + Sync + 'static> BodyProgram<E, R> {
     /// Pull and write owned region byte views, retaining the backing in native DATA.
     #[must_use]
     pub fn leases(source: Stream<effect::memory::BufferView<'static>, E, R>) -> Self {
-        Self::source(source, |view, writer| crate::stream! { write_lease; writer: writer, view: view, })
+        Self::source(
+            source,
+            |view, writer| crate::stream! { write_lease; writer: writer, view: view, },
+        )
     }
     /// Pull and write prepared native DATA without copying the frames again.
     #[must_use]
     pub fn frames(source: Stream<crate::PreparedNativeFrame, E, R>) -> Self {
-        Self::source(source, |frame, writer| crate::stream! { write_frame; writer: writer, frame: frame, })
+        Self::source(
+            source,
+            |frame, writer| crate::stream! { write_frame; writer: writer, frame: frame, },
+        )
     }
     /// Execute with the supplied owner; no run boundary or native task is introduced.
     pub(crate) fn execute(&self, writer: BodyWriter<E, R>, scope: Scope<E>) -> Effect<(), E, R> {
@@ -749,9 +1115,18 @@ pub struct SseRecord {
 }
 impl SseRecord {
     // Visit exactly the same fields and normalized data lines as `frame`.
+    /// Visits the SSE wire fragments without collecting a complete frame.
     fn prepared_fragments(&self, mut visit: impl FnMut(&[u8])) {
-        if let Some(event) = &self.event { visit(b"event: "); visit(event.as_bytes()); visit(b"\n"); }
-        if let Some(id) = &self.id { visit(b"id: "); visit(id.as_bytes()); visit(b"\n"); }
+        if let Some(event) = &self.event {
+            visit(b"event: ");
+            visit(event.as_bytes());
+            visit(b"\n");
+        }
+        if let Some(id) = &self.id {
+            visit(b"id: ");
+            visit(id.as_bytes());
+            visit(b"\n");
+        }
         if let Some(retry) = self.retry {
             let mut digits = std::fmt::NumBuffer::new();
             visit(b"retry: ");
@@ -763,34 +1138,70 @@ impl SseRecord {
         let mut i = 0usize;
         while let Some(&byte) = data.get(i) {
             if byte == b'\r' || byte == b'\n' {
-                visit(b"data: "); visit(data.get(start..i).unwrap_or_default()); visit(b"\n");
+                visit(b"data: ");
+                visit(data.get(start..i).unwrap_or_default());
+                visit(b"\n");
                 i += 1;
-                if byte == b'\r' && data.get(i) == Some(&b'\n') { i += 1; }
+                if byte == b'\r' && data.get(i) == Some(&b'\n') {
+                    i += 1;
+                }
                 start = i;
-            } else { i += 1; }
+            } else {
+                i += 1;
+            }
         }
-        visit(b"data: "); visit(data.get(start..).unwrap_or_default()); visit(b"\n\n");
+        visit(b"data: ");
+        visit(data.get(start..).unwrap_or_default());
+        visit(b"\n\n");
     }
+    /// Validates event fields and determines the exact encoded size within policy.
     fn prepared_len(&self, policy: SsePolicy) -> Result<usize, ServerError> {
-        if self.event.as_ref().is_some_and(|event| event.contains(['\r', '\n'])) { return Err(ServerError::Invalid("SSE event".into())); }
-        if let Some(id) = &self.id { validate_cursor(id, policy)?; }
+        if self
+            .event
+            .as_ref()
+            .is_some_and(|event| event.contains(['\r', '\n']))
+        {
+            return Err(ServerError::Invalid("SSE event".into()));
+        }
+        if let Some(id) = &self.id {
+            validate_cursor(id, policy)?;
+        }
         let mut len = Some(0usize);
-        self.prepared_fragments(|fragment| { len = len.and_then(|value| value.checked_add(fragment.len())); });
+        self.prepared_fragments(|fragment| {
+            len = len.and_then(|value| value.checked_add(fragment.len()));
+        });
         let len = len.ok_or_else(|| ServerError::Limit("SSE frame".into()))?;
-        if len > policy.frame_bytes.get() { return Err(ServerError::Limit("SSE frame".into())); }
+        if len > policy.frame_bytes.get() {
+            return Err(ServerError::Limit("SSE frame".into()));
+        }
         Ok(len)
     }
+    /// Writes the prepared SSE encoding into a slice of the expected length.
     fn prepared_encode(&self, output: &mut [u8]) -> Result<(), effect::memory::MemoryError> {
         let mut offset = 0usize;
         let mut valid = true;
         self.prepared_fragments(|fragment| {
-            if let Some(end) = offset.checked_add(fragment.len()) && let Some(target) = output.get_mut(offset..end) {
-                target.copy_from_slice(fragment); offset = end;
-            } else { valid = false; }
+            if let Some(end) = offset.checked_add(fragment.len())
+                && let Some(target) = output.get_mut(offset..end)
+            {
+                target.copy_from_slice(fragment);
+                offset = end;
+            } else {
+                valid = false;
+            }
         });
-        if valid && offset == output.len() { Ok(()) } else { Err(effect::memory::MemoryError::InvalidRange) }
+        if valid && offset == output.len() {
+            Ok(())
+        } else {
+            Err(effect::memory::MemoryError::InvalidRange)
+        }
     }
     /// Encode an SSE event without hidden retries, event names or cursor defaults.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Invalid` for an event containing line breaks or an invalid cursor,
+    /// or `Limit` if cursor or encoded-frame bytes exceed the selected policy.
     pub fn frame(self, policy: SsePolicy) -> Result<Bytes, ServerError> {
         let mut output = String::new();
         if let Some(event) = self.event {
@@ -808,17 +1219,27 @@ impl SseRecord {
             output.push('\n');
         }
         if let Some(retry) = self.retry {
-            output.push_str(&format!("retry: {}\n", retry.as_millis()));
+            use std::fmt::Write as _;
+            // String's fmt::Write implementation cannot return a formatting refusal.
+            let _ = writeln!(&mut output, "retry: {}", retry.as_millis());
         }
-        for line in self
-            .data
-            .replace("\r\n", "\n")
-            .replace('\r', "\n")
-            .split('\n')
-        {
+        let mut lines = self.data.split(['\r', '\n']);
+        let mut offset = 0usize;
+        while let Some(line) = lines.next() {
             output.push_str("data: ");
             output.push_str(line);
             output.push('\n');
+            let end = offset + line.len();
+            if self.data.as_bytes().get(end) == Some(&b'\r')
+                && self.data.as_bytes().get(end + 1) == Some(&b'\n')
+            {
+                // The empty split field between CR and LF is one delimiter,
+                // matching the prepared encoder without replacement Strings.
+                let _ = lines.next();
+                offset = end + 2;
+            } else {
+                offset = end + 1;
+            }
         }
         output.push('\n');
         if output.len() > policy.frame_bytes.get() {
@@ -838,6 +1259,11 @@ fn validate_cursor(cursor: &str, policy: SsePolicy) -> Result<(), ServerError> {
     Ok(())
 }
 /// Read Last-Event-ID as one checked native header rather than a lossy query string.
+///
+/// # Errors
+///
+/// Returns `Duplicate` for repeated Last-Event-ID fields, `Invalid` for
+/// invalid header text or cursor characters, or `Limit` for an oversized cursor.
 pub fn sse_cursor(request: &Request, policy: SsePolicy) -> Result<Option<String>, ServerError> {
     let values = request
         .headers()
@@ -857,59 +1283,129 @@ pub fn sse_cursor(request: &Request, policy: SsePolicy) -> Result<Option<String>
     }
 }
 /// Apply the SSE media type as a named protocol value, independent of caller policies.
-pub(crate) fn sse_content_type() -> HeaderValue {
+#[must_use]
+pub const fn sse_content_type() -> HeaderValue {
     HeaderValue::from_static("text/event-stream; charset=utf-8")
 }
 
 /// Checked native JSON destination. Its synchronous calls must run on R's blocking provider.
-pub(crate) struct NativeJsonSink { state: JsonSinkState }
-enum JsonSinkState {
-    Ordinary(Arc<WriterState>),
-    Prepared { sink: crate::prepared_streaming_channel::BlockingSink, chunk_bytes: usize },
+pub struct NativeJsonSink {
+    /// Sink ownership selected when the body writer admits a JSON destination.
+    state: JsonSinkState,
 }
-pub(crate) struct JsonWitness<E: Send + 'static> {
-    pub(crate) receiver: effect::PreparedReceiver<crate::prepared_streaming_channel::RawBlockingFailure>,
+/// Blocking JSON output path selected from the response writer's storage.
+enum JsonSinkState {
+    /// Uses the ordinary writer state and native delivery channel.
+    Ordinary(
+        /// Shared state retaining the writer's native delivery sender.
+        Arc<WriterState>,
+    ),
+    /// Prepared byte and delivery backing reserved before the codec runs.
+    Prepared {
+        /// Blocking channel authority for acknowledged prepared writes.
+        sink: crate::prepared_streaming_channel::BlockingSink,
+        /// Maximum bytes offered in each prepared output chunk.
+        chunk_bytes: usize,
+    },
+}
+/// Prepared failure receiver, exit mapper and cleanup capacity admitted before a JSON codec runs.
+pub struct JsonWitness<E: Send + 'static> {
+    /// Receiver for a retained blocking-sink failure.
+    pub(crate) receiver:
+        effect::PreparedReceiver<crate::prepared_streaming_channel::RawBlockingFailure>,
+    /// Preadmitted mapper for the codec's typed exit.
     pub(crate) mapper: effect::PreparedExitMapper<E>,
+    /// Preadmitted storage for aggregation of cleanup failures.
     pub(crate) cleanup: effect::CleanupFailures<E>,
 }
 impl NativeJsonSink {
-    pub(crate) fn ordinary_from_writer<E: Send + 'static, R: Send + Sync + 'static>(writer: &BodyWriter<E, R>) -> Option<Self> {
-        match &writer.state { WriterStorage::Ordinary(state) => Some(Self { state: JsonSinkState::Ordinary(state.clone()) }), WriterStorage::Prepared { .. } => None }
+    /// Creates a sink only when the selected writer uses ordinary native storage.
+    pub(crate) fn ordinary_from_writer<E: Send + 'static, R: Send + Sync + 'static>(
+        writer: &BodyWriter<E, R>,
+    ) -> Option<Self> {
+        match &writer.state {
+            WriterStorage::Ordinary(state) => Some(Self {
+                state: JsonSinkState::Ordinary(state.clone()),
+            }),
+            WriterStorage::Prepared { .. } => None,
+        }
     }
     /// Preadmit all prepared sink authorities before the codec runs.
-    pub(crate) fn from_writer<E: Send + 'static, R: Send + Sync + 'static>(writer: &BodyWriter<E, R>) -> Result<(Self, Option<JsonWitness<E>>), effect::memory::MemoryError> {
+    pub(crate) fn from_writer<E: Send + 'static, R: Send + Sync + 'static>(
+        writer: &BodyWriter<E, R>,
+    ) -> Result<(Self, Option<JsonWitness<E>>), effect::memory::MemoryError> {
         match &writer.state {
-            WriterStorage::Ordinary(state) => Ok((Self { state: JsonSinkState::Ordinary(state.clone()) }, None)),
-            WriterStorage::Prepared { writer, cleanup, policy } => {
+            WriterStorage::Ordinary(state) => Ok((
+                Self {
+                    state: JsonSinkState::Ordinary(state.clone()),
+                },
+                None,
+            )),
+            WriterStorage::Prepared {
+                writer,
+                cleanup,
+                policy,
+            } => {
+                writer
+                    .bytes_pool()
+                    .ok_or(effect::memory::MemoryError::MissingRuntimeStorage)?;
                 let mapper = effect::PreparedExitMapper::admit(cleanup)?;
                 let carrier = cleanup.reserve_failures()?;
                 let (sink, receiver) = writer.blocking_sink()?;
-                Ok((Self { state: JsonSinkState::Prepared { sink, chunk_bytes: policy.chunk_bytes.get() } }, Some(JsonWitness { receiver, mapper, cleanup: carrier })))
+                Ok((
+                    Self {
+                        state: JsonSinkState::Prepared {
+                            sink,
+                            chunk_bytes: policy.chunk_bytes.get(),
+                        },
+                    },
+                    Some(JsonWitness {
+                        receiver,
+                        mapper,
+                        cleanup: carrier,
+                    }),
+                ))
             }
         }
     }
 }
 impl effect::JsonWriterSink for NativeJsonSink {
+    /// Writes chunks to the selected channel and propagates delivery refusal.
     fn write(&mut self, bytes: &[u8]) -> Result<(), effect::SchemaIssue> {
         match &mut self.state {
             JsonSinkState::Ordinary(state) => {
-                let sender = state.sender.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone().ok_or_else(json_sink_issue)?;
+                let sender = state
+                    .sender
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .clone()
+                    .ok_or_else(json_sink_issue)?;
                 for chunk in bytes.chunks(state.policy.chunk_bytes.get()) {
                     let (accepted, wait) = oneshot::channel();
-                    sender.blocking_send(Delivery { frame: Frame::data(Bytes::copy_from_slice(chunk)), accepted }).map_err(|_| json_sink_issue())?;
+                    sender
+                        .blocking_send(Delivery {
+                            frame: Frame::data(Bytes::copy_from_slice(chunk)),
+                            accepted,
+                        })
+                        .map_err(|_| json_sink_issue())?;
                     wait.blocking_recv().map_err(|_| json_sink_issue())?;
                 }
             }
             JsonSinkState::Prepared { sink, chunk_bytes } => {
-                for chunk in bytes.chunks(*chunk_bytes) { sink.write_chunk(chunk).map_err(|()| json_sink_issue())?; }
+                for chunk in bytes.chunks(*chunk_bytes) {
+                    sink.write_chunk(chunk).map_err(|()| json_sink_issue())?;
+                }
             }
         }
         Ok(())
     }
-    fn finish(&mut self) -> Result<(), effect::SchemaIssue> { Ok(()) }
+    /// Reports codec-side completion after the writes have been accepted.
+    fn finish(&mut self) -> Result<(), effect::SchemaIssue> {
+        Ok(())
+    }
 }
 /// Typed schema failure for a disconnected/closed checked native JSON destination.
-fn json_sink_issue() -> effect::SchemaIssue {
+const fn json_sink_issue() -> effect::SchemaIssue {
     effect::SchemaIssue::new(effect::SchemaIssueKind::InvalidDefinition)
 }
 
@@ -935,7 +1431,7 @@ impl HttpBody for TrailerBody {
         if !self.ended {
             match Pin::new(&mut self.body).poll_frame(cx) {
                 Poll::Ready(None) => self.ended = true,
-                frame @ Poll::Ready(_) | frame @ Poll::Pending => return frame,
+                frame @ (Poll::Ready(_) | Poll::Pending) => return frame,
             }
         }
         match self.trailers.take() {
@@ -955,7 +1451,7 @@ impl HttpBody for TrailerBody {
     }
 }
 /// Preserve finite/opaque trailer ownership through the same completion wrapper.
-pub(crate) fn with_trailers(body: Body, trailers: HeaderMap) -> Body {
+pub fn with_trailers(body: Body, trailers: HeaderMap) -> Body {
     if trailers.is_empty() {
         body
     } else {

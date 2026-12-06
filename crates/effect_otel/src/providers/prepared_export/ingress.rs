@@ -13,14 +13,20 @@ use std::fmt;
 use std::sync::Arc;
 use std::time::Duration;
 
+/// SDK processor wrapper refusing payloads outside the prepared export ingress envelope.
 pub(super) struct CheckedProcessor<P> {
+    /// Wrapped SDK processor receiving only payloads accepted by ingress checks.
     pub(super) processor: P,
+    /// Shared prepared export admission and callback capability.
     pub(super) export: Arc<PreparedExport>,
+    /// Maximum packed byte demand permitted for one signal record.
     pub(super) record_bytes: Bytes,
+    /// Maximum nested native log-body depth admitted by ingress checks.
     pub(super) log_depth: u8,
 }
 
 impl<P> fmt::Debug for CheckedProcessor<P> {
+    /// Format this adapter value while preserving its retained diagnostic and ownership state.
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter
             .debug_struct("CheckedProcessor")
@@ -30,10 +36,12 @@ impl<P> fmt::Debug for CheckedProcessor<P> {
 }
 
 impl SpanProcessor for CheckedProcessor<BatchSpanProcessor> {
+    /// Forward span-start notification to the selected SDK processor.
     fn on_start(&self, span: &mut Span, parent: &Context) {
         self.processor.on_start(span, parent);
     }
 
+    /// Validate the completed span against ingress limits before forwarding it to the processor queue.
     fn on_end(&self, span: SpanData) {
         if Remaining(self.record_bytes.get()).span(&span) {
             self.processor.on_end(span);
@@ -42,20 +50,24 @@ impl SpanProcessor for CheckedProcessor<BatchSpanProcessor> {
         }
     }
 
+    /// Flush the wrapped SDK component or acknowledge the synchronous export boundary.
     fn force_flush(&self) -> OTelSdkResult {
         self.processor.force_flush()
     }
 
+    /// Apply the SDK shutdown boundary using the supplied timeout where supported.
     fn shutdown_with_timeout(&self, timeout: Duration) -> OTelSdkResult {
         self.processor.shutdown_with_timeout(timeout)
     }
 
+    /// Replace the resource metadata associated with later SDK exports.
     fn set_resource(&mut self, resource: &Resource) {
         self.processor.set_resource(resource);
     }
 }
 
 impl LogProcessor for CheckedProcessor<BatchLogProcessor> {
+    /// Commit successfully staged fields to the destination, or forward the native log record to the wrapped processor.
     fn emit(&self, record: &mut SdkLogRecord, scope: &InstrumentationScope) {
         if Remaining(self.record_bytes.get()).log(record, scope, self.log_depth) {
             self.processor.emit(record, scope);
@@ -64,18 +76,22 @@ impl LogProcessor for CheckedProcessor<BatchLogProcessor> {
         }
     }
 
+    /// Flush the wrapped SDK component or acknowledge the synchronous export boundary.
     fn force_flush(&self) -> OTelSdkResult {
         self.processor.force_flush()
     }
 
+    /// Apply the SDK shutdown boundary using the supplied timeout where supported.
     fn shutdown_with_timeout(&self, timeout: Duration) -> OTelSdkResult {
         self.processor.shutdown_with_timeout(timeout)
     }
 
+    /// Delegate native log event filtering to the wrapped SDK processor.
     fn event_enabled(&self, level: Severity, target: &str, name: Option<&str>) -> bool {
         self.processor.event_enabled(level, target, name)
     }
 
+    /// Replace the resource metadata associated with later SDK exports.
     fn set_resource(&mut self, resource: &Resource) {
         self.processor.set_resource(resource);
     }
@@ -83,10 +99,11 @@ impl LogProcessor for CheckedProcessor<BatchLogProcessor> {
 
 /// Count inline records, visible vector reserves, and exposed text/payload
 /// lengths. Private SDK allocations and allocator rounding are external.
-struct Remaining(usize);
+struct Remaining(#[doc = "Unconsumed bytes available in the native ingress envelope."] usize);
 
 impl Remaining {
-    fn charge(&mut self, bytes: usize) -> bool {
+    /// Deduct byte demand from the remaining ingress envelope, refusing checked subtraction overflow.
+    const fn charge(&mut self, bytes: usize) -> bool {
         let Some(remaining) = self.0.checked_sub(bytes) else {
             return false;
         };
@@ -94,6 +111,7 @@ impl Remaining {
         true
     }
 
+    /// Charge collection backing capacity against the remaining native ingress envelope.
     fn items<T>(&mut self, values: &Vec<T>) -> bool {
         values
             .capacity()
@@ -101,10 +119,12 @@ impl Remaining {
             .is_some_and(|bytes| self.charge(bytes))
     }
 
+    /// Borrow the active bounded text builder from its selected ownership backing.
     fn text(&mut self, text: Option<&str>) -> bool {
         self.charge(text.map_or(0, str::len))
     }
 
+    /// Charge the span context’s retained trace-state text against the ingress envelope.
     fn context(&mut self, context: &SpanContext) -> bool {
         context.trace_state().into_iter().all(|(name, value)| {
             self.charge(std::mem::size_of::<(String, String)>())
@@ -113,6 +133,7 @@ impl Remaining {
         })
     }
 
+    /// Charge the retained key and scalar or array payload of one native attribute.
     fn attribute(&mut self, attribute: &KeyValue) -> bool {
         self.charge(attribute.key.as_str().len())
             && match &attribute.value {
@@ -132,10 +153,12 @@ impl Remaining {
             }
     }
 
+    /// Borrow admitted native attributes or charge the complete SDK attribute collection at ingress.
     fn attributes(&mut self, attributes: &Vec<KeyValue>) -> bool {
         self.items(attributes) && attributes.iter().all(|attribute| self.attribute(attribute))
     }
 
+    /// Charge instrumentation-scope identity, version, schema URL, and attributes.
     fn scope(&mut self, scope: &InstrumentationScope) -> bool {
         self.charge(scope.name().len())
             && self.text(scope.version())
@@ -145,6 +168,7 @@ impl Remaining {
             })
     }
 
+    /// Check the full completed-span payload, including attributes, events, and links, against the envelope.
     fn span(&mut self, span: &SpanData) -> bool {
         let description = match &span.status {
             Status::Unset | Status::Ok => None,
@@ -168,6 +192,7 @@ impl Remaining {
                 .all(|link| self.context(&link.span_context) && self.attributes(&link.attributes))
     }
 
+    /// Check a native log record and instrumentation scope against the envelope and depth limit.
     fn log(&mut self, record: &SdkLogRecord, scope: &InstrumentationScope, depth: u8) -> bool {
         self.charge(std::mem::size_of::<SdkLogRecord>())
             && self.scope(scope)
@@ -184,6 +209,7 @@ impl Remaining {
             })
     }
 
+    /// Charge nested native log values while enforcing the recursion-depth envelope.
     fn log_value(&mut self, value: &AnyValue, depth: u8) -> bool {
         match value {
             AnyValue::Boolean(_) | AnyValue::Int(_) | AnyValue::Double(_) => true,

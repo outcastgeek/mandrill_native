@@ -57,20 +57,32 @@ impl SignInPolicy for CafeAdmission {
 }
 /// Explicit local customer policy, separate from host drain and cache budgets.
 pub(super) struct CustomerPolicy {
+    /// Maximum selected concurrent customer Identity capacity.
     pub capacity: NonZeroUsize,
+    /// Application-selected data protection key ring for native ticket services.
     pub ring: DataProtectionKeyRing,
+    /// Explicit customer session cookie name.
     pub cookie: String,
+    /// Configured browser origin checked by customer security policy.
     pub origin: String,
+    /// Whether the configured session cookie requires secure transport.
     pub secure: bool,
+    /// Selected session lifetime advertised by native ticket issuance.
     pub session_seconds: NonZeroU64,
+    /// Maximum accepted age for recent-authentication checks.
     pub recent_seconds: i64,
+    /// Explicit iteration setting supplied to the native password hasher.
     pub hash_iterations: u32,
+    /// Selected finite byte ceiling for customer protocol inputs.
     pub bytes: NonZeroUsize,
 }
 /// Concrete application outputs; the native definition stays at its inference boundary.
 pub(super) struct CustomerServices {
+    /// Configured native browser and request security stages.
     pub security: Security<CafeError, Environment>,
+    /// Customer Identity route collection using the selected native services.
     pub routes: Router<CafeError, Environment>,
+    /// Deferred fixture initialization Effect for the example customer account.
     pub fixture: Effect<(), CafeError>,
 }
 /// Acquire the native store and compose real password/session/browser workflows.
@@ -116,7 +128,8 @@ pub(super) async fn configure(
             utc_now: OffsetDateTime::now_utc,
         },
     }?;
-    let backend = identity_store! { prepare_invocations; source: backend, invocations: invocations, };
+    let backend =
+        identity_store! { prepare_invocations; source: backend, invocations: invocations, };
     identity_store! { initialize; backend: backend, }.await?;
     let role_name = NormalizedUserName::parse("CUSTOMER")?;
     if backend
@@ -279,7 +292,8 @@ pub(super) async fn configure(
                     login(LoginInput { user_name: submitted.username, password: submitted.password, persistent: false, lockout_on_failure: true }),
                 }?;
                 if matches!(outcome, LoginOutcome::Completed { .. }) {
-                    Some(identity! { identity: &*accounts, sign_in_cookie(outcome), }?)
+                    let cookie = identity! { identity: &*accounts, sign_in_cookie(outcome), }?;
+                    Some(cookie)
                 } else { None }
             },
             render |cookie| { customer_routes::login_reply(cookie)? },
@@ -310,17 +324,19 @@ pub(super) async fn configure(
                         Ok(user.map(|user| user.id()))
                     },
                 }?;
+                let register_accounts = accounts.clone();
                 let id = match existing {
                     Some(id) => id,
                     None => {
                         let name = effect_try_sync! { once; body { UserName::parse(name) }, on_error |_error| { cafe_error(CafeProblem::Identity(Box::new(IdentityError::Configuration("demo account name")))) }, }?;
-                        identity! {
-                            identity: accounts,
+                        let registered = identity! {
+                            identity: register_accounts,
                             register(RegistrationInput {
                                 user: IdentityUser::with_user_name(name),
                                 password: pickup::DEMO_PASSWORD.to_owned(),
                             }),
-                        }?.id
+                        }?;
+                        registered.id
                     }
                 };
                 identity! {
@@ -352,21 +368,26 @@ pub(super) async fn configure(
             program: sql! { execute; client: sql, statement: create_pickups, },
             map |error| { cafe_error(CafeProblem::Sql(error)) },
         }?;
-        for (name, customer, ticket, drink, cups) in [
-            ("maya", "Maya", 104i64, "Oat latte", 2i64),
-            ("lee", "Lee", 105i64, "Espresso", 1i64),
-        ] {
-            let owner = account(name)?;
-            let insert_pickup = sql! {
-                text("INSERT OR IGNORE INTO cafe_pickups(ticket,customer_id,customer,drink,cups) VALUES(");
-                param(ticket); text(","); param(owner.to_string()); text(","); param(customer);
-                text(","); param(drink); text(","); param(cups); text(")");
-            };
-            effect_map_error! {
-                program: sql! { execute; client: sql, statement: insert_pickup, },
-                map |error| { cafe_error(CafeProblem::Sql(error)) },
-            }?;
-        }
+        let seed = move |name, customer, ticket, drink, cups| -> Effect<(), CafeError> {
+            let sql = sql.clone();
+            let owner = account(name);
+            effect! {
+                let sql = sql.clone();
+                let owner = owner.clone();
+                let owner = owner?;
+                let insert_pickup = sql! {
+                    text("INSERT OR IGNORE INTO cafe_pickups(ticket,customer_id,customer,drink,cups) VALUES(");
+                    param(ticket); text(","); param(owner.to_string()); text(","); param(customer);
+                    text(","); param(drink); text(","); param(cups); text(")");
+                };
+                effect_map_error! {
+                    program: sql! { execute; client: sql, statement: insert_pickup, },
+                    map |error| { cafe_error(CafeProblem::Sql(error)) },
+                }?;
+            }
+        };
+        seed("maya", "Maya", 104i64, "Oat latte", 2i64)?;
+        seed("lee", "Lee", 105i64, "Espresso", 1i64)?;
     };
     Ok(CustomerServices {
         security: selected_security,

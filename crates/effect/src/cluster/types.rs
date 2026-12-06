@@ -24,6 +24,9 @@ impl ClusterEntityType {
     ///
     /// # Returns
     /// Type: `Result<Self, ClusterIdentityError>`.
+    ///
+    /// # Errors
+    /// Returns `ClusterIdentityError::EmptyEntityType` for an empty entity-type identity.
     pub fn new(value: impl Into<Arc<str>>) -> Result<Self, ClusterIdentityError> {
         let value = value.into();
         if value.trim().is_empty() {

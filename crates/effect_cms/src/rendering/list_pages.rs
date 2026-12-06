@@ -15,8 +15,7 @@ use effect_server::Request;
 use crate::definitions::{Registry, ResourceKind, ResourceRouteSet};
 use crate::localization::TranslateKeyFunc;
 use crate::queries::{
-    PAGE_QUERY_PARAM, ResourceListQuery, append_encoded_query, first_non_blank,
-    request_query_map,
+    PAGE_QUERY_PARAM, ResourceListQuery, append_encoded_query, first_non_blank, request_query_map,
 };
 use crate::routing::{RoutePathBuilder, optional_route_path};
 
@@ -30,6 +29,23 @@ use super::list_items::{
 use super::list_vms::{
     ListFiltersVM, ListPageLinkVM, ListPaginationVM, ResourceListPageVM, ResourceListSectionVM,
 };
+
+/// Request, resource and pagination inputs shared by list page builders.
+#[derive(Clone, Copy)]
+pub struct ResourceListPageContext<'a> {
+    /// Request used to resolve the list page.
+    pub request: &'a Request,
+    /// Resource kind being listed.
+    pub kind: &'a ResourceKind,
+    /// Whether management filters are available.
+    pub manage: bool,
+    /// Requested page.
+    pub page: i64,
+    /// Requested page size, or a non-positive value for the configured default.
+    pub page_size: i64,
+    /// Total item count.
+    pub total: i64,
+}
 
 /// One supplied list page state.
 #[derive(Clone, Debug, Default)]
@@ -71,12 +87,7 @@ pub struct ResourceListFrame {
 /// removal and pagination run in that order when the returned effect runs. An
 /// expected rendering failure or absent page yields the empty page value.
 pub fn build_resource_list_frame<E, R>(
-    request: &Request,
-    kind: &ResourceKind,
-    manage: bool,
-    page: i64,
-    page_size: i64,
-    total: i64,
+    context: &ResourceListPageContext<'_>,
     is_logged_in: bool,
     can_create: bool,
     options: FrameBuilderOptions<E, R>,
@@ -85,42 +96,47 @@ where
     E: Send + 'static,
     R: Send + Sync + 'static,
 {
+    let ResourceListPageContext {
+        request,
+        kind,
+        manage,
+        page,
+        page_size,
+        total,
+    } = *context;
     let page_size = if page_size <= 0 {
         options.default_page_size
     } else {
         page_size
     };
-    let queries = options.queries.clone();
+    let queries = options.queries;
     let rendering = options
         .rendering
         .as_ref()
         .and_then(|callbacks| callbacks.list_page.clone());
-    let route_path = options.route_path.clone();
-    let request = request.clone();
+    let route_path = options.route_path;
+    let request = match request.try_clone() {
+        Ok(request) => request,
+        Err(error) => return effect::effect_die! { defect: effect::Defect::from(error), },
+    };
     let kind = kind.clone();
     effect! {
-        let request = request.clone();
         let kind = kind.clone();
         let queries = queries.clone();
         let rendering = rendering.clone();
         let route_path = route_path.clone();
-        let query = match queries.as_ref() {
-            Some(source) => source.list_query::<E, R>(&request, &kind),
-            None => effect_sync! {
-                body { ResourceListQuery::default() }
-            },
-        }?;
-        let mut page_vm = match rendering.as_ref() {
-            Some(source) => {
-                let selected = effect! { either; program: source(&request, &kind, query.clone()), }?;
+        let request = match request.try_clone() { Ok(request) => request, Err(error) => effect::effect_die! { defect: effect::Defect::from(error), }? };
+        let query_program = queries.as_ref().map_or_else(|| effect_sync! {
+            body { ResourceListQuery::default() }
+        }, |source| source.list_query::<E, R>(&request, &kind));
+        let query = query_program?;
+        let render_program = rendering.as_ref().map(|source| source(&request, &kind, query));
+        let mut page_vm = match render_program {
+            Some(program) => {
+                let selected = effect! { either; program: program, }?;
                 match selected {
                     Ok(rendered) => {
-                        let mut rendered = rendered;
-                        if !manage {
-                            rendered.filters = Vec::new();
-                            rendered.filter_state = ListFiltersVM::default();
-                        }
-                        rendered
+                        page_with_management_filters(rendered, manage)
                     }
                     Err(_expected) => ResourceListPageVM::default(),
                 }
@@ -148,12 +164,7 @@ where
 
 /// Build a list page from supplied state.
 pub fn build_resource_list_page<E, R>(
-    request: &Request,
-    kind: &ResourceKind,
-    manage: bool,
-    page: i64,
-    page_size: i64,
-    total: i64,
+    context: &ResourceListPageContext<'_>,
     state: ResourceListPageState,
     options: PageBuilderOptions<E, R>,
 ) -> Effect<ResourceListPageVM, E, R>
@@ -161,22 +172,35 @@ where
     E: Send + 'static,
     R: Send + Sync + 'static,
 {
+    let ResourceListPageContext {
+        request,
+        kind,
+        manage,
+        page,
+        page_size,
+        total,
+    } = *context;
     let frames = options.frames;
-    let request = request.clone();
+    let request = match request.try_clone() {
+        Ok(request) => request,
+        Err(error) => return effect::effect_die! { defect: effect::Defect::from(error), },
+    };
     let kind = kind.clone();
     effect! {
-        let request = request.clone();
         let kind = kind.clone();
         let frames = frames.clone();
         let state = state.clone();
         let route_path = frames.route_path.clone();
+        let request = match request.try_clone() { Ok(request) => request, Err(error) => effect::effect_die! { defect: effect::Defect::from(error), }? };
         let frame = build_resource_list_frame(
-            &request,
-            &kind,
-            manage,
-            page,
-            page_size,
-            total,
+            &ResourceListPageContext {
+                request: &request,
+                kind: &kind,
+                manage,
+                page,
+                page_size,
+                total,
+            },
             state.is_logged_in,
             state.can_create,
             frames,
@@ -198,12 +222,7 @@ where
 
 /// Build a definition-aware list page.
 pub fn build_definition_list_page<E, R>(
-    request: &Request,
-    kind: &ResourceKind,
-    manage: bool,
-    page: i64,
-    page_size: i64,
-    total: i64,
+    context: &ResourceListPageContext<'_>,
     state: ResourceListPageState,
     options: DefinitionResourcePageBuilderOptions<E, R>,
 ) -> Effect<ResourceListPageVM, E, R>
@@ -211,26 +230,44 @@ where
     E: Send + 'static,
     R: Send + Sync + 'static,
 {
-    let request = request.clone();
+    let ResourceListPageContext {
+        request,
+        kind,
+        manage,
+        page,
+        page_size,
+        total,
+    } = *context;
+    let request = match request.try_clone() {
+        Ok(request) => request,
+        Err(error) => return effect::effect_die! { defect: effect::Defect::from(error), },
+    };
     let kind = kind.clone();
     effect! {
-        let request = request.clone();
         let kind = kind.clone();
         let options = options.clone();
         let mut state = state.clone();
-        if state.seo_view.is_none()
-            && let Some(resolve) = options.list_seo.as_ref()
-        {
-            state.seo_view = resolve(&request, &kind)?;
-        }
+        let request = match request.try_clone() { Ok(request) => request, Err(error) => effect::effect_die! { defect: effect::Defect::from(error), }? };
+        let pending_seo = match (state.seo_view.is_none(), options.list_seo.as_ref()) {
+            (true, Some(resolve)) => Some(resolve(&request, &kind)),
+            _ => None,
+        };
+        let current_seo = state.seo_view.clone();
+        let seo_view = match pending_seo {
+            Some(resolve) => resolve?,
+            None => current_seo,
+        };
+        state.seo_view = seo_view;
         apply_list_hreflangs(&state.seo_view, &request, &kind, manage, &options)?;
         build_resource_list_page(
-            &request,
-            &kind,
-            manage,
-            page,
-            page_size,
-            total,
+            &ResourceListPageContext {
+                request: &request,
+                kind: &kind,
+                manage,
+                page,
+                page_size,
+                total,
+            },
             state,
             options.pages,
         )?
@@ -257,18 +294,21 @@ where
     let Some(view) = seo_view.shared_handle() else {
         return effect_sync! { body { () } };
     };
-    let request = request.clone();
+    let request = match request.try_clone() {
+        Ok(request) => request,
+        Err(error) => return effect::effect_die! { defect: effect::Defect::from(error), },
+    };
     let kind = kind.clone();
     let route_set = options.route_set.clone();
     let hreflang_path = options.hreflang_path.clone();
     let hreflangs_for_path = options.hreflangs_for_path.clone();
     effect! {
         let view = view.clone();
-        let request = request.clone();
         let kind = kind.clone();
         let route_set = route_set.clone();
         let hreflang_path = hreflang_path.clone();
         let hreflangs_for_path = hreflangs_for_path.clone();
+        let request = match request.try_clone() { Ok(request) => request, Err(error) => effect::effect_die! { defect: effect::Defect::from(error), }? };
         let empty = effect! {
             either;
             program: effect_ref! {
@@ -287,12 +327,12 @@ where
             let route = route_set(&kind, manage).list;
             if !route.trim().is_empty() {
                 let hreflangs = hreflangs_for_path(&request, &hreflang_path(&route));
-                let _ = effect_ref! {
+                let () = effect_ref! {
                     in_place;
                     reference: view.clone(),
                     modify: move |props| {
                         if props.hreflangs.is_empty() {
-                            props.hreflangs = hreflangs.clone();
+                            props.hreflangs.clone_from(&hreflangs);
                         }
                     },
                 }?;
@@ -303,13 +343,8 @@ where
 
 /// Build a definition-aware list page from supplied items.
 pub fn build_definition_list_page_with_items<E, R>(
-    request: &Request,
+    context: &ResourceListPageContext<'_>,
     resources: Arc<dyn Registry + Send + Sync>,
-    kind: &ResourceKind,
-    manage: bool,
-    page: i64,
-    page_size: i64,
-    total: i64,
     items: Vec<ResourceListItemState>,
     highlight_leading: bool,
     state: ResourceListPageState,
@@ -320,21 +355,32 @@ where
     E: Send + 'static,
     R: Send + Sync + 'static,
 {
-    let request = request.clone();
+    let ResourceListPageContext {
+        request,
+        kind,
+        manage,
+        page,
+        page_size,
+        total,
+    } = *context;
+    let request = match request.try_clone() {
+        Ok(request) => request,
+        Err(error) => return effect::effect_die! { defect: effect::Defect::from(error), },
+    };
     let kind = kind.clone();
     effect! {
-        let request = request.clone();
         let kind = kind.clone();
         let resources = Arc::clone(&resources);
         let items = items.clone();
         let translate_key = translate_key.clone();
         let options = options.clone();
         let kind_for_sections = kind.clone();
-        let request_for_sections = request.clone();
         let resources_for_sections = Arc::clone(&resources);
-        let items_for_sections = items.clone();
+        let items_for_sections = items;
         let translate_for_sections = translate_key.clone();
         let state = state.clone();
+        let request = match request.try_clone() { Ok(request) => request, Err(error) => effect::effect_die! { defect: effect::Defect::from(error), }? };
+        let request_for_sections = match request.try_clone() { Ok(request) => request, Err(error) => effect::effect_die! { defect: effect::Defect::from(error), }? };
         let sections = effect_sync! {
             body {
                 let list_state = ResourceListState {
@@ -360,12 +406,14 @@ where
         let mut state = state;
         state.sections = sections;
         build_definition_list_page(
-            &request,
-            &kind,
-            manage,
-            page,
-            page_size,
-            total,
+            &ResourceListPageContext {
+                request: &request,
+                kind: &kind,
+                manage,
+                page,
+                page_size,
+                total,
+            },
             state,
             options,
         )?
@@ -374,7 +422,11 @@ where
 
 /// Resolve the requested page from an offset and page size.
 #[must_use]
-pub fn resource_list_current_page(offset: i64, page_size: i64, fallback_page_size: i64) -> i64 {
+pub const fn resource_list_current_page(
+    offset: i64,
+    page_size: i64,
+    fallback_page_size: i64,
+) -> i64 {
     let page_size = if page_size <= 0 {
         fallback_page_size
     } else {
@@ -383,7 +435,7 @@ pub fn resource_list_current_page(offset: i64, page_size: i64, fallback_page_siz
     if page_size <= 0 || offset <= 0 {
         return 1;
     }
-    offset / page_size + 1
+    (offset / page_size).saturating_add(1)
 }
 
 /// Build the pagination value with clamped page and query-preserving links.
@@ -457,4 +509,13 @@ fn calc_total_pages(total: i64, page_size: i64) -> i64 {
     } else {
         pages.max(1)
     }
+}
+
+fn page_with_management_filters(rendered: ResourceListPageVM, manage: bool) -> ResourceListPageVM {
+    let mut rendered = rendered;
+    if !manage {
+        rendered.filters = Vec::new();
+        rendered.filter_state = ListFiltersVM::default();
+    }
+    rendered
 }

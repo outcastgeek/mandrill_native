@@ -8,6 +8,7 @@ use std::process::{Command, Output};
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+/// Counter making temporary compiler fixture directories distinct within this process.
 static SEQUENCE: AtomicUsize = AtomicUsize::new(0);
 /// A successful mandatory check validates metadata once before downstream probes.
 static METADATA: OnceLock<Result<(PathBuf, Vec<PathBuf>), String>> = OnceLock::new();
@@ -54,15 +55,21 @@ fn validated_metadata(root: &Path) -> io::Result<(PathBuf, Vec<PathBuf>)> {
     Ok((artifact, directories))
 }
 
+/// Borrowed fields from one Cargo JSON message used to locate Effect metadata.
 #[derive(Default)]
 struct CargoMessage<'a> {
+    /// Decoded Cargo message kind distinguishing artifacts from diagnostics.
     reason: Option<Cow<'a, str>>,
+    /// Raw JSON manifest path retained until the message is selected.
     manifest: Option<&'a str>,
+    /// Raw JSON target description used to require the Effect library target.
     target: Option<&'a str>,
+    /// Raw JSON artifact filename array from the selected Cargo message.
     filenames: Option<&'a str>,
 }
 
 impl<'a> CargoMessage<'a> {
+    /// Extract relevant fields from a Cargo JSON line while tolerating non-JSON progress output.
     fn parse(line: &'a str) -> io::Result<Self> {
         let mut message = Self::default();
         if !line.trim_start().starts_with('{') {
@@ -81,6 +88,7 @@ impl<'a> CargoMessage<'a> {
         Ok(message)
     }
 
+    /// Check that an artifact describes the Effect library from the expected manifest.
     fn effect_library(&self, manifest: &Path) -> io::Result<bool> {
         let Some(target) = self.target else {
             return Ok(false);
@@ -106,6 +114,7 @@ impl<'a> CargoMessage<'a> {
     }
 }
 
+/// Retain Cargo compiler-message output, falling back to complete stdout when none exists.
 fn compiler_diagnostics(output: &str) -> Cow<'_, str> {
     let messages = output
         .lines()
@@ -162,10 +171,12 @@ fn cargo_artifacts(output: &str, manifest: &Path) -> io::Result<(PathBuf, Vec<Pa
     Ok((artifact, directories))
 }
 
+/// Construct the fixture parser's malformed-Cargo-JSON error.
 fn bad_json() -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, "invalid Cargo JSON metadata")
 }
 
+/// Visit an object's JSON fields while preserving each value's encoded slice.
 fn json_fields<'a>(
     input: &'a str,
     mut visit: impl FnMut(&str, &'a str) -> io::Result<()>,
@@ -186,6 +197,7 @@ fn json_fields<'a>(
     }
 }
 
+/// Decode a JSON array whose elements must all be strings.
 fn json_text_array(input: &str) -> io::Result<Vec<Cow<'_, str>>> {
     let mut input = input.trim();
     json_punctuation(&mut input, '[')?;
@@ -202,6 +214,7 @@ fn json_text_array(input: &str) -> io::Result<Vec<Cow<'_, str>>> {
     }
 }
 
+/// Require and consume the expected JSON delimiter after whitespace.
 fn json_punctuation(input: &mut &str, expected: char) -> io::Result<()> {
     *input = input
         .strip_prefix(expected)
@@ -210,6 +223,7 @@ fn json_punctuation(input: &mut &str, expected: char) -> io::Result<()> {
     Ok(())
 }
 
+/// Find a complete JSON string while respecting escaped quote boundaries.
 fn take_json_string<'a>(input: &mut &'a str) -> io::Result<&'a str> {
     let body = input.strip_prefix('"').ok_or_else(bad_json)?;
     let mut escaped = false;
@@ -273,6 +287,7 @@ fn take_json_value<'a>(input: &mut &'a str) -> io::Result<&'a str> {
     Ok(value)
 }
 
+/// Decode a JSON string, borrowing the original contents when no escapes occur.
 fn json_text(quoted: &str) -> io::Result<Cow<'_, str>> {
     let text = quoted
         .strip_prefix('"')
@@ -321,6 +336,7 @@ fn json_text(quoted: &str) -> io::Result<Cow<'_, str>> {
     }
 }
 
+/// Decode one four-digit JSON Unicode escape unit.
 fn unicode_unit(input: &mut &str) -> io::Result<u16> {
     let (unit, rest) = input.split_at_checked(4).ok_or_else(bad_json)?;
     if !unit.bytes().all(|byte| byte.is_ascii_hexdigit()) {
@@ -330,6 +346,7 @@ fn unicode_unit(input: &mut &str) -> io::Result<u16> {
     u16::from_str_radix(unit, 16).map_err(|_| bad_json())
 }
 
+/// Verify Cargo metadata selection decodes escaped artifact and dependency paths exactly.
 #[test]
 #[cfg(unix)]
 fn cargo_artifact_decodes_exact_paths() -> io::Result<()> {
@@ -356,6 +373,7 @@ fn cargo_artifact_decodes_exact_paths() -> io::Result<()> {
     Ok(())
 }
 
+/// Verify multiple candidate metadata artifacts are rejected instead of selected arbitrarily.
 #[test]
 #[cfg(unix)]
 fn cargo_artifact_rejects_ambiguous_metadata() {
@@ -367,6 +385,7 @@ fn cargo_artifact_rejects_ambiguous_metadata() {
     assert!(error.to_string().contains("ambiguous"));
 }
 
+/// Verify failed Cargo checks retain the compiler messages needed to diagnose fixtures.
 #[test]
 fn cargo_artifact_preserves_compiler_diagnostics() {
     let diagnostic = r#"{ "message": { "rendered": "diagnostic with ] and \"" }, "\u0072eason": "compiler-message" }"#;
@@ -383,6 +402,7 @@ fn metadata(root: &Path) -> io::Result<PathBuf> {
     build_artifacts(root).map(|(metadata, _)| metadata)
 }
 
+/// Collect dependency search directories accompanying the selected metadata artifact.
 fn dependency_directories(root: &Path) -> io::Result<Vec<PathBuf>> {
     build_artifacts(root).map(|(_, directories)| directories)
 }
@@ -458,6 +478,7 @@ fn reject(body: &str) -> io::Result<()> {
     Ok(())
 }
 
+/// Require generated Effect blocks and native callbacks to compile through the mandatory wrapper.
 #[test]
 fn generated_blocks_and_native_callbacks_pass() -> io::Result<()> {
     let result = compile(
@@ -525,6 +546,7 @@ fn main() {
     Ok(())
 }
 
+/// Require callback inference to preserve collection, tuple and borrowed environment types.
 #[test]
 fn operator_callbacks_infer_collections_tuples_and_borrowed_environments() -> io::Result<()> {
     let result = compile(
@@ -564,6 +586,7 @@ struct Outer;
     Ok(())
 }
 
+/// Require resolved constructor enforcement through aliases, reexports, UFCS and function references.
 #[test]
 fn aliases_reexports_ufcs_and_callable_references_fail() -> io::Result<()> {
     for body in [
@@ -572,12 +595,14 @@ fn aliases_reexports_ufcs_and_callable_references_fail() -> io::Result<()> {
         "mod facade { pub use fx::Effect as Program; } fn main() { let _: facade::Program<u8, ()> = facade::Program::sync(|| 1); }",
         "fn main() { let _: fx::Effect<u8, ()> = <fx::Effect<u8, ()>>::sync(|| 1); }",
         "fn main() { let make = fx::Effect::<u8, ()>::sync; let _ = make(|| 1); }",
+        "fn raw(storage: &fx::EffectConstruction<(), ()>, execution: &fx::PreparedScopedExecution<()>) -> fx::Effect<u8, ()> { let make = fx::Scope::<()>::scoped::<u8, ()>; make(storage, execution, |_| fx::effect_sync! { body: || 1u8, }) } fn main() {}",
     ] {
         reject(body)?;
     }
     Ok(())
 }
 
+/// Require method chains and handwritten constructor expressions inside macro inputs to fail.
 #[test]
 fn method_chains_and_handwritten_macro_inputs_fail() -> io::Result<()> {
     reject(
@@ -608,6 +633,7 @@ fn method_chains_and_handwritten_macro_inputs_fail() -> io::Result<()> {
     Ok(())
 }
 
+/// Require consumer trait implementations to remain outside reviewed kernel exemptions.
 #[test]
 fn consumer_trait_impl_cannot_borrow_the_kernel_exemption() -> io::Result<()> {
     reject(
@@ -639,6 +665,7 @@ fn generic_default_helper_cannot_hide_a_native_builder() -> io::Result<()> {
     Ok(())
 }
 
+/// Require lazy codec construction to use the DSL while permitting unrelated lazy values.
 #[test]
 fn lazy_codec_uses_the_dsl_without_banning_ordinary_lazy_values() -> io::Result<()> {
     let positive = compile(
@@ -662,6 +689,7 @@ fn lazy_codec_uses_the_dsl_without_banning_ordinary_lazy_values() -> io::Result<
     )
 }
 
+/// Require codec callbacks to infer borrowed data and owned context without erasure.
 #[test]
 fn codec_callbacks_infer_borrowed_values_and_owned_contexts() -> io::Result<()> {
     let result = compile(
@@ -711,6 +739,7 @@ fn decode(text: &String) -> Result<usize, fx::SchemaIssue> { Ok(text.len()) }
     Ok(())
 }
 
+/// Require exact procedural macro identity rather than trusting an export's spelling.
 #[test]
 fn same_named_procedural_macro_cannot_claim_native_export_identity() -> io::Result<()> {
     let directory =
@@ -760,15 +789,36 @@ fn same_named_procedural_macro_cannot_claim_native_export_identity() -> io::Resu
     Ok(())
 }
 
+/// Require native construction exemptions to belong to the reviewed inherent caller.
 #[test]
 fn native_machine_permission_requires_the_reviewed_inherent_caller() -> io::Result<()> {
     // These minimal local declarations exercise compiler identities and caller
     // ownership only. Downstream DSL tests above use actual Effect metadata.
+    /// Fixture mimicking native machine paths to probe exact inherent-caller enforcement.
     const NATIVE: &str = r#"
         mod program { pub struct Effect; impl Effect { pub fn new() -> Self { Self } } }
         mod cache { pub struct Cache; impl Cache {
             pub fn get_observed() -> crate::program::Effect { crate::program::Effect::new() }
             pub fn make_with_options() -> crate::program::Effect { crate::program::Effect::new() }
+            fn lookup_effect() -> crate::program::Effect { crate::program::Effect::new() }
+        } }
+        mod fiber { pub struct Fiber; impl Fiber {
+            fn observation() -> crate::program::Effect { crate::program::Effect::new() }
+        } }
+        mod schedule { pub struct Schedule; impl Schedule {
+            pub fn new() -> Self { Self }
+            pub(crate) fn policy_in<T>(_: T) -> Self { Self::new() }
+            fn up_to_in() -> Self { Self::policy_in(()) }
+            fn jitter_in() -> Self { Self::policy_in(()) }
+            fn intersect_in() -> Self { Self::policy_in(()) }
+        } }
+        mod internal { pub mod workflow {
+            pub struct Workflow;
+            impl Workflow { fn execute() { complete_exit(); } }
+            fn complete_exit() {}
+            pub(crate) fn bind_in_run() {}
+            fn bind_operation() { bind_in_run(); }
+            fn bind_operation_in() { bind_in_run(); }
         } }
         fn main() {}
     "#;
@@ -795,6 +845,9 @@ fn native_machine_permission_requires_the_reviewed_inherent_caller() -> io::Resu
         "trait Recipe { fn get_observed(); } impl Recipe for cache::Cache { fn get_observed() { let _ = program::Effect::new(); } }",
         "impl cache::Cache { fn ordinary() { let _ = program::Effect::new(); } }",
         "impl cache::Cache { fn from_helper() { let _ = program::Effect::new(); } }",
+        "impl fiber::Fiber { fn unrelated_observation() { let _ = program::Effect::new(); } }",
+        "impl schedule::Schedule { fn unrelated_policy() { let _ = Self::policy_in(()); } }",
+        "fn unrelated_bind() { internal::workflow::bind_in_run(); }",
         "#[cfg(test)] mod verification { struct Cache; impl Cache { fn make_with_options() { let _ = crate::program::Effect::new(); } } }",
         "#[cfg(test)] mod verification { struct Effect; impl Effect { fn sync() { let _ = crate::program::Effect::new(); } } }",
     ] {
@@ -809,6 +862,7 @@ fn native_machine_permission_requires_the_reviewed_inherent_caller() -> io::Resu
             String::from_utf8_lossy(&negative.stderr)
         );
     }
+    /// Fixture probing whether handwritten release construction can claim kernel permission.
     const RELEASE: &str = r#"
         mod program { pub struct Effect<A = ()>(pub std::marker::PhantomData<A>); }
         mod resource {
@@ -868,6 +922,7 @@ fn native_machine_permission_requires_the_reviewed_inherent_caller() -> io::Resu
         "{}",
         String::from_utf8_lossy(&negative.stderr)
     );
+    /// Fixture probing whether a handwritten reusable bridge can claim kernel permission.
     const BRIDGE: &str = r#"
         mod program { pub struct Effect; impl Effect {
             pub fn new() -> Self { Self }
@@ -891,6 +946,7 @@ fn native_machine_permission_requires_the_reviewed_inherent_caller() -> io::Resu
     );
     assert!(String::from_utf8_lossy(&negative.stderr).contains("manual DSL construction through"));
 
+    /// Fixture probing handwritten workflow construction across the kernel boundary.
     const WORKFLOW: &str = r#"
         mod internal { pub mod workflow {
             pub struct Workflow;
@@ -930,6 +986,7 @@ fn native_machine_permission_requires_the_reviewed_inherent_caller() -> io::Resu
         );
     }
 
+    /// Fixture probing handwritten atom factory construction across the kernel boundary.
     const FACTORY: &str = r#"
         mod reactivity { pub mod atom_program {
             pub struct AtomProgram;
@@ -962,6 +1019,7 @@ fn native_machine_permission_requires_the_reviewed_inherent_caller() -> io::Resu
         );
     }
 
+    /// Fixture probing handwritten owned Effect factory construction across the kernel boundary.
     const OWNED_FACTORY: &str = r#"
         mod program {
             pub struct Effect;
@@ -1012,6 +1070,7 @@ fn native_machine_permission_requires_the_reviewed_inherent_caller() -> io::Resu
         );
     }
 
+    /// Fixture probing handwritten binding dispatch across reviewed kernel boundaries.
     const DISPATCH: &str = r#"
         mod program { pub struct Effect; }
         mod internal { pub mod workflow {
@@ -1052,6 +1111,7 @@ fn native_machine_permission_requires_the_reviewed_inherent_caller() -> io::Resu
             String::from_utf8_lossy(&negative.stderr)
         );
     }
+    /// Fixture probing handwritten empty schema-builder construction.
     const EMPTY_BUILDER: &str = r#"
         mod schema { pub mod schema_builder {
             pub struct RecordBuilder;
@@ -1081,6 +1141,7 @@ fn native_machine_permission_requires_the_reviewed_inherent_caller() -> io::Resu
             String::from_utf8_lossy(&negative.stderr)
         );
     }
+    /// Fixture probing handwritten lazy codec construction through its resolved identity.
     const LAZY_CODEC: &str = "mod schema { pub mod codec { pub struct Codec; pub struct PureCodec; } } fn main() { let _ = std::sync::LazyLock::new(|| String::from(\"ordinary\")); }";
     let positive = compile_crate(LAZY_CODEC, "effect")?;
     assert!(
@@ -1112,6 +1173,7 @@ fn native_machine_permission_requires_the_reviewed_inherent_caller() -> io::Resu
     Ok(())
 }
 
+/// Require wrapper enforcement to survive caller-supplied lint-level command-line options.
 #[test]
 fn command_line_options_cannot_weaken_construction_enforcement() -> io::Result<()> {
     let body = "mod program { pub struct Effect; impl Effect { pub fn new() -> Self { Self } } } fn main() { let _ = program::Effect::new(); }";
@@ -1169,6 +1231,7 @@ fn command_line_options_cannot_weaken_construction_enforcement() -> io::Result<(
     Ok(())
 }
 
+/// Schema fixture used to compare generated lowering against handwritten builder input.
 const SCHEMA: &str = r#"
 struct Record { value: String }
 fn policy() -> fx::ParsePolicy {
@@ -1178,6 +1241,7 @@ fn policy() -> fx::ParsePolicy {
 }
 "#;
 
+/// Accept generated schema construction and reject handwritten builder calls inside its input.
 #[test]
 fn generated_schema_passes_but_its_handwritten_builder_input_fails() -> io::Result<()> {
     let positive = format!(
@@ -1194,6 +1258,7 @@ fn generated_schema_passes_but_its_handwritten_builder_input_fails() -> io::Resu
     ))
 }
 
+/// Require the construction lint to remain mandatory despite local allow attributes.
 #[test]
 fn allow_cannot_weaken_the_required_lint() -> io::Result<()> {
     let result = compile(
@@ -1322,6 +1387,142 @@ fn changed_policy_rechecks_a_cached_consumer() -> io::Result<()> {
     Ok(())
 }
 
+/// Require reviewed domain lowerings to pass and handwritten constructor equivalents to fail.
+#[test]
+fn domain_lowerings_reject_handwritten_constructors() -> io::Result<()> {
+    let generated = compile(
+        r#"
+        use fx::{Annotations, Effect, EffectConstruction, PreparedScopePool};
+        fn generated_span<R: fx::HasTracer + fx::HasClock + Send + Sync + 'static>(
+            storage: &EffectConstruction<R, ()>,
+            source: Effect<u8, (), R>,
+        ) {
+            let _: Effect<u8, (), R> = fx::span! {
+                storage: storage, name: "stored", annotations: Annotations::default(),
+                effect: source.clone(),
+            };
+            let _: Effect<u8, (), R> = fx::span! {
+                name: "ordinary", annotations: Annotations::default(), effect: source,
+            };
+        }
+        fn generated_service(
+            storage: &EffectConstruction<(), ()>,
+            scopes: &PreparedScopePool<()>,
+        ) {
+            fn returned(value: u8) -> Effect<u8, ()> {
+                fx::effect_sync! { once; body: move || value, }
+            }
+            let _: Effect<u8, ()> = fx::service! {
+                storage: storage, scopes: scopes, select: |_: &()| 1u8,
+                run |chosen| { *chosen },
+            };
+            let _: Effect<u8, ()> = fx::service! {
+                storage: storage, handle: 2u8,
+                run: returned,
+            };
+            let _: Effect<u8, ()> = fx::service! {
+                select: |_: &()| 1u8,
+                run: returned,
+            };
+            let _: Effect<u8, ()> = fx::service! {
+                handle: 2u8,
+                run: returned,
+            };
+        }
+        use fx::{Cache, CacheOptions, CachePolicy, HasClock, HasTaskSpawner, Scope, SharedValue};
+        use fx::reactivity::{Atom, AtomError, AtomId, AtomMemory, AtomReadContext, AtomRegistry};
+        fn cache<R: HasClock + HasTaskSpawner + Send + Sync + 'static>(
+            storage: &EffectConstruction<R, SharedValue<()>>, scope: Scope<SharedValue<()>>,
+            config: CachePolicy<u8, ()>, options: CacheOptions<u8, ()>,
+            load: impl Fn(&u8) -> Effect<u8, (), R> + Send + Sync + 'static,
+        ) -> Effect<Cache<u8, u8, ()>, SharedValue<()>, R> {
+            fx::cache! { storage: storage, scope: scope, config: config, options: options, load: load, }
+        }
+        fn derived(
+            registry: AtomRegistry, id: AtomId, memory: &AtomMemory<u8, (), ()>,
+            evaluate: impl Fn(AtomReadContext) -> Effect<u8, ()> + Send + Sync + 'static,
+        ) -> Result<Atom<u8, (), ()>, AtomError<()>> {
+            fx::reactive_derived! { registry: registry, id: id, memory: memory, evaluate: evaluate, }
+        }
+        fn main() {}
+        "#,
+    )?;
+    assert!(
+        generated.status.success(),
+        "{}",
+        String::from_utf8_lossy(&generated.stderr)
+    );
+    for expression in [
+        r#"source.with_span_with_storage(storage, "manual")"#,
+        r#"source.with_span("manual")"#,
+        "source.annotate_with_storage(storage, fx::Annotations::default())",
+        "source.annotate(fx::Annotations::default())",
+    ] {
+        reject(&format!(
+            r#"
+            use fx::{{Effect, EffectConstruction, HasClock, HasTracer}};
+            fn handwritten<R: HasClock + HasTracer + Send + Sync + 'static>(
+                storage: &EffectConstruction<R, ()>,
+                source: Effect<u8, (), R>,
+            ) -> Effect<u8, (), R> {{
+                {expression}
+            }}
+            fn main() {{}}
+            "#
+        ))?;
+    }
+    for expression in [
+        "source.flat_map_with_storage(storage, returned)",
+        "source.flat_map(returned)",
+        "fx::Effect::service_with_storage(storage, |_: &()| 1u8)",
+        "fx::Effect::service(|_: &()| 1u8)",
+        "fx::Effect::sync_once_with_storage(storage, || 1u8)",
+        "fx::Effect::sync_once(|| 1u8)",
+        "fx::ServiceBody::select(storage, scopes, source, |(): ()| (), |v, _, _, _| returned(v))",
+    ] {
+        reject(&format!(
+            r#"
+            use fx::{{Effect, EffectConstruction, PreparedScopePool}};
+            fn returned(value: u8) -> Effect<u8, ()> {{
+                fx::effect_sync! {{ once; body: move || value, }}
+            }}
+            fn handwritten(
+                storage: &EffectConstruction<(), ()>,
+                scopes: &PreparedScopePool<()>,
+                source: Effect<u8, ()>,
+            ) -> Effect<u8, ()> {{
+                {expression}
+            }}
+            fn main() {{}}
+            "#
+        ))?;
+    }
+    reject(r#"
+        use fx::{Cache, CacheOptions, CachePolicy, Effect, EffectConstruction, HasClock, HasTaskSpawner, Scope, SharedValue};
+        fn handwritten<R: HasClock + HasTaskSpawner + Send + Sync + 'static>(
+            storage: &EffectConstruction<R, SharedValue<()>>, scope: Scope<SharedValue<()>>,
+            config: CachePolicy<u8, ()>, options: CacheOptions<u8, ()>,
+            load: impl Fn(&u8) -> Effect<u8, (), R> + Send + Sync + 'static,
+        ) -> Effect<Cache<u8, u8, ()>, SharedValue<()>, R> {
+            Cache::make_borrowed_with_storage(storage, scope, config, options, load)
+        }
+        fn main() {}
+    "#)?;
+    reject(r#"
+        use fx::Effect;
+        use fx::reactivity::{Atom, AtomError, AtomId, AtomMemory, AtomReadContext, AtomRegistry};
+        fn handwritten(
+            registry: AtomRegistry, id: AtomId, memory: &AtomMemory<u8, (), ()>,
+            evaluate: impl Fn(AtomReadContext) -> Effect<u8, ()> + Send + Sync + 'static,
+        ) -> Result<Atom<u8, (), ()>, AtomError<()>> {
+            Atom::new_with_memory(registry, id, evaluate, memory)
+        }
+        fn main() {}
+    "#)?;
+    Ok(())
+}
+
+/// Require prepared consumer syntax to preserve renamed facades and native callback boundaries.
 #[test]
 fn prepared_consumer_forms_keep_renamed_and_native_boundaries() -> io::Result<()> {
     let result = compile(
@@ -1386,6 +1587,7 @@ fn prepared_consumer_forms_keep_renamed_and_native_boundaries() -> io::Result<()
     Ok(())
 }
 
+/// Require invalid prepared units, ownership selections and callback forms to fail compilation.
 #[test]
 fn prepared_consumer_forms_reject_invalid_units_ownership_and_callbacks() -> io::Result<()> {
     for (body, diagnostic) in [
@@ -1439,5 +1641,41 @@ fn prepared_consumer_forms_reject_invalid_units_ownership_and_callbacks() -> io:
             "expected {diagnostic:?}: {stderr}"
         );
     }
+    Ok(())
+}
+
+/// Require admitted Exit mapping to preserve borrowed callback inputs and single-use ownership.
+#[test]
+fn admitted_exit_mapper_modes_preserve_borrowed_callbacks_and_affine_ownership() -> io::Result<()> {
+    let result = compile(r#"
+use fx::{Exit, PreparedCleanupConfig};
+use fx::memory::MemoryError;
+fn mapped(cleanup: &PreparedCleanupConfig<u16>, outcome: Exit<String,u8>, seen: &std::cell::Cell<u8>) -> Result<Exit<String,u16>,MemoryError> {
+    let mapper = fx::effect_future! {exit_mapper_admit;cleanup:cleanup,}?;
+    Ok(fx::effect_future! {exit_mapper_map;mapper:mapper,outcome:outcome,on_error:|error| {
+        seen.set(error);
+        u16::from(error)
+    },})
+}
+fn main() {}
+"#)?;
+    assert!(result.status.success(),"{}",String::from_utf8_lossy(&result.stderr));
+    reject(r#"
+fn raw(cleanup: &fx::PreparedCleanupConfig<u16>) {
+    let _ = fx::PreparedExitMapper::admit(cleanup);
+}
+fn main() {}
+"#)?;
+    let moved = compile(r#"
+fn reused(cleanup: &fx::PreparedCleanupConfig<u16>) -> Result<(),fx::memory::MemoryError> {
+    let mapper = fx::effect_future! {exit_mapper_admit;cleanup:cleanup,}?;
+    let _: fx::Exit<(),u16> = fx::effect_future! {exit_mapper_map;mapper:mapper,outcome:fx::Exit::<(),u8>::Fail(1),on_error:u16::from,};
+    let _: fx::Exit<(),u16> = fx::effect_future! {exit_mapper_map;mapper:mapper,outcome:fx::Exit::<(),u8>::Fail(2),on_error:u16::from,};
+    Ok(())
+}
+fn main() {}
+"#)?;
+    assert!(!moved.status.success(),"affine exit mapper was reused");
+    assert!(String::from_utf8_lossy(&moved.stderr).contains("use of moved value"),"{}",String::from_utf8_lossy(&moved.stderr));
     Ok(())
 }

@@ -7,20 +7,35 @@
 //! process lives. `ClusterWorkflowEngine` connects addressed delivery to an
 //! independent workflow engine, without becoming a second workflow journal.
 
+/// Activation ownership transitions and fencing.
 mod activation;
+/// Shared activation index for the volatile store's message and owner fences.
 mod activation_table;
+/// Typed submission and observation of Cluster requests.
 mod client;
+/// Workflow control through typed Cluster messages.
 mod cluster_workflow_engine;
+/// Typed entity registration and dispatch.
 mod entity;
+/// Derivation of entity-addressed RPC operations.
 mod entity_proxy;
+/// Resources owned by one entity activation.
 mod entity_resource;
+/// Volatile in-memory Cluster message storage.
 mod memory_store;
+/// Atomic acceptance, claims, replies, and acknowledgement contracts.
 mod message_store;
+/// Prepared typed submission and observation over the existing store contract.
 mod prepared_client;
+/// Selected native delivery through the existing Cluster fencing contract.
 mod prepared_runner;
+/// Claiming and executing accepted Cluster messages.
 mod runner;
+/// Logical recurring entity execution.
 mod schedule;
+/// Ownership of one logical singleton execution.
 mod singleton;
+/// Stable Cluster identities and delivery policies.
 mod types;
 
 pub use activation::{
@@ -45,10 +60,9 @@ pub use memory_store::{
 pub use message_store::{
     AcceptancePolicy, AcceptedRequest, ClaimOptions, ClaimToken, ClusterMessageStore,
     ClusterStoreError, ClusterStoreOperation, CompletedReply, DurableClusterMessageStore,
-    HasClusterMessageStore, MessageAcceptance, MessageClaim, MessageDisposition, MessageInspection,
-    MessageScan, MessageStoreCapacity, ObserverCursor, PayloadConflictPolicy, ReplyKind,
-    SavedChunk, SavedMessage, SavedMessageState, SavedReply, StoreCompletion, StoreMutation,
-    StoreObservation,
+    HasClusterMessageStore, MessageAcceptance, MessageDisposition, MessageInspection, MessageScan,
+    MessageStoreCapacity, ObserverCursor, PayloadConflictPolicy, ReplyKind, SavedChunk,
+    SavedMessage, SavedMessageState, SavedReply, StoreCompletion, StoreMutation, StoreObservation,
 };
 pub use prepared_client::{
     PreparedClusterClient, PreparedClusterClientError, PreparedClusterSubmission,

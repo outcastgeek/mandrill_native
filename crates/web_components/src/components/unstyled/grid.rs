@@ -1,9 +1,12 @@
+//! Grid markup, configuration, and rendering helpers.
+
 #![allow(non_snake_case)]
 
 use crate::components::{ComponentInfo, shared};
 use maud::{Markup, html};
 use std::collections::BTreeMap;
 
+/// Registry entries identifying the renderers exported by this module.
 pub const COMPONENTS: &[ComponentInfo] = &[
     ComponentInfo {
         family: "unstyled",
@@ -37,25 +40,40 @@ pub const COMPONENTS: &[ComponentInfo] = &[
     },
 ];
 
+/// Empty token disabling automatic grid column sizing.
 pub const GRID_AUTO_NONE: &str = "";
+/// Token selecting grid auto fill (`auto-fill`).
 pub const GRID_AUTO_FILL: &str = "auto-fill";
+/// Token selecting grid auto fit (`auto-fit`).
 pub const GRID_AUTO_FIT: &str = "auto-fit";
 
 #[derive(Clone, Debug, Eq, PartialEq)]
+/// Configuration for rendering grid markup.
 pub struct GridProps {
+    /// Cols used when rendering this component.
     pub cols: i32,
+    /// Cols sm used when rendering this component.
     pub cols_sm: i32,
+    /// Cols md used when rendering this component.
     pub cols_md: i32,
+    /// Cols lg used when rendering this component.
     pub cols_lg: i32,
+    /// Cols xl used when rendering this component.
     pub cols_xl: i32,
+    /// Auto mode used when rendering this component.
     pub auto_mode: &'static str,
+    /// Lower limit for item width.
     pub min_item_width: String,
+    /// Spacing token between adjacent children.
     pub gap: &'static str,
+    /// Additional CSS classes merged into the rendered element's class list.
     pub class: String,
+    /// Additional named HTML attributes available to the renderer.
     pub attributes: BTreeMap<String, String>,
 }
 
 impl Default for GridProps {
+    /// Creates the initial property values with `cols = 1`, `cols_sm = 0`, `cols_md = 0`, `cols_lg = 0`, `cols_xl = 0`.
     fn default() -> Self {
         Self {
             cols: 1,
@@ -74,71 +92,83 @@ impl Default for GridProps {
 
 impl GridProps {
     #[must_use]
+    /// Sets `cols` and returns the updated properties.
     pub const fn with_cols(mut self, cols: i32) -> Self {
         self.cols = cols;
         self
     }
 
     #[must_use]
+    /// Sets `cols_sm` and returns the updated properties.
     pub const fn with_cols_sm(mut self, cols: i32) -> Self {
         self.cols_sm = cols;
         self
     }
 
     #[must_use]
+    /// Sets `cols_md` and returns the updated properties.
     pub const fn with_cols_md(mut self, cols: i32) -> Self {
         self.cols_md = cols;
         self
     }
 
     #[must_use]
+    /// Sets `cols_lg` and returns the updated properties.
     pub const fn with_cols_lg(mut self, cols: i32) -> Self {
         self.cols_lg = cols;
         self
     }
 
     #[must_use]
+    /// Sets `cols_xl` and returns the updated properties.
     pub const fn with_cols_xl(mut self, cols: i32) -> Self {
         self.cols_xl = cols;
         self
     }
 
     #[must_use]
-    pub fn with_auto_mode(mut self, mode: &'static str) -> Self {
+    /// Sets `auto_mode` and returns the updated properties.
+    pub const fn with_auto_mode(mut self, mode: &'static str) -> Self {
         self.auto_mode = mode;
         self
     }
 
     #[must_use]
+    /// Sets `min_item_width` and returns the updated properties.
     pub fn with_min_item_width(mut self, min_item_width: impl Into<String>) -> Self {
         self.min_item_width = min_item_width.into();
         self
     }
 
     #[must_use]
-    pub fn with_gap(mut self, gap: &'static str) -> Self {
+    /// Sets `gap` and returns the updated properties. Spacing token between adjacent children.
+    pub const fn with_gap(mut self, gap: &'static str) -> Self {
         self.gap = gap;
         self
     }
 
     #[must_use]
+    /// Sets `class` and returns the updated properties. Additional CSS classes merged into the rendered element's class list.
     pub fn with_class(mut self, class: impl Into<String>) -> Self {
         self.class = class.into();
         self
     }
 
     #[must_use]
+    /// Adds or replaces one named attribute and returns the updated properties.
     pub fn with_attribute(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
         self.attributes.insert(name.into(), value.into());
         self
     }
 
     #[must_use]
+    /// Reports whether auto mode for the current configuration.
     pub fn is_auto_mode(&self) -> bool {
         !self.auto_mode.is_empty() && self.auto_mode != GRID_AUTO_NONE
     }
 
     #[must_use]
+    /// Computes auto grid style for the component's markup or client-side bindings.
     pub fn auto_grid_style(&self) -> String {
         if !self.is_auto_mode() {
             return String::new();
@@ -155,15 +185,16 @@ impl GridProps {
     }
 
     #[must_use]
+    /// Builds attributes from component configuration and supplied attribute values.
     pub fn build_attributes(&self) -> BTreeMap<String, String> {
         self.attributes.clone()
     }
 }
 
 #[must_use]
-pub fn gridColsClass(cols: i32) -> &'static str {
+/// Computes grid cols class for the component's markup or client-side bindings.
+pub const fn gridColsClass(cols: i32) -> &'static str {
     match cols {
-        1 => "grid-cols-1",
         2 => "grid-cols-2",
         3 => "grid-cols-3",
         4 => "grid-cols-4",
@@ -179,6 +210,7 @@ pub fn gridColsClass(cols: i32) -> &'static str {
     }
 }
 
+/// Computes responsive grid cols class for the selected configuration.
 fn responsive_grid_cols_class(prefix: &str, cols: i32) -> String {
     if (1..=12).contains(&cols) {
         format!("{prefix}:grid-cols-{cols}")
@@ -188,32 +220,36 @@ fn responsive_grid_cols_class(prefix: &str, cols: i32) -> String {
 }
 
 #[must_use]
+/// Computes grid cols smclass for the component's markup or client-side bindings.
 pub fn gridColsSMClass(cols: i32) -> String {
     responsive_grid_cols_class("sm", cols)
 }
 
 #[must_use]
+/// Computes grid cols mdclass for the component's markup or client-side bindings.
 pub fn gridColsMDClass(cols: i32) -> String {
     responsive_grid_cols_class("md", cols)
 }
 
 #[must_use]
+/// Computes grid cols lgclass for the component's markup or client-side bindings.
 pub fn gridColsLGClass(cols: i32) -> String {
     responsive_grid_cols_class("lg", cols)
 }
 
 #[must_use]
+/// Computes grid cols xlclass for the component's markup or client-side bindings.
 pub fn gridColsXLClass(cols: i32) -> String {
     responsive_grid_cols_class("xl", cols)
 }
 
 #[must_use]
+/// Computes gap class for the component's markup or client-side bindings.
 pub fn gapClass(gap: &str) -> &'static str {
     match gap {
         "none" => "gap-0",
         shared::SIZE_XS => "gap-1",
         shared::SIZE_SM => "gap-2",
-        shared::SIZE_MD => "gap-4",
         shared::SIZE_LG => "gap-6",
         shared::SIZE_XL => "gap-8",
         _ => "gap-4",
@@ -221,7 +257,8 @@ pub fn gapClass(gap: &str) -> &'static str {
 }
 
 #[must_use]
-pub fn colSpanClass(span: i32) -> &'static str {
+/// Computes col span class for the component's markup or client-side bindings.
+pub const fn colSpanClass(span: i32) -> &'static str {
     match span {
         1 => "col-span-1",
         2 => "col-span-2",
@@ -240,7 +277,9 @@ pub fn colSpanClass(span: i32) -> &'static str {
 }
 
 #[must_use]
-pub fn Grid(props: &GridProps, children: Markup) -> Markup {
+/// Renders grid markup. Emits client-side event bindings for its controls.
+pub fn Grid(props: &GridProps, children: impl std::borrow::Borrow<Markup>) -> Markup {
+    let children = children.borrow();
     let attrs = props.build_attributes();
     if props.is_auto_mode() {
         html! {
@@ -286,6 +325,7 @@ pub fn Grid(props: &GridProps, children: Markup) -> Markup {
 }
 
 #[must_use]
+/// Renders responsive grid markup.
 pub fn ResponsiveGrid(gap: &'static str, class: impl Into<String>, children: Markup) -> Markup {
     Grid(
         &GridProps::default()
@@ -300,6 +340,7 @@ pub fn ResponsiveGrid(gap: &'static str, class: impl Into<String>, children: Mar
 }
 
 #[must_use]
+/// Renders two column grid markup.
 pub fn TwoColumnGrid(gap: &'static str, class: impl Into<String>, children: Markup) -> Markup {
     Grid(
         &GridProps::default()
@@ -312,6 +353,7 @@ pub fn TwoColumnGrid(gap: &'static str, class: impl Into<String>, children: Mark
 }
 
 #[must_use]
+/// Renders three column grid markup.
 pub fn ThreeColumnGrid(gap: &'static str, class: impl Into<String>, children: Markup) -> Markup {
     Grid(
         &GridProps::default()
@@ -325,6 +367,7 @@ pub fn ThreeColumnGrid(gap: &'static str, class: impl Into<String>, children: Ma
 }
 
 #[must_use]
+/// Renders four column grid markup.
 pub fn FourColumnGrid(gap: &'static str, class: impl Into<String>, children: Markup) -> Markup {
     Grid(
         &GridProps::default()
@@ -339,7 +382,13 @@ pub fn FourColumnGrid(gap: &'static str, class: impl Into<String>, children: Mar
 }
 
 #[must_use]
-pub fn GridItem(col_span: i32, class: impl Into<String>, children: Markup) -> Markup {
+/// Renders grid item markup.
+pub fn GridItem(
+    col_span: i32,
+    class: impl Into<String>,
+    children: impl std::borrow::Borrow<Markup>,
+) -> Markup {
+    let children = children.borrow();
     let class = class.into();
     html! {
         div class=(shared::build_classes(&[colSpanClass(col_span), class.as_str()])) {
@@ -349,9 +398,11 @@ pub fn GridItem(col_span: i32, class: impl Into<String>, children: Markup) -> Ma
 }
 
 #[cfg(test)]
+/// Rendering and property contract checks for this module.
 mod tests {
     use super::*;
 
+    /// Supported cols exercised by the rendering contract checks.
     const COLS: &[(i32, &str)] = &[
         (0, "grid-cols-1"),
         (1, "grid-cols-1"),
@@ -368,6 +419,7 @@ mod tests {
         (12, "grid-cols-12"),
         (13, "grid-cols-1"),
     ];
+    /// Supported gaps exercised by the rendering contract checks.
     const GAPS: &[(&str, &str)] = &[
         ("none", "gap-0"),
         (shared::SIZE_XS, "gap-1"),
@@ -379,6 +431,7 @@ mod tests {
     ];
 
     #[test]
+    /// Verifies default props match go defaults.
     fn default_props_match_go_defaults() {
         let props = GridProps::default();
         assert_eq!(props.cols, 1);
@@ -388,6 +441,7 @@ mod tests {
     }
 
     #[test]
+    /// Verifies helper functions cover all columns breakpoints gaps and spans.
     fn helper_functions_cover_all_columns_breakpoints_gaps_and_spans() {
         for &(cols, expected) in COLS {
             assert_eq!(gridColsClass(cols), expected);
@@ -412,6 +466,7 @@ mod tests {
     }
 
     #[test]
+    /// Verifies auto mode helpers cover default and custom min widths.
     fn auto_mode_helpers_cover_default_and_custom_min_widths() {
         let fill = GridProps::default().with_auto_mode(GRID_AUTO_FILL);
         assert!(fill.is_auto_mode());
@@ -430,6 +485,7 @@ mod tests {
     }
 
     #[test]
+    /// Verifies build attributes returns custom attributes.
     fn build_attributes_returns_custom_attributes() {
         let attrs = GridProps::default()
             .with_attribute("title", "Grid")
@@ -440,6 +496,7 @@ mod tests {
     }
 
     #[test]
+    /// Verifies grid renders static and auto modes with escaped attributes.
     fn grid_renders_static_and_auto_modes_with_escaped_attributes() {
         let static_grid = Grid(
             &GridProps::default()
@@ -478,6 +535,7 @@ mod tests {
     }
 
     #[test]
+    /// Verifies convenience grids render expected breakpoint classes.
     fn convenience_grids_render_expected_breakpoint_classes() {
         let responsive = ResponsiveGrid(shared::SIZE_MD, "r", html! { "R" }).into_string();
         assert!(
@@ -497,6 +555,7 @@ mod tests {
     }
 
     #[test]
+    /// Verifies grid item renders span class custom class and children.
     fn grid_item_renders_span_class_custom_class_and_children() {
         for span in 0..=13 {
             let html = GridItem(span, "item", html! { "Body" }).into_string();

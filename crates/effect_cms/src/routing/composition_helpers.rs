@@ -63,7 +63,8 @@ pub type PathLanguageFunc = Arc<dyn Fn(&Request) -> String + Send + Sync + 'stat
 pub type LanguagePathPrefixer = Arc<dyn Fn(&str, &str) -> String + Send + Sync + 'static>;
 
 /// Removes a language segment from a path.
-pub type LanguagePathStripper = Arc<dyn Fn(&[u8]) -> crate::commands::InputBytes + Send + Sync + 'static>;
+pub type LanguagePathStripper =
+    Arc<dyn Fn(&[u8]) -> crate::commands::InputBytes + Send + Sync + 'static>;
 
 /// Resolves a translation key over the request.
 pub type VariadicTranslateKeyFunc = Arc<dyn Fn(&Request, &str) -> String + Send + Sync + 'static>;
@@ -121,10 +122,10 @@ pub fn new_variadic_translate_key_resolver(
         if key.is_empty() {
             return String::new();
         }
-        match translate_key.as_ref() {
-            Some(translate_key) => translate_key(request, key),
-            None => key.to_owned(),
-        }
+        translate_key.as_ref().map_or_else(
+            || key.to_owned(),
+            |translate_key| translate_key(request, key),
+        )
     })
 }
 
@@ -140,12 +141,13 @@ pub fn new_localized_route_path_builder(
         if route_name.is_empty() {
             return String::new();
         }
-        let mut path = route_name.to_owned();
-        if let Some(route_to_path) = route_to_path.as_ref()
+        let path = if let Some(route_to_path) = route_to_path.as_ref()
             && let Some(resolved) = route_to_path(route_name, params)
         {
-            path = resolved;
-        }
+            resolved
+        } else {
+            route_name.to_owned()
+        };
         match (request_language.as_ref(), prefix_path.as_ref()) {
             (Some(request_language), Some(prefix_path)) => {
                 prefix_path(request_language(request).as_str(), path.as_str())
@@ -248,19 +250,13 @@ pub fn canonical_route_path(
         if key.trim().is_empty() {
             return String::new();
         }
-        match request_query_value {
-            Some(read) => read(request, key),
-            None => String::new(),
-        }
+        request_query_value.map_or_else(String::new, |read| read(request, key))
     };
     let captured_value = |key: &str| -> String {
         if key.trim().is_empty() {
             return String::new();
         }
-        match path_value {
-            Some(read) => read(request, key),
-            None => String::new(),
-        }
+        path_value.map_or_else(String::new, |read| read(request, key))
     };
 
     let mut values: Vec<(String, String)> = Vec::with_capacity(4);

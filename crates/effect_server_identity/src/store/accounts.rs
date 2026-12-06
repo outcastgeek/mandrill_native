@@ -19,7 +19,7 @@ use sqlx::Row;
 /// Exact provider revision for whole-security-snapshot CAS. It is not an
 /// authentication grant or the native manager's public concurrency stamp.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct AccountRevision(i64);
+pub struct AccountRevision(#[doc = "Acknowledged provider aggregate revision sequence."] i64);
 impl AccountRevision {
     /// Inspect the acknowledged nonnegative logical sequence for reconciliation.
     #[must_use]
@@ -40,9 +40,9 @@ pub struct AccountToken {
 /// Ciphertext and keyed indexes stay separate from plaintext native snapshots.
 pub enum AccountState {
     /// Owned native personal fields, boxed to keep the snapshot's state discriminator small.
-    Plain(Box<IdentityUser>),
+    Plain(#[doc = "Owned validated plaintext native security account."] Box<IdentityUser>),
     /// Owned provider-protected fields and indexes, boxed without copying their payload.
-    Protected(Box<identity_rs::identity::protection::storage::ProtectedUserRecord>),
+    Protected(#[doc = "Owned protected personal fields with their native metadata and indexes."] Box<identity_rs::identity::protection::storage::ProtectedUserRecord>),
 }
 impl AccountState {
     /// Borrow validated security metadata; protected metadata contains no personal aliases.
@@ -133,6 +133,7 @@ impl AtomicAccounts {
     pub async fn find(&self, id: &UserId) -> Result<Option<VersionedAccount>, StoreError> {
         /// Borrow the caller identity until one complete read settles.
         struct Read<'a> {
+            /// Invocation security-record lane retained through aggregate account persistence.
             security: super::schema::SecurityScope,
             /// Exact native user identity.
             id: &'a UserId,
@@ -173,6 +174,7 @@ impl AtomicAccounts {
         snapshot.validate(self.token_capacity.get())?;
         /// Move a complete aggregate into one native acknowledged create operation.
         struct Create {
+            /// Invocation security-record lane retained through aggregate account persistence.
             security: super::schema::SecurityScope,
             /// Owned native state and security children, with no payload Clone bound.
             snapshot: AccountSnapshot,
@@ -236,6 +238,7 @@ impl AtomicAccounts {
         snapshot.validate(self.token_capacity.get())?;
         /// One moved replacement and its immutable expected aggregate fence.
         struct Replace {
+            /// Invocation security-record lane retained through aggregate account persistence.
             security: super::schema::SecurityScope,
             /// Expected full aggregate revision, not merely metadata's native stamp.
             expected: AccountRevision,
@@ -294,6 +297,7 @@ impl AtomicAccounts {
     pub async fn delete(&self, id: &UserId, expected: AccountRevision) -> Result<(), StoreError> {
         /// Borrow identity while conditionally deleting one full aggregate.
         struct Delete<'a> {
+            /// Invocation security-record lane retained through aggregate account persistence.
             security: super::schema::SecurityScope,
             /// Exact native account identity.
             id: &'a UserId,
@@ -329,7 +333,9 @@ impl crate::services::AccountSnapshotMetadata for AccountSnapshot {
     }
 }
 impl crate::services::AccountSnapshots for AtomicAccounts {
+    /// Complete native security aggregate returned by this atomic snapshot service.
     type Snapshot = AccountSnapshot;
+    /// Provider-maintained aggregate revision used for conditional snapshot mutation.
     type Revision = AccountRevision;
     /// Scope the selected native snapshot interface so narrowed StoreError retains
     /// the original SQL failure/defect/interruption/cleanup at its Effect boundary.

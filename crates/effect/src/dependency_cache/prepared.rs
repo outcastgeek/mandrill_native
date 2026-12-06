@@ -11,18 +11,26 @@ use crate::{
     SharedValue, cache, effect, effect_map, effect_map_error, effect_try_sync,
 };
 use std::alloc::Layout;
+use std::mem::MaybeUninit;
 use std::num::NonZeroUsize;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
+/// Fixed cell holding the dependency identities for one admitted load or replacement.
 type DependencySlot<D> = FixedVector<'static, D>;
 
 /// Prepared payload cells bounded independently of the cache index.
 pub struct PreparedDependencyPool<D: Send + Sync + 'static> {
+    /// Reusable physical cells that admit dependency writers.
     slots: SlotPool<'static, DependencySlot<D>>,
+    /// Whether writer overflow is reported as a logical dependency-width violation.
     logical_width: bool,
 }
 impl<D: Send + Sync + 'static> PreparedDependencyPool<D> {
     /// Region bytes for the slot metadata and inline dependency identities.
+    ///
+    /// # Errors
+    /// Returns a layout or arithmetic error if the slot metadata and selected
+    /// number of dependency identities cannot be represented.
     pub fn storage_bytes(slots: usize, identities: usize) -> Result<Bytes, MemoryError> {
         let items = Layout::array::<D>(identities).map_err(|_| MemoryError::InvalidLayout)?;
         SlotPool::<DependencySlot<D>>::storage_bytes(slots)?
@@ -30,6 +38,10 @@ impl<D: Send + Sync + 'static> PreparedDependencyPool<D> {
     }
 
     /// Prepare fixed cells before any loader or cache invocation.
+    ///
+    /// # Errors
+    /// Returns a layout or regional allocation error if the selected dependency
+    /// cells and their fixed identity storage cannot be prepared.
     pub fn prepare(
         memory: &PreparedMemory<'static>,
         region: RegionId,
@@ -48,12 +60,15 @@ impl<D: Send + Sync + 'static> PreparedDependencyPool<D> {
 
     /// Select logical dependency-width errors for a returned writer that overflowed.
     #[must_use]
-    pub fn with_logical_width_errors(mut self) -> Self {
+    pub const fn with_logical_width_errors(mut self) -> Self {
         self.logical_width = true;
         self
     }
 
     /// Acquire an owned writer for explicit replacement or loader output.
+    ///
+    /// # Errors
+    /// Returns the slot-checkout error if no dependency cell can be admitted.
     pub fn try_writer(&self) -> Result<PreparedDependencyWriter<D>, MemoryError> {
         let slot = self.slots.try_checkout()?;
         let maximum = slot.capacity();
@@ -65,6 +80,7 @@ impl<D: Send + Sync + 'static> PreparedDependencyPool<D> {
         })
     }
 
+    /// Check that a writer's retained slot belongs to the pool selected by this cache.
     fn accepts(&self, writer: &PreparedDependencyWriter<D>) -> bool {
         writer
             .slot
@@ -75,13 +91,22 @@ impl<D: Send + Sync + 'static> PreparedDependencyPool<D> {
 
 /// Unique dependency writer. Dropping an unfinished invocation releases its identities.
 pub struct PreparedDependencyWriter<D: Send + Sync + 'static> {
+    /// Exclusive dependency cell kept until publication or abandonment.
     slot: Option<SlotLease<'static, DependencySlot<D>>>,
+    /// First admission failure recorded even if the writer's caller ignores it.
     failure: Option<MemoryError>,
+    /// Physical capacity measured at writer checkout.
     maximum: usize,
+    /// Number of attempted identities, including those refused after capacity exhaustion.
     observed: usize,
 }
 impl<D: Send + Sync + 'static> PreparedDependencyWriter<D> {
     /// Append one identity. An overflow makes publication fail even if ignored by the loader.
+    ///
+    /// # Errors
+    /// Returns the previously recorded failure, `ConstructionUnbound` if the
+    /// writer has no cell, or `NoSlot` if its identity capacity is exhausted.
+    /// Capacity exhaustion remains recorded so later publication also refuses.
     pub fn push(&mut self, identity: D) -> Result<(), MemoryError> {
         self.observed = self.observed.saturating_add(1);
         if let Some(error) = self.failure {
@@ -94,10 +119,12 @@ impl<D: Send + Sync + 'static> PreparedDependencyWriter<D> {
         })
     }
 
+    /// Identify the writer's admitted dependency cell, if still retained.
     fn id(&self) -> Option<SlotId> {
         self.slot.as_ref().map(SlotLease::id)
     }
 
+    /// Publish a completed dependency set only if writing succeeded.
     fn finish(mut self) -> Result<PreparedDependencies<D>, MemoryError> {
         if let Some(error) = self.failure {
             return Err(error);
@@ -109,6 +136,7 @@ impl<D: Send + Sync + 'static> PreparedDependencyWriter<D> {
     }
 }
 impl<D: Send + Sync + 'static> Drop for PreparedDependencyWriter<D> {
+    /// Clear an unfinished cell before returning its backing.
     fn drop(&mut self) {
         if let Some(slot) = &mut self.slot {
             slot.clear();
@@ -118,6 +146,7 @@ impl<D: Send + Sync + 'static> Drop for PreparedDependencyWriter<D> {
 
 /// Immutable identities retaining their prepared slot through the last reader.
 pub struct PreparedDependencies<D: Send + Sync + 'static> {
+    /// Shared dependency cell owned independently of the cache index.
     slot: Option<SharedSlot<'static, DependencySlot<D>>>,
 }
 impl<D: Send + Sync + 'static> PreparedDependencies<D> {
@@ -128,6 +157,9 @@ impl<D: Send + Sync + 'static> PreparedDependencies<D> {
     }
 
     /// Retain the actual slot independently of cache eviction.
+    ///
+    /// # Errors
+    /// Returns the owner-retention error if the dependency slot cannot be shared.
     pub fn try_clone(&self) -> Result<Self, MemoryError> {
         Ok(Self {
             slot: self.slot.as_ref().map(SharedSlot::try_clone).transpose()?,
@@ -135,6 +167,7 @@ impl<D: Send + Sync + 'static> PreparedDependencies<D> {
     }
 }
 impl<D: Send + Sync + 'static> Drop for PreparedDependencies<D> {
+    /// Clear identities on final release.
     fn drop(&mut self) {
         if let Some(mut slot) = self.slot.take().and_then(SharedSlot::into_last) {
             slot.clear();
@@ -163,11 +196,15 @@ pub struct PreparedDependencyPolicy<K, D: Send + Sync + 'static, A: Send + 'stat
 /// Physical indexes for a cache whose loaders write into fixed dependency backing.
 pub type PreparedDependencyPayloadIndex<K, D, A, E> =
     PreparedCacheIndex<K, PreparedDependencyValue<A, D>, DependencyCacheError<E>>;
+/// Cache whose values retain prepared dependency identities.
 type PreparedCache<K, D, A, E> = Cache<K, PreparedDependencyValue<A, D>, DependencyCacheError<E>>;
+/// Outcome value paired with its prepared dependency backing.
 type RetainedPreparedValue<A, D> = Option<SharedValue<PreparedDependencyValue<A, D>>>;
 
-type ValueCells<A> = SlotPool<'static, Option<Mutex<A>>>;
-type ValueLease<A> = SlotLease<'static, Option<Mutex<A>>>;
+/// Pool of cells selected for publication of dependency-cache values.
+type ValueCells<A> = SlotPool<'static, MaybeUninit<crate::memory::MetadataLock<A>>>;
+/// Exclusive cell moved into the cache value once publication succeeds.
+type ValueLease<A> = SlotLease<'static, MaybeUninit<crate::memory::MetadataLock<A>>>;
 
 /// Full cache backing plus independent value slots for values cloned from the dependency result.
 pub struct PreparedDependencyStorage<
@@ -176,13 +213,19 @@ pub struct PreparedDependencyStorage<
     A: Send + 'static,
     E: Send + 'static,
 > {
+    /// Prepared cache index retaining the published entries.
     cache: PreparedCacheStorage<K, PreparedDependencyValue<A, D>, DependencyCacheError<E>>,
+    /// Value slots bounded independently of dependency slots.
     values: ValueCells<A>,
 }
 impl<K: Send + Sync + 'static, D: Send + Sync + 'static, A: Send + 'static, E: Send + 'static>
     PreparedDependencyStorage<K, D, A, E>
 {
     /// Checked region demand, plus the separately selected dependency writer pool.
+    ///
+    /// # Errors
+    /// Returns a layout or arithmetic error if the cache storage and independent
+    /// value-cell demand cannot be represented.
     pub fn storage_bytes(
         cache: PreparedCacheCapacity,
         values: NonZeroUsize,
@@ -192,6 +235,10 @@ impl<K: Send + Sync + 'static, D: Send + Sync + 'static, A: Send + 'static, E: S
     }
 
     /// Provision both the outer cache result and the independently shareable value.
+    ///
+    /// # Errors
+    /// Returns a layout or regional allocation error if the cache backing
+    /// or independently shareable value cells cannot be prepared.
     pub fn prepare(
         memory: &PreparedMemory<'static>,
         region: RegionId,
@@ -201,7 +248,7 @@ impl<K: Send + Sync + 'static, D: Send + Sync + 'static, A: Send + 'static, E: S
         Self::storage_bytes(cache, values)?;
         Ok(Self {
             cache: PreparedCacheStorage::prepare(memory, region, cache)?,
-            values: memory.slots(region, values.get(), |_| Ok(None))?,
+            values: memory.slots(region, values.get(), |_| Ok(MaybeUninit::uninit()))?,
         })
     }
 }
@@ -213,23 +260,31 @@ pub struct PreparedDependencyCache<
     A: Send + 'static,
     E: Send + 'static,
 > {
+    /// Prepared index used for lookup and invalidation.
     cache: PreparedCache<K, D, A, E>,
+    /// Dependency cell pool available to loaders and replacements.
     pool: Arc<PreparedDependencyPool<D>>,
+    /// Optional preallocated cells for published values.
     values: Option<Arc<ValueCells<A>>>,
+    /// Capacity-refusal mapper for the selected prepared cache contract.
     refusals: Option<PreparedCacheRefusals<DependencyCacheError<E>>>,
+    /// Comparison policy for dependency identities.
     equal: Equal<D>,
 }
-impl<K: Send + Sync + 'static, D: Send + Sync + 'static, A: Send + 'static, E: Send + 'static> Clone
-    for PreparedDependencyCache<K, D, A, E>
+impl<K: Send + Sync + 'static, D: Send + Sync + 'static, A: Send + 'static, E: Send + 'static>
+    PreparedDependencyCache<K, D, A, E>
 {
-    fn clone(&self) -> Self {
-        Self {
-            cache: self.cache.clone(),
+    ///
+    /// # Errors
+    /// Returns the cache owner-retention error if the underlying cache cannot be shared.
+    pub fn try_clone(&self) -> Result<Self, crate::memory::MemoryError> {
+        Ok(Self {
+            cache: self.cache.try_clone()?,
             pool: self.pool.clone(),
             values: self.values.clone(),
             refusals: self.refusals.clone(),
             equal: self.equal.clone(),
-        }
+        })
     }
 }
 
@@ -256,7 +311,7 @@ impl<K: Send + Sync + 'static, D: Send + Sync + 'static, A: Send + 'static, E: S
             options,
             dependency_equal,
         } = policy;
-        let load = Self::wrap_loader(pool.clone(), None, load);
+        let load = Self::wrap_loader(pool.clone(), None, |key| Ok(Arc::clone(key)), load);
         let cache = cache! {
             scope: scope,
             config: config,
@@ -314,12 +369,18 @@ impl<K: Send + Sync + 'static, D: Send + Sync + 'static, A: Send + 'static, E: S
         storage: PreparedDependencyStorage<K, D, A, E>,
         pool: Arc<PreparedDependencyPool<D>>,
         refusals: PreparedCacheRefusals<DependencyCacheError<E>>,
-        load: impl Fn(CacheKey<K>, PreparedDependencyWriter<D>) -> Effect<(A, PreparedDependencyWriter<D>), E, R>
-            + Send + Sync + 'static,
+        load: impl Fn(
+            CacheKey<K>,
+            PreparedDependencyWriter<D>,
+        ) -> Effect<(A, PreparedDependencyWriter<D>), E, R>
+        + Send
+        + Sync
+        + 'static,
     ) -> Effect<Self, SharedValue<DependencyCacheError<E>>, R> {
         Self::make_configured(scope, policy, storage, pool, Some(refusals), true, load)
     }
 
+    /// Construct the cache from explicit index, payload, and refusal policies.
     fn make_configured<R: HasClock + HasTaskSpawner + Send + Sync + 'static>(
         scope: Scope<SharedValue<DependencyCacheError<E>>>,
         policy: PreparedDependencyPolicy<K, D, A, E>,
@@ -341,16 +402,22 @@ impl<K: Send + Sync + 'static, D: Send + Sync + 'static, A: Send + 'static, E: S
             dependency_equal,
         } = policy;
         let values = Arc::new(storage.values);
-        let load = Self::wrap_loader(pool.clone(), Some(values.clone()), load);
-        let cache = match refusals.clone() {
-            Some(refusals) => cache! {
+        let load = Self::wrap_loader(
+            pool.clone(),
+            Some(values.clone()),
+            CacheKey::try_clone,
+            load,
+        );
+        let cache = if let Some(refusals) = refusals.clone() {
+            cache! {
                 scope: scope, config: config, options: options,
                 memory: storage.cache, refusals: refusals, independent: independent, load_shared: load,
-            },
-            None => cache! {
+            }
+        } else {
+            cache! {
                 scope: scope, config: config, options: options,
                 memory: storage.cache, on_capacity: DependencyCacheError::Memory, load_shared: load,
-            },
+            }
         };
         effect_map! {
             program: cache,
@@ -361,9 +428,11 @@ impl<K: Send + Sync + 'static, D: Send + Sync + 'static, A: Send + 'static, E: S
         }
     }
 
-    fn wrap_loader<Key: Clone + Send + Sync + 'static, R: Send + Sync + 'static>(
+    /// Run the loader with prepared dependency storage and require a complete writer before publication.
+    fn wrap_loader<Key: Send + Sync + 'static, R: Send + Sync + 'static>(
         pool: Arc<PreparedDependencyPool<D>>,
         values: Option<Arc<ValueCells<A>>>,
+        retain_key: fn(&Key) -> Result<Key, MemoryError>,
         load: impl Fn(
             Key,
             PreparedDependencyWriter<D>,
@@ -382,12 +451,13 @@ impl<K: Send + Sync + 'static, D: Send + Sync + 'static, A: Send + 'static, E: S
                 let selected = pool.clone();
                 let load = load.clone();
                 let values = values.clone();
-                let request = key.clone();
-                let (writer, reservation) = effect_try_sync! {
-                    body: move || {
+                let retained = retain_key(&key);
+                let (request, writer, reservation) = effect_try_sync! {
+                    once; body: move || {
+                        let request = retained?;
                         let writer = selected.try_writer()?;
                         let reservation = Self::reserve_value(values.as_deref())?;
-                        Ok((writer, reservation))
+                        Ok((request, writer, reservation))
                     },
                     on_error: DependencyCacheError::Memory,
                 }?;
@@ -414,10 +484,12 @@ impl<K: Send + Sync + 'static, D: Send + Sync + 'static, A: Send + 'static, E: S
         }
     }
 
+    /// Admit a value publication cell from the optional prepared pool.
     fn reserve_value(values: Option<&ValueCells<A>>) -> Result<Option<ValueLease<A>>, MemoryError> {
         values.map(SlotPool::try_checkout).transpose()
     }
 
+    /// Publish a value and its retained dependency identities through the selected storage.
     fn publish_value(value: A, reservation: Option<ValueLease<A>>) -> SharedValue<A> {
         match reservation {
             Some(reservation) => SharedValue::from_reserved(reservation, value),
@@ -477,6 +549,10 @@ impl<K: Send + Sync + 'static, D: Send + Sync + 'static, A: Send + 'static, E: S
     }
 
     /// Check out a writer for replacing an entry without moving through a Vec.
+    ///
+    /// # Errors
+    /// Returns the dependency pool's slot-checkout error if no writer cell
+    /// can be admitted.
     pub fn try_writer(&self) -> Result<PreparedDependencyWriter<D>, MemoryError> {
         self.pool.try_writer()
     }
@@ -484,8 +560,15 @@ impl<K: Send + Sync + 'static, D: Send + Sync + 'static, A: Send + 'static, E: S
     /// Share an exact logical width failure through a prepared error slot.
     /// Exhausted error storage returns the configured memory refusal.
     #[must_use]
-    pub fn dependency_capacity_error(&self, maximum: usize, observed: usize) -> SharedValue<DependencyCacheError<E>> {
-        match self.cache.share_expected_error(DependencyCacheError::DependencyCapacity { maximum, observed }) {
+    pub fn dependency_capacity_error(
+        &self,
+        maximum: usize,
+        observed: usize,
+    ) -> SharedValue<DependencyCacheError<E>> {
+        match self
+            .cache
+            .share_expected_error(DependencyCacheError::DependencyCapacity { maximum, observed })
+        {
             Ok(error) => error,
             Err(error) => self.refusals.as_ref().map_or_else(
                 || SharedValue::new(DependencyCacheError::Memory(error)),

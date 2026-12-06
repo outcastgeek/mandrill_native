@@ -1,12 +1,17 @@
+//! Drawer markup, configuration, and rendering helpers.
+
 #![allow(non_snake_case)]
 
 use crate::components::{ComponentInfo, shared};
 use maud::{Markup, html};
 use std::collections::BTreeMap;
 
+/// Token selecting drawer position left (`left`).
 pub const DRAWER_POSITION_LEFT: &str = "left";
+/// Token selecting drawer position right (`right`).
 pub const DRAWER_POSITION_RIGHT: &str = "right";
 
+/// Registry entries identifying the renderers exported by this module.
 pub const COMPONENTS: &[ComponentInfo] = &[
     ComponentInfo {
         family: "unstyled",
@@ -41,23 +46,38 @@ pub const COMPONENTS: &[ComponentInfo] = &[
 ];
 
 #[derive(Clone, Debug, Eq, PartialEq)]
+/// Configuration for rendering drawer markup.
 pub struct DrawerProps {
+    /// Whether the disclosure or overlay starts open.
     pub open: bool,
+    /// Name of the client-side signal used by generated bindings.
     pub signal_name: String,
+    /// Title used when rendering this component.
     pub title: String,
+    /// Placement token used to position the component.
     pub position: &'static str,
+    /// Panel width used when rendering this component.
     pub panel_width: String,
+    /// Whether to display close button.
     pub show_close_button: bool,
+    /// Whether to display header.
     pub show_header: bool,
+    /// Additional CSS classes merged into the rendered element's class list.
     pub class: String,
+    /// Additional CSS classes for the panel element.
     pub panel_class: String,
+    /// Additional CSS classes for the backdrop element.
     pub backdrop_class: String,
+    /// Additional CSS classes for the content element.
     pub content_class: String,
+    /// Additional named HTML attributes available to the renderer.
     pub attributes: BTreeMap<String, String>,
+    /// After close action used when rendering this component.
     pub after_close_action: String,
 }
 
 impl Default for DrawerProps {
+    /// Creates the initial property values with `open = false`, `show_close_button = true`, `show_header = true`.
     fn default() -> Self {
         Self {
             open: false,
@@ -79,72 +99,86 @@ impl Default for DrawerProps {
 
 impl DrawerProps {
     #[must_use]
+    /// Sets `open` and returns the updated properties. Whether the disclosure or overlay starts open.
     pub const fn with_open(mut self, value: bool) -> Self {
         self.open = value;
         self
     }
     #[must_use]
+    /// Sets `signal_name` and returns the updated properties. Name of the client-side signal used by generated bindings.
     pub fn with_signal_name(mut self, value: impl Into<String>) -> Self {
         self.signal_name = value.into();
         self
     }
     #[must_use]
+    /// Sets `title` and returns the updated properties.
     pub fn with_title(mut self, value: impl Into<String>) -> Self {
         self.title = value.into();
         self
     }
     #[must_use]
+    /// Sets `position` and returns the updated properties. Placement token used to position the component.
     pub const fn with_position(mut self, value: &'static str) -> Self {
         self.position = value;
         self
     }
     #[must_use]
+    /// Sets `panel_width` and returns the updated properties.
     pub fn with_panel_width(mut self, value: impl Into<String>) -> Self {
         self.panel_width = value.into();
         self
     }
     #[must_use]
+    /// Sets `show_close_button` and returns the updated properties.
     pub const fn with_show_close_button(mut self, value: bool) -> Self {
         self.show_close_button = value;
         self
     }
     #[must_use]
+    /// Sets `show_header` and returns the updated properties.
     pub const fn with_show_header(mut self, value: bool) -> Self {
         self.show_header = value;
         self
     }
     #[must_use]
+    /// Sets `class` and returns the updated properties. Additional CSS classes merged into the rendered element's class list.
     pub fn with_class(mut self, value: impl Into<String>) -> Self {
         self.class = value.into();
         self
     }
     #[must_use]
+    /// Sets `panel_class` and returns the updated properties.
     pub fn with_panel_class(mut self, value: impl Into<String>) -> Self {
         self.panel_class = value.into();
         self
     }
     #[must_use]
+    /// Sets `backdrop_class` and returns the updated properties.
     pub fn with_backdrop_class(mut self, value: impl Into<String>) -> Self {
         self.backdrop_class = value.into();
         self
     }
     #[must_use]
+    /// Sets `content_class` and returns the updated properties.
     pub fn with_content_class(mut self, value: impl Into<String>) -> Self {
         self.content_class = value.into();
         self
     }
     #[must_use]
+    /// Sets `after_close_action` and returns the updated properties.
     pub fn with_after_close_action(mut self, value: impl Into<String>) -> Self {
         self.after_close_action = value.into();
         self
     }
     #[must_use]
+    /// Adds or replaces one named attribute and returns the updated properties.
     pub fn with_attribute(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
         self.attributes.insert(name.into(), value.into());
         self
     }
 
     #[must_use]
+    /// Computes classes from `signal_name`, `open`, `class`.
     pub fn build_classes(&self) -> String {
         shared::build_classes(&[
             "fixed inset-0 z-50",
@@ -158,11 +192,13 @@ impl DrawerProps {
     }
 
     #[must_use]
-    pub fn is_signal_based(&self) -> bool {
+    /// Reports whether signal based for the current configuration.
+    pub const fn is_signal_based(&self) -> bool {
         !self.signal_name.is_empty()
     }
 
     #[must_use]
+    /// Computes signal expression for the component's markup or client-side bindings.
     pub fn signal_expression(&self) -> String {
         if self.signal_name.is_empty() {
             String::new()
@@ -172,6 +208,7 @@ impl DrawerProps {
     }
 
     #[must_use]
+    /// Computes close signal action for the component's markup or client-side bindings.
     pub fn close_signal_action(&self) -> String {
         if self.signal_name.is_empty() {
             return String::new();
@@ -186,6 +223,7 @@ impl DrawerProps {
     }
 
     #[must_use]
+    /// Computes panel position class from `position`.
     pub fn panel_position_class(&self) -> &'static str {
         if self.position == DRAWER_POSITION_RIGHT {
             "right-0"
@@ -195,6 +233,7 @@ impl DrawerProps {
     }
 
     #[must_use]
+    /// Computes panel animation class from `position`.
     pub fn panel_animation_class(&self) -> &'static str {
         if self.position == DRAWER_POSITION_RIGHT {
             "animate-drawer-in-right"
@@ -204,6 +243,7 @@ impl DrawerProps {
     }
 
     #[must_use]
+    /// Computes panel classes from `panel_width`, `panel_class`, `panel_position_class`, `panel_animation_class`.
     pub fn build_panel_classes(&self) -> String {
         shared::build_classes(&[
             "absolute top-0 bottom-0 flex flex-col",
@@ -215,6 +255,7 @@ impl DrawerProps {
     }
 
     #[must_use]
+    /// Computes backdrop classes from `backdrop_class`.
     pub fn build_backdrop_classes(&self) -> String {
         shared::build_classes(&[
             "absolute inset-0 animate-overlay-in",
@@ -223,11 +264,13 @@ impl DrawerProps {
     }
 
     #[must_use]
+    /// Computes content classes from `content_class`.
     pub fn build_content_classes(&self) -> String {
         self.content_class.clone()
     }
 
     #[must_use]
+    /// Builds attributes from component configuration and supplied attribute values.
     pub fn build_attributes(&self) -> BTreeMap<String, String> {
         let mut attrs = self.attributes.clone();
         attrs.insert("role".to_string(), "dialog".to_string());
@@ -258,6 +301,7 @@ impl DrawerProps {
 }
 
 #[must_use]
+/// Computes append display none for the component's markup or client-side bindings.
 pub fn appendDisplayNone(existing: Option<&str>) -> String {
     match existing {
         None | Some("") => "display:none".to_string(),
@@ -267,6 +311,7 @@ pub fn appendDisplayNone(existing: Option<&str>) -> String {
 }
 
 #[must_use]
+/// Computes drawer title for the component's markup or client-side bindings.
 pub fn drawerTitle(props: &DrawerProps) -> String {
     if props.title.is_empty() {
         "Menu".to_string()
@@ -276,6 +321,7 @@ pub fn drawerTitle(props: &DrawerProps) -> String {
 }
 
 #[must_use]
+/// Computes close button attributes for the component's markup or client-side bindings.
 pub fn closeButtonAttributes(props: &DrawerProps) -> BTreeMap<String, String> {
     let mut attrs = BTreeMap::from([
         ("aria-label".to_string(), "Close menu".to_string()),
@@ -288,6 +334,7 @@ pub fn closeButtonAttributes(props: &DrawerProps) -> BTreeMap<String, String> {
 }
 
 #[must_use]
+/// Computes trigger button attributes for the component's markup or client-side bindings.
 pub fn triggerButtonAttributes(aria_label: &str, signal_name: &str) -> BTreeMap<String, String> {
     let mut attrs = BTreeMap::from([
         (
@@ -306,11 +353,13 @@ pub fn triggerButtonAttributes(aria_label: &str, signal_name: &str) -> BTreeMap<
 }
 
 #[must_use]
+/// Computes build trigger classes for the component's markup or client-side bindings.
 pub fn buildTriggerClasses(custom_class: &str) -> String {
     shared::build_classes(&["p-2", custom_class])
 }
 
 #[must_use]
+/// Returns drawer trigger aria label for the current component configuration.
 pub fn resolveDrawerTriggerAriaLabel(aria_label: &str) -> String {
     if aria_label.is_empty() {
         "Toggle menu".to_string()
@@ -319,12 +368,15 @@ pub fn resolveDrawerTriggerAriaLabel(aria_label: &str) -> String {
     }
 }
 
+/// Computes attr for the component's markup or client-side bindings.
 fn attr<'a>(attrs: &'a BTreeMap<String, String>, name: &str) -> Option<&'a str> {
     shared::attr_value(attrs, name)
 }
 
 #[must_use]
-pub fn Drawer(props: &DrawerProps, children: Markup) -> Markup {
+/// Renders drawer markup. Initializes the client-side signals used by its bindings. Emits client-side event bindings for its controls.
+pub fn Drawer(props: &DrawerProps, children: impl std::borrow::Borrow<Markup>) -> Markup {
+    let children = children.borrow();
     let attrs = props.build_attributes();
     html! {
         div
@@ -364,6 +416,7 @@ pub fn Drawer(props: &DrawerProps, children: Markup) -> Markup {
 }
 
 #[must_use]
+/// Renders drawer close button markup. Emits client-side event bindings for its controls.
 pub fn DrawerCloseButton(props: &DrawerProps) -> Markup {
     let attrs = closeButtonAttributes(props);
     html! {
@@ -385,6 +438,7 @@ pub fn DrawerCloseButton(props: &DrawerProps) -> Markup {
 }
 
 #[must_use]
+/// Renders close icon markup.
 pub fn CloseIcon() -> Markup {
     html! {
         svg class="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24" {
@@ -394,6 +448,7 @@ pub fn CloseIcon() -> Markup {
 }
 
 #[must_use]
+/// Renders drawer trigger markup. Emits client-side event bindings for its controls.
 pub fn DrawerTrigger(aria_label: &str, signal_name: &str, class: &str) -> Markup {
     let attrs = triggerButtonAttributes(aria_label, signal_name);
     html! {
@@ -415,6 +470,7 @@ pub fn DrawerTrigger(aria_label: &str, signal_name: &str, class: &str) -> Markup
 }
 
 #[must_use]
+/// Renders hamburger icon markup.
 pub fn HamburgerIcon() -> Markup {
     html! {
         svg class="w-6 h-6" fill="none" stroke="currentColor" viewBox="0 0 24 24" {
@@ -424,15 +480,18 @@ pub fn HamburgerIcon() -> Markup {
 }
 
 #[must_use]
+/// Renders simple trigger markup.
 pub fn SimpleTrigger(signal_name: &str) -> Markup {
     DrawerTrigger("", signal_name, "")
 }
 
 #[cfg(test)]
+/// Rendering and property contract checks for this module.
 mod tests {
     use super::*;
 
     #[test]
+    /// Verifies drawer props helpers cover defaults positions signals attrs and styles.
     fn drawer_props_helpers_cover_defaults_positions_signals_attrs_and_styles() {
         let props = DrawerProps::default();
         assert_eq!(props.position, DRAWER_POSITION_LEFT);
@@ -520,6 +579,7 @@ mod tests {
     }
 
     #[test]
+    /// Verifies trigger and close helpers render expected attributes and icons.
     fn trigger_and_close_helpers_render_expected_attributes_and_icons() {
         assert_eq!(drawerTitle(&DrawerProps::default()), "Menu");
         assert_eq!(
@@ -565,6 +625,7 @@ mod tests {
     }
 
     #[test]
+    /// Verifies drawer renders static and signal variations with real html.
     fn drawer_renders_static_and_signal_variations_with_real_html() {
         let hidden = Drawer(
             &DrawerProps::default().with_title("Static"),

@@ -1,5 +1,5 @@
 #![deny(semicolon_in_expressions_from_macros)]
-use mandrill_effect::{
+use effect::{
     DuplicateFields, JsonValue, ParseLimits, ParsePolicy, SchemaErrorMode, UnknownFields, json_i64,
     schema,
 };
@@ -24,14 +24,14 @@ fn main() {
         duplicate_fields: DuplicateFields::Reject,
     };
     let codec = schema! { struct Record { count: json_i64() } policy: policy }.unwrap();
-    let native=schema!{struct Record{#[schema(default_with = ||mandrill_effect::Effect::succeed(1i64))]count:json_i64().into_effect::<(),()>()}policy:policy,representation:mandrill_effect::JsonRepresentation,unknown_fields:UnknownFields::Reject}.unwrap();
+    let native=schema!{struct Record{#[schema(default_with = ||effect::Effect::succeed(1i64))]count:json_i64().into_effect::<(),()>()}policy:policy,representation:effect::JsonRepresentation,unknown_fields:UnknownFields::Reject}.unwrap();
     let _ = native.decode_once(JsonValue::Null);
     let _: Result<Record, _> = codec.decode_ref(&JsonValue::Null);
     published_example::exercise(policy);
 }
 
 mod published_example {
-    use mandrill_effect::{
+    use effect::{
         Codec, JsonRepresentation, JsonValue, ParsePolicy, SchemaIssue, UnknownFields, json_i64,
         schema,
     };
@@ -41,7 +41,7 @@ mod published_example {
     fn count_schema(policy: ParsePolicy) -> Result<Codec<Count, JsonValue, (), ()>, SchemaIssue> {
         schema! {
             struct Count {
-                #[schema(default_with = || mandrill_effect::Effect::succeed(1i64))]
+                #[schema(default_with = || effect::Effect::succeed(1i64))]
                 count: json_i64().into_effect::<(), ()>()
             }
             policy: policy,

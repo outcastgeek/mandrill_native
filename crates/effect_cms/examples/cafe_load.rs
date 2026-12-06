@@ -1,4 +1,7 @@
 //! Run the existing café executable on loopback with a fixed 512 MiB arena.
+#[path = "../../effect/examples/support/program_memory.rs"]
+mod program_memory;
+
 use chrono::{Duration as DateDuration, Utc};
 use effect_server::native::bytes::Bytes;
 use http::{HeaderMap, HeaderValue, Method, Request, StatusCode, header};
@@ -787,6 +790,7 @@ fn run(
 }
 
 fn main() -> TestResult<()> {
+    let _backing = program_memory::initialize(128 * 1024 * 1024)?;
     let mut arguments = std::env::args_os().skip(1);
     let usage = "Usage: cafe_load <cafe-binary> <new-evidence-directory> [--queued] [--seconds N] [--port N] [--linux-service-limits] [--drain-probe keep-open|release|disconnect|saturated-release]";
     let binary = PathBuf::from(arguments.next().ok_or_else(|| failed(usage))?).canonicalize()?;

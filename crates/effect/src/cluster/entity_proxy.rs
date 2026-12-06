@@ -9,7 +9,9 @@ use crate::rpc::RpcCallId;
 use crate::{Effect, UtcMillis};
 use std::sync::Arc;
 
-/// An address-bound typed client. The application supplies stable request and
+/// An address-bound typed client.
+///
+/// The application supplies stable request and
 /// observer identities, the acceptance policy and clock value for each call;
 /// wrapping a client never changes its saved-message authority.
 ///
@@ -51,7 +53,10 @@ where
     ///
     /// # Returns
     /// Type: `Self`.
-    pub fn new(address: ClusterAddress, client: Arc<ClusterClient<Q, A, E, Backend>>) -> Self {
+    pub const fn new(
+        address: ClusterAddress,
+        client: Arc<ClusterClient<Q, A, E, Backend>>,
+    ) -> Self {
         Self { address, client }
     }
 
@@ -66,7 +71,7 @@ where
     ///
     /// # Returns
     /// Type: `&ClusterAddress`.
-    pub fn address(&self) -> &ClusterAddress {
+    pub const fn address(&self) -> &ClusterAddress {
         &self.address
     }
 

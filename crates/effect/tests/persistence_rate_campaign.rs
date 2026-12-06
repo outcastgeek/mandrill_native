@@ -15,6 +15,7 @@ use std::num::{NonZeroU64, NonZeroUsize};
 use std::sync::{Arc, Barrier};
 use std::time::{Duration, Instant};
 
+/// Advances the seeded xorshift generator for rate-limit workload choices.
 fn next(state: &mut u64) -> u64 {
     *state ^= *state << 13;
     *state ^= *state >> 7;
@@ -22,6 +23,7 @@ fn next(state: &mut u64) -> u64 {
     *state
 }
 
+/// Drives a rate-limit operation and reports any non-success outcome to the fixture.
 fn success<A: Send + 'static, E: std::fmt::Debug + Send + 'static>(
     effect: Effect<A, E>,
 ) -> Result<A, String> {
@@ -190,6 +192,7 @@ impl AdaptiveModel {
 }
 
 #[test]
+/// Compares configured rate-limit histories against independent reference models.
 fn configured_rate_histories_match_independent_models() -> Result<(), Box<dyn std::error::Error>> {
     let configured = std::env::var_os("EFFECT_CAMPAIGN_CONFIG")
         .map(std::path::PathBuf::from)
@@ -399,7 +402,7 @@ fn configured_rate_histories_match_independent_models() -> Result<(), Box<dyn st
         ));
     }
     let cancelled_store = MemoryRateLimitStore::new(RateLimitStoreCapacity::Unbounded);
-    let cancellation = Arc::new(Cancellation::new());
+    let cancellation = Arc::new(Cancellation::try_new()?);
     assert!(cancellation.request());
     let cancellation_key: Arc<[u8]> = Arc::from(&b"precancel"[..]);
     let pre_cancelled = effect_provide_some! { program: cancelled_store
@@ -481,6 +484,7 @@ fn configured_rate_histories_match_independent_models() -> Result<(), Box<dyn st
     Ok(())
 }
 
+/// Assigns a stable count index to each kind of rate-limit decision.
 fn decision_index(decision: RateLimitDecision) -> usize {
     match decision {
         RateLimitDecision::Allowed { .. } => 0,

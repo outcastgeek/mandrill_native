@@ -45,6 +45,8 @@ pub struct TransactionDomain {
 impl TransactionDomain {
     /// Regional record and listener storage, excluding region headers/alignment
     /// overhead and caller-owned cell values.
+    /// # Errors
+    /// Returns layout or arithmetic overflow errors for unrepresentable prepared transaction capacities.
     pub fn storage_bytes(capacity: PreparedTransactionCapacity) -> Result<Bytes, MemoryError> {
         DomainInner::storage_bytes(capacity)
     }
@@ -52,6 +54,8 @@ impl TransactionDomain {
     /// Provision the index, journal tables and retry controls at startup. A
     /// transaction executed through this domain uses the same atomic commit
     /// path and reports a typed memory refusal before publishing any write.
+    /// # Errors
+    /// Returns actual domain index, journal, retry-control or selected-region storage preparation errors.
     pub fn prepare(
         memory: &PreparedMemory<'static>,
         region: RegionId,
@@ -88,6 +92,8 @@ impl TransactionDomain {
     ///
     /// # Returns
     /// Type: `Result<TxRef<T>, TransactionDomainError>`.
+    /// # Errors
+    /// Returns actual domain cell capacity, identity or memory admission refusal before returning a reference.
     pub fn reference<T: TxValue>(&self, initial: T) -> Result<TxRef<T>, TransactionDomainError> {
         Ok(TxRef {
             handle: self.create_handle(ErasedValue::ordinary(Arc::new(initial)))?,
@@ -137,8 +143,10 @@ pub struct TxRef<T: TxValue> {
 }
 
 /// Typed reference handle used by transactional tx ref.
-pub(crate) struct ReferenceHandle {
+pub struct ReferenceHandle {
+    /// Transaction domain retaining the authoritative cell.
     pub domain: Arc<DomainInner>,
+    /// Generation-independent nonzero identity assigned to this reference within its domain.
     pub id: NonZeroU64,
 }
 

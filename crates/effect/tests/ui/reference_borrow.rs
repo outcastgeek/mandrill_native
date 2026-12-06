@@ -1,4 +1,4 @@
-use mandrill_effect::{AtomicRef, Effect};
+use effect::{AtomicRef, Effect};
 
 fn main() {
     let reference = AtomicRef::new(String::new());

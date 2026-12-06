@@ -10,11 +10,11 @@ use effect::{Effect, effect, effect_try_sync};
 use effect_server::Request;
 
 use crate::attachments::MediaAttachmentFormItem;
+use crate::commands::InputBytes;
 use crate::media::contentmedia::{
     ContentMediaItem, ContentVideo, content_media_items_from_attachment_items,
     content_video_from_attachment_items, marshal_content_media_json,
 };
-use crate::commands::InputBytes;
 
 use super::workflow::AttachmentPreviewer;
 
@@ -94,9 +94,10 @@ where
     } = options;
     effect! {
         let runtime = runtime.clone();
-        let request = request.clone();
+        let request_capture = request.as_ref().map(Request::try_clone).transpose();
         let fallback_image = fallback_image.clone();
         let default_image = default_image.clone();
+        let request = crate::media::assets::checked_media_capture(request_capture)?;
         let items = runtime.preview_attachment_items_from_request(request)?;
         let (image, video) = content_video_from_attachment_items(&items);
         let image = [image, fallback_image.into(), default_image.into()].into_iter().map(|value: InputBytes| value.trim()).find(|value| !value.is_empty()).unwrap_or_default();
@@ -127,8 +128,9 @@ where
         Arc::new(on_marshal_error);
     effect! {
         let runtime = runtime.clone();
-        let request = request.clone();
+        let request_capture = request.as_ref().map(Request::try_clone).transpose();
         let on_marshal_error = on_marshal_error.clone();
+        let request = crate::media::assets::checked_media_capture(request_capture)?;
         let items = runtime.preview_attachment_items_from_request(request)?;
         let media = content_media_items_from_attachment_items(&items);
         let media_for_json = media.clone();

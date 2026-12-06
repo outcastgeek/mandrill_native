@@ -107,16 +107,28 @@ pub struct PreparedValidationIssue<'a> {
 /// Borrowed translation argument, preserving its native scalar kind.
 pub enum PreparedValidationArgument<'a> {
     /// Integer.
-    Integer(i64),
+    Integer(
+        /// Signed integer retained in the result.
+        i64,
+    ),
     /// Floating-point number.
-    Number(f64),
+    Number(
+        /// Floating-point value retained in the result.
+        f64,
+    ),
     /// Text in the retained result.
-    Text(&'a str),
+    Text(
+        /// Text borrowed from the retained result.
+        &'a str,
+    ),
 }
 
 impl PreparedValidationResults {
     /// Size the real slot records and their constituent storage.
     /// Allocator headers and alignment are accounted by the caller's memory plan.
+    ///
+    /// # Errors
+    /// Returns a memory error if an issue/argument layout or combined validation-result storage demand overflows.
     pub fn storage_bytes(capacity: ValidationResultCapacity) -> Result<Bytes, MemoryError> {
         let issues = Layout::array::<IssueRecord>(capacity.issues.get())
             .map_err(|_| MemoryError::InvalidLayout)?;
@@ -130,6 +142,9 @@ impl PreparedValidationResults {
     }
 
     /// Prepare every record and byte buffer before accepting validation work.
+    ///
+    /// # Errors
+    /// Returns a memory error if the selected region cannot prepare every result, issue, argument and text buffer.
     pub fn prepare(
         memory: &PreparedMemory<'static>,
         region: RegionId,
@@ -150,6 +165,9 @@ impl PreparedValidationResults {
     }
 
     /// Take all physical publication backing together or refuse without work.
+    ///
+    /// # Errors
+    /// Returns a memory error if no prepared result slot is available.
     pub fn reserve(&self) -> Result<ValidationResultReservation, MemoryError> {
         let mut storage = self.slots.try_checkout()?;
         storage.issues.clear();
@@ -165,6 +183,9 @@ impl PreparedValidationResults {
 impl ValidationResultReservation {
     /// Publish an invalid contract result directly from the borrowed schema failure.
     /// Groups flatten in schema order. The result owns no intermediate issue vector.
+    ///
+    /// # Errors
+    /// Returns a memory error if schema rejection paths, issues, arguments or text exceed the reserved backing.
     pub fn publish_schema_rejection(
         mut self,
         action: &str,
@@ -193,6 +214,9 @@ impl ValidationResultReservation {
 
     /// Publish the selected result in its reserved issue, argument and text backing.
     /// Failure publishes no partial result or silently omitted issue.
+    ///
+    /// # Errors
+    /// Returns a memory error if result issues, paths, arguments or text exceed the reserved backing.
     pub fn publish(
         mut self,
         result: ValidationResult,
@@ -205,7 +229,7 @@ impl ValidationResultReservation {
         let action = append(&mut storage.text, result.action.as_str())?;
         let code = append(&mut storage.text, result.code.as_str())?;
         let message = append(&mut storage.text, &result.message)?;
-        for issue in &result.issues {
+        for issue in result.issues {
             let path_bytes = Bytes::new(issue.path.len());
             if path_bytes > issue_path_limit {
                 return Err(MemoryError::ValueTooLarge {
@@ -213,7 +237,7 @@ impl ValidationResultReservation {
                     capacity: issue_path_limit,
                 });
             }
-            storage.push_issue(issue)?;
+            storage.push_issue(&issue)?;
         }
         Ok(PreparedValidationResult {
             storage: self.storage,

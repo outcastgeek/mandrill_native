@@ -156,7 +156,7 @@ fn starts_with_at(text: &str, index: usize, prefix: &str) -> bool {
 fn starts_with_lower_case(text: &str, index: usize) -> bool {
     text.get(index..)
         .and_then(|rest| rest.as_bytes().first())
-        .is_some_and(|byte| byte.is_ascii_lowercase())
+        .is_some_and(u8::is_ascii_lowercase)
 }
 
 /// Split the layout at its next recognized chunk: `(prefix length, chunk, consumed)`.
@@ -243,59 +243,68 @@ fn next_std_chunk(layout: &str) -> (usize, Option<Std>, usize) {
                     return (index, Some(Std::PmLower), index + 2);
                 }
             }
-            b'-' => {
-                let chunks = [
-                    ("-070000", Std::NumSecondsTz, 7_usize),
-                    ("-07:00:00", Std::NumColonSecondsTz, 9),
-                    ("-0700", Std::NumTz, 5),
-                    ("-07:00", Std::NumColonTz, 6),
-                    ("-07", Std::NumShortTz, 3),
-                ];
-                for (text, chunk, consumed) in chunks {
-                    if starts_with_at(layout, index, text) {
-                        return (index, Some(chunk), index + consumed);
-                    }
-                }
-            }
-            b'Z' => {
-                let chunks = [
-                    ("Z070000", Std::IsoSecondsTz, 7_usize),
-                    ("Z07:00:00", Std::IsoColonSecondsTz, 9),
-                    ("Z0700", Std::IsoTz, 5),
-                    ("Z07:00", Std::IsoColonTz, 6),
-                    ("Z07", Std::IsoShortTz, 3),
-                ];
-                for (text, chunk, consumed) in chunks {
-                    if starts_with_at(layout, index, text) {
-                        return (index, Some(chunk), index + consumed);
-                    }
+            b'-' | b'Z' => {
+                if let Some((chunk, consumed)) = numeric_zone_chunk(layout, index, byte == b'Z') {
+                    return (index, Some(chunk), consumed);
                 }
             }
             b'.' | b',' => {
-                if let Some(digit) = byte_at(layout, index + 1)
-                    && (digit == b'0' || digit == b'9')
-                {
-                    let mut end = index + 1;
-                    while byte_at(layout, end) == Some(digit) {
-                        end += 1;
-                    }
-                    if !is_digit_at(layout, end) {
-                        return (
-                            index,
-                            Some(Std::Frac {
-                                digits: end - (index + 1),
-                                comma: byte == b',',
-                                trim: digit == b'9',
-                            }),
-                            end,
-                        );
-                    }
+                if let Some((chunk, consumed)) = fractional_chunk(layout, index, byte) {
+                    return (index, Some(chunk), consumed);
                 }
             }
             _ => {}
         }
     }
     (layout.len(), None, layout.len())
+}
+
+fn numeric_zone_chunk(layout: &str, index: usize, iso: bool) -> Option<(Std, usize)> {
+    let chunks = if iso {
+        [
+            ("Z070000", Std::IsoSecondsTz, 7_usize),
+            ("Z07:00:00", Std::IsoColonSecondsTz, 9),
+            ("Z0700", Std::IsoTz, 5),
+            ("Z07:00", Std::IsoColonTz, 6),
+            ("Z07", Std::IsoShortTz, 3),
+        ]
+    } else {
+        [
+            ("-070000", Std::NumSecondsTz, 7_usize),
+            ("-07:00:00", Std::NumColonSecondsTz, 9),
+            ("-0700", Std::NumTz, 5),
+            ("-07:00", Std::NumColonTz, 6),
+            ("-07", Std::NumShortTz, 3),
+        ]
+    };
+    for (text, chunk, consumed) in chunks {
+        if starts_with_at(layout, index, text) {
+            return Some((chunk, index + consumed));
+        }
+    }
+    None
+}
+
+fn fractional_chunk(layout: &str, index: usize, byte: u8) -> Option<(Std, usize)> {
+    if let Some(digit) = byte_at(layout, index + 1)
+        && (digit == b'0' || digit == b'9')
+    {
+        let mut end = index + 1;
+        while byte_at(layout, end) == Some(digit) {
+            end += 1;
+        }
+        if !is_digit_at(layout, end) {
+            return Some((
+                Std::Frac {
+                    digits: end - (index + 1),
+                    comma: byte == b',',
+                    trim: digit == b'9',
+                },
+                end,
+            ));
+        }
+    }
+    None
 }
 
 /// Append a zero-padded decimal value with a width.
@@ -362,8 +371,26 @@ fn append_zone(out: &mut String, offset_seconds: i32, chunk: Std) {
     }
 }
 
+fn append_padded_year_day(out: &mut String, year_day: u32) {
+    if year_day < 100 {
+        out.push(' ');
+        if year_day < 10 {
+            out.push(' ');
+        }
+    }
+    append_int(out, i64::from(year_day), 0);
+}
+
+fn append_twelve_hour(out: &mut String, hour: u32, width: usize) {
+    let mut hour = hour % 12;
+    if hour == 0 {
+        hour = 12;
+    }
+    append_int(out, i64::from(hour), width);
+}
+
 /// Format an instant with a layout string.
-pub(crate) fn format_layout(value: &ZonedDateTime, layout: &str) -> String {
+pub fn format_layout(value: &ZonedDateTime, layout: &str) -> String {
     let mut out = String::with_capacity(layout.len() + layout.len() / 2);
     let mut remaining = layout;
     loop {
@@ -418,32 +445,11 @@ pub(crate) fn format_layout(value: &ZonedDateTime, layout: &str) -> String {
                 append_int(&mut out, i64::from(value.day()), 0);
             }
             Std::ZeroDay => append_int(&mut out, i64::from(value.day()), 2),
-            Std::UnderYearDay => {
-                let year_day = value.year_day();
-                if year_day < 100 {
-                    out.push(' ');
-                    if year_day < 10 {
-                        out.push(' ');
-                    }
-                }
-                append_int(&mut out, i64::from(year_day), 0);
-            }
+            Std::UnderYearDay => append_padded_year_day(&mut out, value.year_day()),
             Std::ZeroYearDay => append_int(&mut out, i64::from(value.year_day()), 3),
             Std::Hour => append_int(&mut out, i64::from(value.hour()), 2),
-            Std::Hour12 => {
-                let mut hour = value.hour() % 12;
-                if hour == 0 {
-                    hour = 12;
-                }
-                append_int(&mut out, i64::from(hour), 0);
-            }
-            Std::ZeroHour12 => {
-                let mut hour = value.hour() % 12;
-                if hour == 0 {
-                    hour = 12;
-                }
-                append_int(&mut out, i64::from(hour), 2);
-            }
+            Std::Hour12 => append_twelve_hour(&mut out, value.hour(), 0),
+            Std::ZeroHour12 => append_twelve_hour(&mut out, value.hour(), 2),
             Std::Minute => append_int(&mut out, i64::from(value.minute()), 0),
             Std::ZeroMinute => append_int(&mut out, i64::from(value.minute()), 2),
             Std::Second => append_int(&mut out, i64::from(value.second()), 0),
@@ -483,19 +489,10 @@ pub(crate) fn format_layout(value: &ZonedDateTime, layout: &str) -> String {
 /// The result keeps the parsed civil fields and the parsed zone offset (when the
 /// layout carries one). A layout with no offset leaves the fields as a wall clock,
 /// which the caller interprets in its selected zone.
-pub(crate) fn parse_layout(layout: &str, value: &str) -> Option<LayoutParse> {
+pub fn parse_layout(layout: &str, value: &str) -> Option<LayoutParse> {
     let mut remaining_layout = layout;
     let mut remaining_value = value;
-    let mut year: i32 = 0;
-    let mut month: Option<u32> = None;
-    let mut day: Option<u32> = None;
-    let mut hour: u32 = 0;
-    let mut minute: u32 = 0;
-    let mut second: u32 = 0;
-    let mut nanosecond: u32 = 0;
-    let mut offset_seconds: Option<i32> = None;
-    let mut post_meridiem = false;
-    let mut ante_meridiem = false;
+    let mut fields = LayoutFields::default();
 
     loop {
         let (prefix_len, chunk, consumed) = next_std_chunk(remaining_layout);
@@ -508,163 +505,21 @@ pub(crate) fn parse_layout(layout: &str, value: &str) -> Option<LayoutParse> {
             break;
         };
         remaining_layout = remaining_layout.get(consumed..)?;
-        match chunk {
-            Std::Month => {
-                let (index, used) = lookup(&MONTHS_SHORT, remaining_value)?;
-                remaining_value = remaining_value.get(used..)?;
-                month = Some(month_number(index)?);
-            }
-            Std::LongMonth => {
-                let (index, used) = lookup(&MONTHS_LONG, remaining_value)?;
-                remaining_value = remaining_value.get(used..)?;
-                month = Some(month_number(index)?);
-            }
-            Std::Weekday => {
-                let (_index, used) = lookup(&WEEKDAYS_SHORT, remaining_value)?;
-                remaining_value = remaining_value.get(used..)?;
-            }
-            Std::LongWeekday => {
-                let (_index, used) = lookup(&WEEKDAYS_LONG, remaining_value)?;
-                remaining_value = remaining_value.get(used..)?;
-            }
-            Std::NumMonth | Std::ZeroMonth => {
-                let (number, used) = getnum(remaining_value, chunk == Std::ZeroMonth)?;
-                remaining_value = remaining_value.get(used..)?;
-                if !(1..=12).contains(&number) {
-                    return None;
-                }
-                month = Some(number);
-            }
-            Std::Day | Std::UnderDay | Std::ZeroDay => {
-                if chunk == Std::UnderDay && remaining_value.starts_with(' ') {
-                    remaining_value = remaining_value.get(1..)?;
-                }
-                let (number, used) = getnum(remaining_value, chunk == Std::ZeroDay)?;
-                remaining_value = remaining_value.get(used..)?;
-                day = Some(number);
-            }
-            Std::Hour => {
-                let (number, used) = getnum(remaining_value, false)?;
-                remaining_value = remaining_value.get(used..)?;
-                if number > 23 {
-                    return None;
-                }
-                hour = number;
-            }
-            Std::Hour12 | Std::ZeroHour12 => {
-                let (number, used) = getnum(remaining_value, chunk == Std::ZeroHour12)?;
-                remaining_value = remaining_value.get(used..)?;
-                if !(1..=12).contains(&number) {
-                    return None;
-                }
-                hour = number;
-            }
-            Std::Minute | Std::ZeroMinute => {
-                let (number, used) = getnum(remaining_value, chunk == Std::ZeroMinute)?;
-                remaining_value = remaining_value.get(used..)?;
-                if number > 59 {
-                    return None;
-                }
-                minute = number;
-            }
-            Std::Second | Std::ZeroSecond => {
-                let (number, used) = getnum(remaining_value, chunk == Std::ZeroSecond)?;
-                remaining_value = remaining_value.get(used..)?;
-                if number > 59 {
-                    return None;
-                }
-                second = number;
-                // A fractional second is accepted even when the layout omits one; the
-                // RFC3339 parse relies on it for stored nanosecond values.
-                let next_chunk = next_std_chunk(remaining_layout).1;
-                let layout_has_fraction = matches!(next_chunk, Some(Std::Frac { .. }));
-                if !layout_has_fraction
-                    && (remaining_value.starts_with('.') || remaining_value.starts_with(','))
-                    && is_digit_at(remaining_value, 1)
-                {
-                    let mut digits = 2;
-                    while is_digit_at(remaining_value, digits) {
-                        digits += 1;
-                    }
-                    let (parsed, used) = parse_nanoseconds(remaining_value, digits)?;
-                    nanosecond = parsed;
-                    remaining_value = remaining_value.get(used..)?;
-                }
-            }
-            Std::Pm | Std::PmLower => {
-                let (ante, post) = if chunk == Std::Pm {
-                    ("AM", "PM")
-                } else {
-                    ("am", "pm")
-                };
-                let marker = remaining_value.get(..2)?;
-                remaining_value = remaining_value.get(2..)?;
-                if marker == ante {
-                    ante_meridiem = true;
-                } else if marker == post {
-                    post_meridiem = true;
-                } else {
-                    return None;
-                }
-            }
-            Std::LongYear => {
-                let (number, used) = getnum4(remaining_value)?;
-                remaining_value = remaining_value.get(used..)?;
-                year = i32::try_from(number).ok()?;
-            }
-            Std::Year => {
-                let (number, used) = getnum(remaining_value, true)?;
-                remaining_value = remaining_value.get(used..)?;
-                year = i32::try_from(number).ok()?;
-            }
-            Std::Frac {
-                digits,
-                comma,
-                trim,
-            } => {
-                if trim {
-                    if remaining_value.len() < 2
-                        || !(remaining_value.starts_with('.') || remaining_value.starts_with(','))
-                        || !is_digit_at(remaining_value, 1)
-                    {
-                        continue;
-                    }
-                    let mut consumed_digits = 0;
-                    while is_digit_at(remaining_value, consumed_digits + 1) {
-                        consumed_digits += 1;
-                    }
-                    let (parsed, used) = parse_nanoseconds(remaining_value, consumed_digits + 1)?;
-                    nanosecond = parsed;
-                    remaining_value = remaining_value.get(used..)?;
-                } else {
-                    let separator = if comma { ',' } else { '.' };
-                    if !remaining_value.starts_with(separator) {
-                        return None;
-                    }
-                    let needed = digits.saturating_add(1);
-                    let (parsed, used) = parse_nanoseconds(remaining_value, needed)?;
-                    nanosecond = parsed;
-                    remaining_value = remaining_value.get(used..)?;
-                }
-            }
-            Std::Tz | Std::UnderYearDay | Std::ZeroYearDay => return None,
-            zone_chunk @ (Std::NumTz
-            | Std::NumShortTz
-            | Std::NumColonTz
-            | Std::NumSecondsTz
-            | Std::NumColonSecondsTz
-            | Std::IsoTz
-            | Std::IsoShortTz
-            | Std::IsoColonTz
-            | Std::IsoSecondsTz
-            | Std::IsoColonSecondsTz) => {
-                let (parsed_offset, rest) = consume_zone(remaining_value, zone_chunk)?;
-                offset_seconds = Some(parsed_offset);
-                remaining_value = rest;
-            }
-        }
+        remaining_value = fields.parse_chunk(chunk, remaining_layout, remaining_value)?;
     }
 
+    let LayoutFields {
+        year,
+        month,
+        day,
+        mut hour,
+        minute,
+        second,
+        nanosecond,
+        offset_seconds,
+        post_meridiem,
+        ante_meridiem,
+    } = fields;
     if post_meridiem && hour < 12 {
         hour = hour.saturating_add(12);
     } else if ante_meridiem && hour == 12 {
@@ -689,9 +544,280 @@ pub(crate) fn parse_layout(layout: &str, value: &str) -> Option<LayoutParse> {
     })
 }
 
+#[derive(Default)]
+struct LayoutFields {
+    year: i32,
+    month: Option<u32>,
+    day: Option<u32>,
+    hour: u32,
+    minute: u32,
+    second: u32,
+    nanosecond: u32,
+    offset_seconds: Option<i32>,
+    post_meridiem: bool,
+    ante_meridiem: bool,
+}
+
+impl LayoutFields {
+    fn parse_chunk<'a>(
+        &mut self,
+        chunk: Std,
+        remaining_layout: &str,
+        remaining_value: &'a str,
+    ) -> Option<&'a str> {
+        match chunk {
+            Std::Month
+            | Std::LongMonth
+            | Std::Weekday
+            | Std::LongWeekday
+            | Std::NumMonth
+            | Std::ZeroMonth
+            | Std::Day
+            | Std::UnderDay
+            | Std::ZeroDay
+            | Std::LongYear
+            | Std::Year => self.parse_calendar(chunk, remaining_value),
+            Std::Hour
+            | Std::Hour12
+            | Std::ZeroHour12
+            | Std::Minute
+            | Std::ZeroMinute
+            | Std::Second
+            | Std::ZeroSecond
+            | Std::Pm
+            | Std::PmLower => self.parse_clock(chunk, remaining_layout, remaining_value),
+            Std::Frac { .. } => self.parse_fraction(chunk, remaining_value),
+            Std::Tz | Std::UnderYearDay | Std::ZeroYearDay => None,
+            zone_chunk @ (Std::NumTz
+            | Std::NumShortTz
+            | Std::NumColonTz
+            | Std::NumSecondsTz
+            | Std::NumColonSecondsTz
+            | Std::IsoTz
+            | Std::IsoShortTz
+            | Std::IsoColonTz
+            | Std::IsoSecondsTz
+            | Std::IsoColonSecondsTz) => {
+                let (parsed_offset, rest) = consume_zone(remaining_value, zone_chunk)?;
+                self.offset_seconds = Some(parsed_offset);
+                Some(rest)
+            }
+        }
+    }
+
+    fn parse_calendar<'a>(&mut self, chunk: Std, mut remaining_value: &'a str) -> Option<&'a str> {
+        match chunk {
+            Std::Month => {
+                let (index, used) = lookup(&MONTHS_SHORT, remaining_value)?;
+                remaining_value = remaining_value.get(used..)?;
+                self.month = Some(month_number(index)?);
+            }
+            Std::LongMonth => {
+                let (index, used) = lookup(&MONTHS_LONG, remaining_value)?;
+                remaining_value = remaining_value.get(used..)?;
+                self.month = Some(month_number(index)?);
+            }
+            Std::Weekday => {
+                let (_index, used) = lookup(&WEEKDAYS_SHORT, remaining_value)?;
+                remaining_value = remaining_value.get(used..)?;
+            }
+            Std::LongWeekday => {
+                let (_index, used) = lookup(&WEEKDAYS_LONG, remaining_value)?;
+                remaining_value = remaining_value.get(used..)?;
+            }
+            Std::NumMonth | Std::ZeroMonth => {
+                let (number, used) = getnum(remaining_value, chunk == Std::ZeroMonth)?;
+                remaining_value = remaining_value.get(used..)?;
+                if !(1..=12).contains(&number) {
+                    return None;
+                }
+                self.month = Some(number);
+            }
+            Std::Day | Std::UnderDay | Std::ZeroDay => {
+                if chunk == Std::UnderDay && remaining_value.starts_with(' ') {
+                    remaining_value = remaining_value.get(1..)?;
+                }
+                let (number, used) = getnum(remaining_value, chunk == Std::ZeroDay)?;
+                remaining_value = remaining_value.get(used..)?;
+                self.day = Some(number);
+            }
+            Std::LongYear => {
+                let (number, used) = getnum4(remaining_value)?;
+                remaining_value = remaining_value.get(used..)?;
+                self.year = i32::try_from(number).ok()?;
+            }
+            Std::Year => {
+                let (number, used) = getnum(remaining_value, true)?;
+                remaining_value = remaining_value.get(used..)?;
+                self.year = i32::try_from(number).ok()?;
+            }
+            Std::UnderYearDay
+            | Std::ZeroYearDay
+            | Std::Hour
+            | Std::Hour12
+            | Std::ZeroHour12
+            | Std::Minute
+            | Std::ZeroMinute
+            | Std::Second
+            | Std::ZeroSecond
+            | Std::Pm
+            | Std::PmLower
+            | Std::Tz
+            | Std::NumTz
+            | Std::NumShortTz
+            | Std::NumColonTz
+            | Std::NumSecondsTz
+            | Std::NumColonSecondsTz
+            | Std::IsoTz
+            | Std::IsoShortTz
+            | Std::IsoColonTz
+            | Std::IsoSecondsTz
+            | Std::IsoColonSecondsTz
+            | Std::Frac { .. } => return None,
+        }
+        Some(remaining_value)
+    }
+
+    fn parse_clock<'a>(
+        &mut self,
+        chunk: Std,
+        remaining_layout: &str,
+        mut remaining_value: &'a str,
+    ) -> Option<&'a str> {
+        match chunk {
+            Std::Hour => {
+                let (number, used) = getnum(remaining_value, false)?;
+                remaining_value = remaining_value.get(used..)?;
+                if number > 23 {
+                    return None;
+                }
+                self.hour = number;
+            }
+            Std::Hour12 | Std::ZeroHour12 => {
+                let (number, used) = getnum(remaining_value, chunk == Std::ZeroHour12)?;
+                remaining_value = remaining_value.get(used..)?;
+                if !(1..=12).contains(&number) {
+                    return None;
+                }
+                self.hour = number;
+            }
+            Std::Minute | Std::ZeroMinute => {
+                let (number, used) = getnum(remaining_value, chunk == Std::ZeroMinute)?;
+                remaining_value = remaining_value.get(used..)?;
+                if number > 59 {
+                    return None;
+                }
+                self.minute = number;
+            }
+            Std::Second | Std::ZeroSecond => {
+                let (number, used) = getnum(remaining_value, chunk == Std::ZeroSecond)?;
+                remaining_value = remaining_value.get(used..)?;
+                if number > 59 {
+                    return None;
+                }
+                self.second = number;
+                // A fractional second is accepted even when the layout omits one; the
+                // RFC3339 parse relies on it for stored nanosecond values.
+                let next_chunk = next_std_chunk(remaining_layout).1;
+                let layout_has_fraction = matches!(next_chunk, Some(Std::Frac { .. }));
+                if !layout_has_fraction
+                    && (remaining_value.starts_with('.') || remaining_value.starts_with(','))
+                    && is_digit_at(remaining_value, 1)
+                {
+                    let mut digits = 2;
+                    while is_digit_at(remaining_value, digits) {
+                        digits += 1;
+                    }
+                    let (parsed, used) = parse_nanoseconds(remaining_value, digits)?;
+                    self.nanosecond = parsed;
+                    remaining_value = remaining_value.get(used..)?;
+                }
+            }
+            Std::Pm | Std::PmLower => {
+                let (ante, post) = if chunk == Std::Pm {
+                    ("AM", "PM")
+                } else {
+                    ("am", "pm")
+                };
+                let marker = remaining_value.get(..2)?;
+                remaining_value = remaining_value.get(2..)?;
+                if marker == ante {
+                    self.ante_meridiem = true;
+                } else if marker == post {
+                    self.post_meridiem = true;
+                } else {
+                    return None;
+                }
+            }
+            Std::Month
+            | Std::LongMonth
+            | Std::Weekday
+            | Std::LongWeekday
+            | Std::NumMonth
+            | Std::ZeroMonth
+            | Std::Day
+            | Std::UnderDay
+            | Std::ZeroDay
+            | Std::UnderYearDay
+            | Std::ZeroYearDay
+            | Std::LongYear
+            | Std::Year
+            | Std::Tz
+            | Std::NumTz
+            | Std::NumShortTz
+            | Std::NumColonTz
+            | Std::NumSecondsTz
+            | Std::NumColonSecondsTz
+            | Std::IsoTz
+            | Std::IsoShortTz
+            | Std::IsoColonTz
+            | Std::IsoSecondsTz
+            | Std::IsoColonSecondsTz
+            | Std::Frac { .. } => return None,
+        }
+        Some(remaining_value)
+    }
+
+    fn parse_fraction<'a>(&mut self, chunk: Std, mut remaining_value: &'a str) -> Option<&'a str> {
+        let Std::Frac {
+            digits,
+            comma,
+            trim,
+        } = chunk
+        else {
+            return None;
+        };
+        if trim {
+            if remaining_value.len() < 2
+                || !(remaining_value.starts_with('.') || remaining_value.starts_with(','))
+                || !is_digit_at(remaining_value, 1)
+            {
+                return Some(remaining_value);
+            }
+            let mut consumed_digits = 0;
+            while is_digit_at(remaining_value, consumed_digits + 1) {
+                consumed_digits += 1;
+            }
+            let (parsed, used) = parse_nanoseconds(remaining_value, consumed_digits + 1)?;
+            self.nanosecond = parsed;
+            remaining_value = remaining_value.get(used..)?;
+        } else {
+            let separator = if comma { ',' } else { '.' };
+            if !remaining_value.starts_with(separator) {
+                return None;
+            }
+            let needed = digits.saturating_add(1);
+            let (parsed, used) = parse_nanoseconds(remaining_value, needed)?;
+            self.nanosecond = parsed;
+            remaining_value = remaining_value.get(used..)?;
+        }
+        Some(remaining_value)
+    }
+}
+
 /// Parsed civil fields plus the layout's zone offset when it had one.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct LayoutParse {
+pub struct LayoutParse {
     /// Civil year.
     pub(crate) year: i32,
     /// Civil month, `1`–`12`.
@@ -896,7 +1022,7 @@ fn consume_zone(value: &str, chunk: Std) -> Option<(i32, &str)> {
 }
 
 /// Days in a month.
-fn days_in_month(month: u32, year: i32) -> u32 {
+const fn days_in_month(month: u32, year: i32) -> u32 {
     match month {
         1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
         4 | 6 | 9 | 11 => 30,

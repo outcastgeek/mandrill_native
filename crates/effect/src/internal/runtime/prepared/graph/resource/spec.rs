@@ -1,5 +1,12 @@
 //! Provisioned lexical resource admission. This module does not run acquisition.
-use super::*;
+use super::{
+    Abandon, Acquired, Admission, AfterClose, Bytes, Continuation, Controls, Demand, Description,
+    Entry, Environment, Exit, FinishBody, FramePool, Invoke, Layout, MemoryError, Mutex, Once,
+    PhantomData, PreparedMemory, PreparedRunContext, PreparedScopeClose, PreparedScopeLimits,
+    PrimaryOutcomeRef, RegionId, Registered, Release, ReleaseFinish, ResourceValue, Settlement,
+    Slot, Spec, StartBody, Step, Storage, Terminal, Transition, Using, ValueOwner,
+    output_origin_reserve, output_origin_shape,
+};
 impl<A, F, C, B, N> Description for Using<A, F, C, B, N>
 where
     A: Description,
@@ -19,11 +26,17 @@ where
     F: for<'a> FnOnce(A::Value, PrimaryOutcomeRef<'a, A::Error>) -> C + Send + 'static,
     B: FnOnce(ResourceValue<A::Value>) -> N + Send + 'static,
 {
+    /// Success value produced by this description.
     type Value = N::Value;
+    /// Expected failure type carried by this description.
     type Error = A::Error;
+    /// Environment required by this description.
     type Env = A::Env;
+    /// Per-invocation ownership reserved before dispatch.
     type Admission<V: Send + 'static> = Admission<A, F, C, B, N, V>;
+    /// Reusable provisioned backing required by this description.
     type Storage = Storage<A::Storage, N::Storage, C::Storage, A::Error>;
+    /// Provision reusable backing for the selected invocation capacity.
     fn provision<V: Send + 'static>(
         memory: &PreparedMemory<'static>,
         region: RegionId,
@@ -45,6 +58,7 @@ where
             scopes,
         })
     }
+    /// Compute the bytes needed for the selected backing capacity.
     fn storage_bytes<V: Send + 'static>(
         capacity: usize,
         layout: Layout,
@@ -61,6 +75,7 @@ where
                 .storage_payload,
             )
     }
+    /// Compute the concrete per-invocation storage demand for this description.
     fn shape<V: Send + 'static>() -> Result<Demand, MemoryError> {
         let demand: Result<Demand, MemoryError> =
             (|| {
@@ -105,6 +120,7 @@ where
             })();
         demand?.add(output_origin_shape::<Self::Env, V, Self::Error>())
     }
+    /// Count the finalizer entries needed from the enclosing scope.
     fn scope_finalizers() -> Result<usize, MemoryError> {
         let cleanup = C::scope_finalizers()?;
         A::scope_finalizers()?
@@ -112,6 +128,7 @@ where
             .and_then(|count| count.checked_add(cleanup))
             .ok_or(MemoryError::ArithmeticOverflow)
     }
+    /// Admit the operation using the enclosing scope and its cleanup context.
     fn reserve_scoped<V: Send + 'static>(
         frames: &FramePool<'static>,
         storage: &Self::Storage,
@@ -222,6 +239,7 @@ where
             Err(error) => Err(error),
         }
     }
+    /// Reserve the concrete backing needed to admit this operation.
     fn reserve<V: Send + 'static>(
         frames: &FramePool<'static>,
         storage: &Self::Storage,
@@ -309,6 +327,7 @@ where
             Err(error) => Err(error),
         }
     }
+    /// Start the description with its matching admission and result continuation.
     fn dispatch<V: Send + 'static>(
         self,
         admission: Self::Admission<V>,

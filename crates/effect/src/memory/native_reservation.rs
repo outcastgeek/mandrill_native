@@ -1,43 +1,71 @@
 //! Complete native allocation vectors acquired before parsing/factory work.
 //! Each run owns its actual parent allocations and pre-held recycling metadata;
 //! accepted allocations retain the run after its serving/task owner closes.
-use super::*;
+use super::{
+    Admission, AdmissionBundle, Bytes, CapacityUnit, FixedVector, Layout, MaybeUninit, MemoryError,
+    NonNull, PreparedMemory, RegionId, SlotLease, SlotPool,
+};
 use super::{NativeAllocation, NativeDomain as Domain, NativeRefusal as Refusal};
 use crate::internal::destruction::{DestructionNode, enqueue_prepared};
 use std::cell::UnsafeCell;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+/// Private stable-address cell holding native payload backing and its destruction bookkeeping.
 struct Cell {
+    /// Checked size and alignment used for matching payload placement and deallocation.
     layout: Layout,
+    /// Actual native allocation retained until the cell is closed and its live view retires.
     backing: UnsafeCell<Option<NativeAllocation>>,
+    /// Whether the native cell is currently owned by an accepted allocation.
     leased: UnsafeCell<bool>,
+    /// Retained stable run pointer shared by native cell release callbacks.
     run: UnsafeCell<*const Run>,
+    /// Intrusive destruction node kept stable until all retirement phases finish.
     node: UnsafeCell<DestructionNode>,
 }
 // SAFETY: control fields/backing ownership are serialized by Run.state. Only an
 // exclusive allocation accesses its data. Node stays leased through retirement.
 unsafe impl Send for Cell {}
 unsafe impl Sync for Cell {}
+/// Mutable allocation or notification state accessed only through its associated metadata gate.
 struct State {
+    /// Whether this native run still admits new allocation views.
     open: bool,
+    /// Whether the close sweep finished retiring every unused native cell.
     close_drained: bool,
+    /// Currently live allocation or slot ownership count.
     live: usize,
 }
+/// Self-retaining run lease and optional admitted slot-and-byte quota.
 struct RunOwner {
+    /// Lease retaining physical backing until this owner’s retirement completes.
     _lease: SlotLease<'static, Run>,
+    /// Admitted capacity bundle retained until the corresponding physical operation settles.
     quota: Option<AdmissionBundle<'static, 2>>,
 }
+/// Native allocation vector retaining every cell and its serving owner through close and outstanding views.
 struct Run {
+    /// Fixed prepared cell storage retained by this pool or native reservation run.
     cells: FixedVector<'static, Cell>,
+    /// Mutable allocator, pool, or run state protected by the corresponding gate.
     state: Mutex<State>,
+    /// Retained ownership capability keeping control and backing live.
     owner: UnsafeCell<MaybeUninit<RunOwner>>,
 }
 // SAFETY: owner is installed on exclusive checkout and taken once under state;
 // cells use that same state gate. Actual byte access follows Domain's ownership.
 unsafe impl Send for Run {}
 unsafe impl Sync for Run {}
-unsafe fn empty(_: NonNull<DestructionNode>) {}
+/// No-op callback installed when this destruction phase has no live payload.
+///
+/// # Safety
+/// This callback ignores its pointer and requires no initialized payload.
+const unsafe fn empty(_: NonNull<DestructionNode>) {}
+/// Finish one queued native allocation, returning its cell and releasing the run only after close and all views settle.
+///
+/// # Safety
+/// The node must identify the live Cell and Run installed during native admission, still counted as live until this final callback.
 unsafe fn finish_cell(node: NonNull<DestructionNode>) {
     // SAFETY: exact stable cell/run installed during admission; this queued
     // allocation still contributes to live, retaining the actual run lease.
@@ -62,6 +90,7 @@ unsafe fn finish_cell(node: NonNull<DestructionNode>) {
         } else {
             None
         };
+        drop(state);
         (backing, owner)
     };
     // No userdata/native owner drop or physical return under the state gate.
@@ -69,6 +98,10 @@ unsafe fn finish_cell(node: NonNull<DestructionNode>) {
     drop(backing);
     drop(owner);
 }
+/// Queue the allocation’s retained native cell for retirement after all descendants finish.
+///
+/// # Safety
+/// The pointer must identify the exact exclusively owned native Cell, released once with its run lease still retained.
 unsafe fn release_cell(pointer: NonNull<()>) {
     // SAFETY: paired allocation owns this cell once; queued live keeps the run
     // and every control address stable until the native descendants finish.
@@ -78,28 +111,25 @@ unsafe fn release_cell(pointer: NonNull<()>) {
     }
 }
 impl Run {
+    /// Close new admission and retire unused backing while preserving outstanding owners.
     fn close(&self) {
-        {
-            let mut state = self
-                .state
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            state.open = false;
-        }
         // Advance by ordinary iteration before each owner Drop. The run lease
         // cannot return until close_drained, even if another cell retires now.
+        /// Unwind-resuming cursor retiring unused native backing outside the run-state lock.
         struct Close<'a> {
+            /// Retained stable run pointer shared by native cell release callbacks.
             run: &'a Run,
+            /// Next free-list link or close-sweep cursor advanced before destruction.
             next: usize,
         }
         impl Close<'_> {
+            /// Retire the selected values or unused native backing while advancing the cursor before each destructor.
             fn drain(&mut self) {
                 while self.next < self.run.cells.len() {
                     let index = self.next;
                     self.next += 1;
-                    let cell = match self.run.cells.as_slice().get(index) {
-                        Some(cell) => cell,
-                        None => continue,
+                    let Some(cell) = self.run.cells.as_slice().get(index) else {
+                        continue;
                     };
                     let backing = {
                         let _state = self
@@ -118,13 +148,16 @@ impl Run {
             }
         }
         impl Drop for Close<'_> {
+            /// Release this capability’s ownership, completing its guarded retirement before backing can be reused.
             fn drop(&mut self) {
                 self.drain();
             }
         }
         // Finalize after the unwind-resuming close cursor, including on panic.
-        struct Finished<'a>(&'a Run);
+        /// Finalization guard publishing completion of the native reservation close sweep.
+        struct Finished<'a>(#[doc = "Run retained until the close sweep publishes final completion."] &'a Run);
         impl Drop for Finished<'_> {
+            /// Release this capability’s ownership, completing its guarded retirement before backing can be reused.
             fn drop(&mut self) {
                 let owner = {
                     let mut state = self
@@ -142,6 +175,13 @@ impl Run {
                 drop(owner);
             }
         }
+        {
+            let mut state = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            state.open = false;
+        }
         let _finished = Finished(self);
         let mut close = Close { run: self, next: 0 };
         close.drain();
@@ -150,11 +190,17 @@ impl Run {
 /// Startup metadata for complete vectors of native allocations. The layouts
 /// describe actual data/control/header blocks, not a byte counter or demand label.
 pub struct NativeReservationPool {
+    /// Prepared pool of complete native allocation-vector metadata records.
     runs: SlotPool<'static, Run>,
+    /// Whether new admission has been closed while existing owners may still settle.
     closed: AtomicBool,
+    /// Optional shared coordinator charging native slots and bytes in addition to physical backing.
     admission: Option<Admission<'static, 2>>,
 }
 impl NativeReservationPool {
+    ///
+    /// # Errors
+    /// Returns the actual layout, arithmetic, region-selection, allocation, or ownership refusal while preparing the selected backing. Returns `MemoryError::NoSlot` if the prepared layout table cannot accept a record.
     pub fn prepare(
         memory: &PreparedMemory<'static>,
         metadata: RegionId,
@@ -198,6 +244,9 @@ impl NativeReservationPool {
     /// class slack and allocations from other domains are separate. The charge
     /// lasts through parent allocation release callbacks; a parent may defer
     /// recycling its backing beyond those callbacks.
+    ///
+    /// # Errors
+    /// Returns unsupported-contract refusal unless the admission resources use slots followed by bytes.
     pub fn with_admission(mut self, admission: Admission<'static, 2>) -> Result<Self, MemoryError> {
         let capacities = admission.capacities();
         if capacities[0].unit != CapacityUnit::Slots || capacities[1].unit != CapacityUnit::Bytes {
@@ -206,6 +255,9 @@ impl NativeReservationPool {
         self.admission = Some(admission);
         Ok(self)
     }
+    ///
+    /// # Errors
+    /// Returns actual closed, slot, ownership, selected admission, or parent backing refusal; rejected partial preparation is released.
     pub fn reserve(&self, parent: &dyn Domain) -> Result<NativeReservation, Refusal> {
         if self.closed.load(Ordering::Acquire) {
             return Err(Refusal::Closed);
@@ -237,7 +289,7 @@ impl NativeReservationPool {
             });
             for cell in run.cells.as_slice() {
                 *cell.run.get() = pointer.as_ptr();
-                (*cell.node.get()).set_context((cell as *const Cell).cast_mut().cast());
+                (*cell.node.get()).set_context(std::ptr::from_ref::<Cell>(cell).cast_mut().cast());
             }
         }
         let reservation = NativeReservation { run: pointer };
@@ -281,13 +333,17 @@ impl NativeReservationPool {
         Ok(reservation)
     }
     /// Actual metadata layouts, excluding partition headers/padding reported by
-    /// MemoryUsage, and excluding the separately owned parent backing vector.
+    /// `MemoryUsage`, and excluding the separately owned parent backing vector.
+    ///
+    /// # Errors
+    /// Returns an invalid-layout or arithmetic-overflow error if the requested backing cannot be represented.
     pub fn storage_bytes(capacity: usize, allocation_count: usize) -> Result<Bytes, MemoryError> {
         let cells =
             Layout::array::<Cell>(allocation_count).map_err(|_| MemoryError::InvalidLayout)?;
         SlotPool::<Run>::storage_bytes(capacity)?
             .checked_add(Bytes::new(cells.size()).checked_mul(capacity)?)
     }
+    /// Close reservation admission while allowing accepted reservations to finish.
     pub fn close(&self) {
         self.closed.store(true, Ordering::Release);
         self.runs.close();
@@ -296,6 +352,7 @@ impl NativeReservationPool {
 /// Actual vector ownership for one admitted native activity. Drop closes only
 /// new construction, not the lifetime of an accepted buffer/frame/header view.
 pub struct NativeReservation {
+    /// Retained stable run pointer shared by native cell release callbacks.
     run: NonNull<Run>,
 }
 // SAFETY: run/state and its pre-held cells are synchronized; reservation owns
@@ -303,6 +360,7 @@ pub struct NativeReservation {
 unsafe impl Send for NativeReservation {}
 unsafe impl Sync for NativeReservation {}
 impl Drop for NativeReservation {
+    /// Release this capability’s ownership, completing its guarded retirement before backing can be reused.
     fn drop(&mut self) {
         unsafe { self.run.as_ref() }.close();
     }
@@ -310,6 +368,7 @@ impl Drop for NativeReservation {
 // SAFETY: only free actual parent backing is handed out; no late allocation or
 // fallback occurs. All retired bytes wait through the common phased drain.
 unsafe impl Domain for NativeReservation {
+    /// Select an available native allocation with sufficient size and alignment, preserving closed, busy, capacity, and backing refusal.
     fn try_allocate(&self, layout: Layout) -> Result<NativeAllocation, Refusal> {
         let run = unsafe { self.run.as_ref() };
         let mut state = run.state.try_lock().map_err(|error| match error {
@@ -335,6 +394,7 @@ unsafe impl Domain for NativeReservation {
                 pointer.as_ptr().write_bytes(0, layout.size());
             }
             state.live += 1;
+            drop(state);
             // SAFETY: exclusive cell, actual initialized/aligned parent backing,
             // stable live run lease; release is paired with this exact cell.
             return Ok(unsafe {
@@ -346,6 +406,7 @@ unsafe impl Domain for NativeReservation {
                 )
             });
         }
+        drop(state);
         Err(if suitable {
             Refusal::Capacity
         } else {

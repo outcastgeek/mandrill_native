@@ -6,8 +6,8 @@
 //! copied state/page observes an in-place map mutation, while each link value is
 //! copied with the source's ordinary value semantics.
 
-use crate::definitions::{ResourceRouteSet, ResourceSectionKey, ResourceViewMode};
 use crate::definitions::SharedMap;
+use crate::definitions::{ResourceRouteSet, ResourceSectionKey, ResourceViewMode};
 use crate::seo::SEOVM;
 
 use super::contracts::SEOView;

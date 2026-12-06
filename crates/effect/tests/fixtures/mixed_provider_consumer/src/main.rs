@@ -1,14 +1,19 @@
 use tokio::select;
 extern crate effect as fx;
 #[path = "../../shared/cluster_workflow_takeover.rs"]
+/// Shared cluster workflow delivery scenario with an activation owner replacement.
 mod cluster_workflow_takeover;
 #[path = "../../capability_consumer/src/persistence_provider.rs"]
+/// Consumer-authored key-value provider used by persistence cases.
 mod persistence_provider;
 #[path = "../../shared/provider_program.rs"]
+/// Shared domain operations driven through the mixed runtimes.
 mod provider_program;
 #[path = "../../shared/reference_update.rs"]
+/// Shared schema and dependency-cache reference-update scenario.
 mod reference_update;
 #[path = "../../shared/transactional_collections.rs"]
+/// Shared transactional collection cases using the application's domain.
 mod transactional_collections;
 
 use effect::StoredOutcome;
@@ -39,13 +44,18 @@ use tokio::runtime::{Builder, Handle, Runtime};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio::task::JoinHandle;
 
+/// Consumer-defined Tokio task provider with bounded admission and explicit join accounting.
 struct TokioTasks {
+    /// Host runtime on which accepted tasks are spawned.
     handle: Handle,
+    /// Permits held by admitted tasks for the duration of their execution.
     admission: Arc<Semaphore>,
+    /// Handles for accepted tasks collected by the fixture's join step.
     joins: Mutex<Vec<JoinHandle<()>>>,
 }
 
 impl TokioTasks {
+    /// Binds a task provider with the selected capacity to the existing Tokio runtime.
     fn new(handle: Handle, capacity: NonZeroUsize) -> Self {
         Self {
             handle,
@@ -54,6 +64,7 @@ impl TokioTasks {
         }
     }
 
+    /// Drains the recorded task handles and collects Tokio join failures.
     async fn join(&self) -> Result<(), String> {
         let joins = std::mem::take(
             &mut *self
@@ -76,6 +87,7 @@ impl TokioTasks {
 }
 
 impl TaskSpawner for TokioTasks {
+    /// Claims a permit before spawning and retains the handle for the fixture to join.
     fn spawn(&self, task: ScheduledTask) -> Result<(), Defect> {
         let permit = Arc::clone(&self.admission)
             .try_acquire_owned()
@@ -92,19 +104,27 @@ impl TaskSpawner for TokioTasks {
     }
 }
 
+/// Consumer-defined bounded CPU provider using a dedicated Rayon pool.
 struct RayonCpu {
+    /// Rayon workers that execute admitted jobs.
     pool: ThreadPool,
+    /// Maximum number of CPU jobs pending across queued and running work.
     capacity: NonZeroUsize,
+    /// Admission and failure state paired with the worker completion condition variable.
     state: Arc<(Mutex<CpuState>, Condvar)>,
 }
 
 #[derive(Default)]
+/// Protected accounting for the fixture's Rayon jobs.
 struct CpuState {
+    /// Accepted jobs whose retirement has not been recorded.
     pending: usize,
+    /// Defects returned by completed jobs.
     failures: Vec<Defect>,
 }
 
 impl RayonCpu {
+    /// Builds a Rayon pool with selected worker count and pending capacity.
     fn new(workers: NonZeroUsize, capacity: NonZeroUsize) -> Result<Self, String> {
         Ok(Self {
             pool: rayon::ThreadPoolBuilder::new()
@@ -116,6 +136,7 @@ impl RayonCpu {
         })
     }
 
+    /// Waits for accepted jobs to retire and checks the recorded defects.
     fn join(&self) {
         let (lock, changed) = &*self.state;
         let mut state = lock
@@ -131,6 +152,7 @@ impl RayonCpu {
 }
 
 impl CpuExecutor for RayonCpu {
+    /// Claims pending capacity, runs the job in Rayon, and records retirement and any defect.
     fn submit(&self, job: ScheduledJob) -> Result<(), Defect> {
         {
             let (lock, _) = &*self.state;
@@ -159,13 +181,18 @@ impl CpuExecutor for RayonCpu {
     }
 }
 
+/// Consumer-defined blocking executor tied to the Tokio host.
 struct TokioBlocking {
+    /// Host runtime whose blocking pool runs accepted jobs.
     handle: Handle,
+    /// Permits held by blocking jobs until they retire.
     admission: Arc<Semaphore>,
+    /// Handles retaining both Tokio join outcomes and the blocking jobs' defects.
     joins: Mutex<Vec<JoinHandle<Result<(), Defect>>>>,
 }
 
 impl TokioBlocking {
+    /// Binds a blocking executor with the selected capacity to the existing runtime.
     fn new(handle: Handle, capacity: NonZeroUsize) -> Self {
         Self {
             handle,
@@ -174,6 +201,7 @@ impl TokioBlocking {
         }
     }
 
+    /// Drains blocking handles and reports provider defects and Tokio join failures separately.
     async fn join(&self) -> Result<(), String> {
         let joins = std::mem::take(
             &mut *self
@@ -198,6 +226,7 @@ impl TokioBlocking {
 }
 
 impl BlockingExecutor for TokioBlocking {
+    /// Claims a permit before dispatching to the blocking pool and stores the join handle.
     fn submit(&self, job: ScheduledJob) -> Result<(), Defect> {
         let permit: OwnedSemaphorePermit = Arc::clone(&self.admission)
             .try_acquire_owned()
@@ -214,32 +243,51 @@ impl BlockingExecutor for TokioBlocking {
     }
 }
 
+/// Application environment combining Tokio and Rayon providers with domain storage.
 struct MixedEnvironment {
+    /// Regional recipe frames selected for construction of timer effects.
+    timer_recipes: effect::memory::FramePool<'static>,
+    /// Bounded task provider using the Tokio host.
     tasks: TokioTasks,
+    /// Dedicated Rayon pool with its own CPU admission limit.
     cpu: RayonCpu,
+    /// Blocking job provider using Tokio's blocking pool.
     blocking: TokioBlocking,
+    /// In-memory journal shared across event and replica operations.
     journal: Arc<MemoryEventJournal>,
+    /// In-memory workflow engine shared across workflow calls.
     engine: Arc<MemoryWorkflowEngine>,
+    /// Consumer-authored key-value store used by persistence effects.
     store: Arc<ExternalKeyValueStore>,
+    /// In-memory queue store used by persisted delivery cases.
     queue: Arc<MemoryPersistedQueueStore>,
+    /// Domain shared by transactional collections and subscriptions.
     transaction_domain: Arc<TransactionDomain>,
+    /// Prepared state shared by cluster delivery and activation operations.
     cluster_store: Arc<MemoryClusterMessageStore>,
+    /// Shared executor that sends cluster reply work through Rayon.
     cluster_executor: Arc<provider_program::CpuClusterExecutor<MixedEnvironment>>,
+    /// Controlled wall clock used by activation and expiration checks.
     wall_clock: TestWallClock,
+    /// Monotonic clock coupled to the Tokio host.
     monotonic_clock: TokioClock,
 }
 
+/// Monotonic time capability backed by the existing Tokio timer.
 struct TokioClock {
+    /// Reference instant from which fixture time is measured.
     started: tokio::time::Instant,
 }
 
 impl Clock for TokioClock {
+    /// Reads elapsed monotonic time since construction.
     fn now(&self) -> Duration {
         self.started.elapsed()
     }
 
-    fn sleep(&self, duration: Duration, cancellation: Cancellation) -> ClockFuture {
-        Box::pin(async move {
+    /// Reserves a clock future in the supplied frames and waits for elapsed time or cancellation.
+    fn sleep(&self, duration: Duration, cancellation: Cancellation, frames: Option<&effect::memory::FramePool<'static>>) -> Result<ClockFuture, effect::memory::MemoryError> {
+        ClockFuture::in_frames(frames.ok_or(effect::memory::MemoryError::MissingRuntimeStorage)?, async move {
             select! {
                 _ = tokio::time::sleep(duration) => Ok(ClockTick::elapsed()),
                 _ = cancellation.cancelled() => Err(ClockError::Interrupted),
@@ -249,7 +297,9 @@ impl Clock for TokioClock {
 }
 
 impl HasClock for MixedEnvironment {
+    /// Uses the clock based on Tokio's timer.
     type Clock = TokioClock;
+    /// Returns the monotonic clock selected by this fixture.
     fn clock(&self) -> &Self::Clock {
         &self.monotonic_clock
     }
@@ -266,81 +316,103 @@ impl effect::cluster::HasClusterActivationStore for MixedEnvironment {
 }
 
 impl HasClusterMessageStore for MixedEnvironment {
+    /// Uses the in-memory cluster message store.
     type Store = MemoryClusterMessageStore;
+    /// Shares the cluster store used by acceptance and execution.
     fn cluster_message_store(&self) -> Arc<Self::Store> {
         Arc::clone(&self.cluster_store)
     }
 }
 
 impl HasClusterExecutor for MixedEnvironment {
+    /// Uses the executor forwarding cluster replies to the CPU capability.
     type Executor = provider_program::CpuClusterExecutor<Self>;
+    /// Shares the cluster executor selected by the mixed environment.
     fn cluster_executor(&self) -> Arc<Self::Executor> {
         Arc::clone(&self.cluster_executor)
     }
 }
 
 impl HasWallClock for MixedEnvironment {
+    /// Uses the fixture's controlled wall clock.
     type Clock = TestWallClock;
+    /// Returns the clock used for durable timestamps and lease checks.
     fn wall_clock(&self) -> &Self::Clock {
         &self.wall_clock
     }
 }
 
 impl HasTransactionDomain for MixedEnvironment {
+    /// Shares the active domain used by transactional operations.
     fn transaction_domain(&self) -> Arc<TransactionDomain> {
         Arc::clone(&self.transaction_domain)
     }
 }
 
 impl HasKeyValueStore for MixedEnvironment {
+    /// Uses the application-authored key-value provider.
     type Store = ExternalKeyValueStore;
+    /// Shares the bounded store used by persistence operations.
     fn key_value_store(&self) -> Arc<Self::Store> {
         Arc::clone(&self.store)
     }
 }
 
 impl HasPersistedQueueStore for MixedEnvironment {
+    /// Uses the in-memory persisted queue provider.
     type Store = MemoryPersistedQueueStore;
+    /// Shares the queue used by enqueue and delivery.
     fn persisted_queue_store(&self) -> Arc<Self::Store> {
         Arc::clone(&self.queue)
     }
 }
 
 impl HasEventJournal for MixedEnvironment {
+    /// Uses the in-memory event journal.
     type Journal = MemoryEventJournal;
+    /// Shares the journal across event append and replication.
     fn event_journal(&self) -> Arc<Self::Journal> {
         Arc::clone(&self.journal)
     }
 }
 
 impl HasWorkflowEngine for MixedEnvironment {
+    /// Uses the in-memory workflow engine.
     type Engine = MemoryWorkflowEngine;
+    /// Shares the workflow engine across registration and execution.
     fn workflow_engine(&self) -> Arc<Self::Engine> {
         Arc::clone(&self.engine)
     }
 }
 
 impl HasTaskSpawner for MixedEnvironment {
+    /// Uses the consumer-authored adapter over Tokio task spawning.
     type Tasks = TokioTasks;
+    /// Returns the bounded asynchronous task provider.
     fn task_spawner(&self) -> &Self::Tasks {
         &self.tasks
     }
 }
 
 impl HasCpuExecutor for MixedEnvironment {
+    /// Uses the consumer-authored adapter over Rayon.
     type Executor = RayonCpu;
+    /// Returns the dedicated CPU executor.
     fn cpu_executor(&self) -> &Self::Executor {
         &self.cpu
     }
 }
 
 impl HasBlockingExecutor for MixedEnvironment {
+    /// Uses the consumer-authored adapter over Tokio's blocking pool.
     type Executor = TokioBlocking;
+    /// Returns the bounded blocking executor.
     fn blocking_executor(&self) -> &Self::Executor {
         &self.blocking
     }
 }
 
+/// Creates a two-worker Tokio host with its timer enabled.
 fn runtime() -> Result<Runtime, std::io::Error> {
     Builder::new_multi_thread()
         .worker_threads(2)
@@ -348,6 +420,7 @@ fn runtime() -> Result<Runtime, std::io::Error> {
         .build()
 }
 
+/// Runs the shared provider campaign on Tokio and Rayon, drains accepted work, and writes the requested report.
 fn main() -> Result<(), String> {
     let mut arguments = std::env::args_os().skip(1);
     if let Some(flag) = arguments.next() {
@@ -359,7 +432,13 @@ fn main() -> Result<(), String> {
     let runtime = runtime().map_err(|error| format!("Tokio runtime: {error}"))?;
     let handle = runtime.handle().clone();
     let capacity = NonZeroUsize::MIN.saturating_add(1);
+    let backing = PROCESS_ALLOCATOR
+        .active_region_allocator()
+        .ok_or("process memory was not activated")?;
+    let (timer_memory, timer_recipes, timer_frames) =
+        provider_program::timer_storage(backing).map_err(|error| format!("timer storage: {error:?}"))?;
     let environment = Arc::new(MixedEnvironment {
+        timer_recipes,
         tasks: TokioTasks::new(handle.clone(), capacity),
         cpu: RayonCpu::new(capacity, capacity)?,
         blocking: TokioBlocking::new(handle, capacity),
@@ -374,21 +453,23 @@ fn main() -> Result<(), String> {
             NonZeroUsize::MIN,
         ))),
         transaction_domain: Arc::new(TransactionDomain::new(NonZeroUsize::MIN.saturating_add(11))),
-        cluster_store: provider_program::cluster_store(),
+        cluster_store: provider_program::cluster_store(&timer_memory, effect::memory::RegionId::named("provider-timer"))
+            .map_err(|error| format!("cluster store preparation: {error:?}"))?,
         cluster_executor: Arc::new(provider_program::CpuClusterExecutor::new()),
         wall_clock: TestWallClock::new(UtcMillis::new(1)),
         monotonic_clock: TokioClock {
             started: tokio::time::Instant::now(),
         },
     });
-    let reference_outcome = runtime.block_on(reference_update::exercise(Arc::clone(&environment)));
+    let reference_outcome = runtime.block_on(reference_update::exercise(Arc::clone(&environment), backing));
     assert!(reference_outcome.is_ok(), "{reference_outcome:?}");
-    let outcome =
-        runtime.block_on(provider_program::run::<MixedEnvironment>().run(Arc::clone(&environment)));
+    let (program, frames) = provider_program::run::<MixedEnvironment>(backing)?;
+    let outcome = runtime.block_on(program.run_with_frames(Arc::clone(&environment), frames));
+    drop(program);
     assert!(matches!(outcome, Exit::Success(42)));
-    let cancelled = runtime.block_on(
-        provider_program::cancel_and_join::<MixedEnvironment>().run(Arc::clone(&environment)),
-    );
+    let (cancel, frames) = provider_program::cancel_and_join::<MixedEnvironment>(backing)?;
+    let cancelled = runtime.block_on(cancel.run_with_frames(Arc::clone(&environment), frames));
+    drop(cancel);
     assert!(matches!(cancelled, Exit::Success(true)));
     let limits = provider_program::rpc_limits();
     let frame = provider_program::rpc_frame();
@@ -408,21 +489,17 @@ fn main() -> Result<(), String> {
         event,
         Exit::Success(EventRunOutcome::Committed { result: Ok(42), .. })
     ));
-    assert!(
-        runtime.block_on(provider_program::rpc_event_notification_loss(Arc::clone(
-            &environment
-        )))
-    );
+    runtime.block_on(provider_program::rpc_event_notification_loss(Arc::clone(&environment), backing))?;
     assert!(
         runtime.block_on(provider_program::replica_observer_restart(Arc::clone(
             &environment
         )))
     );
-    let workflow = runtime.block_on(
-        provider_program::workflow_cpu::<MixedEnvironment>().run(Arc::clone(&environment)),
-    );
+    let (workflow, workflow_frames) = provider_program::workflow_cpu::<MixedEnvironment>(backing)?;
+    let workflow_outcome = runtime.block_on(workflow.run_with_frames(Arc::clone(&environment), workflow_frames));
+    drop(workflow);
     assert!(matches!(
-        workflow,
+        workflow_outcome,
         Exit::Success(WorkflowRunResult::Completed(Ok(42)))
     ));
     assert!(
@@ -477,18 +554,20 @@ fn main() -> Result<(), String> {
     let Exit::Success(claim) = claim else {
         return Err("cluster fixture setup failed".into());
     };
-    let deliveries = runtime.block_on(
-        provider_program::cluster_cpu::<MixedEnvironment>(claim).run(Arc::clone(&environment)),
-    );
+    let (cluster, cluster_frames) = provider_program::cluster_cpu::<MixedEnvironment>(claim, backing)?;
+    let deliveries = runtime.block_on(cluster.run_with_frames(Arc::clone(&environment), cluster_frames));
+    drop(cluster);
     let Exit::Success(deliveries) = deliveries else {
         return Err("cluster fixture dispatch failed".into());
     };
     assert!(provider_program::completed_cluster_run(&deliveries));
-    assert!(runtime.block_on(provider_program::entity_macro(Arc::clone(&environment))));
-    assert!(runtime.block_on(cluster_workflow_takeover::run(Arc::clone(&environment))));
+    runtime.block_on(provider_program::entity_macro(Arc::clone(&environment), backing))?;
+    assert!(runtime.block_on(cluster_workflow_takeover::run(Arc::clone(&environment), backing)));
     let elapsed = runtime.block_on(
-        provider_program::monotonic_timer::<MixedEnvironment>(Duration::from_millis(1))
-            .run(Arc::clone(&environment)),
+        provider_program::monotonic_timer::<MixedEnvironment>(&effect::effect! { construction;
+                environment: &*environment, select: |env: &MixedEnvironment| &env.timer_recipes, on_capacity: std::convert::identity,
+            }.map_err(|error| format!("timer construction: {error:?}"))?, Duration::from_millis(1))
+            .run_with_frames(Arc::clone(&environment), timer_frames),
     );
     assert!(matches!(elapsed, Exit::Success(duration) if !duration.is_zero()));
     let tasks = runtime.block_on(environment.tasks.join());
@@ -505,3 +584,8 @@ fn main() -> Result<(), String> {
     }
     Ok(())
 }
+
+#[global_allocator]
+/// Provides the process root from which the mixed fixtures prepare regional storage.
+static PROCESS_ALLOCATOR: effect::memory::ProgramAllocator =
+    effect::memory::ProgramAllocator::with_process_root(effect::memory::Bytes::new(64 * 1024 * 1024));

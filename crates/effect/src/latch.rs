@@ -13,15 +13,19 @@ use std::sync::atomic::{AtomicBool, Ordering};
 #[derive(Default)]
 /// Typed state used by latch.
 struct State {
+    /// Persistent opening flag published before notifying observers.
     opened: AtomicBool,
+    /// Broadcast readiness notification for ordinary asynchronous waiters.
     changed: Event,
 }
 
 /// An executor-independent, persistent opening with cancellable waiters.
+///
 /// Opening broadcasts; cancelling/dropping a waiter does not open the latch.
 /// Unlike a payload Deferred this needs no stored outcome or data mutex.
 #[derive(Clone, Default)]
 pub struct Latch {
+    /// Shared ordinary latch flag and waiter notification.
     state: Arc<State>,
 }
 
@@ -102,19 +106,28 @@ impl Latch {
 /// Startup-provisioned latch whose listener slots have an explicit finite capacity.
 /// It is separate from the ordinary allocating `Latch` and uses fallible sharing.
 pub struct PreparedLatch {
+    /// Shared physical latch state retained by handles and waiters.
     state: crate::memory::SharedSlot<'static, PreparedLatchState>,
 }
+/// Prepared opening flag paired with a finite listener inventory.
 struct PreparedLatchState {
+    /// Persistent opening flag shared with admitted waiters.
     opened: AtomicBool,
+    /// Startup-provisioned notification controls for all prepared waiters.
     changed: crate::memory::prepared_notification::Event,
 }
 /// One admitted listener. Dropping it returns its physical listener slot.
 pub struct PreparedLatchWait {
+    /// Unique notification cell returned when the waiter retires.
     listener: crate::memory::prepared_notification::Registration,
+    /// Physical latch flag retained throughout this wait.
     state: crate::memory::SharedSlot<'static, PreparedLatchState>,
 }
 impl PreparedLatch {
     /// Prepare one latch and its caller-selected number of concurrent listeners.
+    ///
+    /// # Errors
+    /// Returns a memory error if the selected region cannot provide the notification listeners, latch state slot or retained ownership.
     pub fn prepare(
         memory: &crate::memory::PreparedMemory<'static>,
         region: crate::memory::RegionId,
@@ -134,6 +147,9 @@ impl PreparedLatch {
         })
     }
     /// Pool layout bytes, excluding partition allocator headers and padding.
+    ///
+    /// # Errors
+    /// Returns a memory error if the state/listener layout or combined storage demand overflows.
     pub fn storage_bytes(
         capacity: usize,
     ) -> Result<crate::memory::Bytes, crate::memory::MemoryError> {
@@ -142,6 +158,9 @@ impl PreparedLatch {
         )
     }
     /// Retain the existing prepared latch without allocating a control block.
+    ///
+    /// # Errors
+    /// Returns a memory error if retaining the shared latch state fails.
     pub fn try_clone(&self) -> Result<Self, crate::memory::MemoryError> {
         Ok(Self {
             state: self.state.try_clone()?,
@@ -149,6 +168,9 @@ impl PreparedLatch {
     }
     /// Reset an exclusively owned latch after all retained handles and waiters
     /// have retired. The listener pool itself remains prepared for reuse.
+    ///
+    /// # Errors
+    /// Returns `Busy` while another handle or waiter still retains the latch state; the opened flag is left unchanged.
     pub fn reset(&mut self) -> Result<(), crate::memory::MemoryError> {
         if !self.state.is_unique() {
             return Err(crate::memory::MemoryError::Busy);
@@ -167,6 +189,9 @@ impl PreparedLatch {
     }
     /// Reserve one actual listener before the operation that will wait starts.
     /// The returned future alone does not observe cancellation.
+    ///
+    /// # Errors
+    /// Returns a memory error if retaining the latch state or reserving its notification listener fails.
     pub fn wait(&self) -> Result<PreparedLatchWait, crate::memory::MemoryError> {
         let state = self.state.try_clone()?;
         let listener = state.changed.listen()?;
@@ -174,7 +199,9 @@ impl PreparedLatch {
     }
 }
 impl std::future::Future for PreparedLatchWait {
+    /// Completion carries no payload; readiness means the latch is open.
     type Output = ();
+    /// Check the opening flag around notification registration to avoid missed wakeups.
     fn poll(
         self: std::pin::Pin<&mut Self>,
         cx: &mut std::task::Context<'_>,

@@ -1,4 +1,4 @@
-use mandrill_effect::{Defect, Effect, HasTaskSpawner, ScheduledTask, TaskSpawner};
+use effect::{Defect, Effect, HasTaskSpawner, ScheduledTask, TaskSpawner};
 struct Environment;
 impl HasTaskSpawner for Environment {
     type Tasks = Self;
@@ -7,6 +7,10 @@ impl HasTaskSpawner for Environment {
 impl TaskSpawner for Environment {
     fn spawn(&self, _: ScheduledTask) -> Result<(), Defect> { Ok(()) }
 }
+fn check(storage: &effect::EffectConstruction<Environment, ()>, execution: &effect::PreparedScopedExecution<()>) {
+    let _ = Effect::<usize, (), Environment>::all_concurrent(storage, execution, 0, Vec::new());
+}
+
 fn main() {
-    let _ = Effect::<usize, (), Environment>::all_concurrent(0, Vec::new());
+    let _: fn(&effect::EffectConstruction<Environment, ()>, &effect::PreparedScopedExecution<()>) = check;
 }

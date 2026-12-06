@@ -33,7 +33,16 @@ use effect::{Effect, Exit, effect, effect_future};
 use identity_rs::identity::{
     IdentityResult,
     axum::browser::BrowserRequestSecurity,
-    manager::*,
+    manager::{
+        ExternalLoginSignInManager, PasskeySignInManager, PasswordSignInManager, RoleClaimManager,
+        RoleLifecycleManager, RoleQueryableManager, SignInService,
+        TwoFactorAuthenticatorSignInManager, TwoFactorRecoveryCodeSignInManager,
+        TwoFactorTokenSignInManager, UserAuthenticationTokenManager, UserAuthenticatorKeyManager,
+        UserEmailManager, UserLifecycleManager, UserLoginManager, UserManagerConfiguration,
+        UserPasskeyChallengeManager, UserPasskeyManager, UserPasswordManager,
+        UserPhoneNumberManager, UserQueryableManager, UserRoleManager, UserTokenManager,
+        UserTwoFactorManager, UserTwoFactorRecoveryCodeManager, UserTwoFactorTokenManager,
+    },
     models::{
         AuthenticatorKey, EmailAddress, IdentityClaim, IdentityRole, IdentityUser, LoginProvider,
         PasskeyCredentialId, PasskeyName, PhoneNumber, ProviderKey, RecoveryCode, RoleId, UserId,
@@ -182,7 +191,7 @@ pub struct RegistryFactorCompletion {
 }
 /// Enrollment response tied to the original stored ceremony and recent verification.
 pub struct PasskeyEnrollment {
-    /// Private recent/ceremony binding returned by begin_passkey_enrollment.
+    /// Private recent/ceremony binding returned by `begin_passkey_enrollment`.
     pub grant: EnrollmentGrant,
     /// Original browser bytes moved into one native attestation operation.
     pub response: PasskeyRegistrationResponse,
@@ -302,12 +311,16 @@ impl<
         }
     }
 }
+/// Cookie header source retaining either owned fields or the original request owner.
 enum CookieHeaderSource {
-    Owned(http::HeaderMap),
-    Request(effect_server::Request),
+    /// Standalone native header ownership.
+    Owned(#[doc = "Owned cookie fields retained until native verification settles."] http::HeaderMap),
+    /// Request-backed fields retain the original request owner.
+    Request(#[doc = "Original request holding the cookie fields being verified."] effect_server::Request),
 }
 
 impl CookieHeaderSource {
+    /// Borrow native fields without copying cookie credentials or request ownership.
     fn headers(&self) -> &http::HeaderMap {
         match self {
             Self::Owned(headers) => headers,
@@ -316,6 +329,8 @@ impl CookieHeaderSource {
     }
 }
 
+/// Reject repeated Authorization fields and enforce the selected aggregate header
+/// name/value byte bound before credential decoding.
 fn check_auth_header(
     request: &effect_server::Request,
     header: &http::HeaderName,
@@ -350,11 +365,18 @@ pub enum CookieAuthentication {
     /// Selected cookie absent.
     Missing,
     /// Native format/current-state verification rejected it and requires removal.
-    Rejected { removal: http::HeaderValue },
+    /// Native cookie-removal header returned after cookie verification rejection.
+    Rejected {
+        /// Native deletion header emitted for the rejected session cookie.
+        removal: http::HeaderValue,
+    },
     /// Trusted native accepted ticket and privately issued current self grant.
     Authenticated {
+        /// Accepted native ticket retained without cloning credential contents.
         ticket: Arc<identity_rs::identity::ticket::AuthenticationTicket>,
+        /// Private current self grant minted only after trusted verification.
         actor: SelfGrant,
+        /// Optional native cookie-renewal header from accepted authentication.
         renewal: Option<http::HeaderValue>,
     },
 }
@@ -690,7 +712,7 @@ where
                             native
                                 .update_external_authentication_tokens(external.evidence.info())
                                 .await,
-                        )?
+                        )?;
                     }
                     complete_login(&authority, session).await
                 },
@@ -730,7 +752,7 @@ where
                             native
                                 .update_external_authentication_tokens(external.evidence.info())
                                 .await,
-                        )?
+                        )?;
                     }
                     complete_login(&authority, session).await
                 },
@@ -810,7 +832,7 @@ where
                             native
                                 .update_external_authentication_tokens(external.evidence.info())
                                 .await,
-                        )?
+                        )?;
                     }
                     complete_login(&authority, session).await
                 },
@@ -1075,7 +1097,7 @@ where
                                 .await
                                 .map_err(IdentityError::Native)?,
                         );
-                        let grant = authority.enrollment(grant, options.clone());
+                        let grant = crate::authority::EnrollmentGrant::new(grant, options.clone());
                         Ok((grant, options))
                     },
         }
@@ -1244,11 +1266,11 @@ where
                                 native
                                     .update_external_authentication_tokens(grant.evidence.info())
                                     .await,
-                            )?
+                            )?;
                         }
                         let mut outcome = complete_login(&authority, session).await?;
                         if let LoginOutcome::Pending(pending) = &mut outcome {
-                            pending.external = Some(grant)
+                            pending.external = Some(grant);
                         }
                         Ok(outcome)
                     },
@@ -1479,7 +1501,7 @@ where
                             })
                             .await?;
                         if allow(actor.id(), user.id()).await? {
-                            accounts.push(AccountView::from_user(&user))
+                            accounts.push(AccountView::from_user(&user));
                         }
                     }
                     Ok(AccountViewPage { accounts, next })
@@ -1788,7 +1810,7 @@ where
                             })
                             .await?;
                         if allow(actor.id(), role.id()).await? {
-                            roles.push(RoleView::from_role(&role))
+                            roles.push(RoleView::from_role(&role));
                         }
                     }
                     Ok(RoleViewPage { roles, next })
@@ -1904,7 +1926,7 @@ where
     }
     /// Authenticate native-cookie mode using native format, explicit expiry,
     /// unconditional native current-stamp validation and selected claim mapping.
-    /// Arbitrary AuthenticatedIdentity request extensions are never consulted.
+    /// Arbitrary `AuthenticatedIdentity` request extensions are never consulted.
     pub fn authenticate_cookie<E, R>(
         &self,
         headers: http::HeaderMap,
@@ -1923,6 +1945,8 @@ where
         self.authenticate_cookie_from(CookieHeaderSource::Owned(headers), None)
     }
 
+    /// Authenticate cookie fields from their retained source through selected native
+    /// verification and current-account checks.
     fn authenticate_cookie_from<E, R>(
         &self,
         headers: CookieHeaderSource,
@@ -1990,11 +2014,12 @@ where
                 }
             }
         };
-        match admission {
-            Some(admission) => identity! {
+        if let Some(admission) = admission {
+            identity! {
                 identity: self, invoke_prepared_once(admission, headers), native: operation,
-            },
-            None => identity! { identity: self, invoke_once(headers), native: operation },
+            }
+        } else {
+            identity! { identity: self, invoke_once(headers), native: operation }
         }
     }
     /// Issue bearer mode only from trusted completion and exact current user state.
@@ -2700,6 +2725,7 @@ where
         self.cookie_stage_with_limit(Some(bytes))
     }
 
+    /// Build the cookie authentication stage with its explicit input byte ceiling.
     fn cookie_stage_with_limit<E, R>(
         &self,
         bytes: Option<NonZeroUsize>,
@@ -2717,10 +2743,20 @@ where
     {
         let definition = self.clone();
         move |request: effect_server::Request| {
+            let authentication_request = match request.try_clone() {
+                Ok(request) => request,
+                Err(error) => {
+                    return effect::effect_from_result! {
+                        once; result: Err(definition.map_error(IdentityError::Input(
+                            effect_server::ServerError::Memory(error),
+                        ))),
+                    };
+                }
+            };
             let program = match bytes {
                 Some(bytes) => {
                     let admit = definition.prepared_header_admission(
-                        request.clone(),
+                        authentication_request,
                         http::header::COOKIE,
                         bytes,
                     );
@@ -2729,8 +2765,10 @@ where
                         definition.authenticate_cookie_from(CookieHeaderSource::Request(request), Some(admission))
                     }, }
                 }
-                None => definition
-                    .authenticate_cookie_from(CookieHeaderSource::Request(request.clone()), None),
+                None => definition.authenticate_cookie_from(
+                    CookieHeaderSource::Request(authentication_request),
+                    None,
+                ),
             };
             effect_map! { program: program, map: move |outcome| {
                 let (authenticated, header) = match outcome {
@@ -2803,6 +2841,8 @@ where
         }
     }
 
+    /// Run bearer authentication through the selected verifier and current authority
+    /// using the request retained by this one-shot workflow.
     fn authenticate_selected_bearer<E, R>(
         &self,
         request: effect_server::Request,
@@ -2870,14 +2910,17 @@ where
                 Err(error) => Err(IdentityError::Bearer(error)),
             }
         };
-        match admission {
-            Some(admission) => identity! {
+        if let Some(admission) = admission {
+            identity! {
                 identity: self, invoke_prepared_once(admission, request), native: operation,
-            },
-            None => identity! { identity: self, invoke_once(request), native: operation },
+            }
+        } else {
+            identity! { identity: self, invoke_once(request), native: operation }
         }
     }
 
+    /// Enforce prepared authentication header bounds before the selected workflow
+    /// receives credential input.
     fn prepared_header_admission<E, R>(
         &self,
         request: effect_server::Request,
@@ -2901,11 +2944,16 @@ where
             exit_with_context;
             body: move |_: Arc<R>, _| {
                 let definition = definition.clone();
-                let request = request.clone();
+                let request = request.try_clone();
                 let header = header.clone();
                 async move {
-                    let reserved = identity! { identity: &definition, reserve_prepared_invocation(), };
-                    let result = reserved.and_then(|admission| {
+                    let request = match request {
+                        Ok(request) => request,
+                        Err(error) => return Exit::Fail(definition.map_error(IdentityError::Input(
+                            effect_server::ServerError::Memory(error),
+                        ))),
+                    };
+                    let result = identity! { identity: &definition, reserve_prepared_invocation(), }.and_then(|admission| {
                         check_auth_header(&request, &header, bytes)?;
                         Ok((request, admission))
                     });

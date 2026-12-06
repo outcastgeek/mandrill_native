@@ -7,6 +7,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 struct Message(String);
 
 #[test]
+/// Verify conditional and match branches transfer values that do not implement `Clone`.
 fn value_producing_if_else_and_match_move_non_clone_values() {
     for selector in [0, 1, 2] {
         let program: Effect<Message, &'static str> = effect! {
@@ -44,6 +45,7 @@ fn value_producing_if_else_and_match_move_non_clone_values() {
 }
 
 #[test]
+/// Verify branch selection is lazy and failures skip the enclosing continuation.
 fn only_selected_branch_runs_and_failure_skips_the_outer_continuation() {
     let called = Arc::new(AtomicUsize::new(0));
     let witness = Arc::clone(&called);
@@ -66,6 +68,7 @@ fn only_selected_branch_runs_and_failure_skips_the_outer_continuation() {
 }
 
 #[test]
+/// Verify tail branches, blocks, and unit statements preserve effect outcome channels.
 fn tail_branches_blocks_and_unit_statements_use_the_same_effect_channels() {
     let conditional: Effect<usize, ()> = effect! {
         if true { effect_sync! { body: { let __dsl_value = 42; move || __dsl_value }, }? } else { 0 }
@@ -87,6 +90,7 @@ fn tail_branches_blocks_and_unit_statements_use_the_same_effect_channels() {
 }
 
 #[test]
+/// Verify ordinary Rust branching preserves mutation and nested native closure behavior.
 fn pure_rust_control_flow_preserves_mutation_and_nested_native_closures() {
     let program: Effect<usize, ()> = effect! {
         let mut value = 0;
@@ -100,6 +104,7 @@ fn pure_rust_control_flow_preserves_mutation_and_nested_native_closures() {
 }
 
 #[test]
+/// Verify branch-local resources finish releasing before their result is published.
 fn a_resource_bound_in_a_branch_releases_before_the_branch_result_is_published() {
     let count = Arc::new(AtomicUsize::new(0));
     let witness = Arc::clone(&count);
@@ -110,7 +115,10 @@ fn a_resource_bound_in_a_branch_releases_before_the_branch_result_is_published()
                     let witness = Arc::clone(&witness);
                     effect_resource! { release_sync; body: move || { drop(value); let _ = witness.fetch_add(1, Ordering::SeqCst); }, }
                 }, }?;
-            resource.access(String::len)?
+            match resource.with(String::len) {
+                Ok(size) => size,
+                Err(defect) => effect::effect_die! { defect: defect, }?,
+            }
         } else { 0 };
         size
     };
@@ -119,7 +127,9 @@ fn a_resource_bound_in_a_branch_releases_before_the_branch_result_is_published()
 }
 
 #[test]
+/// Verify a panic inside a selected branch becomes an effect defect.
 fn branch_panics_are_defects() {
+    /// Raises the selected branch value as a panic payload so the test can check its message.
     fn fail(value: usize) -> usize {
         std::panic::resume_unwind(Box::new(format!("branch {value}")))
     }

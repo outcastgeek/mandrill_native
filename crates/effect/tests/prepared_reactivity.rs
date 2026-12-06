@@ -25,11 +25,13 @@ impl KeyDomain for TestDomain {
     const TAG: &'static str = "prepared-atom-test";
 }
 
+/// Convert typed setup failures into diagnostic strings for the graph integration test.
 fn checked<T, E: Debug>(result: Result<T, E>) -> Result<T, String> {
     result.map_err(|error| format!("{error:?}"))
 }
 
 #[test]
+/// Verify fanout admission refusal preserves graph edges, versions, and evaluation behavior.
 fn graph_fanout_refusal_preserves_edges_versions_and_evaluation() -> Result<(), String> {
     let plan = checked(memory! {
         total: 128 KiB, mode: prepared, metadata: work, partition work: 128 KiB,

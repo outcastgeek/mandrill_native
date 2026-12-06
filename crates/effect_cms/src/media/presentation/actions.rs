@@ -13,36 +13,57 @@ pub fn js_string(value: &str) -> String {
 /// Lock page scrolling for an overlay.
 #[must_use]
 pub fn media_scroll_lock_action() -> String {
-    "const html = document.documentElement; const body = document.body; if (html && body) { if (html.dataset.mediaScrollLock !== 'true') { html.dataset.mediaScrollLockPreviousOverflow = html.style.overflow || ''; body.dataset.mediaScrollLockPreviousOverflow = body.style.overflow || ''; } html.dataset.mediaScrollLock = 'true'; body.dataset.mediaScrollLock = 'true'; html.style.overflow = 'hidden'; body.style.overflow = 'hidden'; }".to_owned()
+    SCROLL_LOCK_ACTION.to_owned()
 }
+
+pub(super) const SCROLL_LOCK_ACTION: &str = "const html = document.documentElement; const body = document.body; if (html && body) { if (html.dataset.mediaScrollLock !== 'true') { html.dataset.mediaScrollLockPreviousOverflow = html.style.overflow || ''; body.dataset.mediaScrollLockPreviousOverflow = body.style.overflow || ''; } html.dataset.mediaScrollLock = 'true'; body.dataset.mediaScrollLock = 'true'; html.style.overflow = 'hidden'; body.style.overflow = 'hidden'; }";
 
 /// Unlock scrolling once no overlay remains.
 #[must_use]
 pub fn media_scroll_unlock_when_idle_action() -> String {
-    "queueMicrotask(() => { const html = document.documentElement; const body = document.body; if (!html || !body || document.querySelector('.media-ui-overlay')) { return; } html.style.overflow = html.dataset.mediaScrollLockPreviousOverflow || ''; body.style.overflow = body.dataset.mediaScrollLockPreviousOverflow || ''; delete html.dataset.mediaScrollLock; delete body.dataset.mediaScrollLock; delete html.dataset.mediaScrollLockPreviousOverflow; delete body.dataset.mediaScrollLockPreviousOverflow; })".to_owned()
+    SCROLL_UNLOCK_WHEN_IDLE_ACTION.to_owned()
 }
+
+const SCROLL_UNLOCK_WHEN_IDLE_ACTION: &str = "queueMicrotask(() => { const html = document.documentElement; const body = document.body; if (!html || !body || document.querySelector('.media-ui-overlay')) { return; } html.style.overflow = html.dataset.mediaScrollLockPreviousOverflow || ''; body.style.overflow = body.dataset.mediaScrollLockPreviousOverflow || ''; delete html.dataset.mediaScrollLock; delete body.dataset.mediaScrollLock; delete html.dataset.mediaScrollLockPreviousOverflow; delete body.dataset.mediaScrollLockPreviousOverflow; })";
 
 /// Clear a mount and unlock scrolling when idle.
 #[must_use]
 pub fn media_mount_clear_action(root_id: &str) -> String {
-    let clear = media_mount_clear_only_action(root_id);
-    if clear.is_empty() {
-        return String::new();
-    }
-    format!("{clear}; {}", media_scroll_unlock_when_idle_action())
+    mount_clear_script(root_id).to_string()
+}
+
+pub(super) fn mount_clear_script(root_id: &str) -> impl std::fmt::Display + '_ {
+    std::fmt::from_fn(move |output| {
+        let root_id = root_id.trim();
+        if root_id.is_empty() {
+            return Ok(());
+        }
+        write!(
+            output,
+            "{}; {SCROLL_UNLOCK_WHEN_IDLE_ACTION}",
+            mount_clear_only_script(root_id)
+        )
+    })
 }
 
 /// Clear a mount without the scroll unlock.
 #[must_use]
 pub fn media_mount_clear_only_action(root_id: &str) -> String {
-    let root_id = root_id.trim();
-    if root_id.is_empty() {
-        return String::new();
-    }
-    format!(
-        "const mount = document.getElementById('{}'); if (mount) {{ mount.innerHTML = ''; }}",
-        media_js_string(root_id)
-    )
+    mount_clear_only_script(root_id).to_string()
+}
+
+fn mount_clear_only_script(root_id: &str) -> impl std::fmt::Display + '_ {
+    std::fmt::from_fn(move |output| {
+        let root_id = root_id.trim();
+        if root_id.is_empty() {
+            return Ok(());
+        }
+        write!(
+            output,
+            "const mount = document.getElementById('{}'); if (mount) {{ mount.innerHTML = ''; }}",
+            MediaJsText(root_id)
+        )
+    })
 }
 
 /// Set an optional signal false and clear the mount.
@@ -79,5 +100,50 @@ pub fn media_picker_mount_clear_action(root_id: &str) -> String {
 /// Escape a value for the generated inline JavaScript.
 #[must_use]
 pub fn media_js_string(value: &str) -> String {
-    value.replace('\\', "\\\\").replace('\'', "\\'")
+    MediaJsText(value).to_string()
+}
+
+pub(super) struct MediaJsText<'a>(
+    /// Borrowed text to escape in a JavaScript literal.
+    pub &'a str,
+);
+impl std::fmt::Display for MediaJsText<'_> {
+    fn fmt(&self, output: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        use std::fmt::Write;
+        for character in self.0.chars() {
+            match character {
+                '\\' => output.write_str("\\\\")?,
+                '\'' => output.write_str("\\'")?,
+                other => output.write_char(other)?,
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Format a selected identifier as the existing single-quoted JavaScript text.
+pub(super) struct JsSingleQuoted<'a>(
+    /// Display value to write as single-quoted JavaScript text.
+    pub &'a dyn std::fmt::Display,
+);
+impl std::fmt::Display for JsSingleQuoted<'_> {
+    fn fmt(&self, output: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        use std::fmt::Write;
+        struct Writer<'a, 'b>(&'a mut std::fmt::Formatter<'b>);
+        impl std::fmt::Write for Writer<'_, '_> {
+            fn write_str(&mut self, value: &str) -> std::fmt::Result {
+                for character in value.chars() {
+                    match character {
+                        '\\' => self.0.write_str("\\\\")?,
+                        '\'' => self.0.write_str("\\'")?,
+                        '\n' => self.0.write_str("\\n")?,
+                        '\r' => (),
+                        other => self.0.write_char(other)?,
+                    }
+                }
+                Ok(())
+            }
+        }
+        write!(&mut Writer(output), "{}", self.0)
+    }
 }

@@ -31,6 +31,7 @@ impl HasKeyValueStore for Environment {
     }
 }
 
+/// Advances the seeded xorshift generator for record workload choices.
 fn next(state: &mut u64) -> u64 {
     *state ^= *state << 13;
     *state ^= *state >> 7;
@@ -38,6 +39,7 @@ fn next(state: &mut u64) -> u64 {
     *state
 }
 
+/// Drives a record operation and reports any non-success outcome to the fixture.
 fn success<A: Send + 'static, E: std::fmt::Debug + Send + 'static>(
     effect: Effect<A, E>,
 ) -> Result<A, String> {
@@ -78,6 +80,7 @@ impl ModelEntry {
     }
 }
 
+/// Reads the modeled keys as one typed batch and compares values and expiry at the supplied time.
 fn verify_typed_batch(
     environment: Arc<Environment>,
     definition: &Persistable<usize, i64, i64, Domain>,
@@ -130,6 +133,7 @@ fn verify_typed_batch(
 }
 
 #[test]
+/// Compares generated record operations with a model of expiry and batch reads.
 fn configured_record_histories_match_expiry_and_batch_model()
 -> Result<(), Box<dyn std::error::Error>> {
     let configured = std::env::var_os("EFFECT_CAMPAIGN_CONFIG")

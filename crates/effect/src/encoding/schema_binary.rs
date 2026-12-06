@@ -5,19 +5,22 @@ use crate::{effect, effect_map_error, effect_try_sync};
 use std::num::{NonZeroU64, NonZeroUsize};
 use std::sync::Arc;
 
+/// Prepared union-failure banks admitted before binary traversal begins.
 mod bank;
+/// Iterative binary traversal, bounded output, decoding, and retained schema diagnostics.
 mod internal;
 pub use bank::{PreparedBinaryUnionCapacity, PreparedBinaryUnionPool};
 use internal::{Cursor, DecodeBackend, Output};
 pub use internal::{PreparedBinaryTraversalCapacity, PreparedBinaryTraversalPool};
 
 /// Format 1 is independent of the frame envelope and application revision.
+///
 /// It begins with a format octet, a big-endian schema version and a length-
 /// prefixed UTF-8 schema name. The remaining bytes follow the encoded AST:
 /// fixed-width big-endian numbers, u64 length prefixes, positional object
 /// presence octets and a u64 union alternative index in declaration order.
 /// `Any` alone uses the tagged JSON-value subformat. This is this crate's
-/// format; it makes no claim of upstream SchemaBinary wire compatibility.
+/// format; it makes no claim of upstream `SchemaBinary` wire compatibility.
 pub const SCHEMA_BINARY_FORMAT_VERSION: u8 = 1;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -38,7 +41,9 @@ pub struct BinaryLimits {
 #[derive(Clone, Debug, PartialEq, Eq)]
 /// Stable format identity and version used to interpret encoded binary data.
 pub struct BinaryIdentity {
+    /// Stable nonempty format identity compared before decoding the schema payload.
     name: Arc<str>,
+    /// Nonzero schema compatibility version carried in the binary header.
     version: NonZeroU64,
 }
 
@@ -51,6 +56,9 @@ impl BinaryIdentity {
     ///
     /// # Returns
     /// Type: `Result<Self, BinaryError>`.
+    ///
+    /// # Errors
+    /// Returns `EmptySchemaName` if the supplied name is empty.
     pub fn new(name: impl Into<Arc<str>>, version: NonZeroU64) -> Result<Self, BinaryError> {
         let name = name.into();
         if name.is_empty() {
@@ -82,7 +90,7 @@ pub enum BinaryError {
     /// The required schema name is empty.
     EmptySchemaName,
     /// The format is not supported. Carries `u8`.
-    UnsupportedFormat(u8),
+    UnsupportedFormat(#[doc = "Observed format or value tag that the decoder rejected."] u8),
     /// The schema name differs from the required or recorded value.
     SchemaNameMismatch,
     /// The encoded schema version differs from the expected version.
@@ -101,17 +109,17 @@ pub enum BinaryError {
     /// A schema reference names no available definition.
     UnresolvedReference,
     /// The tag failed validation. Carries `u8`.
-    InvalidTag(u8),
+    InvalidTag(#[doc = "Observed format or value tag that the decoder rejected."] u8),
     /// The union index failed validation. Carries `u64`.
-    InvalidUnionIndex(u64),
+    InvalidUnionIndex(#[doc = "Observed union alternative index rejected by the schema."] u64),
     /// The utf8 failed validation.
     InvalidUtf8,
     /// The number failed validation.
     InvalidNumber,
     /// The key already exists or occurred twice. Carries `String`.
-    DuplicateKey(String),
+    DuplicateKey(#[doc = "Repeated object-field name retained for duplicate-key diagnostics."] String),
     /// The duplicate key retained in prepared text backing.
-    PreparedDuplicateKey(crate::schema::PreparedDiagnosticText),
+    PreparedDuplicateKey(#[doc = "Prepared backing or diagnostic owner retained until the corresponding result is consumed."] crate::schema::PreparedDiagnosticText),
     /// The binary payload ends before the next value is complete.
     Truncated {
         /// Byte position of the incomplete value. Type: `usize`.
@@ -127,15 +135,15 @@ pub enum BinaryError {
     /// Computing length exceeded its supported range.
     LengthOverflow,
     /// The configured resource limit was exceeded. Retains the `SchemaResource` detail.
-    LimitExceeded(SchemaResource),
+    LimitExceeded(#[doc = "Resource limit exceeded during binary traversal."] SchemaResource),
     /// No union variant is available. Carries `Vec<Self>`.
-    NoUnionVariant(Vec<Self>),
+    NoUnionVariant(#[doc = "Ordered alternative failures retained when no union schema matches."] Vec<Self>),
     /// No union alternative matched; failures retain their prepared array owner.
-    PreparedNoUnionVariant(crate::schema::SharedPreparedJsonArray<Self>),
+    PreparedNoUnionVariant(#[doc = "Prepared backing or diagnostic owner retained until the corresponding result is consumed."] crate::schema::SharedPreparedJsonArray<Self>),
     /// Prepared backing admission or output failed.
-    Memory(crate::memory::MemoryError),
+    Memory(#[doc = "Original typed encoding, schema, or storage cause retained for this failure."] crate::memory::MemoryError),
     /// The value failed schema validation. Retains the `SchemaIssue` detail.
-    Schema(SchemaIssue),
+    Schema(#[doc = "Original typed encoding, schema, or storage cause retained for this failure."] SchemaIssue),
 }
 
 impl std::fmt::Display for BinaryError {
@@ -182,10 +190,15 @@ impl From<SchemaIssue> for BinaryError {
 /// limit; no process-global cache, executor or provider is consulted.
 #[derive(Clone)]
 pub struct SchemaBinary {
+    /// Schema definition driving validation and binary traversal.
     ast: SchemaAst,
+    /// Stable format name and version checked at the binary boundary.
     identity: BinaryIdentity,
+    /// Explicit parse, depth, node, collection, and byte limits governing traversal.
     limits: BinaryLimits,
+    /// Optional prepared schema-issue storage retained for bounded diagnostics.
     issues: Option<Arc<crate::schema::PreparedIssueMemory>>,
+    /// Optional prepared control-frame stack retained for iterative binary traversal.
     traversal: Option<Arc<PreparedBinaryTraversalPool>>,
 }
 
@@ -200,7 +213,7 @@ impl SchemaBinary {
     ///
     /// # Returns
     /// Type: `Self`.
-    pub fn new(ast: SchemaAst, identity: BinaryIdentity, limits: BinaryLimits) -> Self {
+    pub const fn new(ast: SchemaAst, identity: BinaryIdentity, limits: BinaryLimits) -> Self {
         Self {
             ast,
             identity,
@@ -227,7 +240,7 @@ impl SchemaBinary {
     ///
     /// # Returns
     /// Type: `&BinaryIdentity`.
-    pub fn identity(&self) -> &BinaryIdentity {
+    pub const fn identity(&self) -> &BinaryIdentity {
         &self.identity
     }
 
@@ -246,6 +259,9 @@ impl SchemaBinary {
     ///
     /// # Returns
     /// Type: `Result<Vec<u8>, BinaryError>`.
+    ///
+    /// # Errors
+    /// Returns a schema/value mismatch, unsupported shape, or binary encoding limit error.
     pub fn encode_json(&self, value: &JsonValue) -> Result<Vec<u8>, BinaryError> {
         let mut bytes = Vec::new();
         let mut output = Output::new(self.limits, &mut bytes);
@@ -259,6 +275,9 @@ impl SchemaBinary {
 
     /// Append one format-1 value to prepared backing, restoring its initial
     /// prefix on failure or unwind. The logical byte limit applies to the append.
+    ///
+    /// # Errors
+    /// Returns a schema/value mismatch, unsupported shape, encoding limit, or prepared backing error.
     pub fn encode_json_into(
         &self,
         value: &JsonValue,
@@ -282,6 +301,9 @@ impl SchemaBinary {
 
     /// Append a managed JSON subtree using the same format and rollback rules.
     /// Object traversal follows the managed document's retained input order.
+    ///
+    /// # Errors
+    /// Returns a schema/value mismatch, unsupported shape, encoding limit, or prepared backing error.
     pub fn encode_prepared_into(
         &self,
         value: &crate::schema::SharedPreparedJsonValue,
@@ -311,6 +333,9 @@ impl SchemaBinary {
     ///
     /// # Returns
     /// Type: `Result<JsonValue, BinaryError>`.
+    ///
+    /// # Errors
+    /// Returns a format/schema identity mismatch, malformed binary, shape validation, or decoding limit error.
     pub fn decode_json(&self, input: &[u8]) -> Result<JsonValue, BinaryError> {
         let mut cursor = Cursor::new(input, self.limits)?;
         let version = cursor.byte()?;
@@ -340,6 +365,9 @@ impl SchemaBinary {
     /// The input and traversal retain their existing binary limits; the selected
     /// parse policy independently bounds the managed representation. This path
     /// requires a selected prepared traversal pool.
+    ///
+    /// # Errors
+    /// Returns a binary validation, parsing policy, or selected document backing error.
     pub fn decode_prepared(
         &self,
         input: &[u8],
@@ -390,6 +418,9 @@ impl SchemaBinary {
     ///
     /// # Returns
     /// Type: `Result<Vec<u8>, BinaryError>`.
+    ///
+    /// # Errors
+    /// Returns a codec/schema mismatch, codec encoding issue, or binary encoding error.
     pub fn encode_typed<A: Send + 'static>(
         &self,
         codec: &PureCodec<A, JsonValue>,
@@ -400,7 +431,10 @@ impl SchemaBinary {
         self.encode_json(&encoded)
     }
 
-    /// Check codec AST identity, decode bounded binary bytes, then validate through the typed JSON decoder; schema and format failures remain distinct BinaryError variants.
+    /// Check codec AST identity, decode bounded binary bytes, then validate through the typed JSON decoder; schema and format failures remain distinct `BinaryError` variants.
+    ///
+    /// # Errors
+    /// Returns a codec/schema mismatch, binary decoding error, or codec decoding issue.
     pub fn decode_typed<A: Send + 'static>(
         &self,
         codec: &PureCodec<A, JsonValue>,
@@ -414,6 +448,9 @@ impl SchemaBinary {
 
     /// Encode through a managed codec after reserving the actual traversal cell.
     /// The supplied context is forwarded to the genuine codec encoder once.
+    ///
+    /// # Errors
+    /// Returns a codec/schema mismatch, codec/context validation issue, or binary/backing encoding error.
     pub fn encode_prepared_typed_into<A: Send + 'static>(
         &self,
         codec: &PureCodec<A, crate::schema::SharedPreparedJsonValue>,
@@ -451,6 +488,9 @@ impl SchemaBinary {
 
     /// Decode an admitted managed document through the genuine typed decoder.
     /// The parse policy and the optional codec context remain independent.
+    ///
+    /// # Errors
+    /// Returns a codec/schema mismatch, binary/backing decoding error, or codec/context validation issue.
     pub fn decode_prepared_typed<A: Send + 'static>(
         &self,
         codec: &PureCodec<A, crate::schema::SharedPreparedJsonValue>,
@@ -467,12 +507,15 @@ impl SchemaBinary {
     /// Adapt this same binary format to owned effectful directions with separate `D` and `E`.
     ///
     /// The codec must share this binary codec's AST identity or construction returns
-    /// CodecSchemaMismatch. Decode parses bytes then runs the schema in `D`; encode
+    /// `CodecSchemaMismatch`. Decode parses bytes then runs the schema in `D`; encode
     /// runs the schema in `E` then emits binary bytes under existing limits. Schema
-    /// errors map to BinaryError; defects, interruption and cleanup remain unchanged.
+    /// errors map to `BinaryError`; defects, interruption and cleanup remain unchanged.
     /// Owned validation uses the schema's independent validation direction. Format 1
     /// retains its lossless i64/u64/f64 restriction on numbers; this adapter adds no
     /// new wire format or physical persistence guarantee.
+    ///
+    /// # Errors
+    /// Returns `CodecSchemaMismatch` if the codec and binary schema identities differ.
     pub fn effect_codec<A: Send + 'static, D: Send + Sync + 'static, E: Send + Sync + 'static>(
         &self,
         codec: crate::Codec<A, JsonValue, D, E>,
@@ -481,7 +524,7 @@ impl SchemaBinary {
             return Err(BinaryError::CodecSchemaMismatch);
         }
         let binary = self.clone();
-        let encoder = self.clone();
+        let binary_writer = self.clone();
         let decode = codec.clone();
         let validate = codec.clone();
         Ok(crate::DomainCodec::new(
@@ -504,7 +547,7 @@ impl SchemaBinary {
                 }
             },
             move |value| {
-                let binary = encoder.clone();
+                let binary = binary_writer.clone();
                 let encoded = effect_map_error! {
                     program: codec.encode_once(value),
                     map: BinaryError::from,
@@ -565,11 +608,17 @@ pub struct PreparedBinaryCodec<
     E: Send + Sync + 'static,
     F = fn(BinaryError) -> BinaryError,
 > {
+    /// Schema binary representation and identity driving this prepared codec.
     binary: SchemaBinary,
+    /// Wrapped typed value codec translating between application values and managed JSON.
     codec: Arc<C>,
+    /// Prepared byte, tree, traversal, and failure-report resources admitted by codec operations.
     resources: PreparedBinaryCodecResources,
+    /// Application-selected conversion preserving typed binary errors in the codec’s domain.
     map: F,
+    /// Type marker retaining the application value’s codec association.
     marker: std::marker::PhantomData<fn() -> A>,
+    /// Type marker distinguishing the codec’s decoding and encoding environments.
     environments: std::marker::PhantomData<fn() -> (D, E)>,
 }
 impl<C, A, D, E> PreparedBinaryCodec<C, A, D, E>
@@ -579,7 +628,10 @@ where
     E: Send + Sync + 'static,
     C: crate::PreparedCodec<A, crate::SharedPreparedJsonValue, D, E, Error = BinaryError>,
 {
-    /// Select physical storage and preserve the BinaryError root family.
+    /// Select physical storage and preserve the `BinaryError` root family.
+    ///
+    /// # Errors
+    /// Returns a schema/codec compatibility error if the supplied codec cannot bind this binary schema.
     pub fn new(
         binary: SchemaBinary,
         codec: Arc<C>,
@@ -611,6 +663,9 @@ where
 {
     /// Select one root error family without converting an existing graph.
     /// AST mismatch is returned directly before any description is built.
+    ///
+    /// # Errors
+    /// Returns a schema/codec compatibility error if the supplied codec cannot bind this binary schema.
     pub fn new_mapped<X>(
         binary: SchemaBinary,
         codec: Arc<C>,
@@ -645,19 +700,25 @@ where
     F: Fn(BinaryError) -> X + Send + Sync + 'static,
     C: crate::PreparedCodec<A, crate::SharedPreparedJsonValue, D, E, Error = X>,
 {
+    /// Application-selected error produced by mapping binary and schema failures.
     type Error = X;
+    /// Borrow the binary schema AST associated with this codec.
     fn ast(&self) -> &SchemaAst {
         &self.binary.ast
     }
+    /// Map a typed schema validation issue through the codec’s configured binary-error mapper.
     fn map_schema_issue(&self, issue: SchemaIssue) -> X {
         (self.map)(BinaryError::Schema(issue))
     }
+    /// Report whether the wrapped value codec provides validation.
     fn has_validator(&self) -> bool {
         self.codec.has_validator()
     }
+    /// Report whether the wrapped value codec provides default-value validation.
     fn has_default_validator(&self) -> bool {
         self.codec.has_default_validator()
     }
+    /// Delegate borrowed default-value validation to the wrapped codec with the selected parse context.
     fn validate_default_ref(
         &self,
         value: &A,
@@ -665,6 +726,7 @@ where
     ) -> Result<(), X> {
         self.codec.validate_default_ref(value, context)
     }
+    /// Decode prepared binary bytes into the managed JSON tree before invoking the wrapped typed value codec.
     fn decode(
         self: Arc<Self>,
         bytes: super::PreparedBytes,
@@ -677,6 +739,7 @@ where
             result
         }, }
     }
+    /// Admit bytes, traversal, and failure-bank storage before encoding the typed value and committing its binary payload.
     fn encode(
         self: Arc<Self>,
         value: A,
@@ -714,6 +777,7 @@ where
             bytes
         }, }
     }
+    /// Delegate value validation to the wrapped codec while preserving its prepared description and error mapping.
     fn validate(
         self: Arc<Self>,
         value: A,

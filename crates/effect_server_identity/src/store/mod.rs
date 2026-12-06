@@ -5,14 +5,23 @@
 //! Manager workflows can therefore contain multiple commits. No memory, native
 //! Turso or synchronized-replica persistence is selected as a fallback.
 
+/// Versioned account snapshots and conditional account/role mutation persistence.
 pub mod accounts;
+/// Purpose-bound challenges and acknowledged application request repositories.
 pub mod auxiliary;
+/// SQL-backed browser context and protection-key component persistence.
 pub mod components;
+/// Native error narrowing and complete provider diagnostic source retention.
 mod error;
+/// Lifetime-bound SQL connection helpers and ordered native argument binding.
 mod executor;
+/// Invocation-private diagnostic ownership and restoration of narrowed native failures.
 pub mod invocation;
+/// Native Identity store trait implementations over the selected SQL backend.
 mod native;
+/// Bounded typed private record codecs, revisions and repository adapters.
 pub mod records;
+/// Explicit schema migration source and versioned security-record codec backing.
 pub mod schema;
 
 use effect_sql::{
@@ -48,8 +57,11 @@ pub struct SqlxIdentityStore {
     pub(crate) identity: Arc<StorageIdentity>,
     /// Present only on a private invocation clone, never a process/global service.
     pub(crate) invocation: Option<invocation::InvocationOwner>,
+    /// Optional startup-prepared private diagnostic carriers for native invocations.
     invocations: Option<Arc<invocation::PreparedIdentityInvocations>>,
+    /// Optional startup-prepared security-record lane pool.
     security: Option<Arc<schema::PreparedSecurityRecords>>,
+    /// Exact security-record lane selected for this invocation store.
     security_scope: schema::SecurityScope,
 }
 impl SqlxIdentityStore {
@@ -76,10 +88,10 @@ impl SqlxIdentityStore {
             .find(|(name, _)| name.eq_ignore_ascii_case("foreign_keys"))
             .and_then(|(_, value)| value.as_deref());
         if !foreign_keys.is_some_and(|value| {
-            matches!(
-                value.trim_matches('\'').to_ascii_uppercase().as_str(),
-                "ON" | "1" | "TRUE" | "YES"
-            )
+            let value = value.trim_matches('\'');
+            ["ON", "1", "TRUE", "YES"]
+                .iter()
+                .any(|enabled| value.eq_ignore_ascii_case(enabled))
         }) {
             return Err(SqlError::Configuration(
                 "identity persistence requires native foreign-key enforcement".into(),
@@ -153,6 +165,8 @@ impl SqlxIdentityStore {
         Ok(invocation.with_security(security))
     }
 
+    /// Retain an already selected security lane or reserve one from the configured pool.
+    /// Only stores without prepared selection return an ordinary empty scope.
     fn try_security_scope(&self) -> Result<schema::SecurityScope, effect::memory::MemoryError> {
         if self.security_scope.is_prepared() {
             return self.security_scope.try_clone();
@@ -163,6 +177,8 @@ impl SqlxIdentityStore {
         }
     }
 
+    /// Acquire security backing and retain any complete memory refusal before narrowing
+    /// to the native store error contract.
     fn security_scope(&self) -> Result<schema::SecurityScope, identity_rs::identity::StoreError> {
         self.try_security_scope()
             .map_err(|error| self.narrow(SqlError::Memory(error)))
@@ -202,7 +218,8 @@ impl SqlxIdentityStore {
         reason = "retains owned SQL diagnostics without an extra heap allocation"
     )]
     pub async fn initialize(&self) -> Result<(), SqlError> {
-        let migrator = sql! { migrator; kernel: self.kernel.clone(), catalog: Self::migration_catalog()?, }?;
+        let migrator =
+            sql! { migrator; kernel: self.kernel.clone(), catalog: Self::migration_catalog()?, }?;
         sql! { migrate_initialize; migrator: migrator, }.await?;
         sql! { migrate_up; migrator: migrator, }.await?;
         Ok(())

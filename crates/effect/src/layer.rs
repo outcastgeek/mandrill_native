@@ -12,6 +12,7 @@ use std::sync::Arc;
 /// - `E`: Domain-error type. Bound or type: `Send + 'static`.
 /// - `O`: Output type. Bound or type: `Send + 'static`.
 pub struct Layer<I: Send + Sync + 'static, E: Send + 'static, O: Send + 'static> {
+    /// Shared scoped factory invoked to construct the output environment service.
     build: Arc<dyn Fn(Scope<E>) -> Effect<O, E, I> + Send + Sync>,
 }
 impl<I: Send + Sync + 'static, E: Send + 'static, O: Send + 'static> Clone for Layer<I, E, O> {
@@ -96,7 +97,12 @@ impl<I: Send + Sync + 'static, E: Send + 'static, O: Send + 'static> Layer<I, E,
     pub fn build(&self, scope: Scope<E>) -> Effect<O, E, I> {
         let build = Arc::clone(&self.build);
         {
-            let __dsl_factory = move || build(scope.clone());
+            let __dsl_factory = move || match scope.try_clone() {
+                Ok(scope) => build(scope),
+                Err(error) => {
+                    crate::effect! { from_exit_once; exit: crate::internal::runtime::frame_capacity_failure(scope.authority().map(|(_, mapper)| mapper), error), }
+                }
+            };
             effect! { __dsl_factory()? }
         }
     }
@@ -123,7 +129,13 @@ impl<I: Send + Sync + 'static, E: Send + 'static, O: Send + 'static> Layer<I, E,
     ) -> Layer<I, E, Q> {
         let combine = Arc::new(combine);
         Layer::new(move |scope| {
-            let left = self.build(scope.clone());
+            let left_scope = match scope.try_clone() {
+                Ok(scope) => scope,
+                Err(error) => {
+                    return crate::effect! { from_exit_once; exit: crate::internal::runtime::frame_capacity_failure(scope.authority().map(|(_, mapper)| mapper), error), };
+                }
+            };
+            let left = self.build(left_scope);
             let right = right.build(scope);
             let combine = Arc::clone(&combine);
             workflow::reusable(move || {
@@ -151,9 +163,14 @@ impl<I: Send + Sync + 'static, E: Send + 'static, O: Send + Sync + 'static> Laye
     /// # Returns
     /// Type: `Effect<A, E, I>`.
     /// Returns a lazy `Effect` with the declared success, error, and environment types.
-    pub fn provide_to<A: Send + 'static>(&self, program: Effect<A, E, O>) -> Effect<A, E, I> {
+    pub fn provide_to<A: Send + 'static>(
+        &self,
+        storage: &crate::EffectConstruction<I, E>,
+        execution: &crate::PreparedScopedExecution<E>,
+        program: Effect<A, E, O>,
+    ) -> Effect<A, E, I> {
         let layer = self.clone();
-        Scope::scoped(move |scope| {
+        Scope::scoped(storage, execution, move |scope| {
             let build = layer.build(scope);
             let program = program.clone();
             workflow::reusable(move || {
@@ -183,11 +200,25 @@ impl<I: Send + Sync + 'static, E: Send + 'static, O: Send + Sync + 'static> Laye
     /// Type: `Layer<I, E, P>`.
     pub fn provide<P: Send + 'static>(self, second: Layer<O, E, P>) -> Layer<I, E, P> {
         Layer::new(move |scope| {
-            let build = self.build(scope.clone());
+            let build_scope = match scope.try_clone() {
+                Ok(scope) => scope,
+                Err(error) => {
+                    return crate::effect! { from_exit_once; exit: crate::internal::runtime::frame_capacity_failure(scope.authority().map(|(_, mapper)| mapper), error), };
+                }
+            };
+            let build = self.build(build_scope);
             let second = second.clone();
             workflow::reusable(move || {
                 let second = second.clone();
-                let scope = scope.clone();
+                let scope = match scope.try_clone() {
+                    Ok(scope) => scope,
+                    Err(error) => {
+                        return bind(
+                            crate::effect! { from_exit_once; exit: crate::internal::runtime::frame_capacity_failure(scope.authority().map(|(_, mapper)| mapper), error), },
+                            success,
+                        );
+                    }
+                };
                 bind(build.clone(), move |env| {
                     bind(
                         second

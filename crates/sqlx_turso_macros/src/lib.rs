@@ -12,13 +12,19 @@ use syn::{
     punctuated::Punctuated,
 };
 
+/// Parsed literal SQL fragments and ordered runtime binding expressions.
 struct QueryInput {
+    /// Literal fragments joined by `SQLx` macro expansion, rather than runtime string construction.
     source: Punctuated<LitStr, Token![+]>,
-    args: Vec<Expr>,
+    /// Binding expressions retained in source order for checked query generation.
+    args: Punctuated<Expr, Token![,]>,
 }
 
+/// Record type followed by the same literal-query and binding grammar as an anonymous query.
 struct QueryAsInput {
+    /// Caller-selected output type passed to `SQLx` query expansion.
     record: Type,
+    /// Parsed SQL and bindings associated with that output type.
     query: QueryInput,
 }
 
@@ -41,19 +47,20 @@ impl Parse for QueryAsInput {
     }
 }
 
-fn parse_args(input: ParseStream<'_>) -> syn::Result<Vec<Expr>> {
+/// Parse optional comma-prefixed binding expressions after the SQL literal fragments.
+fn parse_args(input: ParseStream<'_>) -> syn::Result<Punctuated<Expr, Token![,]>> {
     if input.is_empty() {
-        return Ok(Vec::new());
+        return Ok(Punctuated::new());
     }
 
     input.parse::<Token![,]>()?;
-    let args = Punctuated::<Expr, Token![,]>::parse_terminated(input)?;
-
-    Ok(args.into_iter().collect())
+    Punctuated::parse_terminated(input)
 }
 
+/// Translate inline anonymous-query syntax into `SQLx` macro-core key/value input.
 fn query_tokens(input: QueryInput) -> TokenStream2 {
     let QueryInput { source, args } = input;
+    let args = args.iter();
 
     quote! {
         source = #source,
@@ -61,9 +68,11 @@ fn query_tokens(input: QueryInput) -> TokenStream2 {
     }
 }
 
+/// Translate typed inline-query syntax while preserving the caller's record type.
 fn query_as_tokens(input: QueryAsInput) -> TokenStream2 {
     let QueryAsInput { record, query } = input;
     let QueryInput { source, args } = query;
+    let args = args.iter();
 
     quote! {
         source = #source,
@@ -72,8 +81,10 @@ fn query_as_tokens(input: QueryAsInput) -> TokenStream2 {
     }
 }
 
+/// Translate file-query syntax using macro-core's source-file key.
 fn query_file_tokens(input: QueryInput) -> TokenStream2 {
     let QueryInput { source, args } = input;
+    let args = args.iter();
 
     quote! {
         source_file = #source,
@@ -81,9 +92,11 @@ fn query_file_tokens(input: QueryInput) -> TokenStream2 {
     }
 }
 
+/// Translate typed file-query syntax with both source-file and output record keys.
 fn query_file_as_tokens(input: QueryAsInput) -> TokenStream2 {
     let QueryAsInput { record, query } = input;
     let QueryInput { source, args } = query;
+    let args = args.iter();
 
     quote! {
         source_file = #source,
@@ -92,6 +105,7 @@ fn query_file_as_tokens(input: QueryAsInput) -> TokenStream2 {
     }
 }
 
+/// Describe with the Turso and enabled stock drivers, then rewrite generated paths through the facade.
 fn expand_query(input: TokenStream2) -> TokenStream {
     let facade_paths = match facade_crate_paths() {
         Ok(paths) => paths,
@@ -103,11 +117,10 @@ fn expand_query(input: TokenStream2) -> TokenStream {
         Err(error) => return error.to_compile_error().into(),
     };
 
-    let mut drivers = Vec::with_capacity(sqlx_macros_core::FOSS_DRIVERS.len() + 1);
-    drivers.push(QueryDriver::new::<sqlx_turso_core::Turso>());
-    drivers.extend_from_slice(sqlx_macros_core::FOSS_DRIVERS);
+    let turso = QueryDriver::new::<sqlx_turso_core::Turso>();
+    let drivers = std::iter::once(&turso).chain(sqlx_macros_core::FOSS_DRIVERS);
 
-    match expand_input(input, drivers.iter()) {
+    match expand_input(input, drivers) {
         Ok(tokens) => rewrite_sqlx_paths(tokens, &facade_paths).into(),
         Err(error) => {
             let message = error.to_string();
@@ -116,11 +129,15 @@ fn expand_query(input: TokenStream2) -> TokenStream {
     }
 }
 
+/// Resolved crate paths used to keep generated code valid when facade dependencies are renamed.
 struct FacadePaths {
+    /// Path exposing the upstream `SQLx` types and macro support helpers.
     sqlx: TokenStream2,
+    /// Path exposing the Turso adapter types referenced by query metadata.
     turso: TokenStream2,
 }
 
+/// Resolve facade package names from Cargo dependencies, including renamed imports and in-crate use.
 fn facade_crate_paths() -> syn::Result<FacadePaths> {
     if let Ok(found) = crate_name("sqlx-turso-sqlx") {
         let path = found_crate_path(found, "sqlx");
@@ -153,6 +170,7 @@ fn facade_crate_paths() -> syn::Result<FacadePaths> {
     }
 }
 
+/// Render an absolute Rust crate path for the dependency name returned by proc-macro-crate.
 fn found_crate_path(found: FoundCrate, itself: &str) -> TokenStream2 {
     match found {
         FoundCrate::Itself => {
@@ -166,6 +184,7 @@ fn found_crate_path(found: FoundCrate, itself: &str) -> TokenStream2 {
     }
 }
 
+/// Recursively rewrite generated absolute facade paths while preserving group delimiters and spans.
 fn rewrite_sqlx_paths(tokens: TokenStream2, facade_paths: &FacadePaths) -> TokenStream2 {
     let mut output = TokenStream2::new();
     let mut iter = tokens.into_iter().peekable();
@@ -203,6 +222,7 @@ fn rewrite_sqlx_paths(tokens: TokenStream2, facade_paths: &FacadePaths) -> Token
     output
 }
 
+/// Match only generated `sqlx` or `sqlx_turso` roots for facade path substitution.
 fn absolute_path_replacement(
     token: Option<&TokenTree>,
     facade_paths: &FacadePaths,
@@ -222,6 +242,7 @@ fn absolute_path_replacement(
     None
 }
 
+/// Recognize the second colon of an absolute path prefix during token traversal.
 fn is_colon_punct(token: &TokenTree) -> bool {
     matches!(token, TokenTree::Punct(punct) if punct.as_char() == ':')
 }

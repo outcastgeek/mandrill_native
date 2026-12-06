@@ -1,6 +1,7 @@
 //! Validate the explicitly selected fixed CPU worker, saturation, and retained output.
 
 #[path = "../../effect/tests/fixtures/shared/prepared_provider.rs"]
+/// Shared prepared-memory and worker-budget fixtures used by these integration tests.
 mod fixture;
 
 use effect::memory::MemoryError;
@@ -9,6 +10,7 @@ use effect_rayon::RayonCpu;
 use fixture::{Diagnostics, NATIVE, REGION, ScalarWork};
 
 #[test]
+/// Verify that accepted cpu work settles after stop and output retains slot.
 fn accepted_cpu_work_settles_after_stop_and_output_retains_slot() -> Result<(), String> {
     let memory = fixture::memory().map_err(|error| format!("{error:?}"))?;
     let diagnostics = Diagnostics::prepare(&memory).map_err(|error| format!("{error:?}"))?;

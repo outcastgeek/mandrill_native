@@ -1,11 +1,14 @@
-//! Borrowed JSON-number grammar and serde_json arbitrary-precision spelling.
-/// A validated token whose exponent uses serde_json's lowercase/sign spelling on output.
+//! Borrowed JSON-number grammar and `serde_json` arbitrary-precision spelling.
+/// A validated token whose exponent uses `serde_json`'s lowercase/sign spelling on output.
 #[derive(Clone, Copy)]
-pub(crate) struct ManagedNumber<'a> {
+pub struct ManagedNumber<'a> {
+    /// Original JSON number spelling retained without parsing through a floating-point value.
     token: &'a str,
+    /// Base-ten exponent adjusting the normalized coefficient.
     exponent: Option<usize>,
 }
 impl<'a> ManagedNumber<'a> {
+    /// Validate the complete JSON number grammar while borrowing the original token.
     pub fn parse(token: &'a str) -> Option<Self> {
         let b = token.as_bytes();
         let mut i = 0usize;
@@ -56,8 +59,9 @@ impl<'a> ManagedNumber<'a> {
         };
         (i == b.len()).then_some(Self { token, exponent })
     }
+    /// Split the token into coefficient, lowercase exponent marker, inserted sign, and exponent digits.
     pub fn pieces(self) -> (&'a str, &'static str, &'static str, &'a str) {
-        if let Some(index) = self.exponent {
+        self.exponent.map_or((self.token, "", "", ""), |index| {
             let prefix = self.token.get(..index).unwrap_or("");
             let suffix = self.token.get(index + 1..).unwrap_or("");
             let sign = if suffix.starts_with(['+', '-']) {
@@ -66,57 +70,77 @@ impl<'a> ManagedNumber<'a> {
                 "+"
             };
             (prefix, "e", sign, suffix)
-        } else {
-            (self.token, "", "", "")
-        }
+        })
     }
+    /// Check whether the token already uses the output exponent spelling.
     pub fn is_normalized(self) -> bool {
         let (prefix, e, sign, suffix) = self.pieces();
         self.token.len() == prefix.len() + e.len() + sign.len() + suffix.len()
             && (e.is_empty() || self.token.as_bytes().get(prefix.len()) == Some(&b'e'))
     }
+    /// Count all ASCII digits in the coefficient and exponent.
     pub fn digits(self) -> usize {
         self.token.bytes().filter(u8::is_ascii_digit).count()
     }
+    /// Parse the original token as a signed integer when its spelling and range permit.
     pub fn as_i64(self) -> Option<i64> {
         self.token.parse().ok()
     }
+    /// Parse the original token as an unsigned integer when its spelling and range permit.
     pub fn as_u64(self) -> Option<u64> {
         self.token.parse().ok()
     }
+    /// Parse the token as a finite floating-point value, rejecting infinities.
     pub fn as_f64(self) -> Option<f64> {
         self.token.parse::<f64>().ok().filter(|n| n.is_finite())
     }
 }
 
 #[derive(Clone, Copy)]
+/// Borrowed exact decimal coefficient and exponent slices used without allocating a number object.
 pub(super) struct DecimalParts<'a> {
+    /// Whether the decimal coefficient has a negative sign.
     pub negative: bool,
+    /// Byte span or digit count of the token's integral component.
     integer: usize,
+    /// Leading-zero count removed when comparing normalized coefficient magnitude.
     leading: usize,
+    /// Number of coefficient digits remaining after leading and trailing zeros.
     pub significant: usize,
+    /// Number of zero digits following the significant coefficient.
     pub trailing: usize,
+    /// Number of coefficient digits following the decimal point.
     pub fraction: usize,
+    /// Normalized significant decimal coefficient retained for exact arithmetic.
     coefficient: &'a [u8],
+    /// Base-ten exponent adjusting the normalized coefficient.
     exponent: Exponent<'a>,
 }
 #[derive(Clone, Copy)]
+/// Signed decimal exponent representation supporting exact comparison without narrowing to floating point.
 struct Exponent<'a> {
+    /// Whether the original decimal token has a negative sign.
     negative: bool,
+    /// Decimal coefficient digits or bounded digit scratch used without floating-point rounding.
     digits: &'a [u8],
 }
 #[derive(Clone, Copy)]
+/// Sign and normalized decimal magnitude used for exact exponent arithmetic.
 struct SignedMagnitude {
+    /// Whether the original decimal token has a negative sign.
     negative: bool,
+    /// Unsigned decimal magnitude used for signed exponent or coefficient comparisons.
     magnitude: Option<usize>,
 }
 impl SignedMagnitude {
-    fn zero() -> Self {
+    /// Constructs the normalized zero exponent/magnitude without retaining source digits.
+    const fn zero() -> Self {
         Self {
             negative: false,
             magnitude: Some(0),
         }
     }
+    /// Compares the exact signed decimal exponent with the requested integer offset without narrowing or rounding.
     fn compare_to_offset(self, negative: bool, offset: usize) -> std::cmp::Ordering {
         use std::cmp::Ordering;
         if self.negative != negative {
@@ -137,14 +161,12 @@ impl SignedMagnitude {
     }
 }
 impl<'a> Exponent<'a> {
+    /// Borrows and normalizes the signed exponent digits from the validated numeric spelling.
     fn from_text(text: &'a str) -> Self {
-        let (negative, digits) = if let Some(rest) = text.strip_prefix('-') {
-            (true, rest)
-        } else if let Some(rest) = text.strip_prefix('+') {
-            (false, rest)
-        } else {
-            (false, text)
-        };
+        let (negative, digits) = text.strip_prefix('-').map_or_else(
+            || (false, text.strip_prefix('+').unwrap_or(text)),
+            |rest| (true, rest),
+        );
         let digits = digits.as_bytes();
         let first = digits
             .iter()
@@ -156,6 +178,7 @@ impl<'a> Exponent<'a> {
             digits,
         }
     }
+    /// Compares normalized decimal magnitudes by digit count and then lexicographic order.
     fn magnitude_cmp(self, other: Self) -> std::cmp::Ordering {
         self.digits
             .len()
@@ -164,6 +187,7 @@ impl<'a> Exponent<'a> {
     }
 }
 impl<'a> ManagedNumber<'a> {
+    /// Decomposes the validated token into exact coefficient and base-ten exponent slices.
     pub(super) fn decimal(self) -> Result<DecimalParts<'a>, crate::memory::MemoryError> {
         let (coefficient, exponent) = match self.exponent {
             Some(index) => (
@@ -222,7 +246,7 @@ impl<'a> ManagedNumber<'a> {
         let b = other.decimal()?;
         if a.significant == 0 || b.significant == 0 {
             return Ok(match (a.significant == 0, b.significant == 0) {
-                (true, true) => Ordering::Equal,
+                (true, true) | (false, false) => Ordering::Equal,
                 (true, false) => {
                     if b.negative {
                         Ordering::Greater
@@ -237,7 +261,6 @@ impl<'a> ManagedNumber<'a> {
                         Ordering::Greater
                     }
                 }
-                (false, false) => Ordering::Equal,
             });
         }
         if a.negative != b.negative {
@@ -289,6 +312,7 @@ impl<'a> ManagedNumber<'a> {
             ordering
         })
     }
+    /// Checks the normalized decimal scale against the requested bound without floating-point conversion.
     pub(super) fn scale_at_least(
         self,
         other: Self,
@@ -317,6 +341,7 @@ impl<'a> ManagedNumber<'a> {
     }
 }
 impl DecimalParts<'_> {
+    /// Iterates significant coefficient digits after removing insignificant leading/trailing zeros.
     pub(super) fn normalized_digits(&self) -> impl Iterator<Item = u8> + '_ {
         self.coefficient
             .iter()
@@ -326,6 +351,7 @@ impl DecimalParts<'_> {
             .take(self.significant.saturating_sub(self.trailing))
     }
 }
+/// Computes the exact relative decimal scale needed for coefficient comparison.
 fn exponent_difference(a: Exponent<'_>, b: Exponent<'_>) -> SignedMagnitude {
     use std::cmp::Ordering;
     let same_sign = a.negative == b.negative;
@@ -357,9 +383,9 @@ fn exponent_difference(a: Exponent<'_>, b: Exponent<'_>) -> SignedMagnitude {
         if subtract {
             if digit < 0 {
                 digit += 10;
-                carry = 1
+                carry = 1;
             } else {
-                carry = 0
+                carry = 0;
             }
         } else {
             carry = digit / 10;
@@ -368,7 +394,11 @@ fn exponent_difference(a: Exponent<'_>, b: Exponent<'_>) -> SignedMagnitude {
         if digit != 0 {
             value = value.and_then(|v| {
                 factor
-                    .and_then(|f| f.checked_mul(digit as usize))
+                    .and_then(|f| {
+                        usize::try_from(digit)
+                            .ok()
+                            .and_then(|digit| f.checked_mul(digit))
+                    })
                     .and_then(|n| v.checked_add(n))
             });
         }

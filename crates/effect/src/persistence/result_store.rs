@@ -150,7 +150,7 @@ where
         let __dsl_program = effect_try_sync! {
         body: move || {
             let request = input();
-            key_definition.key(&request).map(|key| key.into_bytes())
+            key_definition.key(&request).map(super::super::primary_key::StableKey::into_bytes)
         }, on_error: PersistenceError::Identity, };
         effect! {
                 let definition = definition.clone(); let key = __dsl_program.clone()?; {
@@ -170,7 +170,9 @@ where
     }
 }
 
-/// Batch reads preserve request order and key association. Identity, backend
+/// Batch reads preserve request order and key association.
+///
+/// Identity, backend
 /// and decode failures remain at their respective result slots; a malformed
 /// batch response or unavailable batch is an outer failure.
 ///
@@ -206,16 +208,16 @@ where
             body: move || {
             inputs()
                 .iter()
-                .map(|input| key_definition.key(input).map(|key| key.into_bytes()))
+                .map(|input| key_definition.key(input).map(super::super::primary_key::StableKey::into_bytes))
                 .collect::<Vec<_>>()
         }, };
         effect! {
-            let __dsl_program = __dsl_program.clone(); let definition = definition.clone(); let slots = __dsl_program.clone()?; {
+            let __dsl_program = __dsl_program.clone(); let definition = definition.clone(); let slots = __dsl_program?; {
             let keys = Arc::new(slots);
             let definition = definition.clone();
             {
                 let __dsl_program = service! { env: |environment: &R| environment.key_value_store(), }; effect! {
-                let __dsl_program = __dsl_program.clone(); let definition = definition.clone(); let keys = keys.clone(); let store = __dsl_program.clone()?; (move || {
+                let __dsl_program = __dsl_program.clone(); let definition = definition.clone(); let keys = keys.clone(); let store = __dsl_program?; (move || {
                 let keys = Arc::clone(&keys);
                 let definition = definition.clone();
                 let valid: Vec<_> = keys
@@ -239,7 +241,7 @@ where
                     program: effect_map_error! {
                     program: store
                     .get_many(valid, now), map: PersistenceError::Backend, }, project: |_: &R| (), }; effect! {
-                        let __dsl_program = __dsl_program.clone(); let definition = definition.clone(); let keys = keys.clone(); let records = __dsl_program.clone()?; (move || {
+                        let __dsl_program = __dsl_program.clone(); let definition = definition.clone(); let keys = keys.clone(); let records = __dsl_program?; (move || {
                         let mut records = records.into_iter();
                         let mut decoded = Vec::with_capacity(keys.len());
                         for slot in keys.iter() {
@@ -331,38 +333,35 @@ where
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner)
                         .take();
-                    match value {
-                        Some(value) => {
-                            let __dsl_program = effect_provide_some! {
-                            program: effect_map_error! {
-                            program: store
-                            .put(Arc::clone(&key), value), map: {
+                    value.map_or_else(|| { crate::effect_fail! { error: {
+                        PersistenceError::Codec(crate::SchemaIssue::new(
+                            crate::SchemaIssueKind::InputConsumed,
+                        ))
+                    }, } }, |value| {
+                    let __dsl_program = effect_provide_some! {
+                    program: effect_map_error! {
+                    program: store
+                    .put(Arc::clone(&key), value), map: {
+                        let key = Arc::clone(&key);
+                        move |source| PersistenceError::Uncertain {
+                            operation: PersistenceMutation::Write,
+                            key: Arc::clone(&key),
+                            source,
+                        }
+                    }, }, project: |_: &R| (), }; let key = Arc::clone(&key); effect! {
+                        let __dsl_program = __dsl_program.clone(); let key = key.clone(); let revision = __dsl_program?; {
+                            if revision.value() == 0 {
                                 let key = Arc::clone(&key);
-                                move |source| PersistenceError::Uncertain {
-                                    operation: PersistenceMutation::Write,
-                                    key: Arc::clone(&key),
-                                    source,
-                                }
-                            }, }, project: |_: &R| (), }; let key = Arc::clone(&key); effect! {
-                                let __dsl_program = __dsl_program.clone(); let key = key.clone(); let revision = __dsl_program?; {
-                                    if revision.value() == 0 {
-                                        let key = Arc::clone(&key);
-                                        crate::effect_fail! { error: {
-                                            PersistenceError::InvalidAcknowledgement {
-                                                operation: PersistenceMutation::Write,
-                                                key: Arc::clone(&key),
-                                            }
-                                        }, }
-                                    } else {
-                                        effect_sync! { once; body: move || revision, }
+                                crate::effect_fail! { error: {
+                                    PersistenceError::InvalidAcknowledgement {
+                                        operation: PersistenceMutation::Write,
+                                        key: Arc::clone(&key),
                                     }
-                                }? } },
-                        None => crate::effect_fail! { error: {
-                            PersistenceError::Codec(crate::SchemaIssue::new(
-                                crate::SchemaIssueKind::InputConsumed,
-                            ))
-                        }, },
-                    }
+                                }, }
+                            } else {
+                                effect_sync! { once; body: move || revision, }
+                            }
+                        }? } })
                 }; effect! { __dsl_factory()? } }
             }? } }
         }? }
@@ -400,7 +399,7 @@ where
         let __dsl_program = effect_try_sync! {
         body: move || {
             let request = input();
-            definition.key(&request).map(|key| key.into_bytes())
+            definition.key(&request).map(super::super::primary_key::StableKey::into_bytes)
         }, on_error: PersistenceError::Identity, };
         effect! {
                 let key = __dsl_program.clone()?; {

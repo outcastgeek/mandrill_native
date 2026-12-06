@@ -3,6 +3,7 @@
 use super::internal::journal::{JournalError, ReleaseJournal, TxJournal};
 use super::{HasTransactionDomain, TransactionDomain};
 use crate::internal::runtime::{self, Step};
+use crate::internal::runtime_storage::FutureReservation;
 use crate::memory::MemoryError;
 use crate::{Defect, Effect, Exit, ResourceValue, Scope};
 use crate::{effect, effect_scope_acquire, service, transaction};
@@ -43,7 +44,7 @@ async fn yield_after_conflict() {
             Poll::Pending
         }
     })
-    .await
+    .await;
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -88,7 +89,7 @@ impl<E> TransactionError<E> {
     ///
     /// # Returns
     /// Type: `Self`.
-    pub(crate) fn from_journal(error: JournalError) -> Self {
+    pub(crate) const fn from_journal(error: JournalError) -> Self {
         match error {
             JournalError::MixedDomain => Self::MixedDomain,
             JournalError::MissingCell => Self::MissingCell,
@@ -105,15 +106,22 @@ impl<E> TransactionError<E> {
 /// # Type parameters
 /// - `A`: Application value type.
 /// - `E`: Domain-error type.
-pub(crate) enum TxStep<A, E> {
+pub enum TxStep<A, E> {
+    /// The transaction body produced a success value.
     Success(A),
+    /// The transaction body produced its declared domain error.
     Failure(E),
+    /// The transaction must wait for an observed reference to change.
     Retry,
+    /// The optimistic snapshot became stale and must be retried.
     Conflict,
+    /// The transaction violated a domain or execution contract.
     Invalid(TransactionError<E>),
 }
 
-/// An inert, reusable transaction description. Native macro bodies use the typed
+/// An inert, reusable transaction description.
+///
+/// Native macro bodies use the typed
 /// journal bridge, and combinators admit only transactional operations; an
 /// Effect/Future cannot be bound as a transaction step.
 ///
@@ -344,7 +352,7 @@ impl<A: Send + 'static, E: Send + 'static> Transaction<A, E> {
 
     /// Lazily validate and commit transaction writes in R's transaction domain.
     ///
-    /// Each conflict retry evaluates against a fresh journal under max_conflicts.
+    /// Each conflict retry evaluates against a fresh journal under `max_conflicts`.
     /// Cancellation during conflict/cell/permit waits remains interruption; it does not
     /// commit writes or become a typed domain error. Defects are caught and application
     /// captures are destroyed outside commit gates. Transaction composition excludes
@@ -366,7 +374,24 @@ impl<A: Send + 'static, E: Send + 'static> Transaction<A, E> {
     {
         let transaction = self.clone();
         Effect::new(move |env: Arc<R>, context, finish| {
-            let cancellation = context.cancellation.clone();
+            // Scoped releases already hold a cleanup journal. Do not add a
+            // suspension admission failure after the acquisition committed.
+            let pending = match context
+                .frames()
+                .filter(|_| !context.cancellation_is_masked())
+            {
+                Some(pool) => match FutureReservation::reserve(pool) {
+                    Ok(reservation) => Some(reservation),
+                    Err(error) => {
+                        return runtime::finish(
+                            finish,
+                            Exit::Fail(TransactionError::Memory(error)),
+                        );
+                    }
+                },
+                None => None,
+            };
+            let cancellation = context.cancellation;
             let transaction = transaction.clone();
             let (selected, reserved) = match &authority {
                 AtomicDomain::Environment => (None, Ok(None)),
@@ -375,97 +400,113 @@ impl<A: Send + 'static, E: Send + 'static> Transaction<A, E> {
                     (Some(Arc::clone(domain)), journal.take().map(Some))
                 }
             };
-            Step::suspended(Box::pin(async move {
+            let execute = async move {
                 let result = AssertUnwindSafe(async move {
                     let mut reserved = reserved.map_err(TransactionError::Memory)?;
                     let domain = selected.unwrap_or_else(|| env.transaction_domain());
-                    let is_release = reserved.is_some();
-                    let mut conflicts = 0usize;
-                    loop {
-                        if cancellation.is_requested() {
-                            return Err(TransactionError::Cancelled);
-                        }
-                        let mut journal =
-                            TxJournal::new(Arc::clone(&domain.inner), reserved.take())
-                                .map_err(TransactionError::Memory)?;
-                        journal.cancellation = Some(cancellation.clone());
-                        match (transaction.evaluate)(&mut journal) {
-                            TxStep::Success(value) => {
-                                if cancellation.is_requested() {
-                                    return Err(TransactionError::Cancelled);
-                                }
-                                match journal.commit() {
-                                    // No suspension follows commit: the successful value is
-                                    // handed to the owning continuation in this poll.
-                                    Ok(_) => return Ok(value),
-                                    Err(JournalError::Conflict) => {}
-                                    Err(error) => {
-                                        return Err(TransactionError::from_journal(error));
-                                    }
-                                }
-                            }
-                            TxStep::Failure(error) => return Err(TransactionError::Domain(error)),
-                            TxStep::Invalid(error) => return Err(error),
-                            TxStep::Conflict => {}
-                            TxStep::Retry => {
-                                if !journal.has_reads() {
-                                    return Err(TransactionError::RetryWithoutReads);
-                                }
-                                let observed = journal
-                                    .reserve_observed()
-                                    .map_err(TransactionError::Memory)?;
-                                if is_release {
-                                    reserved = Some(journal.recycle());
-                                } else {
-                                    drop(journal);
-                                }
-                                let listener = domain
-                                    .inner
-                                    .reserve_retry()
-                                    .map_err(TransactionError::Memory)?;
-                                if observed.is_stale(&domain.inner) {
-                                    continue;
-                                }
-                                if domain.inner.is_prepared() {
-                                    let cancelled = cancellation
-                                        .reserve_wait_owned()
-                                        .map_err(TransactionError::Memory)?;
-                                    let _ = select(pin!(listener), pin!(cancelled.wait())).await;
-                                } else {
-                                    let _ = select(pin!(listener), pin!(cancellation.cancelled()))
-                                        .await;
-                                }
-                                if cancellation.is_requested() {
-                                    return Err(TransactionError::Cancelled);
-                                }
-                                continue;
-                            }
-                        }
-                        conflicts = conflicts
-                            .checked_add(1)
-                            .ok_or(TransactionError::ConflictLimit)?;
-                        if conflicts > policy.max_conflicts.get() {
-                            return Err(TransactionError::ConflictLimit);
-                        }
-                        if is_release {
-                            reserved = Some(journal.recycle());
-                        } else {
-                            drop(journal);
-                        }
-                        yield_after_conflict().await;
-                    }
+                    transaction
+                        .evaluate_journal(policy, &domain, &mut reserved, &cancellation)
+                        .await
                 })
                 .catch_unwind()
                 .await;
-                let outcome = match result {
+                match result {
                     Ok(Ok(value)) => Exit::Success(value),
                     Ok(Err(TransactionError::Cancelled)) => Exit::Interrupted,
                     Ok(Err(error)) => Exit::Fail(error),
                     Err(panic) => Exit::Die(Defect::from_panic(panic)),
-                };
-                runtime::finish(finish, outcome)
-            }))
+                }
+            };
+            match pending {
+                Some(reservation) => reservation.start(|| execute, finish),
+                None => Step::suspended(Box::pin(
+                    async move { runtime::finish(finish, execute.await) },
+                )),
+            }
         })
+    }
+    async fn evaluate_journal(
+        &self,
+        policy: TransactionPolicy,
+        domain: &TransactionDomain,
+        reserved: &mut Option<super::internal::journal::JournalBranch>,
+        cancellation: &crate::Cancellation,
+    ) -> Result<A, TransactionError<E>> {
+        let is_release = reserved.is_some();
+        let mut conflicts = 0usize;
+        loop {
+            if cancellation.is_requested() {
+                return Err(TransactionError::Cancelled);
+            }
+            let journal_cancellation =
+                cancellation.try_clone().map_err(TransactionError::Memory)?;
+            let mut journal = TxJournal::new(Arc::clone(&domain.inner), reserved.take())
+                .map_err(TransactionError::Memory)?;
+            journal.cancellation = Some(journal_cancellation);
+            match (self.evaluate)(&mut journal) {
+                TxStep::Success(value) => {
+                    if cancellation.is_requested() {
+                        return Err(TransactionError::Cancelled);
+                    }
+                    match journal.commit() {
+                        // No suspension follows commit: the successful value is
+                        // handed to the owning continuation in this poll.
+                        Ok(_) => return Ok(value),
+                        Err(JournalError::Conflict) => {}
+                        Err(error) => {
+                            return Err(TransactionError::from_journal(error));
+                        }
+                    }
+                }
+                TxStep::Failure(error) => return Err(TransactionError::Domain(error)),
+                TxStep::Invalid(error) => return Err(error),
+                TxStep::Conflict => {}
+                TxStep::Retry => {
+                    if !journal.has_reads() {
+                        return Err(TransactionError::RetryWithoutReads);
+                    }
+                    let observed = journal
+                        .reserve_observed()
+                        .map_err(TransactionError::Memory)?;
+                    if is_release {
+                        *reserved = Some(journal.recycle());
+                    } else {
+                        drop(journal);
+                    }
+                    let listener = domain
+                        .inner
+                        .reserve_retry()
+                        .map_err(TransactionError::Memory)?;
+                    if observed.is_stale(&domain.inner) {
+                        continue;
+                    }
+                    if domain.inner.is_prepared() {
+                        let cancelled = cancellation
+                            .reserve_wait_owned()
+                            .map_err(TransactionError::Memory)?;
+                        let _ = select(pin!(listener), pin!(cancelled.wait())).await;
+                    } else {
+                        let _ = select(pin!(listener), pin!(cancellation.cancelled())).await;
+                    }
+                    if cancellation.is_requested() {
+                        return Err(TransactionError::Cancelled);
+                    }
+                    continue;
+                }
+            }
+            conflicts = conflicts
+                .checked_add(1)
+                .ok_or(TransactionError::ConflictLimit)?;
+            if conflicts > policy.max_conflicts.get() {
+                return Err(TransactionError::ConflictLimit);
+            }
+            if is_release {
+                *reserved = Some(journal.recycle());
+            } else {
+                drop(journal);
+            }
+            yield_after_conflict().await;
+        }
     }
 }
 
@@ -480,11 +521,15 @@ impl<E: Send + 'static> Transaction<(), E> {
         R: HasTransactionDomain + Send + Sync + 'static,
     {
         let acquire = self.clone();
-        let scope = scope.clone();
+        let scope = match scope.try_clone() {
+            Ok(scope) => scope,
+            Err(error) => return crate::effect_fail! { error: TransactionError::Memory(error), },
+        };
         effect! {
             let acquire = acquire.clone();
             let release = release.clone();
-            let scope = scope.clone();
+            let checked_scope = scope.try_clone().map_err(TransactionError::Memory);
+            let scope = crate::effect_from_result! { once; result: checked_scope, }?;
             let domain = service! { env: |env: &R| env.transaction_domain(), }?;
             let (domain, reserved) = crate::effect_try_sync! {
                 once; body: move || {
@@ -492,10 +537,10 @@ impl<E: Send + 'static> Transaction<(), E> {
                     Ok((domain, journal))
                 },
             }?;
-            let release_domain = match reserved {
-                Some(journal) => AtomicDomain::Release { domain: Arc::clone(&domain), journal },
-                None => AtomicDomain::Environment,
-            };
+            let release_domain = reserved.map_or_else(
+                || AtomicDomain::Environment,
+                |journal| AtomicDomain::Release { domain: Arc::clone(&domain), journal },
+            );
             let release = release.atomically_with(policy, release_domain);
             effect_scope_acquire! {
                 scope: scope,
@@ -512,12 +557,12 @@ impl<E: Send + 'static> Transaction<(), E> {
     /// constructs transactions, not arbitrary asynchronous effects.
     pub fn for_each<Items>(
         items: impl Fn() -> Items + Send + Sync + 'static,
-        body: impl Fn(Items::Item) -> Transaction<(), E> + Send + Sync + 'static,
+        body: impl Fn(Items::Item) -> Self + Send + Sync + 'static,
     ) -> Self
     where
         Items: IntoIterator + 'static,
     {
-        Transaction::new(move |journal| {
+        Self::new(move |journal| {
             for item in items() {
                 match (body(item).evaluate)(journal) {
                     TxStep::Success(()) => {}
@@ -556,10 +601,13 @@ pub struct TransactionContext<'a, E> {
 }
 impl<E: Send + 'static> TransactionContext<'_, E> {
     /// Evaluate only a typed transaction in the current journal, stopping on any decision.
+    /// # Errors
+    /// Returns domain failure, retry, conflict, invalid transaction or cancellation observed before or while evaluating the step.
     pub fn bind<A: Send + 'static>(
         &mut self,
-        program: Transaction<A, E>,
+        program: impl std::borrow::Borrow<Transaction<A, E>>,
     ) -> Result<A, TransactionFailure<E>> {
+        let program: &Transaction<A, E> = std::borrow::Borrow::borrow(&program);
         self.checkpoint()?;
         match (program.evaluate)(self.journal) {
             TxStep::Success(value) => Ok(value),
@@ -570,6 +618,8 @@ impl<E: Send + 'static> TransactionContext<'_, E> {
         }
     }
     /// Observe interruption between loop iterations and transaction operations.
+    /// # Errors
+    /// Returns `TransactionFailure::Invalid(TransactionError::Cancelled)` if cancellation has been requested.
     pub fn checkpoint(&self) -> Result<(), TransactionFailure<E>> {
         if self
             .journal

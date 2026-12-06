@@ -15,6 +15,7 @@ use std::sync::Arc;
 /// metadata for the duration of the call. The handler's domain error is
 /// encoded into the same response wire as a success.
 pub trait PreparedRpcHandler<Q, A, E>: Send + Sync {
+    /// Process a decoded request while borrowing its retained correlation metadata.
     fn handle(
         &self,
         request: Q,
@@ -25,8 +26,11 @@ pub trait PreparedRpcHandler<Q, A, E>: Send + Sync {
 /// Local wire, schema and capacity failures visible to the channel caller.
 #[derive(Debug)]
 pub enum PreparedRpcServerError {
+    /// Prepared server admission or response byte-capacity failure.
     Memory(MemoryError),
+    /// Request, operation, or reply validation failure in the local server.
     Server(RpcServerError<!>),
+    /// The returned exchange did not preserve the expected call identity.
     CorrelationMismatch,
 }
 
@@ -51,6 +55,7 @@ where
     H: PreparedRpcHandler<C::Request, C::Success, C::DomainError>,
 {
     #[must_use]
+    /// Assemble a local prepared channel with the selected operation and native handler.
     pub const fn new(
         operation: Arc<PreparedRpcOperation<C>>,
         handler: H,

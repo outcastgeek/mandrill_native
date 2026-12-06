@@ -19,7 +19,7 @@ pub struct PatternPolicy {
     /// Maximum conservative search demand: UTF-8 input bytes plus one, multiplied by NFA states.
     pub steps: NonZeroUsize,
 }
-/// A prepared bounded PikeVM pattern; clones share immutable compiled state.
+/// A prepared bounded `PikeVM` pattern; clones share immutable compiled state.
 ///
 /// Ordinary searches create a matcher cache; explicit prepared selection reuses
 /// exclusive startup-prepared cache owners. In configured codecs, demand is
@@ -27,13 +27,20 @@ pub struct PatternPolicy {
 /// regex semantics: use anchors when a full-string match is required.
 #[derive(Clone)]
 pub struct CheckedPattern {
+    /// Original pattern spelling retained for definition metadata and diagnostics.
     source: Arc<str>,
+    /// Prepared pattern program used to match strings under the selected work budget.
     vm: Arc<PikeVM>,
+    /// Caller-selected logical limits, field behavior, and error-accumulation policy.
     policy: PatternPolicy,
+    /// Optional actual prepared backing or checked compiled representation selected at construction.
     prepared: Option<Arc<super::prepared_pattern_cache::PreparedPatternCaches>>,
 }
 impl CheckedPattern {
     /// Compile under the supplied syntax and size bounds; invalid or over-budget patterns return `InvalidDefinition`.
+    ///
+    /// # Errors
+    /// Returns an invalid-definition issue if regex syntax, syntax-depth conversion, or compiled-size limits prevent construction.
     pub fn new(source: impl Into<Arc<str>>, policy: PatternPolicy) -> Result<Self, SchemaIssue> {
         let source = source.into();
         let depth = u32::try_from(policy.syntax_depth.get()).map_err(|_| invalid())?;
@@ -55,6 +62,9 @@ impl CheckedPattern {
         &self.source
     }
     /// Checked region and logical native-cache entry demand for this pattern.
+    ///
+    /// # Errors
+    /// Returns a memory error if the requested matcher-cache backing demand cannot be represented.
     pub fn prepared_cache_demand(
         &self,
         caches: usize,
@@ -64,6 +74,9 @@ impl CheckedPattern {
     /// Prepare an explicit number of exclusive native matcher caches at startup.
     /// Native cache allocations and their allocator overhead are separate from
     /// region records; the original matcher remains the runtime search engine.
+    ///
+    /// # Errors
+    /// Returns a memory error if matcher cache storage or selected-region controls cannot be prepared.
     pub fn with_prepared_caches(
         &self,
         memory: &crate::memory::PreparedMemory<'static>,
@@ -82,11 +95,15 @@ impl CheckedPattern {
     ///
     /// Returns `PatternBudget` before running an excessive or overflowing search.
     /// This standalone method has no shared configured invocation budget.
+    ///
+    /// # Errors
+    /// Returns a pattern-work budget issue or selected matcher-cache admission error.
     pub fn matches(&self, text: &str) -> Result<bool, SchemaIssue> {
         // Thompson simulation visits each state at most once per input position.
         // The extra position is the end-of-input transition, not a policy default.
         self.matches_in(text, None)
     }
+    /// Runs the prepared pattern program with the active invocation's cumulative pattern budget.
     pub(super) fn matches_in(
         &self,
         text: &str,
@@ -115,11 +132,16 @@ impl CheckedPattern {
             Ok(self.vm.is_match(&mut cache, text))
         }
     }
-    pub(super) fn has_prepared_cache(&self) -> bool { self.prepared.is_some() }
+    /// Reports whether this pattern has genuine caller-provisioned execution-cache backing.
+    pub(super) const fn has_prepared_cache(&self) -> bool {
+        self.prepared.is_some()
+    }
 }
-fn invalid() -> SchemaIssue {
+/// Constructs the existing invalid-definition issue for an inconsistent schema or consumed internal state.
+const fn invalid() -> SchemaIssue {
     SchemaIssue::new(SchemaIssueKind::InvalidDefinition)
 }
+/// Constructs a structured constraint failure retaining its stable name and checked operand.
 fn constraint(name: &'static str, operand: impl Into<Arc<str>>) -> SchemaIssue {
     SchemaIssue::new(SchemaIssueKind::Constraint {
         name: name.into(),
@@ -139,14 +161,21 @@ pub struct StringConstraints {
     pub uuid_v4: bool,
 }
 #[derive(Clone)]
+/// Prepared string checks retaining their pattern program and original diagnostic operands.
 struct PreparedStringConstraints {
+    /// Checked string/array constraints applied by this codec.
     constraints: StringConstraints,
+    /// Constraint identifier retained for length-failure diagnostics.
     length_name: Arc<str>,
+    /// Constraint operand retained for length-failure diagnostics.
     length_operand: Arc<str>,
+    /// Constraint identifier retained for UUID-failure diagnostics.
     uuid_name: Arc<str>,
+    /// Constraint operand retained for UUID-failure diagnostics.
     uuid_operand: Arc<str>,
 }
 impl PreparedStringConstraints {
+    /// Validates with the supplied invocation context, preserving its shared limits and path while avoiding encoder fallback.
     fn validate_in(
         &self,
         value: &str,
@@ -205,6 +234,9 @@ impl PreparedStringConstraints {
 /// length, pattern and UUID checks; configured decode/encode/validation also use
 /// the active string and cumulative pattern budgets. Constraint failures retain
 /// the violated predicate; resource exhaustion is not treated as a mismatch.
+///
+/// # Errors
+/// Returns an invalid string-bound, pattern, or schema definition issue.
 pub fn json_string_constraints(
     constraints: StringConstraints,
 ) -> Result<PureCodec<String, JsonValue>, SchemaIssue> {
@@ -233,6 +265,7 @@ pub fn json_string_constraints(
     })
     .with_equivalence(|left, right| left == right))
 }
+/// Validates string constraint definitions and retains compiled pattern and diagnostic operands before decoding.
 fn prepare_string_constraints(
     constraints: StringConstraints,
 ) -> Result<(SchemaAst, PreparedStringConstraints), SchemaIssue> {
@@ -263,6 +296,9 @@ fn prepare_string_constraints(
 
 /// Constrained managed string retaining its original document owner. A selected
 /// pattern must have caller-prepared caches; no ordinary cache fallback occurs.
+///
+/// # Errors
+/// Returns a missing prepared-pattern-cache memory issue or invalid string-bound/schema definition issue.
 pub fn json_prepared_string_constraints(
     constraints: StringConstraints,
 ) -> Result<PureCodec<super::PreparedJsonString, super::SharedPreparedJsonValue>, SchemaIssue> {
@@ -313,13 +349,14 @@ pub enum UnknownLiteralPolicy {
     Preserve,
 }
 /// A declared literal index or a retained unknown scalar from [`json_literal_enum`].
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum LiteralEnumValue {
     /// Zero-based index into the original declared literal list.
-    Known(usize),
+    Known(/** Zero-based index identifying the matching declared enum literal. */ usize),
     /// An unknown scalar; valid only under Preserve and when its kind agrees with the declared set.
-    Unknown(JsonValue),
+    Unknown(/** Original unmatched value retained for typed validation or diagnostics. */ JsonValue),
 }
+/// Classifies a declared native JSON literal without decoding an application value.
 fn literal_kind(value: &JsonValue) -> ValueKind {
     if value.is_number() {
         ValueKind::Number
@@ -327,6 +364,7 @@ fn literal_kind(value: &JsonValue) -> ValueKind {
         value_kind(value)
     }
 }
+/// Compares encoded literals using the selected exact numeric and structural semantics.
 fn literal_equal(left: &JsonValue, right: &JsonValue) -> bool {
     match (left.as_number(), right.as_number()) {
         (Some(left), Some(right)) => {
@@ -362,6 +400,7 @@ fn literal_equal(left: &JsonValue, right: &JsonValue) -> bool {
         },
     }
 }
+/// Finds the declared native literal matching the input or retains the original unmatched value.
 fn enum_value<'a>(
     value: &'a LiteralEnumValue,
     literals: &'a [JsonValue],
@@ -385,6 +424,9 @@ fn enum_value<'a>(
 /// Rejects an empty list, containers, mixed scalar kinds and numerically equivalent
 /// duplicates such as `1` and `1.0`. Encode/validation reject out-of-range Known
 /// indexes and Unknown values that contradict the selected policy.
+///
+/// # Errors
+/// Returns an invalid-definition issue for an empty, mixed-kind, compound, or duplicate literal set.
 pub fn json_literal_enum(
     literals: Vec<JsonValue>,
     unknown: UnknownLiteralPolicy,
@@ -425,18 +467,14 @@ pub fn json_literal_enum(
     let writer_literals = Arc::clone(&literals);
     let writer_kind = kind.clone();
     Ok(codec! { pure; ast: ast, decode: move |value| {
-        if let Some(index) = decode
-            .iter()
-            .position(|literal| literal_equal(literal, value))
-        {
-            Ok(LiteralEnumValue::Known(index))
-        } else if unknown == UnknownLiteralPolicy::Preserve
-            && literal_kind(value) == decode_kind
-        {
-            Ok(LiteralEnumValue::Unknown(value.clone()))
-        } else {
-            Err(SchemaIssue::new(SchemaIssueKind::LiteralMismatch))
-        }
+        decode.iter().position(|literal| literal_equal(literal, value)).map_or_else(
+            || if unknown == UnknownLiteralPolicy::Preserve && literal_kind(value) == decode_kind {
+                Ok(LiteralEnumValue::Unknown(value.clone()))
+            } else {
+                Err(SchemaIssue::new(SchemaIssueKind::LiteralMismatch))
+            },
+            |index| Ok(LiteralEnumValue::Known(index)),
+        )
     }, encode: move |value| match value {
         LiteralEnumValue::Known(index) => literals.get(*index).cloned().ok_or_else(invalid),
         LiteralEnumValue::Unknown(value)
@@ -458,12 +496,15 @@ pub fn json_literal_enum(
 /// A managed literal-enum result; unknown values retain their whole document.
 pub enum PreparedLiteralEnumValue {
     /// Index into the startup literal list.
-    Known(usize),
+    Known(/** Zero-based index identifying the matching declared enum literal. */ usize),
     /// A non-member scalar retained when Preserve is selected.
-    Unknown(super::SharedPreparedJsonValue),
+    Unknown(/** Original unmatched value retained for typed validation or diagnostics. */ super::SharedPreparedJsonValue),
 }
 impl PreparedLiteralEnumValue {
     /// Fallibly retain a complete unknown document, or copy the known index.
+    ///
+    /// # Errors
+    /// Returns a memory error if an unknown literal's complete prepared document cannot be retained.
     pub fn try_clone(&self) -> Result<Self, crate::memory::MemoryError> {
         match self {
             Self::Known(index) => Ok(Self::Known(*index)),
@@ -471,6 +512,7 @@ impl PreparedLiteralEnumValue {
         }
     }
 }
+/// Classifies a managed literal token without materializing a native JSON value.
 fn managed_literal_kind(value: &super::SharedPreparedJsonValue) -> Result<ValueKind, SchemaIssue> {
     if value.view().kind() == Some(super::PreparedJsonKind::Number) {
         Ok(ValueKind::Number)
@@ -478,6 +520,7 @@ fn managed_literal_kind(value: &super::SharedPreparedJsonValue) -> Result<ValueK
         super::json_codec::prepared_view_kind(value.view())
     }
 }
+/// Compares a managed encoded value with a declared literal using exact retained token semantics.
 fn managed_enum_equal(
     value: &super::SharedPreparedJsonValue,
     literal: &JsonValue,
@@ -493,6 +536,7 @@ fn managed_enum_equal(
     }
     super::managed_literal::equals(value.view(), literal)
 }
+/// Selects a declared literal index or retains the original unmatched managed value for diagnostics.
 fn prepared_enum_value<'a>(
     value: &'a PreparedLiteralEnumValue,
     literals: &[JsonValue],
@@ -516,6 +560,9 @@ fn prepared_enum_value<'a>(
     }
 }
 /// Prepare a scalar literal enum; each template retains a full managed document.
+///
+/// # Errors
+/// Returns a literal-set definition, schema preparation, or literal document admission/construction issue.
 pub fn json_prepared_literal_enum(
     literals: Vec<JsonValue>,
     unknown: UnknownLiteralPolicy,
@@ -610,7 +657,8 @@ pub fn json_prepared_literal_enum(
         .write_to(writer)
     }))
 }
-pub(crate) fn resource_failure(issue: &SchemaIssue) -> bool {
+/// Report whether an issue represents resource exhaustion rather than a value mismatch.
+pub fn resource_failure(issue: &SchemaIssue) -> bool {
     matches!(
         issue.kind(),
         SchemaIssueKind::LimitExceeded { .. }
@@ -657,6 +705,7 @@ fn branch_matches<A: Send + 'static>(
         Ok(matches)
     }
 }
+/// Counts or selects alternatives using genuine borrowed validators rather than encoder fallback.
 fn typed_matches<A: Send + 'static>(
     codecs: &[PureCodec<A, JsonValue>],
     value: &A,
@@ -700,6 +749,9 @@ fn typed_matches<A: Send + 'static>(
 /// `select_encode` chooses an alternative index. Independent type validation and
 /// writing exist only if every branch supplies the required genuine witnesses;
 /// those paths verify that exactly one typed branch matches the selected index.
+///
+/// # Errors
+/// Returns an invalid candidate-count or schema preparation issue.
 pub fn json_one_of<A: Send + 'static>(
     codecs: Vec<PureCodec<A, JsonValue>>,
     select_encode: impl Fn(&A) -> usize + Send + Sync + 'static,
@@ -793,7 +845,9 @@ pub fn json_one_of<A: Send + 'static>(
 /// input without replaying decoders or choosing one branch; inspect results with
 /// [`Self::matches`] and the original representation with [`Self::input`].
 pub struct AnyOfValue<A> {
+    /// Owned encoded input or borrowed value cursor retained until its children are consumed.
     input: JsonValue,
+    /// Variant-selection predicate or retained branch indices matched by this operation.
     matches: Vec<(usize, A)>,
 }
 impl<A> AnyOfValue<A> {
@@ -814,6 +868,9 @@ impl<A> AnyOfValue<A> {
 /// immediately. Encoding preserves the retained representation without decoder
 /// replay. An independent validator requires all child validators; direct writing
 /// uses the retained checked JSON input rather than child encoders.
+///
+/// # Errors
+/// Returns an invalid candidate-count or schema preparation issue.
 pub fn json_any_of<A: Send + 'static>(
     codecs: Vec<PureCodec<A, JsonValue>>,
     policy: ParsePolicy,
@@ -861,6 +918,7 @@ pub fn json_any_of<A: Send + 'static>(
         result
     })
 }
+/// Checks alternatives with their independent validators under the selected shared issue/resource policy.
 fn validate_any<A: Send + 'static>(
     value: &AnyOfValue<A>,
     codecs: &[PureCodec<A, JsonValue>],
@@ -882,8 +940,9 @@ fn validate_any<A: Send + 'static>(
     }
     Ok(())
 }
+/// Combines compatible decoded/encoded constraint results, returning a merge-conflict issue for incompatible values.
 fn merge(left: &mut JsonValue, right: JsonValue) -> Result<(), SchemaIssue> {
-    match (left, right) {
+    match (&mut *left, right) {
         (JsonValue::Object(left), JsonValue::Object(right)) => {
             for (name, value) in right {
                 match left.get_mut(&name) {
@@ -907,6 +966,9 @@ fn merge(left: &mut JsonValue, right: JsonValue) -> Result<(), SchemaIssue> {
 /// excessive branch count. Type validation requires all child validators; direct
 /// writing requires all child writers and merges their checked outputs under the
 /// supplied policy without invoking ordinary encoders.
+///
+/// # Errors
+/// Returns an invalid candidate selection/count or schema preparation issue.
 pub fn json_all_of<A: Send + 'static>(
     codecs: Vec<PureCodec<A, JsonValue>>,
     select_decode: usize,
@@ -1011,6 +1073,7 @@ pub fn json_all_of<A: Send + 'static>(
     })
 }
 
+/// Records one child decode issue while preserving fail-fast and physical/resource termination rules.
 fn retain_decode_issue(
     issues: &mut Vec<SchemaIssue>,
     issue: SchemaIssue,
@@ -1026,6 +1089,7 @@ fn retain_decode_issue(
     Ok(())
 }
 
+/// Combines accumulated child issues using the selected issue storage, or returns the successful decoded value.
 fn finish_decode_issues(
     mut issues: Vec<SchemaIssue>,
     budget: &super::parse_context::IssueBudget,
@@ -1058,6 +1122,9 @@ pub struct ArrayConstraints {
 /// numeric-aware literal equality. Independent typed uniqueness and writing need
 /// [`PureCodec::with_equivalence`] on the element codec; missing witnesses are
 /// not replaced by encoding/decoding round trips.
+///
+/// # Errors
+/// Returns an invalid array-bound or schema preparation issue.
 pub fn json_array_constraints<A: Send + 'static>(
     element: PureCodec<A, JsonValue>,
     constraints: ArrayConstraints,
@@ -1151,13 +1218,19 @@ pub fn json_array_constraints<A: Send + 'static>(
     })
 }
 #[derive(Clone)]
+/// Retained operands used to report array length and uniqueness violations.
 struct PreparedArrayDiagnostics {
+    /// Constraint identifier retained for length-failure diagnostics.
     length_name: Arc<str>,
+    /// Constraint operand retained for length-failure diagnostics.
     length_operand: Arc<str>,
+    /// Constraint identifier used when duplicate array values are detected.
     unique_name: Arc<str>,
+    /// Constraint operand retained for uniqueness diagnostics.
     unique_operand: Arc<str>,
 }
 impl PreparedArrayDiagnostics {
+    /// Constructs a length-constraint issue retaining the selected operand and actual collection size.
     fn length(
         &self,
         length: usize,
@@ -1177,12 +1250,14 @@ impl PreparedArrayDiagnostics {
         }
         Ok(())
     }
+    /// Constructs the uniqueness diagnostic for the detected duplicate array element.
     fn duplicate(&self) -> SchemaIssue {
         SchemaIssue::new(SchemaIssueKind::Constraint {
             name: Arc::clone(&self.unique_name),
             operand: Arc::clone(&self.unique_operand),
         })
     }
+    /// Checks encoded array uniqueness using the selected encoded-value equivalence semantics.
     fn encoded_unique(
         &self,
         value: &super::SharedPreparedJsonValue,
@@ -1208,6 +1283,7 @@ impl PreparedArrayDiagnostics {
         }
         Ok(())
     }
+    /// Checks typed array uniqueness using the child's independent semantic-equivalence witness.
     fn typed_unique<A>(
         &self,
         values: &[A],
@@ -1232,6 +1308,9 @@ impl PreparedArrayDiagnostics {
     }
 }
 /// Apply array constraints to managed values with actual prepared backing.
+///
+/// # Errors
+/// Returns an invalid array-bound or schema preparation issue.
 pub fn json_prepared_array_constraints<A: Send + 'static>(
     element: PureCodec<A, super::SharedPreparedJsonValue>,
     constraints: ArrayConstraints,
@@ -1310,9 +1389,12 @@ pub fn json_prepared_array_constraints<A: Send + 'static>(
                 constraints,
                 super::parse_context::policy(context, policy),
             )?;
-            validate_diag.typed_unique(value.as_slice(), constraints, validator_eq.as_deref(), |issue, index| {
-                super::prepared_issue_at(context, issue, IssueSegment::Index(index))
-            })?;
+            validate_diag.typed_unique(
+                value.as_slice(),
+                constraints,
+                validator_eq.as_deref(),
+                |issue, index| super::prepared_issue_at(context, issue, IssueSegment::Index(index)),
+            )?;
             validate.validate_in_ref(value, context)
         })
     } else {
@@ -1321,15 +1403,19 @@ pub fn json_prepared_array_constraints<A: Send + 'static>(
     Ok(if has_writer {
         result.with_writer(move |value, writer| {
             writer_diag.length(value.as_slice().len(), constraints, policy)?;
-            writer_diag.typed_unique(value.as_slice(), constraints, writer_eq.as_deref(), |issue, index| {
-                writer.issue_at(issue, IssueSegment::Index(index))
-            })?;
+            writer_diag.typed_unique(
+                value.as_slice(),
+                constraints,
+                writer_eq.as_deref(),
+                |issue, index| writer.issue_at(issue, IssueSegment::Index(index)),
+            )?;
             write.write_into(value, writer)
         })
     } else {
         result
     })
 }
+/// Rejects array lengths outside the checked lower/upper bounds before dispatching child codecs.
 fn check_array_length(
     length: usize,
     constraints: ArrayConstraints,
@@ -1348,7 +1434,9 @@ fn check_array_length(
     }
     Ok(())
 }
+/// Child-provided semantic equivalence callback used to check typed array uniqueness.
 type SemanticEquality<A> = dyn Fn(&A, &A) -> bool + Send + Sync;
+/// Checks typed element duplicates using the selected genuine equality witness.
 fn check_typed_unique<A>(
     values: &[A],
     constraints: ArrayConstraints,
@@ -1389,6 +1477,9 @@ pub struct PrefixValue<A, B> {
 /// by present slots or rest elements; absence is supported only at the end. When
 /// `rest` is None, extra elements are rejected. Independent validation and writing
 /// are exposed only if each participating child has the corresponding witness.
+///
+/// # Errors
+/// Returns an invalid prefix/rest definition or schema preparation issue.
 pub fn json_prefix_rest<A: Send + 'static, B: Send + 'static>(
     prefix: Vec<PrefixElement<A>>,
     rest: Option<PureCodec<B, JsonValue>>,
@@ -1411,53 +1502,7 @@ pub fn json_prefix_rest<A: Send + 'static, B: Send + 'static>(
     let result = PureCodec::with_context_ast(
         SchemaAst::opaque(),
         move |value, context| {
-            let policy = super::parse_context::policy(context, policy);
-            super::internal::parser::check_limits(value, &policy.limits)?;
-            let JsonValue::Array(items) = value else {
-                return Err(SchemaIssue::new(SchemaIssueKind::TypeMismatch {
-                    expected: ValueKind::Sequence,
-                    actual: value_kind(value),
-                }));
-            };
-            let mut values = Vec::new();
-            for (index, element) in decode.iter().enumerate() {
-                match items.get(index) {
-                    Some(value) => values.push(Some(
-                        element
-                            .codec
-                            .decode_in_ref(
-                                value,
-                                super::parse_context::child(context, IssueSegment::Index(index))?
-                                    .as_ref(),
-                            )
-                            .map_err(|issue| issue.at(IssueSegment::Index(index)))?,
-                    )),
-                    None if !element.required => values.push(None),
-                    None => {
-                        return Err(constraint("requiredPrefix", index.to_string())
-                            .at(IssueSegment::Index(index)));
-                    }
-                }
-            }
-            let mut remaining = Vec::new();
-            for (index, value) in items.iter().enumerate().skip(decode.len()) {
-                let codec = decode_rest
-                    .as_ref()
-                    .ok_or_else(|| constraint("additionalItems", "false"))?;
-                remaining.push(
-                    codec
-                        .decode_in_ref(
-                            value,
-                            super::parse_context::child(context, IssueSegment::Index(index))?
-                                .as_ref(),
-                        )
-                        .map_err(|issue| issue.at(IssueSegment::Index(index)))?,
-                );
-            }
-            Ok(PrefixValue {
-                prefix: values,
-                rest: remaining,
-            })
+            decode_prefix_value(value, context, policy, &decode, decode_rest.as_ref())
         },
         move |value: &PrefixValue<A, B>, context| {
             let policy = super::parse_context::policy(context, policy);
@@ -1513,35 +1558,91 @@ pub fn json_prefix_rest<A: Send + 'static, B: Send + 'static>(
     };
     Ok(if has_writer {
         result.with_writer(move |value, writer| {
-            check_prefix_layout(value, &write_prefix, write_rest.is_some(), policy)?;
-            writer.begin_array()?;
-            for (index, (value, element)) in
-                value.prefix.iter().zip(write_prefix.iter()).enumerate()
-            {
-                if let Some(value) = value {
-                    element
-                        .codec
-                        .write_into(value, writer)
-                        .map_err(|issue| issue.at(IssueSegment::Index(index)))?;
-                }
-            }
-            for (offset, value) in value.rest.iter().enumerate() {
-                write_rest
-                    .as_ref()
-                    .ok_or_else(invalid)?
-                    .write_into(value, writer)
-                    .map_err(|issue| {
-                        issue.at(IssueSegment::Index(
-                            write_prefix.len().saturating_add(offset),
-                        ))
-                    })?;
-            }
-            writer.end_array()
+            write_prefix_value(value, writer, &write_prefix, write_rest.as_ref(), policy)
         })
     } else {
         result
     })
 }
+/// Writes checked positional prefix and additional elements with direct child writer witnesses.
+fn write_prefix_value<A: Send + 'static, B: Send + 'static>(
+    value: &PrefixValue<A, B>,
+    writer: &mut super::JsonWriter,
+    prefix: &[PrefixElement<A>],
+    rest: Option<&PureCodec<B, JsonValue>>,
+    policy: ParsePolicy,
+) -> Result<(), SchemaIssue> {
+    check_prefix_layout(value, prefix, rest.is_some(), policy)?;
+    writer.begin_array()?;
+    for (index, (value, element)) in value.prefix.iter().zip(prefix.iter()).enumerate() {
+        if let Some(value) = value {
+            element
+                .codec
+                .write_into(value, writer)
+                .map_err(|issue| issue.at(IssueSegment::Index(index)))?;
+        }
+    }
+    for (offset, value) in value.rest.iter().enumerate() {
+        rest.ok_or_else(invalid)?
+            .write_into(value, writer)
+            .map_err(|issue| issue.at(IssueSegment::Index(prefix.len().saturating_add(offset))))?;
+    }
+    writer.end_array()
+}
+/// Decodes positional prefix elements and applies the selected additional-element rule with index paths.
+fn decode_prefix_value<A: Send + 'static, B: Send + 'static>(
+    value: &JsonValue,
+    context: Option<&super::ParseContext>,
+    policy: ParsePolicy,
+    prefix: &[PrefixElement<A>],
+    rest: Option<&PureCodec<B, JsonValue>>,
+) -> Result<PrefixValue<A, B>, SchemaIssue> {
+    let policy = super::parse_context::policy(context, policy);
+    super::internal::parser::check_limits(value, &policy.limits)?;
+    let JsonValue::Array(items) = value else {
+        return Err(SchemaIssue::new(SchemaIssueKind::TypeMismatch {
+            expected: ValueKind::Sequence,
+            actual: value_kind(value),
+        }));
+    };
+    let mut values = Vec::new();
+    for (index, element) in prefix.iter().enumerate() {
+        match items.get(index) {
+            Some(value) => values.push(Some(
+                element
+                    .codec
+                    .decode_in_ref(
+                        value,
+                        super::parse_context::child(context, IssueSegment::Index(index))?.as_ref(),
+                    )
+                    .map_err(|issue| issue.at(IssueSegment::Index(index)))?,
+            )),
+            None if !element.required => values.push(None),
+            None => {
+                return Err(
+                    constraint("requiredPrefix", index.to_string()).at(IssueSegment::Index(index))
+                );
+            }
+        }
+    }
+    let mut remaining = Vec::new();
+    for (index, value) in items.iter().enumerate().skip(prefix.len()) {
+        let codec = rest.ok_or_else(|| constraint("additionalItems", "false"))?;
+        remaining.push(
+            codec
+                .decode_in_ref(
+                    value,
+                    super::parse_context::child(context, IssueSegment::Index(index))?.as_ref(),
+                )
+                .map_err(|issue| issue.at(IssueSegment::Index(index)))?,
+        );
+    }
+    Ok(PrefixValue {
+        prefix: values,
+        rest: remaining,
+    })
+}
+/// Rejects incomplete or inconsistent positional prefix definitions before child execution.
 fn check_prefix_layout<A, B>(
     value: &PrefixValue<A, B>,
     prefix: &[PrefixElement<A>],
@@ -1574,6 +1675,7 @@ fn check_prefix_layout<A, B>(
     }
     Ok(())
 }
+/// Validates borrowed prefix elements independently of encoding and preserves their index paths.
 fn validate_prefix_value<A: Send + 'static, B: Send + 'static>(
     value: &PrefixValue<A, B>,
     prefix: &[PrefixElement<A>],
@@ -1637,6 +1739,7 @@ pub struct ObjectConstraints<A> {
     pub multiple_patterns: MultiplePatternPolicy,
 }
 impl<A: Send + 'static> ObjectConstraints<A> {
+    /// Selects the checked field/property constraint routes that apply to this encoded name.
     fn select(
         &self,
         name: &str,
@@ -1664,6 +1767,7 @@ impl<A: Send + 'static> ObjectConstraints<A> {
             .map_err(|issue| issue.at(IssueSegment::PropertyName(name.as_str().into())))?;
         self.routes(name, context)
     }
+    /// Resolves named, pattern, and additional-property codecs using the checked routing definition.
     fn routes(
         &self,
         name: &str,
@@ -1697,9 +1801,12 @@ impl<A: Send + 'static> ObjectConstraints<A> {
 ///
 /// Rejects reversed or over-policy width bounds. All applicable value routes are
 /// validated; encoding merges their outputs and reports conflicts. Property-name
-/// failures use PropertyName paths, while value failures use Field paths. Typed
+/// failures use `PropertyName` paths, while value failures use Field paths. Typed
 /// validation and direct writing require genuine name/child witnesses and never
 /// replay a name decoder to validate an already typed key.
+///
+/// # Errors
+/// Returns an invalid object-bound, pattern/property definition, or schema preparation issue.
 pub fn json_object_constraints<A: Send + 'static>(
     constraints: ObjectConstraints<A>,
     policy: ParsePolicy,
@@ -1735,74 +1842,7 @@ pub fn json_object_constraints<A: Send + 'static>(
             .is_none_or(PureCodec::has_writer);
     let result = PureCodec::with_context_ast(
         SchemaAst::opaque(),
-        move |value, context| {
-            let policy = super::parse_context::policy(context, policy);
-            super::internal::parser::check_limits(value, &policy.limits)?;
-            let JsonValue::Object(fields) = value else {
-                return Err(SchemaIssue::new(SchemaIssueKind::TypeMismatch {
-                    expected: ValueKind::Record,
-                    actual: value_kind(value),
-                }));
-            };
-            if fields.len() < decode.minimum || fields.len() > decode.maximum {
-                return Err(constraint(
-                    "propertyCount",
-                    format!("{}..={}", decode.minimum, decode.maximum),
-                ));
-            }
-            let budget = super::parse_context::budget(context, policy);
-            let initial = budget.used();
-            let mut issues = Vec::new();
-            let mut values = BTreeMap::new();
-
-            for (name, value) in fields {
-                if policy.errors != super::SchemaErrorMode::First {
-                    budget.available()?;
-                }
-                let before = budget.used();
-                let routes = match decode.select(name, context) {
-                    Ok(routes) => routes,
-                    Err(issue) => {
-                        retain_decode_issue(&mut issues, issue, policy, &budget, before)?;
-                        continue;
-                    }
-                };
-                let mut selected = None;
-                let mut failed = false;
-                for codec in routes {
-                    if policy.errors != super::SchemaErrorMode::First {
-                        budget.available()?;
-                    }
-                    let before = budget.used();
-                    let child = super::parse_context::child(
-                        context,
-                        IssueSegment::Field(name.as_str().into()),
-                    )?;
-                    match codec.decode_in_ref(value, child.as_ref()) {
-                        Ok(decoded) => {
-                            if selected.is_none() {
-                                selected = Some(decoded);
-                            }
-                        }
-                        Err(issue) => {
-                            failed = true;
-                            retain_decode_issue(
-                                &mut issues,
-                                issue.at(IssueSegment::Field(name.as_str().into())),
-                                policy,
-                                &budget,
-                                before,
-                            )?;
-                        }
-                    }
-                }
-                if !failed {
-                    values.insert(name.clone(), selected.ok_or_else(invalid)?);
-                }
-            }
-            finish_decode_issues(issues, &budget, initial)?;
-            Ok(values)
-        },
+        move |value, context| decode_object_value(value, context, policy, &decode),
         move |values: &BTreeMap<String, A>, context| {
             let policy = super::parse_context::policy(context, policy);
             if values.len() < constraints.minimum || values.len() > constraints.maximum {
@@ -1850,28 +1890,108 @@ pub fn json_object_constraints<A: Send + 'static>(
         result
     };
     Ok(if has_writer {
-        result.with_writer(move |values, writer| {
-            check_object_count(values.len(), &write, policy)?;
-            writer.begin_object()?;
-            for (name, value) in values {
-                let mut encoded = None;
-                for codec in write.select_typed(name, None)? {
-                    let bytes = codec.write(value, writer.policy())?;
-                    let next = super::internal::parser::parse_json_bytes(&bytes, policy)?;
-                    match &mut encoded {
-                        Some(previous) => merge(previous, next)?,
-                        None => encoded = Some(next),
-                    }
-                }
-                writer.property(name)?;
-                writer.tree(&encoded.ok_or_else(invalid)?)?;
-            }
-            writer.end_object()
-        })
+        result.with_writer(move |values, writer| write_object_value(values, writer, &write, policy))
     } else {
         result
     })
 }
+/// Writes selected object routes through genuine child writers after property-name and count checks.
+fn write_object_value<A: Send + 'static>(
+    values: &BTreeMap<String, A>,
+    writer: &mut super::JsonWriter,
+    constraints: &ObjectConstraints<A>,
+    policy: ParsePolicy,
+) -> Result<(), SchemaIssue> {
+    check_object_count(values.len(), constraints, policy)?;
+    writer.begin_object()?;
+    for (name, value) in values {
+        let mut encoded = None;
+        for codec in constraints.select_typed(name, None)? {
+            let bytes = codec.write(value, writer.policy())?;
+            let next = super::internal::parser::parse_json_bytes(&bytes, policy)?;
+            match &mut encoded {
+                Some(previous) => merge(previous, next)?,
+                None => encoded = Some(next),
+            }
+        }
+        writer.property(name)?;
+        writer.tree(&encoded.ok_or_else(invalid)?)?;
+    }
+    writer.end_object()
+}
+/// Decodes selected property routes while preserving original names, count constraints, and located child issues.
+fn decode_object_value<A: Send + 'static>(
+    value: &JsonValue,
+    context: Option<&super::ParseContext>,
+    policy: ParsePolicy,
+    constraints: &ObjectConstraints<A>,
+) -> Result<BTreeMap<String, A>, SchemaIssue> {
+    let policy = super::parse_context::policy(context, policy);
+    super::internal::parser::check_limits(value, &policy.limits)?;
+    let JsonValue::Object(fields) = value else {
+        return Err(SchemaIssue::new(SchemaIssueKind::TypeMismatch {
+            expected: ValueKind::Record,
+            actual: value_kind(value),
+        }));
+    };
+    if fields.len() < constraints.minimum || fields.len() > constraints.maximum {
+        return Err(constraint(
+            "propertyCount",
+            format!("{}..={}", constraints.minimum, constraints.maximum),
+        ));
+    }
+    let budget = super::parse_context::budget(context, policy);
+    let initial = budget.used();
+    let mut issues = Vec::new();
+    let mut values = BTreeMap::new();
+
+    for (name, value) in fields {
+        if policy.errors != super::SchemaErrorMode::First {
+            budget.available()?;
+        }
+        let before = budget.used();
+        let routes = match constraints.select(name, context) {
+            Ok(routes) => routes,
+            Err(issue) => {
+                retain_decode_issue(&mut issues, issue, policy, &budget, before)?;
+                continue;
+            }
+        };
+        let mut selected = None;
+        let mut failed = false;
+        for codec in routes {
+            if policy.errors != super::SchemaErrorMode::First {
+                budget.available()?;
+            }
+            let before = budget.used();
+            let child =
+                super::parse_context::child(context, IssueSegment::Field(name.as_str().into()))?;
+            match codec.decode_in_ref(value, child.as_ref()) {
+                Ok(decoded) => {
+                    if selected.is_none() {
+                        selected = Some(decoded);
+                    }
+                }
+                Err(issue) => {
+                    failed = true;
+                    retain_decode_issue(
+                        &mut issues,
+                        issue.at(IssueSegment::Field(name.as_str().into())),
+                        policy,
+                        &budget,
+                        before,
+                    )?;
+                }
+            }
+        }
+        if !failed {
+            values.insert(name.clone(), selected.ok_or_else(invalid)?);
+        }
+    }
+    finish_decode_issues(issues, &budget, initial)?;
+    Ok(values)
+}
+/// Validates borrowed object entries with independent child witnesses and checked property/count policies.
 fn validate_object<A: Send + 'static>(
     values: &BTreeMap<String, A>,
     constraints: &ObjectConstraints<A>,
@@ -1926,6 +2046,7 @@ fn validate_object<A: Send + 'static>(
     Ok(())
 }
 
+/// Rejects object member counts outside the checked count constraints.
 fn check_object_count<A>(
     length: usize,
     constraints: &ObjectConstraints<A>,

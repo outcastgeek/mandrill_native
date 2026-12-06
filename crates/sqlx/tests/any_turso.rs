@@ -1,12 +1,16 @@
+//! Exercise Turso dispatch through the facade's ordinary `SQLx` Any APIs.
+
 use std::{path::Path, process, str::FromStr};
 
 use sqlx::{ConnectOptions, Connection, Executor, Row, any::AnyConnectOptions};
 
 #[tokio::test]
-async fn ordinary_sqlx_any_dispatch_includes_turso() -> sqlx::Result<()> {
+/// Verify that the standard `Any` dispatcher recognizes Turso connection URLs.
+async fn ordinary_sqlx_any_dispatch_includes_turso()
+-> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let path = std::env::temp_dir().join(format!("sqlx-turso-facade-any-{}.db", process::id()));
     remove_database_files(&path);
-    sqlx::any::install_default_drivers();
+    sqlx::any::install_default_drivers()?;
 
     let url = format!("turso://{}?mode=rwc", path.display());
     let mut connection = AnyConnectOptions::from_str(&url)?.connect().await?;
@@ -29,15 +33,17 @@ async fn ordinary_sqlx_any_dispatch_includes_turso() -> sqlx::Result<()> {
 
 #[cfg(feature = "sqlite")]
 #[tokio::test]
-async fn ordinary_sqlx_any_dispatch_keeps_sqlite() -> sqlx::Result<()> {
-    sqlx::any::install_default_drivers();
+/// Verify that Turso integration preserves native SQLite dispatch.
+async fn ordinary_sqlx_any_dispatch_keeps_sqlite()
+-> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    sqlx::any::install_default_drivers()?;
 
     let mut connection = AnyConnectOptions::from_str("sqlite::memory:")?
         .connect()
         .await?;
     let row = connection.fetch_one("SELECT 42 AS value").await?;
     assert_eq!(row.try_get::<i64, _>("value")?, 42);
-    connection.close().await
+    Ok(connection.close().await?)
 }
 
 fn remove_database_files(path: &Path) {

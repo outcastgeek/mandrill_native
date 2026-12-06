@@ -24,9 +24,15 @@
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FormatArg<'a> {
     /// An integer argument, rendered for a `%d` verb.
-    Int(i64),
+    Int(
+        /// Signed integer substituted for the decimal placeholder.
+        i64,
+    ),
     /// A text argument, rendered for a `%s` verb.
-    Text(&'a str),
+    Text(
+        /// Borrowed text substituted for the string placeholder.
+        &'a str,
+    ),
 }
 
 /// The caller's translation capability.

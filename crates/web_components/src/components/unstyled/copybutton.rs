@@ -1,9 +1,12 @@
+//! Copybutton markup, configuration, and rendering helpers.
+
 #![allow(non_snake_case)]
 
 use crate::components::{ComponentInfo, shared};
 use maud::{Markup, html};
 use std::collections::BTreeMap;
 
+/// Registry entries identifying the renderers exported by this module.
 pub const COMPONENTS: &[ComponentInfo] = &[
     ComponentInfo {
         family: "unstyled",
@@ -17,52 +20,51 @@ pub const COMPONENTS: &[ComponentInfo] = &[
     },
 ];
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, Default)]
+/// Configuration for rendering copy button markup.
 pub struct CopyButtonProps {
+    /// DOM identifier for the target element or controlled region.
     pub target_id: String,
+    /// Accessible name supplied to assistive technology.
     pub aria_label: String,
+    /// Additional CSS classes merged into the rendered element's class list.
     pub class: String,
+    /// Additional named HTML attributes available to the renderer.
     pub attributes: BTreeMap<String, String>,
-}
-
-impl Default for CopyButtonProps {
-    fn default() -> Self {
-        Self {
-            target_id: String::new(),
-            aria_label: String::new(),
-            class: String::new(),
-            attributes: BTreeMap::new(),
-        }
-    }
 }
 
 impl CopyButtonProps {
     #[must_use]
+    /// Sets `target_id` and returns the updated properties.
     pub fn with_target_id(mut self, target_id: impl Into<String>) -> Self {
         self.target_id = target_id.into();
         self
     }
 
     #[must_use]
+    /// Sets `aria_label` and returns the updated properties. Accessible name supplied to assistive technology.
     pub fn with_aria_label(mut self, aria_label: impl Into<String>) -> Self {
         self.aria_label = aria_label.into();
         self
     }
 
     #[must_use]
+    /// Sets `class` and returns the updated properties. Additional CSS classes merged into the rendered element's class list.
     pub fn with_class(mut self, class: impl Into<String>) -> Self {
         self.class = class.into();
         self
     }
 
     #[must_use]
+    /// Adds or replaces one named attribute and returns the updated properties.
     pub fn with_attribute(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
         self.attributes.insert(name.into(), value.into());
         self
     }
 
     #[must_use]
-    pub fn get_aria_label(&self) -> &str {
+    /// Returns aria label for the current component configuration.
+    pub const fn get_aria_label(&self) -> &str {
         if self.aria_label.is_empty() {
             shared::default_strings().code_copy_aria_label
         } else {
@@ -71,6 +73,7 @@ impl CopyButtonProps {
     }
 
     #[must_use]
+    /// Builds the client-side copy on click expr used by the rendered bindings.
     pub fn get_copy_on_click_expr(&self) -> String {
         if self.target_id.is_empty() {
             return String::new();
@@ -83,6 +86,7 @@ impl CopyButtonProps {
     }
 
     #[must_use]
+    /// Computes classes from `class`.
     pub fn build_classes(&self) -> String {
         shared::build_classes(&[
             "absolute top-1.5 right-1.5 w-6 h-6 flex items-center justify-center rounded-md opacity-40 hover:opacity-100 transition-all duration-150 focus-visible:opacity-100 focus-visible:outline-none focus-visible:ring-1",
@@ -91,12 +95,14 @@ impl CopyButtonProps {
     }
 
     #[must_use]
+    /// Builds attributes from component configuration and supplied attribute values.
     pub fn build_attributes(&self) -> BTreeMap<String, String> {
         self.attributes.clone()
     }
 }
 
 #[must_use]
+/// Renders copy button styles markup.
 pub fn CopyButtonStyles() -> Markup {
     html! {
         style id="copybutton-styles" {
@@ -106,6 +112,7 @@ pub fn CopyButtonStyles() -> Markup {
 }
 
 #[must_use]
+/// Renders copy button markup. Emits client-side event bindings for its controls.
 pub fn CopyButton(props: &CopyButtonProps) -> Markup {
     if props.target_id.is_empty() {
         return html! {};
@@ -137,10 +144,12 @@ pub fn CopyButton(props: &CopyButtonProps) -> Markup {
 }
 
 #[cfg(test)]
+/// Rendering and property contract checks for this module.
 mod tests {
     use super::*;
 
     #[test]
+    /// Verifies default props match go defaults.
     fn default_props_match_go_defaults() {
         let props = CopyButtonProps::default();
 
@@ -153,6 +162,7 @@ mod tests {
     }
 
     #[test]
+    /// Verifies helper methods cover custom label class attributes and target sanitizing.
     fn helper_methods_cover_custom_label_class_attributes_and_target_sanitizing() {
         let props = CopyButtonProps::default()
             .with_target_id("quote'id")
@@ -185,6 +195,7 @@ mod tests {
     }
 
     #[test]
+    /// Verifies styles render actual css toggle selectors.
     fn styles_render_actual_css_toggle_selectors() {
         let html = CopyButtonStyles().into_string();
 
@@ -195,11 +206,13 @@ mod tests {
     }
 
     #[test]
+    /// Verifies copy button renders nothing without target id.
     fn copy_button_renders_nothing_without_target_id() {
         assert_eq!(CopyButton(&CopyButtonProps::default()).into_string(), "");
     }
 
     #[test]
+    /// Verifies copy button renders datastar attributes svg icons and escaped values.
     fn copy_button_renders_datastar_attributes_svg_icons_and_escaped_values() {
         let html = CopyButton(
             &CopyButtonProps::default()

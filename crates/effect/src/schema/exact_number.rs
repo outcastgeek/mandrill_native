@@ -15,9 +15,13 @@ use std::sync::Arc;
 /// [`Self::as_str`] returns the stored JSON token, not an expanded integer.
 #[derive(Clone, Debug)]
 pub struct JsonExactNumber {
+    /// Input text or decoded text backing borrowed or retained by this parser operation.
     text: Arc<str>,
+    /// Whether the original decimal token has a negative sign.
     negative: bool,
+    /// Decimal coefficient digits or bounded digit scratch used without floating-point rounding.
     digits: String,
+    /// Base-ten exponent adjusting the normalized coefficient.
     exponent: BigInt,
 }
 impl JsonExactNumber {
@@ -26,6 +30,9 @@ impl JsonExactNumber {
     /// `digits_limit` counts coefficient, fractional and exponent digits. Invalid
     /// syntax yields `OutOfRange`; excess digits yield `LimitExceeded(IntegerDigits)`.
     /// Huge exponents remain compact rather than allocating their expanded power.
+    ///
+    /// # Errors
+    /// Returns `OutOfRange` for invalid JSON number syntax or `LimitExceeded(IntegerDigits)` when the token exceeds the digit bound.
     pub fn parse(text: &str, digits_limit: NonZeroUsize) -> Result<Self, SchemaIssue> {
         if text.bytes().filter(u8::is_ascii_digit).count() > digits_limit.get() {
             return Err(SchemaIssue::new(SchemaIssueKind::LimitExceeded {
@@ -120,6 +127,9 @@ impl JsonExactNumber {
     ///
     /// Fractions or an exponent outside the supported power representation yield
     /// `OutOfRange`; oversized expansion yields `LimitExceeded(IntegerDigits)`.
+    ///
+    /// # Errors
+    /// Returns `OutOfRange` for a fraction or unsupported exponent, or `LimitExceeded(IntegerDigits)` when expanded width exceeds the bound.
     pub fn to_big_integer(&self, maximum_digits: NonZeroUsize) -> Result<BigInt, SchemaIssue> {
         if !self.is_integer() {
             return Err(SchemaIssue::new(SchemaIssueKind::OutOfRange));
@@ -146,6 +156,9 @@ impl JsonExactNumber {
     ///
     /// Zero or negative divisors are invalid definitions. Uses modular arithmetic
     /// where possible so a large positive exponent need not be expanded.
+    ///
+    /// # Errors
+    /// Returns `InvalidDefinition` for a nonpositive divisor, or an out-of-range arithmetic representation issue.
     pub fn multiple_of(&self, divisor: &Self) -> Result<bool, SchemaIssue> {
         if divisor.digits == "0" || divisor.negative {
             return Err(SchemaIssue::new(SchemaIssueKind::InvalidDefinition));
@@ -180,6 +193,7 @@ impl JsonExactNumber {
     }
 }
 impl PartialEq for JsonExactNumber {
+    /// Compares semantic numeric or diagnostic contents independently of their storage spelling or ownership backend.
     fn eq(&self, other: &Self) -> bool {
         self.compare(other) == Ordering::Equal
     }
@@ -189,18 +203,19 @@ impl Eq for JsonExactNumber {}
 #[derive(Clone, Debug)]
 pub enum NumericConstraint {
     /// Inclusive lower bound, compared without floating-point conversion.
-    Minimum(JsonExactNumber),
+    Minimum(/** Inclusive lower bound, retained in its exact decimal representation. */ JsonExactNumber),
     /// Inclusive upper bound.
-    Maximum(JsonExactNumber),
+    Maximum(/** Inclusive upper bound, retained in its exact decimal representation. */ JsonExactNumber),
     /// Strict lower bound.
-    ExclusiveMinimum(JsonExactNumber),
+    ExclusiveMinimum(/** Strict lower bound, retained in its exact decimal representation. */ JsonExactNumber),
     /// Strict upper bound.
-    ExclusiveMaximum(JsonExactNumber),
+    ExclusiveMaximum(/** Strict upper bound, retained in its exact decimal representation. */ JsonExactNumber),
     /// Exact divisibility by a strictly positive decimal value.
-    MultipleOf(JsonExactNumber),
+    MultipleOf(/** Exact nonzero decimal divisor used to check multiples. */ JsonExactNumber),
     /// Require an exact integral value, independent of its token spelling.
     Integer,
 }
+/// Applies the selected logical constraints using already-selected backing and returns the structured failure unchanged.
 fn check(value: &JsonExactNumber, constraints: &[NumericConstraint]) -> Result<(), SchemaIssue> {
     for constraint in constraints {
         let (valid, name, operand) = match constraint {
@@ -255,6 +270,9 @@ fn check(value: &JsonExactNumber, constraints: &[NumericConstraint]) -> Result<(
 /// assert_eq!(codec.encode_ref(&value)?.to_string(), "9007199254740993");
 /// # Ok::<(), effect::SchemaIssue>(())
 /// ```
+///
+/// # Errors
+/// Returns an invalid numeric constraint/divisor or schema definition issue.
 pub fn json_exact_number(
     constraints: Vec<NumericConstraint>,
     digits_limit: NonZeroUsize,

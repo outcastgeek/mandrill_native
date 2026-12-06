@@ -25,28 +25,40 @@ impl Lower {
         Ident::new(&format!("__stream_checkpoint_{index}"), Span::mixed_site())
     }
     /// Find the targeted loop/label without interpreting unrelated nested callbacks.
-    fn target(&self, label: &Option<syn::Lifetime>, continuing: bool) -> Option<&Ident> {
+    fn target(&self, label: Option<&syn::Lifetime>, continuing: bool) -> Option<&Ident> {
         self.targets
             .iter()
             .rev()
             .find(|(candidate, _, is_loop)| {
                 (!continuing || *is_loop)
-                    && match label {
-                        Some(label) => candidate.as_ref() == Some(label),
-                        None => *is_loop,
-                    }
+                    && label.map_or(*is_loop, |label| candidate.as_ref() == Some(label))
             })
             .map(|(_, checkpoint, _)| checkpoint)
     }
     /// Lower a lexical fragment which holds resources across suspension and releases on completion.
-    fn scoped_block(&mut self, block: syn::Block, checkpoint: Ident) -> syn::Block {
+    fn scoped_block(&mut self, block: syn::Block, checkpoint: &Ident) -> syn::Block {
         let statements = block
             .stmts
             .into_iter()
             .map(|stmt| self.fold_stmt(stmt))
             .collect::<Vec<_>>();
         let context = &self.context;
-        parse_quote!({let #checkpoint=#context.checkpoint();let __stream_fragment={#(#statements)*};#context.release(#checkpoint).await?;__stream_fragment})
+        parse_quote!({let #checkpoint=#context.checkpoint()?;let __stream_fragment={#(#statements)*};#context.release(#checkpoint).await?;__stream_fragment})
+    }
+    /// Lower a loop iteration under its checkpoint before cooperative execution.
+    fn loop_body(&mut self, body: syn::Block, label: Option<&syn::Label>) -> syn::Block {
+        let checkpoint = self.checkpoint();
+        self.targets.push((
+            label.map(|label| label.name.clone()),
+            checkpoint.clone(),
+            true,
+        ));
+        let mut body = self.scoped_block(body, &checkpoint);
+        self.targets.pop();
+        let context = &self.context;
+        body.stmts
+            .insert(0, parse_quote!(#context.cooperate().await?;));
+        body
     }
 }
 impl Fold for Lower {
@@ -61,14 +73,11 @@ impl Fold for Lower {
         } else if let Expr::Yield(step) = expr {
             let value = step
                 .expr
-                .map(|value| self.fold_expr(*value))
-                .unwrap_or_else(|| parse_quote!(()));
+                .map_or_else(|| parse_quote!(()), |value| self.fold_expr(*value));
             let context = &self.context;
-            parse_quote_spanned!(step.yield_token.span.resolved_at(proc_macro2::Span::mixed_site())=> #context.emit(#value).await)
+            parse_quote_spanned!(step.yield_token.span.resolved_at(proc_macro2::Span::mixed_site())=> #context.emit(#value).await?)
         } else if let Expr::Macro(invocation) = expr {
-            if !(invocation.mac.path.is_ident("yield_from")) {
-                syn::fold::fold_expr(self, Expr::Macro(invocation))
-            } else {
+            if invocation.mac.path.is_ident("yield_from") {
                 match syn::parse2::<Expr>(invocation.mac.tokens.clone()) {
                     Ok(source) => {
                         let context = &self.context;
@@ -79,6 +88,8 @@ impl Fold for Lower {
                         Expr::Macro(invocation)
                     }
                 }
+            } else {
+                syn::fold::fold_expr(self, Expr::Macro(invocation))
             }
         } else if let Expr::Return(step) = expr {
             if step.expr.is_some() {
@@ -89,20 +100,21 @@ impl Fold for Lower {
             }
             parse_quote!(return Ok(()))
         } else if let Expr::Break(mut step) = expr {
-            step.expr = step.expr.map(|value| Box::map(value, |value| self.fold_expr(value)));
-            if let Some(checkpoint) = self.target(&step.label, false) {
+            step.expr = step
+                .expr
+                .map(|value| Box::map(value, |value| self.fold_expr(value)));
+            if let Some(checkpoint) = self.target(step.label.as_ref(), false) {
                 let context = &self.context;
                 let label = &step.label;
-                if let Some(value) = step.expr {
-                    parse_quote!({let __stream_break=#value;#context.release(#checkpoint).await?;break #label __stream_break})
-                } else {
-                    parse_quote!({#context.release(#checkpoint).await?;break #label})
-                }
+                step.expr.map_or_else(
+                    || parse_quote!({#context.release(#checkpoint).await?;break #label}),
+                    |value| parse_quote!({let __stream_break=#value;#context.release(#checkpoint).await?;break #label __stream_break}),
+                )
             } else {
                 Expr::Break(step)
             }
         } else if let Expr::Continue(step) = expr {
-            if let Some(checkpoint) = self.target(&step.label, true) {
+            if let Some(checkpoint) = self.target(step.label.as_ref(), true) {
                 let context = &self.context;
                 parse_quote!({#context.release(#checkpoint).await?;#step})
             } else {
@@ -110,47 +122,14 @@ impl Fold for Lower {
             }
         } else if let Expr::While(mut step) = expr {
             step.cond = Box::map(step.cond, |condition| self.fold_expr(condition));
-            let checkpoint = self.checkpoint();
-            self.targets.push((
-                step.label.as_ref().map(|label| label.name.clone()),
-                checkpoint.clone(),
-                true,
-            ));
-            step.body = self.scoped_block(step.body, checkpoint);
-            self.targets.pop();
-            let context = &self.context;
-            step.body
-                .stmts
-                .insert(0, parse_quote!(#context.cooperate().await?;));
+            step.body = self.loop_body(step.body, step.label.as_ref());
             Expr::While(step)
         } else if let Expr::ForLoop(mut step) = expr {
             step.expr = Box::map(step.expr, |iterable| self.fold_expr(iterable));
-            let checkpoint = self.checkpoint();
-            self.targets.push((
-                step.label.as_ref().map(|label| label.name.clone()),
-                checkpoint.clone(),
-                true,
-            ));
-            step.body = self.scoped_block(step.body, checkpoint);
-            self.targets.pop();
-            let context = &self.context;
-            step.body
-                .stmts
-                .insert(0, parse_quote!(#context.cooperate().await?;));
+            step.body = self.loop_body(step.body, step.label.as_ref());
             Expr::ForLoop(step)
         } else if let Expr::Loop(mut step) = expr {
-            let checkpoint = self.checkpoint();
-            self.targets.push((
-                step.label.as_ref().map(|label| label.name.clone()),
-                checkpoint.clone(),
-                true,
-            ));
-            step.body = self.scoped_block(step.body, checkpoint);
-            self.targets.pop();
-            let context = &self.context;
-            step.body
-                .stmts
-                .insert(0, parse_quote!(#context.cooperate().await?;));
+            step.body = self.loop_body(step.body, step.label.as_ref());
             Expr::Loop(step)
         } else if let Expr::Block(mut step) = expr {
             let checkpoint = self.checkpoint();
@@ -158,7 +137,7 @@ impl Fold for Lower {
                 self.targets
                     .push((Some(label.name.clone()), checkpoint.clone(), false));
             }
-            step.block = self.scoped_block(step.block, checkpoint);
+            step.block = self.scoped_block(step.block, &checkpoint);
             if step.label.is_some() {
                 self.targets.pop();
             }
@@ -190,7 +169,11 @@ impl Fold for Lower {
     }
 }
 /// Construct a reusable stream factory; all body evaluation is deferred until pulling.
-pub(crate) fn expand(statements: Vec<Stmt>) -> syn::Result<TokenStream> {
+pub fn expand(
+    storage: &TokenStream,
+    memory: &TokenStream,
+    statements: Vec<Stmt>,
+) -> syn::Result<TokenStream> {
     let path = crate::expand::effect_crate_path()?;
     let context = Ident::new("__stream_context", Span::mixed_site());
     let mut lower = Lower {
@@ -208,7 +191,7 @@ pub(crate) fn expand(statements: Vec<Stmt>) -> syn::Result<TokenStream> {
         return Err(error);
     }
     Ok(
-        quote!(#path::Stream::from_body(move |#context| {#(#prefix)* async move { #[allow(unreachable_code)] { let _: ()={#(#statements)*}; Ok(()) } } })),
+        quote!(#path::Stream::from_body(#storage, #memory, move |#context| {#(#prefix)* async move { #[allow(unreachable_code)] { let _: ()={#(#statements)*}; Ok(()) } } })),
     )
 }
 

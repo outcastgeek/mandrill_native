@@ -5,21 +5,28 @@ use effect::rpc_operation;
 use effect::transaction;
 extern crate effect as fx;
 #[path = "../../shared/cluster_workflow_takeover.rs"]
+/// Shared workflow delivery scenario that replaces a cluster activation owner mid-run.
 mod cluster_workflow_takeover;
+/// Consumer-owned task, CPU, and blocking worker pools.
 mod host;
+/// Consumer-owned monotonic clock and timer threads.
 mod host_clock;
+/// Application-defined key-value store used by persistence cases.
 mod persistence_provider;
 #[path = "../../shared/provider_program.rs"]
+/// Shared domain operations driven through selected consumer providers.
 mod provider_program;
 #[path = "../../shared/reference_update.rs"]
+/// Shared schema default and dependency-cache update scenario.
 mod reference_update;
 #[path = "../../shared/transactional_collections.rs"]
+/// Transactional collection scenarios run against the consumer's domain.
 mod transactional_collections;
 
 use effect::cluster::{
     AcceptancePolicy, AcceptedRequest, ClusterAddress, ClusterEntityId, ClusterEntityType,
     ClusterMessageStore, ClusterRequestId, ClusterShardId, HasClusterMessageStore,
-    MemoryClusterMessageStore, MessageAcceptance, MessageStoreCapacity, PayloadConflictPolicy,
+    MemoryClusterMessageStore, MessageAcceptance, PayloadConflictPolicy,
 };
 use effect::encoding::FramePolicy;
 use effect::eventlog::{
@@ -63,23 +70,29 @@ use host::WorkerPool;
 use host_clock::HostClock;
 use persistence_provider::{ExternalKeyValueStore, StoreError};
 
+/// Isolates the stable keys used by the independent capability consumer.
 struct Domain;
 
 impl KeyDomain for Domain {
+    /// Tag included in the stable keys of this fixture.
     const TAG: &'static str = "effect-capability-consumer";
 }
 
-struct ThreadWake(thread::Thread);
+/// Wakes a future polled by the standalone current-thread driver.
+struct ThreadWake(/** Thread parked by the fixture while its future is pending. */ thread::Thread);
 
 impl Wake for ThreadWake {
+    /// Unparks the driver using the owned waker reference.
     fn wake(self: Arc<Self>) {
         self.0.unpark();
     }
+    /// Unparks the driver without consuming its shared reference.
     fn wake_by_ref(self: &Arc<Self>) {
         self.0.unpark();
     }
 }
 
+/// Pins and polls a future on the current thread, parking until its waker signals progress.
 fn drive<F: Future>(future: F) -> F::Output {
     let waker = Waker::from(Arc::new(ThreadWake(thread::current())));
     let mut context = Context::from_waker(&waker);
@@ -92,6 +105,7 @@ fn drive<F: Future>(future: F) -> F::Output {
     }
 }
 
+/// Extracts a success or renders the failed exit category for the executable.
 fn success<A, E>(exit: Exit<A, E>) -> Result<A, String> {
     match exit {
         Exit::Success(value) => Ok(value),
@@ -102,23 +116,40 @@ fn success<A, E>(exit: Exit<A, E>) -> Result<A, String> {
     }
 }
 
+/// Consumer-selected providers for the standalone capability campaign.
 struct HostEnvironment {
+    /// Regional recipe frames used to construct timer effects.
+    timer_recipes: effect::memory::FramePool<'static>,
+    /// Bounded native pool driving scheduled asynchronous tasks.
     tasks: Arc<WorkerPool>,
+    /// Separate native pool for CPU jobs.
     cpu: Arc<WorkerPool>,
+    /// Separate native pool for blocking jobs.
     blocking: Arc<WorkerPool>,
+    /// Journal shared by the consumer's event and replication cases.
     journal: Arc<MemoryEventJournal>,
+    /// Workflow engine shared by registered workflow execution.
     engine: Arc<MemoryWorkflowEngine>,
+    /// Consumer-authored store used by persistence effects.
     store: Arc<ExternalKeyValueStore>,
+    /// Queue store used by the persisted delivery scenarios.
     queue: Arc<MemoryPersistedQueueStore>,
+    /// Transaction domain shared by updates and transactional subscriptions.
     transaction_domain: Arc<TransactionDomain>,
+    /// Prepared cluster store holding activation and delivery records.
     cluster_store: Arc<MemoryClusterMessageStore>,
+    /// Cluster delivery executor forwarding reply work to the CPU pool.
     cluster_executor: Arc<provider_program::CpuClusterExecutor<HostEnvironment>>,
+    /// Fixture-controlled wall time for lease and expiration decisions.
     wall_clock: effect::TestWallClock,
+    /// Monotonic clock backed by fixture timer threads.
     monotonic_clock: HostClock,
 }
 
 impl effect::HasClock for HostEnvironment {
+    /// Uses the application-authored monotonic clock.
     type Clock = HostClock;
+    /// Returns the timer capability owned by this environment.
     fn clock(&self) -> &Self::Clock {
         &self.monotonic_clock
     }
@@ -135,86 +166,113 @@ impl effect::cluster::HasClusterActivationStore for HostEnvironment {
 }
 
 impl HasClusterMessageStore for HostEnvironment {
+    /// Uses the prepared in-memory store for cluster messages.
     type Store = MemoryClusterMessageStore;
+    /// Shares the store used by acceptance and delivery.
     fn cluster_message_store(&self) -> Arc<Self::Store> {
         Arc::clone(&self.cluster_store)
     }
 }
 
 impl effect::cluster::HasClusterExecutor for HostEnvironment {
+    /// Uses the executor that dispatches reply work through the CPU provider.
     type Executor = provider_program::CpuClusterExecutor<Self>;
+    /// Shares the executor used by cluster delivery.
     fn cluster_executor(&self) -> Arc<Self::Executor> {
         Arc::clone(&self.cluster_executor)
     }
 }
 
 impl effect::HasWallClock for HostEnvironment {
+    /// Uses a manually controlled wall clock for fixture timestamps.
     type Clock = effect::TestWallClock;
+    /// Returns the clock used for cluster and durable time comparisons.
     fn wall_clock(&self) -> &Self::Clock {
         &self.wall_clock
     }
 }
 
 impl HasTransactionDomain for HostEnvironment {
+    /// Shares the transaction domain with operations built from its collections.
     fn transaction_domain(&self) -> Arc<TransactionDomain> {
         Arc::clone(&self.transaction_domain)
     }
 }
 
 impl effect::persistence::HasKeyValueStore for HostEnvironment {
+    /// Uses the application-authored key-value store.
     type Store = ExternalKeyValueStore;
+    /// Shares the bounded fixture store across lookup and persistence effects.
     fn key_value_store(&self) -> Arc<Self::Store> {
         Arc::clone(&self.store)
     }
 }
 
 impl HasPersistedQueueStore for HostEnvironment {
+    /// Uses the in-memory persisted queue provider.
     type Store = MemoryPersistedQueueStore;
+    /// Shares the queue store across enqueue and delivery operations.
     fn persisted_queue_store(&self) -> Arc<Self::Store> {
         Arc::clone(&self.queue)
     }
 }
 
 impl HasEventJournal for HostEnvironment {
+    /// Uses the consumer's in-memory event journal.
     type Journal = MemoryEventJournal;
+    /// Shares the journal across append and observation operations.
     fn event_journal(&self) -> Arc<Self::Journal> {
         Arc::clone(&self.journal)
     }
 }
 
 impl effect::workflow::HasWorkflowEngine for HostEnvironment {
+    /// Uses the consumer's in-memory workflow engine.
     type Engine = MemoryWorkflowEngine;
+    /// Shares the engine across workflow registration and execution.
     fn workflow_engine(&self) -> Arc<Self::Engine> {
         Arc::clone(&self.engine)
     }
 }
 
 impl HasTaskSpawner for HostEnvironment {
+    /// Uses the standalone worker pool for asynchronous task admission.
     type Tasks = WorkerPool;
+    /// Returns the pool dedicated to polling scheduled tasks.
     fn task_spawner(&self) -> &Self::Tasks {
         &self.tasks
     }
 }
 
 impl HasCpuExecutor for HostEnvironment {
+    /// Uses the standalone worker pool for CPU job admission.
     type Executor = WorkerPool;
+    /// Returns the pool dedicated to CPU jobs.
     fn cpu_executor(&self) -> &Self::Executor {
         &self.cpu
     }
 }
 
 impl HasBlockingExecutor for HostEnvironment {
+    /// Uses the standalone worker pool for blocking job admission.
     type Executor = WorkerPool;
+    /// Returns the pool dedicated to blocking jobs.
     fn blocking_executor(&self) -> &Self::Executor {
         &self.blocking
     }
 }
 
-fn supplied_runtime_capabilities() -> Result<(), String> {
+/// Provisions the separate worker pools and regional runtime storage, then drives the shared campaign against them.
+fn supplied_runtime_capabilities(
+    backing: &'static effect::memory::RegionAllocator<'static>,
+) -> Result<(), String> {
     // Two workers witness independent progress; the queue can admit both
     // branches before either worker starts polling them.
     let parallel_workers = NonZeroUsize::MIN.saturating_add(1);
+    let (timer_memory, timer_recipes, timer_frames) =
+        provider_program::timer_storage(backing).map_err(|error| format!("timer storage: {error:?}"))?;
     let environment = Arc::new(HostEnvironment {
+        timer_recipes,
         tasks: Arc::new(
             WorkerPool::new(parallel_workers, parallel_workers)
                 .map_err(|error| format!("task workers: {error:?}"))?,
@@ -238,43 +296,44 @@ fn supplied_runtime_capabilities() -> Result<(), String> {
             NonZeroUsize::MIN,
         ))),
         transaction_domain: Arc::new(TransactionDomain::new(NonZeroUsize::MIN.saturating_add(11))),
-        cluster_store: provider_program::cluster_store(),
+        cluster_store: provider_program::cluster_store(&timer_memory, effect::memory::RegionId::named("provider-timer"))
+            .map_err(|error| format!("cluster store preparation: {error:?}"))?,
         cluster_executor: Arc::new(provider_program::CpuClusterExecutor::new()),
         wall_clock: effect::TestWallClock::new(UtcMillis::new(1)),
         monotonic_clock: HostClock::new(),
     });
-    let reference_outcome = drive(reference_update::exercise(Arc::clone(&environment)));
+    let reference_outcome = drive(reference_update::exercise(Arc::clone(&environment), backing));
     assert!(reference_outcome.is_ok(), "{reference_outcome:?}");
-    let program = provider_program::run::<HostEnvironment>();
-    assert_eq!(success(drive(program.run(Arc::clone(&environment))))?, 42);
+    let (program, frames) = provider_program::run::<HostEnvironment>(backing)?;
+    assert_eq!(success(drive(program.run_with_frames(Arc::clone(&environment), frames)))?, 42);
+    drop(program);
     environment.tasks.wait_idle();
     environment.cpu.wait_idle();
     let claim = success(drive(
         provider_program::cluster_prepare(Arc::clone(&environment.cluster_store)).run(Arc::new(())),
     ))?;
-    let deliveries = success(drive(
-        provider_program::cluster_cpu::<HostEnvironment>(claim).run(Arc::clone(&environment)),
-    ))?;
+    let (cluster, cluster_frames) = provider_program::cluster_cpu::<HostEnvironment>(claim, backing)?;
+    let deliveries = success(drive(cluster.run_with_frames(Arc::clone(&environment), cluster_frames)))?;
+    drop(cluster);
     assert!(provider_program::completed_cluster_run(&deliveries));
-    assert!(drive(provider_program::entity_macro(Arc::clone(
-        &environment
-    ))));
-    assert!(drive(cluster_workflow_takeover::run(Arc::clone(
-        &environment
-    ))));
+    drive(provider_program::entity_macro(Arc::clone(&environment), backing))?;
+    assert!(drive(cluster_workflow_takeover::run(Arc::clone(&environment), backing)));
     assert!(matches!(
         drive(
-            provider_program::monotonic_timer::<HostEnvironment>(Duration::from_millis(1))
-                .run(Arc::clone(&environment))
+            provider_program::monotonic_timer::<HostEnvironment>(&effect::effect! { construction;
+                environment: &*environment, select: |env: &HostEnvironment| &env.timer_recipes, on_capacity: std::convert::identity,
+            }.map_err(|error| format!("timer construction: {error:?}"))?, Duration::from_millis(1))
+                .run_with_frames(Arc::clone(&environment), timer_frames)
         ),
         Exit::Success(_)
     ));
-    let cancellation = effect::Cancellation::new();
+    let cancellation = effect::Cancellation::try_new().map_err(|error| error.to_string())?;
     let timer = effect::Clock::sleep(
         &environment.monotonic_clock,
         Duration::from_secs(1),
         cancellation.clone(),
-    );
+        Some(&environment.timer_recipes),
+    ).map_err(|error| format!("timer admission: {error:?}"))?;
     let mut timer = pin!(timer);
     let waker = Waker::from(Arc::new(ThreadWake(thread::current())));
     let mut context = Context::from_waker(&waker);
@@ -330,19 +389,22 @@ fn supplied_runtime_capabilities() -> Result<(), String> {
         provider_program::reactivity_cpu::<HostEnvironment>().run(Arc::clone(&environment))
     ))?);
     environment.cpu.wait_idle();
+    let (workflow, workflow_frames) = provider_program::workflow_cpu::<HostEnvironment>(backing)?;
     assert!(matches!(
         success(drive(
-            provider_program::workflow_cpu::<HostEnvironment>().run(Arc::clone(&environment))
+            workflow.run_with_frames(Arc::clone(&environment), workflow_frames)
         ))?,
         effect::workflow::WorkflowRunResult::Completed(Ok(42))
     ));
+    drop(workflow);
     assert!(drive(provider_program::queue_workflow_race(Arc::clone(
         &environment
     ))));
     environment.cpu.wait_idle();
     environment.blocking.wait_idle();
-    let cancelled =
-        drive(provider_program::cancel_and_join::<HostEnvironment>().run(Arc::clone(&environment)));
+    let (cancel, frames) = provider_program::cancel_and_join::<HostEnvironment>(backing)?;
+    let cancelled = drive(cancel.run_with_frames(Arc::clone(&environment), frames));
+    drop(cancel);
     assert!(matches!(cancelled, Exit::Success(true)), "{cancelled:?}");
     environment.tasks.wait_idle();
     let limits = provider_program::rpc_limits();
@@ -360,9 +422,7 @@ fn supplied_runtime_capabilities() -> Result<(), String> {
         ))?,
         effect::eventlog::EventRunOutcome::Committed { result: Ok(42), .. }
     ));
-    assert!(drive(provider_program::rpc_event_notification_loss(
-        Arc::clone(&environment)
-    )));
+    drive(provider_program::rpc_event_notification_loss(Arc::clone(&environment), backing))?;
     assert!(drive(provider_program::replica_observer_restart(
         Arc::clone(&environment)
     )));
@@ -373,11 +433,13 @@ fn supplied_runtime_capabilities() -> Result<(), String> {
     Ok(())
 }
 
+/// Builds a one-segment application key in the supplied namespace.
 fn key(namespace: &KeyNamespace<Domain>, value: &'static str) -> Result<StableKey<Domain>, String> {
     StableKey::new(namespace, [KeySegment::Text(Arc::from(value))])
         .map_err(|error| format!("consumer key: {error:?}"))
 }
 
+/// Checks scalar schema encoding and store revision, expiration, and capacity behavior.
 fn schema_and_persistence() -> Result<(), String> {
     let codec = json_i64();
     let encoded = codec
@@ -457,6 +519,7 @@ fn schema_and_persistence() -> Result<(), String> {
     Ok(())
 }
 
+/// Sends a framed unary increment request and checks the decoded success payload.
 fn rpc() -> Result<(), String> {
     let operation = rpc_operation! { id: OperationId::new("increment").map_err(|error| format!("operation id: {error:?}"))?, version: RpcVersion::new(NonZeroU32::MIN), request: json_i64(), success: json_i64(), error: json_i64(), limits: ParseLimits {
         bytes: NonZeroUsize::MAX,
@@ -508,6 +571,7 @@ fn rpc() -> Result<(), String> {
     Ok(())
 }
 
+/// Writes and reads a reactive atom registered under a stable key.
 fn reactivity(namespace: &KeyNamespace<Domain>) -> Result<(), String> {
     let registry = AtomRegistry::new(PubSubOptions {
         capacity: NonZeroUsize::MIN,
@@ -522,8 +586,30 @@ fn reactivity(namespace: &KeyNamespace<Domain>) -> Result<(), String> {
     Ok(())
 }
 
-fn cluster(namespace: &KeyNamespace<Domain>) -> Result<(), String> {
-    let store = MemoryClusterMessageStore::new(MessageStoreCapacity::Bounded(NonZeroUsize::MIN));
+/// Checks that a prepared cluster store accepts a request once and observes duplicate delivery.
+fn cluster(
+    namespace: &KeyNamespace<Domain>,
+    backing: &'static effect::memory::RegionAllocator<'static>,
+) -> Result<(), String> {
+    let store = (|| -> Result<_, effect::memory::MemoryError> {
+        use effect::memory::{Bytes, MemoryPlan, Partition, RegionId};
+        let records = NonZeroUsize::MIN;
+        let capacity = effect::cluster::PreparedClusterStoreCapacity {
+            activation: effect::cluster::PreparedClusterActivationCapacity {
+                addresses: records, identity_bytes_per_address: Bytes::new(1024),
+            },
+            records, chunks_per_record: NonZeroUsize::MIN, observers_per_record: NonZeroUsize::MIN,
+            identity_bytes_per_record: Bytes::new(1024), identity_bytes_per_observer: Bytes::new(256),
+            payloads: records.saturating_mul(NonZeroUsize::MIN.saturating_add(7)), bytes_per_payload: Bytes::new(4096),
+            snapshots: NonZeroUsize::MIN.saturating_add(3), records_per_page: records,
+        };
+        let region = RegionId::named("cluster-store");
+        let bytes = capacity.storage_bytes()?.checked_add(Bytes::new(64 * 1024))?;
+        let memory = MemoryPlan::new(bytes, &[Partition { id: region, capacity: bytes }])?
+            .metadata(region)?
+            .prepare_in(backing)?;
+        effect::cluster! { memory: &memory, region: region, store_capacity: capacity, }
+    })().map_err(|error| format!("cluster store preparation: {error:?}"))?;
     let address = ClusterAddress {
         entity_type: ClusterEntityType::new("counter")
             .map_err(|error| format!("entity type: {error:?}"))?,
@@ -554,6 +640,7 @@ fn cluster(namespace: &KeyNamespace<Domain>) -> Result<(), String> {
     Ok(())
 }
 
+/// Registers a workflow and checks its ready, running, and completed transitions.
 fn workflow(namespace: &KeyNamespace<Domain>) -> Result<(), String> {
     let engine = MemoryWorkflowEngine::new();
     let run = WorkflowRunId::from_stable(key(namespace, "workflow-run")?);
@@ -602,25 +689,33 @@ fn workflow(namespace: &KeyNamespace<Domain>) -> Result<(), String> {
     Ok(())
 }
 
+/// Supplies journal and atomic count projection storage to the event log fixture.
 struct EventEnvironment {
+    /// Journal committed before the projection consumes the event.
     journal: Arc<MemoryEventJournal>,
+    /// Projection store containing the aggregate count and checkpoint.
     projections: Arc<MemoryProjectionStore<usize>>,
 }
 
 impl HasEventJournal for EventEnvironment {
+    /// Uses the in-memory journal for the fixture's append and read operations.
     type Journal = MemoryEventJournal;
+    /// Shares the same journal with the event projection.
     fn event_journal(&self) -> Arc<Self::Journal> {
         Arc::clone(&self.journal)
     }
 }
 
 impl HasAtomicProjectionStore<usize> for EventEnvironment {
+    /// Uses the in-memory atomic store for the count projection.
     type Store = MemoryProjectionStore<usize>;
+    /// Shares the store used to publish the projection snapshot.
     fn atomic_projection_store(&self) -> Arc<Self::Store> {
         Arc::clone(&self.projections)
     }
 }
 
+/// Appends one event, reads its journal page, and advances its count projection.
 fn eventlog(namespace: &KeyNamespace<Domain>) -> Result<(), String> {
     let journal = Arc::new(MemoryEventJournal::new(MemoryJournalCapacity {
         streams: NonZeroUsize::MIN,
@@ -674,14 +769,17 @@ fn eventlog(namespace: &KeyNamespace<Domain>) -> Result<(), String> {
     Ok(())
 }
 
-struct TransactionEnvironment(Arc<TransactionDomain>);
+/// Environment exposing the domain used by the transaction cases.
+struct TransactionEnvironment(/** Shared domain retained for atomic execution. */ Arc<TransactionDomain>);
 
 impl HasTransactionDomain for TransactionEnvironment {
+    /// Shares the domain used to construct the fixture references.
     fn transaction_domain(&self) -> Arc<TransactionDomain> {
         Arc::clone(&self.0)
     }
 }
 
+/// Atomically modifies a reference and reads back the committed value.
 fn transactional() -> Result<(), String> {
     let domain = Arc::new(TransactionDomain::new(NonZeroUsize::MIN));
     let reference = domain
@@ -711,6 +809,7 @@ fn transactional() -> Result<(), String> {
     Ok(())
 }
 
+/// Subscribes to a transactional source and observes the committed update after the initial state.
 fn transaction_reactivity_bridge() -> Result<(), String> {
     let domain = Arc::new(TransactionDomain::new(NonZeroUsize::MIN));
     let source = TxSubscriptionRef::new(&domain, 41_i64)
@@ -733,7 +832,47 @@ fn transaction_reactivity_bridge() -> Result<(), String> {
     Ok(())
 }
 
+/// Checks process-root accounting, capacity refusal, and shared child backing lifetime.
+fn verify_child_backing(
+    root: &effect::memory::Memory<'static>,
+    backing: &'static effect::memory::RegionAllocator<'static>,
+) -> Result<(), effect::memory::MemoryError> {
+    use effect::memory::{Bytes, MemoryError, MemoryPlan, Partition, RegionId};
+    let process = RegionId::named("program.process");
+    let region = RegionId::named("fixture-child");
+    let before = root.usage(process)?;
+    let bytes = Bytes::new(64 * 1024);
+    let child = MemoryPlan::new(bytes, &[Partition { id: region, capacity: bytes }])?
+        .metadata(region)?
+        .prepare_in(backing)?;
+    let occupied = root.usage(process)?;
+    assert!(occupied.active_backing > before.active_backing);
+    assert_eq!(occupied.active_allocations, before.active_allocations + 1);
+    let too_large = before.committed;
+    assert!(matches!(
+        MemoryPlan::new(too_large, &[Partition { id: region, capacity: too_large }])?
+            .metadata(region)?
+            .prepare_in(backing),
+        Err(MemoryError::BackingAllocationFailed)
+    ));
+    let child_owner = child.allocator(region)?;
+    drop(child);
+    assert_eq!(root.usage(process)?.active_backing, occupied.active_backing);
+    drop(child_owner);
+    assert_eq!(root.usage(process)?.active_backing, before.active_backing);
+    Ok(())
+}
+
+/// Activates process memory, runs the capability scenarios, and writes the requested campaign report.
 fn main() -> Result<(), String> {
+    let root = PROCESS_ALLOCATOR
+        .activate_process_root(PROGRAM_MEMORY_BYTES)
+        .map_err(|error| format!("process memory: {error}"))?;
+    let backing = PROCESS_ALLOCATOR
+        .active_region_allocator()
+        .ok_or("process memory was not activated")?;
+    verify_child_backing(&root, backing)
+        .map_err(|error| format!("process child backing: {error}"))?;
     let mut arguments = std::env::args_os().skip(1);
     if let Some(flag) = arguments.next() {
         assert_eq!(flag, "--campaign-config", "unknown consumer argument");
@@ -746,12 +885,12 @@ fn main() -> Result<(), String> {
     schema_and_persistence()?;
     rpc()?;
     reactivity(&namespace)?;
-    cluster(&namespace)?;
+    cluster(&namespace, backing)?;
     workflow(&namespace)?;
     eventlog(&namespace)?;
     transactional()?;
     transaction_reactivity_bridge()?;
-    supplied_runtime_capabilities()?;
+    supplied_runtime_capabilities(backing)?;
     if let Some(path) = std::env::var_os("EFFECT_CAMPAIGN_REPORT") {
         std::fs::write(
             path,
@@ -761,3 +900,14 @@ fn main() -> Result<(), String> {
     }
     Ok(())
 }
+
+/// Explicit memory budget activated for the capability campaign.
+const PROGRAM_MEMORY_BYTES: effect::memory::Bytes = effect::memory::Bytes::new(64 * 1024 * 1024);
+/// Fixed preactivation storage for the process allocator.
+static BOOTSTRAP: effect::memory::StaticBootstrap<{ 256 * 1024 }> =
+    effect::memory::StaticBootstrap::new();
+
+#[global_allocator]
+/// Installs the process allocator that activates the campaign's selected root memory.
+static PROCESS_ALLOCATOR: effect::memory::ProgramAllocator =
+    effect::memory::ProgramAllocator::with_bootstrap(&BOOTSTRAP);

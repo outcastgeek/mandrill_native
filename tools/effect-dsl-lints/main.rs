@@ -19,7 +19,9 @@ use rustc_lint::{LateContext, LateLintPass, LintContext};
 use rustc_middle::ty::{self, TyCtxt};
 use rustc_lint_defs::{Level, declare_lint, declare_lint_pass};
 use rustc_span::{Span, sym};
+/// Reviewed compiler ownership boundaries and native kernel transition permissions.
 mod kernel;
+/// Resolved construction identities and diagnostics identifying the required DSL forms.
 mod registry;
 
 /// Use defining paths for policy identity, regardless of visible reexports.
@@ -48,6 +50,7 @@ fn associated_owner(tcx: TyCtxt<'_>, id: DefId) -> Option<DefId> {
     None
 }
 
+/// Check whether a resolved type has the requested canonical definition path.
 fn canonical_type(tcx: TyCtxt<'_>, ty: ty::Ty<'_>, path: &str) -> bool {
     let ty::Adt(adt, _) = ty.kind() else {
         return false;
@@ -61,6 +64,7 @@ fn canonical_type(tcx: TyCtxt<'_>, ty: ty::Ty<'_>, path: &str) -> bool {
     actual == path
 }
 
+/// Recognize conversion traits relevant to guarded resource construction.
 fn conversion_trait(tcx: TyCtxt<'_>, id: DefId) -> bool {
     let trait_id = tcx
         .opt_parent(id)
@@ -220,6 +224,15 @@ fn primitive(cx: &LateContext<'_>, expr: &Expr<'_>, callee: DefId) -> bool {
                 return true;
             }
             if matches!(cx.tcx.def_kind(caller), DefKind::AssocFn)
+                && cx.tcx.item_name(caller).as_str() == "bind"
+                && callee_path == "internal::macro_future::StoredAsyncBindable::evaluate_stored"
+                && associated_owner(cx.tcx, caller).is_some_and(|owner| {
+                    definition_path(cx.tcx, owner) == "internal::macro_future::StoredMacroContext"
+                })
+            {
+                return true;
+            }
+            if matches!(cx.tcx.def_kind(caller), DefKind::AssocFn)
                 && cx.tcx.item_name(caller).as_str() == "register_in"
                 && callee_path == "cluster::entity_definition::ClusterDefinition::register"
                 && associated_owner(cx.tcx, caller).is_some_and(|owner| {
@@ -260,7 +273,7 @@ fn primitive(cx: &LateContext<'_>, expr: &Expr<'_>, callee: DefId) -> bool {
                 return true;
             }
             if matches!(cx.tcx.def_kind(caller), DefKind::AssocFn)
-                && cx.tcx.item_name(caller).as_str() == "bind_workflow"
+                && matches!(cx.tcx.item_name(caller).as_str(), "bind_workflow" | "bind_stored")
                 && cx.tcx.opt_parent(caller).is_some_and(|parent| {
                     matches!(cx.tcx.def_kind(parent), DefKind::Impl { of_trait: true })
                         && definition_path(
@@ -270,7 +283,11 @@ fn primitive(cx: &LateContext<'_>, expr: &Expr<'_>, callee: DefId) -> bool {
                                 .instantiate_identity()
                                 .skip_norm_wip()
                                 .def_id,
-                        ) == "internal::workflow::Bindable"
+                        ) == if cx.tcx.item_name(caller).as_str() == "bind_stored" {
+                            "internal::workflow::StoredBindable"
+                        } else {
+                            "internal::workflow::Bindable"
+                        }
                 })
                 && associated_owner(cx.tcx, caller).is_some_and(|owner| {
                     kernel::binding_dispatch(&definition_path(cx.tcx, owner), &callee_path)
@@ -486,6 +503,7 @@ fn primitive(cx: &LateContext<'_>, expr: &Expr<'_>, callee: DefId) -> bool {
 }
 
 impl<'tcx> LateLintPass<'tcx> for Dsl {
+    /// Inspect resolved calls and constructor expressions for mandatory DSL construction violations.
     fn check_expr(&mut self, cx: &LateContext<'tcx>, expr: &'tcx Expr<'tcx>) {
         // A helper's generic body must be checked with the actual caller types.
         // Its uninstantiated T::default cannot identify a native builder.
@@ -818,8 +836,10 @@ fn native_generic_transition(tcx: TyCtxt<'_>, caller: DefId, callee: DefId) -> b
         tcx.item_name(callee).as_str(),
     )
 }
+/// Rustc driver callbacks installing the mandatory lint and controlling analysis completion.
 struct Callbacks;
 impl rustc_driver::Callbacks for Callbacks {
+    /// Register the DSL lint pass and install compiler configuration needed for enforcement.
     fn config(&mut self, config: &mut rustc_interface::Config) {
         // rustc has expanded response files and parsed all option spellings.
         // ForceWarn and weaker lint caps override Forbid.
@@ -844,6 +864,7 @@ impl rustc_driver::Callbacks for Callbacks {
             store.register_late_lint_pass(Box::new(|_| Box::new(Dsl)));
         }));
     }
+    /// Stop the lint driver after semantic analysis completes.
     fn after_analysis<'tcx>(
         &mut self,
         _: &rustc_interface::interface::Compiler,
@@ -852,6 +873,7 @@ impl rustc_driver::Callbacks for Callbacks {
         rustc_driver::Compilation::Stop
     }
 }
+/// Invoke rustc with the custom callbacks and return the compiler's exit status.
 fn main() {
     let args = std::env::args().collect::<Vec<_>>();
     rustc_driver::run_compiler(&args, &mut Callbacks);

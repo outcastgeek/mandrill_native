@@ -1,4 +1,4 @@
-//! SQLx-compatible history, database write coordination and deliberate dirty recovery.
+//! `SQLx`-compatible history, database write coordination and deliberate dirty recovery.
 //!
 //! Transactional steps use operation-owned BEGIN IMMEDIATE across history revalidation
 //! and schema/history changes. Nontransactional steps require a caller-selected
@@ -11,34 +11,55 @@ use futures_util::{FutureExt, TryStreamExt};
 use sqlx::{AssertSqlSafe, Row, SqlSafeStr, TursoConnection};
 use std::{borrow::Cow, sync::Arc, time::Instant};
 
-/// SQLx's established journal identity, reused rather than creating parallel history.
+/// `SQLx`'s established journal identity, reused rather than creating parallel history.
 pub const SQLX_JOURNAL: &str = "_sqlx_migrations";
+/// Compose SQL around the fixed migration dirty-marker table name at compile time.
+macro_rules! migration_state_sql {
+    ($before:literal, $after:literal) => {
+        concat!($before, "_effect_sql_migration_state_v1", $after)
+    };
+}
 /// Versioned extension metadata: dirty direction/checksum only, never a second applied history.
-pub const DIRTY_METADATA: &str = "_effect_sql_migration_state_v1";
+pub const DIRTY_METADATA: &str = migration_state_sql!("", "");
+/// Read the dirty marker for one configured journal.
+const SELECT_DIRTY: &str = migration_state_sql!(
+    "SELECT version,direction,checksum FROM ",
+    " WHERE journal=?"
+);
+/// Record migration version, description, and execution mode before nontransactional work.
+const INSERT_DIRTY: &str = migration_state_sql!(
+    "INSERT INTO ",
+    "(journal,version,direction,checksum) VALUES (?,?,?,?)"
+);
+/// Clear the dirty marker after verified journal settlement.
+const DELETE_DIRTY: &str = migration_state_sql!("DELETE FROM ", " WHERE journal=?");
 
 /// Explicit reversibility declaration; irreversible migrations fail down preflight.
 #[derive(Clone)]
 pub enum Rollback {
-    /// Native SQLx down migration with the same stable version as its up step.
-    Reversible(sqlx::migrate::Migration),
+    /// Native `SQLx` down migration with the same stable version as its up step.
+    Reversible(
+        /// Down migration registered for this catalog entry.
+        sqlx::migrate::Migration,
+    ),
     /// Schema rollback is deliberately unavailable and cannot be guessed.
     Irreversible,
 }
-/// One static catalog entry preserving SQLx checksums and native SQL execution.
+/// One static catalog entry preserving `SQLx` checksums and native SQL execution.
 #[derive(Clone)]
 #[must_use]
 pub struct MigrationStep {
-    /// Native SQLx migration; checksum is SQLx SHA-384 over its native SQL.
+    /// Native `SQLx` migration; checksum is `SQLx` SHA-384 over its native SQL.
     pub up: sqlx::migrate::Migration,
     /// Explicit down contract required by the constructor.
     pub rollback: Rollback,
 }
 impl MigrationStep {
     /// Declare a native migration and its explicit reversibility without performing I/O.
-    pub fn new(up: sqlx::migrate::Migration, rollback: Rollback) -> Self {
+    pub const fn new(up: sqlx::migrate::Migration, rollback: Rollback) -> Self {
         Self { up, rollback }
     }
-    /// Construct a transactional literal step with SQLx's own checksum calculation.
+    /// Construct a transactional literal step with `SQLx`'s own checksum calculation.
     pub fn transactional(
         version: i64,
         name: &'static str,
@@ -57,7 +78,7 @@ impl MigrationStep {
         )
     }
 }
-/// Validated immutable catalog with one selected SQLx journal and ordered unique identities.
+/// Validated immutable catalog with one selected `SQLx` journal and ordered unique identities.
 #[derive(Clone)]
 #[must_use]
 pub struct MigrationCatalog {
@@ -67,16 +88,21 @@ pub struct MigrationCatalog {
     steps: Arc<[MigrationStep]>,
 }
 
+/// Immutable journal identity and precompiled journal-specific SQL retained by the catalog.
 struct MigrationJournal {
+    /// Configured journal identity used to scope migration history and dirty markers.
     name: String,
+    /// Precompiled SQL creating the journal storage.
     bootstrap: String,
+    /// Precompiled query reading the configured journal history.
     history: Arc<str>,
+    /// Precompiled query reading only successful applied history.
     clean_history: Arc<str>,
+    /// Precompiled query locating the journal's native dirty migration.
     native_dirty: Arc<str>,
-    dirty_marker: Arc<str>,
-    mark_dirty: Arc<str>,
-    clear_dirty: Arc<str>,
+    /// Precompiled statement recording an applied journal migration.
     insert_history: Arc<str>,
+    /// Precompiled statement removing a reverted journal entry.
     delete_history: Arc<str>,
 }
 
@@ -94,9 +120,6 @@ impl MigrationJournal {
             history: format!("SELECT version,checksum,success FROM {quoted} ORDER BY version").into(),
             clean_history: format!("SELECT version,checksum,success FROM {quoted} WHERE success=TRUE ORDER BY version").into(),
             native_dirty: format!("SELECT version,checksum FROM {quoted} WHERE success=FALSE ORDER BY version").into(),
-            dirty_marker: format!("SELECT version,direction,checksum FROM {DIRTY_METADATA} WHERE journal=?").into(),
-            mark_dirty: format!("INSERT INTO {DIRTY_METADATA}(journal,version,direction,checksum) VALUES (?,?,?,?)").into(),
-            clear_dirty: format!("DELETE FROM {DIRTY_METADATA} WHERE journal=?").into(),
             insert_history: format!(
                 "INSERT INTO {quoted}(version,description,success,checksum,execution_time) VALUES (?,?,TRUE,?,?) \
                  ON CONFLICT(version) DO UPDATE SET success=TRUE,execution_time=excluded.execution_time \
@@ -114,6 +137,9 @@ impl MigrationCatalog {
         clippy::result_large_err,
         reason = "retains the owned SQL error representation without an extra heap allocation"
     )]
+    ///
+    /// # Errors
+    /// Returns an identifier, catalog validation, or storage reservation error.
     pub fn new(journal: impl Into<String>, steps: Vec<MigrationStep>) -> Result<Self, SqlError> {
         let journal = journal.into();
         let quoted = Identifier::new(&journal)?;
@@ -168,7 +194,7 @@ impl MigrationCatalog {
             steps: steps.into(),
         })
     }
-    /// Borrow the exact SQLx journal selected for this schema.
+    /// Borrow the exact `SQLx` journal selected for this schema.
     #[must_use]
     pub fn journal(&self) -> &str {
         &self.journal.name
@@ -195,7 +221,7 @@ pub struct DownPlan {
 impl DownPlan {
     /// Number of preflighted down steps; no schema writes have happened yet.
     #[must_use]
-    pub fn count(&self) -> usize {
+    pub const fn count(&self) -> usize {
         self.count
     }
     /// Stable versions in actual rollback order, without exposing construction authority.
@@ -221,7 +247,7 @@ pub enum MigrationDirection {
 /// Dirty step resolved from the selected catalog; its constructor is private.
 #[must_use]
 pub struct DirtyMigration {
-    /// Stable SQLx migration identity.
+    /// Stable `SQLx` migration identity.
     version: i64,
     /// Verified catalog name, not persisted application secrets.
     name: String,
@@ -229,13 +255,13 @@ pub struct DirtyMigration {
     checksum: Vec<u8>,
     /// Which schema program needs assessment.
     direction: MigrationDirection,
-    /// Existing native SQLx success=false history supplied this unresolved marker.
+    /// Existing native `SQLx` success=false history supplied this unresolved marker.
     native_dirty: bool,
 }
 impl DirtyMigration {
     /// Stable version requiring deliberate recovery.
     #[must_use]
-    pub fn version(&self) -> i64 {
+    pub const fn version(&self) -> i64 {
         self.version
     }
     /// Catalog name useful to an operator's selected schema assessment.
@@ -243,14 +269,14 @@ impl DirtyMigration {
     pub fn name(&self) -> &str {
         &self.name
     }
-    /// Expected native SQLx checksum for the declared step.
+    /// Expected native `SQLx` checksum for the declared step.
     #[must_use]
     pub fn checksum(&self) -> &[u8] {
         &self.checksum
     }
     /// Whether the unresolved schema program was an up or down step.
     #[must_use]
-    pub fn direction(&self) -> MigrationDirection {
+    pub const fn direction(&self) -> MigrationDirection {
         self.direction
     }
 }
@@ -276,7 +302,7 @@ pub trait MaintenanceProvider: Send + Sync {
     -> crate::NativeFuture<'static, Box<dyn MaintenanceGuard>>;
 }
 
-/// Inert migration service bound to one actual local kernel and immutable SQLx catalog.
+/// Inert migration service bound to one actual local kernel and immutable `SQLx` catalog.
 #[derive(Clone)]
 #[must_use]
 pub struct SqlMigrator {
@@ -293,6 +319,9 @@ impl SqlMigrator {
         clippy::result_large_err,
         reason = "retains the owned SQL error representation without an extra heap allocation"
     )]
+    ///
+    /// # Errors
+    /// Returns an authority validation error for a synchronized or read-only kernel.
     pub fn new(kernel: SqlKernel, catalog: MigrationCatalog) -> Result<Self, SqlError> {
         kernel.require_authoritative()?;
         Ok(Self {
@@ -306,12 +335,15 @@ impl SqlMigrator {
         self.maintenance = Some(maintenance);
         self
     }
-    /// Ensure compatible SQLx journal/metadata under database write authority.
+    /// Ensure compatible `SQLx` journal/metadata under database write authority.
     /// Native Identity startup calls this directly without invoking Effect.
     #[expect(
         clippy::result_large_err,
         reason = "retains the owned SQL error representation without an extra heap allocation"
     )]
+    ///
+    /// # Errors
+    /// Returns a native transaction, journal initialization, or cleanup error.
     pub async fn initialize(&self) -> Result<(), SqlError> {
         let catalog = self.catalog.clone();
         crate::sql! {
@@ -320,21 +352,33 @@ impl SqlMigrator {
             body: move |connection| {
                 Box::pin(async move { ensure(connection, &catalog).await })
             },
-        }.await
-            .map_err(annotate_terminal)
+        }
+        .await
+        .map_err(annotate_terminal)
     }
     /// Preflight unapplied versions under a consistent authoritative history snapshot.
     #[expect(
         clippy::result_large_err,
         reason = "retains the owned SQL error representation without an extra heap allocation"
     )]
+    ///
+    /// # Errors
+    /// Returns a journal validation, native query, planning allocation, or transaction cleanup error.
     pub async fn plan_up(&self) -> Result<Vec<i64>, SqlError> {
         self.with_applied_prefix(|catalog, applied| {
             let mut pending = Vec::new();
-            pending.try_reserve_exact(catalog.steps.len() - applied).map_err(|_| {
-                SqlError::Memory(effect::memory::MemoryError::CollectionReservationFailed)
-            })?;
-            pending.extend(catalog.steps.iter().skip(applied).map(|step| step.up.version));
+            pending
+                .try_reserve_exact(catalog.steps.len() - applied)
+                .map_err(|_| {
+                    SqlError::Memory(effect::memory::MemoryError::CollectionReservationFailed)
+                })?;
+            pending.extend(
+                catalog
+                    .steps
+                    .iter()
+                    .skip(applied)
+                    .map(|step| step.up.version),
+            );
             Ok(pending)
         })
         .await
@@ -360,14 +404,18 @@ impl SqlMigrator {
                     project(&catalog, applied)
                 })
             },
-        }.await
-            .map_err(annotate_terminal)
+        }
+        .await
+        .map_err(annotate_terminal)
     }
     /// Capture exactly count reversible applied tail steps without changing user schema.
     #[expect(
         clippy::result_large_err,
         reason = "retains the owned SQL error representation without an extra heap allocation"
     )]
+    ///
+    /// # Errors
+    /// Returns a journal validation, native query, planning allocation, or transaction cleanup error.
     pub async fn plan_down(&self, count: usize) -> Result<DownPlan, SqlError> {
         let catalog = self.catalog.clone();
         let kernel = self.kernel.clone();
@@ -405,8 +453,9 @@ impl SqlMigrator {
                     })
                 })
             },
-        }.await
-            .map_err(annotate_terminal)
+        }
+        .await
+        .map_err(annotate_terminal)
     }
     /// Apply all pending transactional steps atomically, revalidating history under BEGIN IMMEDIATE.
     /// Nontransactional steps use a durable dirty marker and the selected maintenance owner.
@@ -414,6 +463,9 @@ impl SqlMigrator {
         clippy::result_large_err,
         reason = "retains the owned SQL error representation without an extra heap allocation"
     )]
+    ///
+    /// # Errors
+    /// Returns a journal validation, migration execution, native transaction, or cleanup error.
     pub async fn up(&self) -> Result<usize, SqlError> {
         if self.catalog.steps.iter().any(|step| step.up.no_tx) {
             return self.up_with_maintenance().await;
@@ -434,14 +486,18 @@ impl SqlMigrator {
                     Ok(catalog.steps.len() - applied)
                 })
             },
-        }.await
-            .map_err(annotate_terminal)
+        }
+        .await
+        .map_err(annotate_terminal)
     }
     /// Apply only an opaque preflighted plan after exact locked history/catalog revalidation.
     #[expect(
         clippy::result_large_err,
         reason = "retains the owned SQL error representation without an extra heap allocation"
     )]
+    ///
+    /// # Errors
+    /// Returns a plan/kernel mismatch, journal validation, migration execution, native transaction, or cleanup error.
     pub async fn down(&self, plan: DownPlan) -> Result<usize, SqlError> {
         if !self.kernel.same_configuration(&plan.kernel)
             || !same_catalog(&self.catalog, &plan.catalog)
@@ -493,14 +549,18 @@ impl SqlMigrator {
                     Ok(plan.count)
                 })
             },
-        }.await
-            .map_err(annotate_terminal)
+        }
+        .await
+        .map_err(annotate_terminal)
     }
     /// Inspect dirty schema state without guessing whether a migration program took effect.
     #[expect(
         clippy::result_large_err,
         reason = "retains the owned SQL error representation without an extra heap allocation"
     )]
+    ///
+    /// # Errors
+    /// Returns a journal validation, native query, or transaction cleanup error.
     pub async fn inspect_dirty(&self) -> Result<Option<DirtyMigration>, SqlError> {
         let catalog = self.catalog.clone();
         crate::sql! {
@@ -512,15 +572,19 @@ impl SqlMigrator {
                     dirty(connection, &catalog).await
                 })
             },
-        }.await
-            .map_err(annotate_terminal)
+        }
+        .await
+        .map_err(annotate_terminal)
     }
-    /// Assess actual schema under database write authority, then reconcile the same SQLx history.
+    /// Assess actual schema under database write authority, then reconcile the same `SQLx` history.
     /// The callback has a lifetime-bound native connection, not another ambient SQL environment.
     #[expect(
         clippy::result_large_err,
         reason = "retains the owned SQL error representation without an extra heap allocation"
     )]
+    ///
+    /// # Errors
+    /// Returns a journal validation, assessment callback, recovery execution, native transaction, or cleanup error.
     pub async fn recover<F>(&self, assess: F) -> Result<(), SqlError>
     where
         F: for<'a> FnOnce(
@@ -580,8 +644,9 @@ impl SqlMigrator {
                     clear_dirty(connection, &catalog).await
                 })
             },
-        }.await
-            .map_err(annotate_terminal)
+        }
+        .await
+        .map_err(annotate_terminal)
     }
     /// Lift initialization lazily, restoring complete native invocation failures.
     pub fn initialize_effect<R: Send + Sync + 'static>(&self) -> Effect<(), SqlError, R> {
@@ -590,7 +655,11 @@ impl SqlMigrator {
             exit_with_context; body: move |_, context| {
             let this = this.clone();
             async move {
-                if context.cancellation().is_requested() {
+                let cancellation = match context.cancellation() {
+                    Ok(cancellation) => cancellation,
+                    Err(error) => return Exit::Fail(SqlError::Memory(error)),
+                };
+                if cancellation.is_requested() {
                     return Exit::Interrupted;
                 }
                 native_exit(crate::sql! { migrate_initialize; migrator: this, }.await)
@@ -604,7 +673,11 @@ impl SqlMigrator {
             exit_with_context; body: move |_, context| {
             let this = this.clone();
             async move {
-                if context.cancellation().is_requested() {
+                let cancellation = match context.cancellation() {
+                    Ok(cancellation) => cancellation,
+                    Err(error) => return Exit::Fail(SqlError::Memory(error)),
+                };
+                if cancellation.is_requested() {
                     return Exit::Interrupted;
                 }
                 native_exit(this.plan_up().await)
@@ -621,7 +694,11 @@ impl SqlMigrator {
             exit_with_context; body: move |_, context| {
             let this = this.clone();
             async move {
-                if context.cancellation().is_requested() {
+                let cancellation = match context.cancellation() {
+                    Ok(cancellation) => cancellation,
+                    Err(error) => return Exit::Fail(SqlError::Memory(error)),
+                };
+                if cancellation.is_requested() {
                     return Exit::Interrupted;
                 }
                 native_exit(this.plan_down(count).await)
@@ -636,7 +713,11 @@ impl SqlMigrator {
             exit_with_context; body: move |_, context| {
             let this = this.clone();
             async move {
-                if context.cancellation().is_requested() {
+                let cancellation = match context.cancellation() {
+                    Ok(cancellation) => cancellation,
+                    Err(error) => return Exit::Fail(SqlError::Memory(error)),
+                };
+                if cancellation.is_requested() {
                     return Exit::Interrupted;
                 }
                 native_exit(crate::sql! { migrate_up; migrator: this, }.await)
@@ -655,7 +736,11 @@ impl SqlMigrator {
             let this = this.clone();
             let plan = plan.clone();
             async move {
-                if context.cancellation().is_requested() {
+                let cancellation = match context.cancellation() {
+                    Ok(cancellation) => cancellation,
+                    Err(error) => return Exit::Fail(SqlError::Memory(error)),
+                };
+                if cancellation.is_requested() {
                     return Exit::Interrupted;
                 }
                 let plan = plan
@@ -678,7 +763,11 @@ impl SqlMigrator {
             exit_with_context; body: move |_, context| {
             let this = this.clone();
             async move {
-                if context.cancellation().is_requested() {
+                let cancellation = match context.cancellation() {
+                    Ok(cancellation) => cancellation,
+                    Err(error) => return Exit::Fail(SqlError::Memory(error)),
+                };
+                if cancellation.is_requested() {
                     return Exit::Interrupted;
                 }
                 native_exit(this.inspect_dirty().await)
@@ -700,7 +789,11 @@ impl SqlMigrator {
             let this = this.clone();
             let assess = assess.clone();
             async move {
-                if context.cancellation().is_requested() {
+                let cancellation = match context.cancellation() {
+                    Ok(cancellation) => cancellation,
+                    Err(error) => return Exit::Fail(SqlError::Memory(error)),
+                };
+                if cancellation.is_requested() {
                     return Exit::Interrupted;
                 }
                 let session = match this.kernel.session().await {
@@ -873,8 +966,9 @@ impl SqlMigrator {
                         apply_transactional(connection, &catalog, &step, direction).await
                     })
                 },
-            }.await
-                .map_err(annotate_terminal);
+            }
+            .await
+            .map_err(annotate_terminal);
         }
         let prepare_catalog = catalog.clone();
         let prepare_step = step.clone();
@@ -898,8 +992,9 @@ impl SqlMigrator {
                     mark_dirty(connection, &prepare_catalog, &prepare_step, direction).await
                 })
             },
-        }.await
-            .map_err(annotate_terminal)?;
+        }
+        .await
+        .map_err(annotate_terminal)?;
         let started = Instant::now();
         let version = step.up.version;
         crate::sql! {
@@ -915,7 +1010,8 @@ impl SqlMigrator {
                         })
                 })
             },
-        }.await?;
+        }
+        .await?;
         crate::sql! {
             kernel_transaction;
             kernel: self.kernel,
@@ -930,12 +1026,13 @@ impl SqlMigrator {
                     clear_dirty(connection, &catalog).await
                 })
             },
-        }.await
-            .map_err(annotate_terminal)
+        }
+        .await
+        .map_err(annotate_terminal)
     }
 }
 
-/// Bootstrap SQLx-compatible history and only the versioned dirty extension metadata.
+/// Bootstrap `SQLx`-compatible history and only the versioned dirty extension metadata.
 #[expect(
     clippy::result_large_err,
     reason = "retains the owned SQL error representation without an extra heap allocation"
@@ -982,9 +1079,11 @@ async fn read_history(
     let mut mismatch = None;
     // Continue fetching after a row error so provider failures remain primary.
     // Overlength history still takes precedence over a checksum mismatch.
-    while let Some(row) = rows.try_next().await.map_err(|error| {
-        migration_failure(MigrationPhase::History, None, error.into())
-    })? {
+    while let Some(row) = rows
+        .try_next()
+        .await
+        .map_err(|error| migration_failure(MigrationPhase::History, None, error.into()))?
+    {
         if invalid.is_some() {
             continue;
         }
@@ -1064,10 +1163,10 @@ async fn dirty(
     connection: &mut TursoConnection,
     catalog: &MigrationCatalog,
 ) -> Result<Option<DirtyMigration>, SqlError> {
-    let marker = sqlx::query(AssertSqlSafe(catalog.journal.dirty_marker.clone()))
-    .bind(catalog.journal())
-    .fetch_optional(&mut *connection)
-    .await?;
+    let marker = sqlx::query(SELECT_DIRTY)
+        .bind(catalog.journal())
+        .fetch_optional(&mut *connection)
+        .await?;
     let (row, direction, native_dirty) = if let Some(row) = marker {
         let direction = match row.try_get::<&str, _>("direction")? {
             "up" => MigrationDirection::Up,
@@ -1076,17 +1175,22 @@ async fn dirty(
         };
         (row, direction, false)
     } else {
-        let mut rows = sqlx::query(AssertSqlSafe(catalog.journal.native_dirty.clone()))
-        .fetch(connection);
-        let Some(row) = rows.try_next().await.map_err(|error| {
-            migration_failure(MigrationPhase::History, None, error.into())
-        })? else {
+        let mut rows =
+            sqlx::query(AssertSqlSafe(catalog.journal.native_dirty.clone())).fetch(connection);
+        let Some(row) = rows
+            .try_next()
+            .await
+            .map_err(|error| migration_failure(MigrationPhase::History, None, error.into()))?
+        else {
             return Ok(None);
         };
         let mut duplicate = false;
-        while rows.try_next().await.map_err(|error| {
-            migration_failure(MigrationPhase::History, None, error.into())
-        })?.is_some() {
+        while rows
+            .try_next()
+            .await
+            .map_err(|error| migration_failure(MigrationPhase::History, None, error.into()))?
+            .is_some()
+        {
             duplicate = true;
         }
         if duplicate {
@@ -1109,9 +1213,9 @@ async fn dirty(
         return Err(stale_plan());
     }
     let mut checksum = Vec::new();
-    checksum.try_reserve_exact(persisted.len()).map_err(|_| {
-        SqlError::Memory(effect::memory::MemoryError::CollectionReservationFailed)
-    })?;
+    checksum
+        .try_reserve_exact(persisted.len())
+        .map_err(|_| SqlError::Memory(effect::memory::MemoryError::CollectionReservationFailed))?;
     checksum.extend_from_slice(persisted);
     Ok(Some(DirtyMigration {
         version,
@@ -1182,16 +1286,16 @@ async fn mark_dirty(
     step: &MigrationStep,
     direction: MigrationDirection,
 ) -> Result<(), SqlError> {
-    sqlx::query(AssertSqlSafe(catalog.journal.mark_dirty.clone()))
-    .bind(catalog.journal())
-    .bind(step.up.version)
-    .bind(match direction {
-        MigrationDirection::Up => "up",
-        MigrationDirection::Down => "down",
-    })
-    .bind(step.up.checksum.as_ref())
-    .execute(connection)
-    .await?;
+    sqlx::query(INSERT_DIRTY)
+        .bind(catalog.journal())
+        .bind(step.up.version)
+        .bind(match direction {
+            MigrationDirection::Up => "up",
+            MigrationDirection::Down => "down",
+        })
+        .bind(step.up.checksum.as_ref())
+        .execute(connection)
+        .await?;
     Ok(())
 }
 /// Clear only one acknowledged marker; absence is a recovery failure rather than guessed success.
@@ -1203,10 +1307,10 @@ async fn clear_dirty(
     connection: &mut TursoConnection,
     catalog: &MigrationCatalog,
 ) -> Result<(), SqlError> {
-    let result = sqlx::query(AssertSqlSafe(catalog.journal.clear_dirty.clone()))
-    .bind(catalog.journal())
-    .execute(connection)
-    .await?;
+    let result = sqlx::query(DELETE_DIRTY)
+        .bind(catalog.journal())
+        .execute(connection)
+        .await?;
     if result.rows_affected() != 1 {
         return Err(stale_plan());
     }
@@ -1241,7 +1345,7 @@ async fn apply_transactional(
     publish_step(connection, catalog, step, direction, elapsed_ns(started)?).await?;
     clear_dirty(connection, catalog).await
 }
-/// Reconcile the existing SQLx journal according to the declared migration direction.
+/// Reconcile the existing `SQLx` journal according to the declared migration direction.
 #[expect(
     clippy::result_large_err,
     reason = "retains the owned SQL error representation without an extra heap allocation"
@@ -1258,7 +1362,7 @@ async fn publish_step(
         MigrationDirection::Down => delete_history(connection, catalog, step.up.version).await,
     }
 }
-/// Insert SQLx-native checksum/history fields; execution_time uses native nanosecond units; recovery entries record assessment/publication duration, never an invented original step duration.
+/// Insert `SQLx`-native checksum/history fields; `execution_time` uses native nanosecond units; recovery entries record assessment/publication duration, never an invented original step duration.
 #[expect(
     clippy::result_large_err,
     reason = "retains the owned SQL error representation without an extra heap allocation"
@@ -1276,13 +1380,15 @@ async fn insert_history(
         .bind(execution_ns)
         .execute(connection)
         .await
-        .map_err(|error| migration_failure(MigrationPhase::Journal, Some(step.up.version), error.into()))?;
+        .map_err(|error| {
+            migration_failure(MigrationPhase::Journal, Some(step.up.version), error.into())
+        })?;
     if result.rows_affected() != 1 {
         return Err(stale_plan());
     }
     Ok(())
 }
-/// Delete exactly the selected down boundary from the same SQLx journal.
+/// Delete exactly the selected down boundary from the same `SQLx` journal.
 #[expect(
     clippy::result_large_err,
     reason = "retains the owned SQL error representation without an extra heap allocation"
@@ -1293,10 +1399,10 @@ async fn delete_history(
     version: i64,
 ) -> Result<(), SqlError> {
     let result = sqlx::query(AssertSqlSafe(catalog.journal.delete_history.clone()))
-    .bind(version)
-    .execute(connection)
-    .await
-    .map_err(|error| migration_failure(MigrationPhase::Journal, Some(version), error.into()))?;
+        .bind(version)
+        .execute(connection)
+        .await
+        .map_err(|error| migration_failure(MigrationPhase::Journal, Some(version), error.into()))?;
     if result.rows_affected() != 1 {
         return Err(stale_plan());
     }
@@ -1347,7 +1453,7 @@ async fn repair_recovery(
     }
     clear_dirty(connection, catalog).await
 }
-/// Convert provider-owned elapsed time to SQLx's signed nanosecond journal units without truncation.
+/// Convert provider-owned elapsed time to `SQLx`'s signed nanosecond journal units without truncation.
 #[expect(
     clippy::result_large_err,
     reason = "retains the owned SQL error representation without an extra heap allocation"
@@ -1370,9 +1476,9 @@ async fn delete_recovery_history(
     version: i64,
 ) -> Result<(), SqlError> {
     sqlx::query(AssertSqlSafe(catalog.journal.delete_history.clone()))
-    .bind(version)
-    .execute(connection)
-    .await?;
+        .bind(version)
+        .execute(connection)
+        .await?;
     Ok(())
 }
 /// Compare exact immutable schema contracts before allowing a down-plan to cross configurations.
@@ -1395,7 +1501,7 @@ fn same_catalog(left: &MigrationCatalog, right: &MigrationCatalog) -> bool {
                     }
             })
 }
-/// Compare the whole immutable native contract; SQLx's own equality compares only version/type.
+/// Compare the whole immutable native contract; `SQLx`'s own equality compares only version/type.
 fn same_native_step(left: &sqlx::migrate::Migration, right: &sqlx::migrate::Migration) -> bool {
     left.version == right.version
         && left.description == right.description

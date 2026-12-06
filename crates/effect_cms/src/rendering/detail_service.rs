@@ -14,8 +14,8 @@ use effect::{Effect, effect, effect_map_error, effect_try_sync};
 use effect_server::Request;
 
 use crate::definitions::{
-    RESOURCE_VIEW_MODE_DETAIL, RESOURCE_VIEW_MODE_EDIT, Registry, ResourceDefinition,
-    ResourceKind, ResourceRouteSet, ResourceViewMode, SharedMap,
+    RESOURCE_VIEW_MODE_DETAIL, RESOURCE_VIEW_MODE_EDIT, Registry, ResourceDefinition, ResourceKind,
+    ResourceRouteSet, ResourceViewMode, SharedMap,
 };
 use crate::queries::ResourceDetailQuery;
 use crate::routing::has_route_set;
@@ -26,7 +26,6 @@ use super::detail_vms::{ExtrasVM, PageVM};
 use super::error::RenderingError;
 
 /// The resolved definition stage.
-#[derive(Clone)]
 pub(super) struct DetailDefinitionResolved {
     /// Request context.
     request: Request,
@@ -37,7 +36,6 @@ pub(super) struct DetailDefinitionResolved {
 }
 
 /// The resolved mode stage.
-#[derive(Clone)]
 pub(super) struct DetailModeResolved {
     /// The definition stage.
     definition: DetailDefinitionResolved,
@@ -46,12 +44,30 @@ pub(super) struct DetailModeResolved {
 }
 
 /// The resolved SEO stage.
-#[derive(Clone)]
 pub(super) struct DetailSeoResolved {
     /// The mode stage.
     mode: DetailModeResolved,
     /// Published SEO value.
     seo: SEOVM,
+}
+
+impl DetailDefinitionResolved {
+    fn try_clone(&self) -> Result<Self, effect::memory::MemoryError> {
+        let request = self.request.try_clone()?;
+        Ok(Self {
+            request,
+            kind: self.kind.clone(),
+            definition: self.definition.clone(),
+        })
+    }
+}
+impl DetailModeResolved {
+    fn try_clone(&self) -> Result<Self, effect::memory::MemoryError> {
+        Ok(Self {
+            definition: self.definition.try_clone()?,
+            mode: self.mode.clone(),
+        })
+    }
 }
 
 /// Produces detail page view models.
@@ -99,7 +115,6 @@ where
     ///
     /// The query is part of the source service contract and is not read by this
     /// workflow. The returned effect is lazy and reusable.
-    #[must_use]
     pub fn detail_page<R>(
         &self,
         request: &Request,
@@ -112,15 +127,18 @@ where
         let resources = Arc::clone(&self.resources);
         let seo = self.seo.clone();
         let options = self.options.clone();
-        let request = request.clone();
+        let request = match request.try_clone() {
+            Ok(request) => request,
+            Err(error) => return effect::effect_die! { defect: effect::Defect::from(error), },
+        };
         let kind = kind.clone();
         effect! {
-            let request = request.clone();
             let kind = kind.clone();
             let resources = Arc::clone(&resources);
             let seo = seo.clone();
             let options = options.clone();
             let kind_for_definition = kind.clone();
+            let request = match request.try_clone() { Ok(request) => request, Err(error) => effect::effect_die! { defect: effect::Defect::from(error), }? };
             let definition = effect_try_sync! {
                 once;
                 body: move || {
@@ -136,7 +154,7 @@ where
             let mode = decide_detail_mode(&definition, management);
             let mode_stage = DetailModeResolved {
                 definition: DetailDefinitionResolved {
-                    request: request.clone(),
+                    request,
                     kind: kind.clone(),
                     definition,
                 },
@@ -169,24 +187,16 @@ where
     E: Send + 'static,
     R: Send + Sync + 'static,
 {
-    let request = mode.definition.request.clone();
-    let kind = mode.definition.kind.clone();
-    let view_mode = mode.mode.clone();
     let seo = seo.clone();
     effect! {
-        let mode = mode.clone();
-        let request = request.clone();
-        let kind = kind.clone();
-        let view_mode = view_mode.clone();
+        let mode = mode.try_clone();
         let seo = seo.clone();
+        let mode = match mode { Ok(mode) => mode, Err(error) => effect::effect_die! { defect: effect::Defect::from(error), }? };
         let seo_vm = effect_map_error! {
-            program: seo.page::<R>(&request, &kind, &view_mode),
+            program: seo.page::<R>(&mode.definition.request, &mode.definition.kind, &mode.mode),
             map |error| { RenderingError::Seo(error) },
         }?;
-        DetailSeoResolved {
-            mode,
-            seo: seo_vm,
-        }
+        DetailSeoResolved { mode, seo: seo_vm }
     }
 }
 
@@ -206,10 +216,7 @@ where
             let mode = resolved.mode.mode;
             let stage = resolved.mode.definition;
             let definition = &stage.definition;
-            let routes = match options.route_set_for_mode.as_ref() {
-                Some(resolve) => resolve(definition, &mode),
-                None => ResourceRouteSet::default(),
-            };
+            let routes = options.route_set_for_mode.as_ref().map_or_else(ResourceRouteSet::default, |resolve| resolve(definition, &mode));
             let title = match options.translate_key.as_ref() {
                 Some(translate) => translate(&stage.request, &definition.display.detail_title_key),
                 None => definition.display.detail_title_key.trim().to_owned(),

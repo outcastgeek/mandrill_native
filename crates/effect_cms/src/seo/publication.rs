@@ -11,13 +11,15 @@
 
 use std::sync::Arc;
 
+type SeoValueValidator<Value, Error> =
+    Arc<dyn Fn(&mut Value) -> Result<(), Error> + Send + Sync + 'static>;
+
 /// One prepared value with its optional validator.
 pub(super) struct Prepared<Value, Error> {
     /// The value to validate and publish.
     pub(super) value: Value,
     /// The validator, when one was supplied.
-    pub(super) validator:
-        Option<Arc<dyn Fn(&mut Value) -> Result<(), Error> + Send + Sync + 'static>>,
+    pub(super) validator: Option<SeoValueValidator<Value, Error>>,
 }
 
 /// Validate one prepared value and publish it.
@@ -25,7 +27,10 @@ pub(super) struct Prepared<Value, Error> {
 /// The validator mutates the published value in place. The exact validator error is
 /// returned on failure, and the value is not published.
 pub(super) fn publish<Value, Error>(prepared: Prepared<Value, Error>) -> Result<Value, Error> {
-    let Prepared { mut value, validator } = prepared;
+    let Prepared {
+        mut value,
+        validator,
+    } = prepared;
     if let Some(validator) = validator {
         validator(&mut value)?;
     }

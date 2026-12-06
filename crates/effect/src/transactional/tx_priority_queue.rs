@@ -37,6 +37,8 @@ impl<K: TxValue + Ord, V: TxValue> TxPriorityQueue<K, V> {
     ///
     /// # Returns
     /// Type: `Result<Self, TransactionDomainError>`.
+    /// # Errors
+    /// Returns the selected transaction domain's cell capacity, identity or memory admission refusal.
     pub fn new(domain: &TransactionDomain) -> Result<Self, TransactionDomainError> {
         domain.reference(BTreeMap::new()).map(|cell| Self { cell })
     }

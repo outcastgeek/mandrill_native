@@ -2,12 +2,11 @@
 
 use effect::encoding::FrameParts;
 use effect::rpc::{
-    RpcCallId, RpcEnvelope, RpcEnvelopeKind, RpcOperation, RpcStreamOperation,
-    RpcStreamSession,
+    RpcCallId, RpcEnvelope, RpcEnvelopeKind, RpcOperation, RpcStreamOperation, RpcStreamSession,
 };
 use effect::websocket::{
     WebSocket, WebSocketCloseInfo, WebSocketConnectOptions, WebSocketFragmentKind, WebSocketFrame,
-    WebSocketMessage, WebSocketTransport,
+    WebSocketMessage, WebSocketTextStorage, WebSocketTransport, WebSocketTransportError,
 };
 use effect::{Cancellation, Defect, Effect, TransportFuture};
 use effect::{effect_sync, effect_try_sync};
@@ -52,7 +51,7 @@ impl RpcStreamSession for Session {
     fn send(&self, frame: FrameParts) -> Effect<(), ()> {
         let output = self.output.clone();
         let input = self.input.clone();
-        effect_try_sync! { 
+        effect_try_sync! {
             once; body: move || {
             let envelope =
                 RpcEnvelope::decode(frame.segments().1, super::rpc_policy()).map_err(|_| ())?;
@@ -86,7 +85,7 @@ impl RpcStreamSession for Session {
     /// each send before this receive and performs no further receive after StreamEnd.
     fn receive_frame(&self) -> Effect<Option<Vec<u8>>, ()> {
         let input = self.input.clone();
-        effect_try_sync! { 
+        effect_try_sync! {
             once; body: move || {
             input
                 .lock()
@@ -97,7 +96,7 @@ impl RpcStreamSession for Session {
     /// Complete protected native close after terminal response or a retained failure.
     fn close(&self) -> Effect<(), ()> {
         let closed = self.closed.clone();
-        effect_sync! { 
+        effect_sync! {
             once; body: move || {
             closed.fetch_add(1, Ordering::SeqCst);
         }, }
@@ -207,7 +206,7 @@ impl PhoneSocket {
                     .into_iter()
                     .map(|message| WebSocketFrame::Data {
                         kind: WebSocketFragmentKind::Text,
-                        bytes: message.as_bytes().to_vec(),
+                        bytes: message.as_bytes().to_vec().into(),
                         end: true,
                     })
                     .collect(),
@@ -226,20 +225,30 @@ impl PhoneSocket {
 }
 impl WebSocket for PhoneSocket {
     /// Acknowledge one owned outgoing message before completing its native operation.
-    fn send(&self, message: WebSocketMessage, _cancellation: Cancellation) -> TransportFuture<()> {
+    fn send(
+        &self,
+        message: WebSocketMessage,
+        _cancellation: Cancellation,
+        frames: &effect::memory::FramePool<'static>,
+    ) -> Result<TransportFuture<()>, effect::memory::MemoryError> {
+        let admitted = effect::PreparedTransportFuture::reserve(frames, std::future::ready)?;
         let result = self
             .sent
             .lock()
             .map(|mut sent| sent.push(message))
             .map_err(|error| Defect::new(error.to_string()));
-        Box::pin(async move { result })
+        Ok(admitted.bind(result))
     }
     /// Move the next complete frame; the adapter enforces its selected buffer/message limits.
     fn receive(
         &self,
         _buffer: NonZeroUsize,
         _cancellation: Cancellation,
-    ) -> TransportFuture<WebSocketFrame> {
+        frames: &effect::memory::FramePool<'static>,
+        _description: WebSocketTextStorage,
+    ) -> Result<TransportFuture<WebSocketFrame, WebSocketTransportError>, effect::memory::MemoryError>
+    {
+        let admitted = effect::PreparedTransportFuture::reserve(frames, std::future::ready)?;
         let frame = self
             .input
             .lock()
@@ -251,13 +260,18 @@ impl WebSocket for PhoneSocket {
                         description: None,
                     }))
             })
-            .map_err(|error| Defect::new(error.to_string()));
-        Box::pin(async move { frame })
+            .map_err(|error| WebSocketTransportError::Defect(Defect::new(error.to_string())));
+        Ok(admitted.bind(frame))
     }
     /// Complete the finite peer's close handshake without dropping an admitted future.
-    fn close(&self, _cancellation: Cancellation) -> TransportFuture<()> {
+    fn close(
+        &self,
+        _cancellation: Cancellation,
+        frames: &effect::memory::FramePool<'static>,
+    ) -> Result<TransportFuture<()>, effect::memory::MemoryError> {
+        let admitted = effect::PreparedTransportFuture::reserve(frames, std::future::ready)?;
         self.closed.fetch_add(1, Ordering::AcqRel);
-        Box::pin(async { Ok(()) })
+        Ok(admitted.bind(Ok(())))
     }
     /// Finite native operations already settle synchronously; discard unread frames on abort.
     fn abort(&self) -> Result<(), Defect> {
@@ -267,14 +281,25 @@ impl WebSocket for PhoneSocket {
             .clear();
         Ok(())
     }
-    /// Acknowledge native disposal after the adapter has settled admitted I/O and close.
-    fn dispose(&self) -> TransportFuture<()> {
-        self.disposed.fetch_add(1, Ordering::AcqRel);
-        Box::pin(async { Ok(()) })
-    }
     /// Borrow the explicitly negotiated protocol from this native admission.
-    fn subprotocol(&self) -> Option<Arc<str>> {
-        self.protocol.clone()
+    fn subprotocol(&self) -> Option<&str> {
+        self.protocol.as_deref()
+    }
+}
+async fn dispose_phone(socket: Arc<PhoneSocket>) -> Result<(), Defect> {
+    socket.disposed.fetch_add(1, Ordering::AcqRel);
+    Ok(())
+}
+impl PhoneSocket {
+    pub fn owned(
+        socket: Arc<Self>,
+        frames: &effect::memory::FramePool<'static>,
+    ) -> Result<effect::OwnedWebSocket, effect::memory::MemoryError> {
+        let disposal = effect::PreparedTransportFuture::reserve(frames, dispose_phone)?;
+        Ok(effect::OwnedWebSocket::new(
+            socket.clone(),
+            disposal.bind(socket),
+        ))
     }
 }
 /// Consumer-selected in-process phone transport; no network or runtime is installed.
@@ -308,16 +333,23 @@ impl WebSocketTransport for PhoneTransport {
         &self,
         options: WebSocketConnectOptions,
         _cancellation: Cancellation,
-    ) -> TransportFuture<Arc<dyn WebSocket>> {
-        let socket = PhoneSocket::new(self.messages.clone(), options.subprotocols.first().cloned());
+        frames: &effect::memory::FramePool<'static>,
+    ) -> Result<TransportFuture<effect::OwnedWebSocket>, effect::memory::MemoryError> {
+        let future = effect::PreparedTransportFuture::reserve(frames, std::future::ready)?;
+        let disposal = effect::PreparedTransportFuture::reserve(frames, dispose_phone)?;
+        let socket = PhoneSocket::new(
+            self.messages.clone(),
+            options.subprotocols.iter().next().map(Arc::from),
+        );
         let admitted = self
             .sockets
             .lock()
             .map(|mut sockets| {
                 sockets.push(socket.clone());
-                socket as Arc<dyn WebSocket>
+                let disposing = disposal.bind(socket.clone());
+                effect::OwnedWebSocket::new(socket, disposing)
             })
             .map_err(|error| Defect::new(error.to_string()));
-        Box::pin(async move { admitted })
+        Ok(future.bind(admitted))
     }
 }

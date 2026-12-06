@@ -4,29 +4,44 @@ use super::{
     NumericConstraint, PreparedJsonKind, PreparedNumericScratchPool, PureCodec, SchemaAst,
     SchemaIssue, SchemaIssueKind, SchemaResource, SchemaShape, SharedPreparedJsonValue, ValueKind,
 };
-use std::{cmp::Ordering, num::NonZeroUsize, sync::Arc};
+use std::{cmp::Ordering, num::NonZeroUsize, ptr::NonNull, sync::Arc};
 
 /// A numeric subtree retaining its complete managed document.
 pub struct PreparedJsonExactNumber {
+    /// Retained backing owner preventing its payload or document generation from being reused.
     owner: SharedPreparedJsonValue,
+    /// Original JSON number spelling retained without parsing through a floating-point value.
+    token: NonNull<str>,
 }
+// SAFETY: decoding validates the numeric token before retaining the same immutable
+// document and projecting its bytes. The owner keeps regional text stable; its
+// concrete thread-safety requirements remain enforced on transfer.
+unsafe impl Send for PreparedJsonExactNumber where SharedPreparedJsonValue: Send + Sync {}
+// SAFETY: raw_token borrows immutable bytes only for &self while this document
+// owner retains them, including through any cross-thread last-owner destruction.
+unsafe impl Sync for PreparedJsonExactNumber where SharedPreparedJsonValue: Send + Sync {}
 impl PreparedJsonExactNumber {
     /// Borrow the original validated token.
     #[must_use]
-    #[allow(clippy::expect_used)] // Private construction admits only immutable numeric subtrees.
-    pub fn raw_token(&self) -> &str {
-        self.owner
-            .view()
-            .number_token()
-            .expect("prepared number invariant")
+    pub const fn raw_token(&self) -> &str {
+        // SAFETY: the private decoder projects this token from the exact same
+        // immutable document retained by owner; clones retain before copying it.
+        unsafe { self.token.as_ref() }
     }
     /// Retain another owner of the complete document.
+    ///
+    /// # Errors
+    /// Returns a memory error if the complete numeric document cannot be retained.
     pub fn try_clone(&self) -> Result<Self, crate::memory::MemoryError> {
         Ok(Self {
             owner: self.owner.try_clone()?,
+            token: self.token,
         })
     }
     /// Compare exact values without expanding exponents.
+    ///
+    /// # Errors
+    /// Returns `InvalidRange` for an invalid retained token or a memory/arithmetic error during exact comparison.
     pub fn compare(&self, other: &Self) -> Result<Ordering, crate::memory::MemoryError> {
         let a = ManagedNumber::parse(self.raw_token())
             .ok_or(crate::memory::MemoryError::InvalidRange)?;
@@ -36,35 +51,56 @@ impl PreparedJsonExactNumber {
     }
 }
 #[derive(Clone, Copy)]
+/// Exact numeric comparison or integer predicate chosen during constraint preparation.
 enum Op {
+    /// Inclusive lower exact-number bound.
     Minimum,
+    /// Inclusive upper exact-number bound.
     Maximum,
+    /// Strict lower exact-number bound.
     ExclusiveMinimum,
+    /// Strict upper exact-number bound.
     ExclusiveMaximum,
+    /// Exact decimal divisibility constraint without floating-point remainder.
     MultipleOf,
+    /// Requires the normalized numeric token to represent an integer.
     Integer,
 }
+/// Prepared exact-number condition retaining its diagnostic operand and optional divisor scratch.
 struct Predicate {
+    /// Exact numeric predicate selected during constraint preparation.
     op: Op,
+    /// Original JSON number spelling retained without parsing through a floating-point value.
     token: Option<Arc<str>>,
+    /// Encoded field/property name used for selection, omission, and diagnostic paths.
     name: Arc<str>,
+    /// Original checked constraint operand retained for failure diagnostics.
     operand: Arc<str>,
+    /// Prepared exact divisor representation used for decimal multiple checking.
     divisor: Option<Divisor>,
 }
+/// Normalized decimal divisor and factored powers used for exact multiple checking.
 struct Divisor {
+    /// Decimal coefficient digits or bounded digit scratch used without floating-point rounding.
     digits: Arc<[u8]>,
+    /// Power of two factored from the normalized divisor.
     twos: usize,
+    /// Power of five factored from the normalized divisor.
     fives: usize,
 }
-fn invalid() -> SchemaIssue {
+/// Constructs the existing invalid-definition issue for an inconsistent schema or consumed internal state.
+const fn invalid() -> SchemaIssue {
     SchemaIssue::new(SchemaIssueKind::InvalidDefinition)
 }
-fn memory(error: crate::memory::MemoryError) -> SchemaIssue {
+/// Wraps the original physical storage error in the schema issue channel without replacing it by a logical limit.
+const fn memory(error: crate::memory::MemoryError) -> SchemaIssue {
     SchemaIssue::new(SchemaIssueKind::Memory(error))
 }
+/// Checks JSON number grammar in borrowed bytes without rounding or allocating a numeric value.
 fn number(token: &str) -> Result<ManagedNumber<'_>, SchemaIssue> {
     ManagedNumber::parse(token).ok_or_else(invalid)
 }
+/// Counts numeric-token digits into the selected bound without converting through a floating-point value.
 fn count_digits(token: &str, limit: NonZeroUsize) -> Result<(), SchemaIssue> {
     if token.bytes().filter(u8::is_ascii_digit).count() > limit.get() {
         Err(SchemaIssue::new(SchemaIssueKind::LimitExceeded {
@@ -74,6 +110,7 @@ fn count_digits(token: &str, limit: NonZeroUsize) -> Result<(), SchemaIssue> {
         Ok(())
     }
 }
+/// Validates exact-number definitions and precomputes divisor/predicate data before numeric input is checked.
 fn prepare_predicates(
     constraints: Vec<NumericConstraint>,
 ) -> Result<Arc<[Predicate]>, SchemaIssue> {
@@ -148,23 +185,32 @@ fn prepare_predicates(
     }
     Ok(output.into())
 }
+/// Removes insignificant leading zeros from the borrowed or scratch decimal digit sequence.
 fn trim(values: &mut crate::memory::FixedVector<'static, u8>) {
     while values.len() > 1 && values.as_slice().first() == Some(&0) {
         values.remove_first();
     }
 }
-fn divide(values: &mut crate::memory::FixedVector<'static, u8>, divisor: u8) {
+/// Performs exact decimal scratch division for multiple checking without floating-point remainder.
+fn divide(
+    values: &mut crate::memory::FixedVector<'static, u8>,
+    divisor: u8,
+) -> Result<(), SchemaIssue> {
+    let divisor = std::num::NonZeroU8::new(divisor).ok_or_else(invalid)?;
     let mut carry = 0u16;
     for digit in values.as_mut_slice() {
         let value = carry * 10 + u16::from(*digit);
-        *digit = (value / u16::from(divisor)) as u8;
-        carry = value % u16::from(divisor);
+        *digit = u8::try_from(value / u16::from(divisor.get())).map_err(|_| invalid())?;
+        carry = value % u16::from(divisor.get());
     }
     trim(values);
+    Ok(())
 }
+/// Compares normalized decimal digits by magnitude without converting to a bounded machine integer.
 fn greater_or_equal(left: &[u8], right: &[u8]) -> bool {
     left.len() > right.len() || (left.len() == right.len() && left >= right)
 }
+/// Subtracts normalized decimal magnitudes in admitted scratch while preserving exact digit arithmetic.
 fn subtract(left: &mut [u8], right: &[u8]) -> Result<(), SchemaIssue> {
     let mut borrow = 0i16;
     let mut right = right.iter().rev();
@@ -172,9 +218,9 @@ fn subtract(left: &mut [u8], right: &[u8]) -> Result<(), SchemaIssue> {
         let mut value = i16::from(*digit) - i16::from(*right.next().unwrap_or(&0)) - borrow;
         if value < 0 {
             value += 10;
-            borrow = 1
+            borrow = 1;
         } else {
-            borrow = 0
+            borrow = 0;
         }
         *digit = u8::try_from(value).map_err(|_| invalid())?;
     }
@@ -183,6 +229,7 @@ fn subtract(left: &mut [u8], right: &[u8]) -> Result<(), SchemaIssue> {
     }
     Ok(())
 }
+/// Checks exact divisibility using the prepared divisor and bounded numeric scratch.
 fn multiple(
     number: ManagedNumber<'_>,
     bound: ManagedNumber<'_>,
@@ -204,7 +251,7 @@ fn multiple(
     while low < high {
         let mid = low + (high - low) / 2 + 1;
         if number.scale_at_least(bound, mid).map_err(memory)? {
-            low = mid
+            low = mid;
         } else {
             high = mid - 1;
         }
@@ -229,10 +276,10 @@ fn multiple(
             .map_err(|_| memory(crate::memory::MemoryError::NoSlot))?;
     }
     for _ in 0..low.min(divisor.twos) {
-        divide(&mut slot.divisor, 2);
+        divide(&mut slot.divisor, 2)?;
     }
     for _ in 0..low.min(divisor.fives) {
-        divide(&mut slot.divisor, 5);
+        divide(&mut slot.divisor, 5)?;
     }
     if slot.divisor.as_slice() == [1] {
         return Ok(true);
@@ -252,6 +299,7 @@ fn multiple(
     }
     Ok(slot.remainder.as_slice().iter().all(|digit| *digit == 0))
 }
+/// Applies the selected logical constraints using already-selected backing and returns the structured failure unchanged.
 fn check(
     token: &str,
     constraints: &[Predicate],
@@ -294,6 +342,9 @@ fn check(
 }
 /// Construct a managed exact-number codec with explicit divisibility workspaces.
 /// Predicate metadata is prepared at definition; every value retains its actual document.
+///
+/// # Errors
+/// Returns an invalid numeric constraint, divisor, or schema definition issue.
 pub fn json_prepared_exact_number(
     constraints: Vec<NumericConstraint>,
     digits_limit: NonZeroUsize,
@@ -326,6 +377,7 @@ pub fn json_prepared_exact_number(
             check(token, &decode, &decode_scratch)?;
             Ok(PreparedJsonExactNumber {
                 owner: encoded.try_clone().map_err(memory)?,
+                token: NonNull::from(token),
             })
         },
         move |value: &PreparedJsonExactNumber, context| {

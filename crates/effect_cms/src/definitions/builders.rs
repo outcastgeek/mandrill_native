@@ -143,7 +143,9 @@ pub fn normalize_resource_definition(mut definition: ResourceDefinition) -> Reso
 }
 
 /// Take ownership of detached relation data during prepared registration.
-pub(super) fn normalize_owned_resource_definition(mut definition: ResourceDefinition) -> ResourceDefinition {
+pub(super) fn normalize_owned_resource_definition(
+    mut definition: ResourceDefinition,
+) -> ResourceDefinition {
     if definition.management_route_mode.as_str() == RESOURCE_MANAGEMENT_ROUTE_MODE_UNIFIED {
         let routes = unified_management_route_set(definition.management_routes);
         definition.management_routes = routes;
@@ -155,8 +157,17 @@ pub(super) fn normalize_owned_resource_definition(mut definition: ResourceDefini
 /// the shared aux routes.
 #[must_use]
 pub fn unified_management_route_set(mut route_set: ResourceRouteSet) -> ResourceRouteSet {
-    let list = first_non_blank(&[route_set.dashboard.as_str(), route_set.list.as_str()]);
-    route_set.list = list;
+    let dashboard = route_set.dashboard.trim();
+    if dashboard.is_empty() {
+        let trimmed_start = route_set.list.trim_start();
+        let leading = route_set.list.len() - trimmed_start.len();
+        let end = leading + trimmed_start.trim_end().len();
+        route_set.list.truncate(end);
+        drop(route_set.list.drain(..leading));
+    } else {
+        route_set.list.clear();
+        route_set.list.push_str(dashboard);
+    }
     route_set
 }
 
@@ -164,15 +175,4 @@ pub fn unified_management_route_set(mut route_set: ResourceRouteSet) -> Resource
 #[must_use]
 pub fn resource_uses_unified_management_routes(definition: &ResourceDefinition) -> bool {
     definition.management_route_mode.as_str() == RESOURCE_MANAGEMENT_ROUTE_MODE_UNIFIED
-}
-
-/// The first trimmed non-blank value, or the empty string.
-fn first_non_blank(values: &[&str]) -> String {
-    for value in values {
-        let trimmed = value.trim();
-        if !trimmed.is_empty() {
-            return trimmed.to_owned();
-        }
-    }
-    String::new()
 }

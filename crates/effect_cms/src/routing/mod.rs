@@ -59,10 +59,18 @@
 //! This owner authors no HTML. Redirect bodies and not-found bodies are produced by the
 //! existing redirect response and the plain text status body; no markup is assembled here.
 
+/// Composition helpers for route path builders, request detection, translated
+/// action labels and canonical detail paths.
 mod composition_helpers;
+/// Managed route registration, permission protection and permission metadata
+/// synchronization.
 mod managed_routes;
+/// Route paths, titles, breadcrumbs, page metadata and form targets.
 mod paths;
+/// Redirect behavior: query-preserving route redirects, legacy redirect routes, SSE
+/// URLs and mutation-result redirect targets.
 mod redirects;
+/// Route-set selection.
 mod route_sets;
 
 pub use self::composition_helpers::{
@@ -81,8 +89,8 @@ pub use self::managed_routes::{
     ManagedRouteMounter, ManagedRouteRegistration, ManagedStartError, MetadataSync,
     MetadataSyncError, Options, PERMISSION_MODE_ALL, PERMISSION_MODE_ANY, PermissionByName,
     PermissionGuard, PermissionMiddleware, PermissionMode, PermissionRequirementBuilder,
-    PreparedManagedRouteCapacity, PreparedManagedRouteStorage,
-    RegisteredRoutes, RouteByPathAndMethod, RouteCatalogue, RouteDraft, RouteHandler,
+    PreparedManagedRouteCapacity, PreparedManagedRouteStorage, RegisteredRoutes,
+    RouteByPathAndMethod, RouteCatalogue, RouteDraft, RouteExecution, RouteHandler,
     RoutePermission, RoutePermissionLookup, RouteRecord, RouteRequirement, Service,
     normalize_permissions, register, route_category, route_display_name, route_method,
     route_permissions, without_names,
@@ -97,9 +105,9 @@ pub use self::paths::{
 };
 pub use self::redirects::{
     LegacyRoute, MutationResultRoutePathBuilder, build_resource_sse_url,
-    build_resource_sse_url_for_kind, build_resource_sse_url_into, mutation_result_param_pairs, mutation_result_path,
-    new_legacy_management_redirect_route, new_query_preserving_route_redirect_handler,
-    redirect_mutation_result,
+    build_resource_sse_url_for_kind, build_resource_sse_url_into, mutation_result_param_pairs,
+    mutation_result_path, new_legacy_management_redirect_route,
+    new_query_preserving_route_redirect_handler, redirect_mutation_result,
 };
 pub use self::route_sets::{
     has_route_set, resource_detail_route, resource_form_mode, resource_route_set_for_definition,

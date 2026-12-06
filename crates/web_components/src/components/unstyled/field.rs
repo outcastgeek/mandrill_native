@@ -1,9 +1,12 @@
+//! Field markup, configuration, and rendering helpers.
+
 #![allow(non_snake_case)]
 
 use crate::components::{ComponentInfo, shared};
 use maud::{Markup, html};
 use std::collections::BTreeMap;
 
+/// Registry entries identifying the renderers exported by this module.
 pub const COMPONENTS: &[ComponentInfo] = &[ComponentInfo {
     family: "unstyled",
     module: "field",
@@ -11,38 +14,52 @@ pub const COMPONENTS: &[ComponentInfo] = &[ComponentInfo {
 }];
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
+/// Configuration for rendering field markup.
 pub struct FieldProps {
+    /// Visible label displayed alongside the component's value or control.
     pub label: String,
+    /// DOM identifier used to associate this element with labels and controls.
     pub id: String,
+    /// Supporting text displayed with the field or control.
     pub helper_text: String,
+    /// Validation message displayed for an invalid value.
     pub error_message: String,
+    /// Error content or state displayed by the component.
     pub error: bool,
+    /// Whether the form control requires a value for submission.
     pub required: bool,
+    /// Whether to display the optional-field indication.
     pub optional: bool,
+    /// Additional CSS classes merged into the rendered element's class list.
     pub class: String,
+    /// Additional named HTML attributes available to the renderer.
     pub attributes: BTreeMap<String, String>,
 }
 
 impl FieldProps {
     #[must_use]
+    /// Sets `label` and returns the updated properties. Visible label displayed alongside the component's value or control.
     pub fn with_label(mut self, label: impl Into<String>) -> Self {
         self.label = label.into();
         self
     }
 
     #[must_use]
+    /// Sets `id` and returns the updated properties. DOM identifier used to associate this element with labels and controls.
     pub fn with_id(mut self, id: impl Into<String>) -> Self {
         self.id = id.into();
         self
     }
 
     #[must_use]
+    /// Sets `helper_text` and returns the updated properties. Supporting text displayed with the field or control.
     pub fn with_helper_text(mut self, helper_text: impl Into<String>) -> Self {
         self.helper_text = helper_text.into();
         self
     }
 
     #[must_use]
+    /// Sets `error`, `error_message` and returns the updated properties.
     pub fn with_error(mut self, error: bool, message: impl Into<String>) -> Self {
         self.error = error;
         self.error_message = message.into();
@@ -50,35 +67,41 @@ impl FieldProps {
     }
 
     #[must_use]
+    /// Sets `required` and returns the updated properties. Whether the form control requires a value for submission.
     pub const fn with_required(mut self, required: bool) -> Self {
         self.required = required;
         self
     }
 
     #[must_use]
+    /// Sets `optional` and returns the updated properties. Whether to display the optional-field indication.
     pub const fn with_optional(mut self, optional: bool) -> Self {
         self.optional = optional;
         self
     }
 
     #[must_use]
+    /// Sets `class` and returns the updated properties. Additional CSS classes merged into the rendered element's class list.
     pub fn with_class(mut self, class: impl Into<String>) -> Self {
         self.class = class.into();
         self
     }
 
     #[must_use]
+    /// Adds or replaces one named attribute and returns the updated properties.
     pub fn with_attribute(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
         self.attributes.insert(name.into(), value.into());
         self
     }
 
     #[must_use]
+    /// Computes classes from `class`.
     pub fn build_classes(&self) -> String {
         shared::build_classes(&["space-y-2", self.class.as_str()])
     }
 
     #[must_use]
+    /// Computes label classes from `error`.
     pub fn build_label_classes(&self) -> String {
         shared::build_classes(&[
             "text-sm font-medium leading-none peer-disabled:cursor-not-allowed peer-disabled:opacity-70",
@@ -87,16 +110,19 @@ impl FieldProps {
     }
 
     #[must_use]
+    /// Computes helper classes for the selected configuration.
     pub const fn build_helper_classes(&self) -> &'static str {
         "text-sm text-muted-foreground"
     }
 
     #[must_use]
+    /// Computes error classes for the selected configuration.
     pub const fn build_error_classes(&self) -> &'static str {
         "text-sm font-medium text-destructive"
     }
 
     #[must_use]
+    /// Computes helper id for the component's markup or client-side bindings.
     pub fn helper_id(&self) -> Option<String> {
         if self.id.is_empty() {
             None
@@ -106,6 +132,7 @@ impl FieldProps {
     }
 
     #[must_use]
+    /// Computes error id for the component's markup or client-side bindings.
     pub fn error_id(&self) -> Option<String> {
         if self.id.is_empty() {
             None
@@ -116,7 +143,9 @@ impl FieldProps {
 }
 
 #[must_use]
-pub fn Field(props: &FieldProps, children: Markup) -> Markup {
+/// Renders field markup.
+pub fn Field(props: &FieldProps, children: impl std::borrow::Borrow<Markup>) -> Markup {
+    let children = children.borrow();
     html! {
         div
             class=(props.build_classes())
@@ -165,10 +194,12 @@ pub fn Field(props: &FieldProps, children: Markup) -> Markup {
 }
 
 #[cfg(test)]
+/// Rendering and property contract checks for this module.
 mod tests {
     use super::*;
 
     #[test]
+    /// Verifies defaults and helpers match go behavior.
     fn defaults_and_helpers_match_go_behavior() {
         let props = FieldProps::default();
         assert!(!props.required);
@@ -201,6 +232,7 @@ mod tests {
     }
 
     #[test]
+    /// Verifies builders and attributes are preserved.
     fn builders_and_attributes_are_preserved() {
         let props = FieldProps::default()
             .with_label("Label")
@@ -223,6 +255,7 @@ mod tests {
     }
 
     #[test]
+    /// Verifies field renders label required optional helper error and children.
     fn field_renders_label_required_optional_helper_error_and_children() {
         let required = Field(
             &FieldProps::default()

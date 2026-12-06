@@ -2,12 +2,14 @@
 
 use std::sync::Arc;
 
-/// An exact, base-ten decimal. The stored text has one canonical spelling:
+/// An exact, base-ten decimal.
+///
+/// The stored text has one canonical spelling:
 /// no redundant leading or fractional trailing zeroes, and no negative zero.
 /// Precision is bounded by the input and the caller's parse limits, not by a
 /// floating-point conversion or an implicit fixed scale.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub struct Decimal(Arc<str>);
+pub struct Decimal(/** Borrowed or shared original text retained for this value or diagnostic. */ Arc<str>);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 /// A typed failure to construct or convert an exact decimal value.
@@ -40,11 +42,13 @@ impl Decimal {
     ///
     /// # Returns
     /// Type: `Result<Self, DecimalError>`.
+    ///
+    /// # Errors
+    /// Returns `InvalidSyntax` for anything other than a signed decimal integer with an optional nonempty fractional part.
     pub fn parse(text: &str) -> Result<Self, DecimalError> {
-        let (negative, magnitude) = match text.strip_prefix('-') {
-            Some(magnitude) => (true, magnitude),
-            None => (false, text),
-        };
+        let (negative, magnitude) = text
+            .strip_prefix('-')
+            .map_or((false, text), |magnitude| (true, magnitude));
         let (integer, fraction) = match magnitude.split_once('.') {
             Some((integer, fraction)) => (integer, Some(fraction)),
             None => (magnitude, None),

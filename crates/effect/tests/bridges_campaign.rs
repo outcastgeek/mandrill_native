@@ -1,11 +1,16 @@
+extern crate effect as fx;
+
 use serde_json::json;
 #[path = "support/campaign_report.rs"]
 mod campaign_report;
 #[path = "fixtures/shared/cluster_workflow_takeover.rs"]
+/// Shared cluster-to-workflow takeover scenario used by provider consumer binaries.
 pub mod cluster_workflow_takeover;
 #[path = "fixtures/capability_consumer/src/host.rs"]
+/// Consumer-authored bounded native worker provider for bridge scenarios.
 pub mod host;
 #[path = "fixtures/shared/provider_program.rs"]
+/// Shared provider-backed programs exercised by the bridge campaign.
 pub mod provider_program;
 
 use effect::eventlog::{HasEventJournal, MemoryEventJournal, MemoryJournalCapacity};
@@ -19,6 +24,7 @@ use std::future::Future;
 use std::num::NonZeroUsize;
 use std::sync::Arc;
 
+/// Poll native fixture work to completion using the current thread wake mechanism.
 pub fn drive<F: Future>(future: F) -> F::Output {
     block_on(future)
 }
@@ -68,6 +74,7 @@ impl HasCpuExecutor for Environment {
     }
 }
 
+/// Reads an unsigned integer at the requested campaign configuration path.
 fn number(config: &JsonValue, path: &[&str]) -> Result<u64, String> {
     path.iter()
         .try_fold(config, |value, field| {
@@ -79,6 +86,7 @@ fn number(config: &JsonValue, path: &[&str]) -> Result<u64, String> {
         .ok_or_else(|| format!("campaign integer: {}", path.join(".")))
 }
 
+/// Advances the seeded xorshift generator used to choose bridge operations.
 fn next(state: &mut u64) -> u64 {
     *state ^= *state << 13;
     *state ^= *state >> 7;
@@ -86,6 +94,7 @@ fn next(state: &mut u64) -> u64 {
     *state
 }
 
+/// Creates the fixture's in-memory providers around the supplied task and CPU pools.
 fn environment(tasks: &Arc<WorkerPool>, cpu: &Arc<WorkerPool>) -> Arc<Environment> {
     Arc::new(Environment {
         journal: Arc::new(MemoryEventJournal::new(MemoryJournalCapacity {
@@ -104,6 +113,7 @@ fn environment(tasks: &Arc<WorkerPool>, cpu: &Arc<WorkerPool>) -> Arc<Environmen
 }
 
 #[test]
+/// Verify configured bridge fault histories preserve the authoritative feature records.
 fn configured_bridge_histories_preserve_authority_after_faults() -> Result<(), String> {
     let configured = std::env::var_os("EFFECT_CAMPAIGN_CONFIG")
         .map(std::fs::read_to_string)
@@ -129,6 +139,26 @@ fn configured_bridge_histories_preserve_authority_after_faults() -> Result<(), S
         workers("cpu_workers")?,
         workers("queued_jobs")?,
     )?);
+    use effect::memory::{Bytes, MemoryPlan, MemoryPolicy, Partition, RegionId};
+    let region = RegionId::named("bridge-campaign-programs");
+    let capacity = Bytes::new(128 * 1024 * 1024);
+    let root = MemoryPlan::new(
+        capacity,
+        &[Partition {
+            id: region,
+            capacity,
+        }],
+    )
+    .and_then(|plan| plan.metadata(region))
+    .and_then(|plan| plan.policy(MemoryPolicy::BoundedAllocation).alignment(64))
+    .and_then(MemoryPlan::prepare)
+    .map_err(|error| format!("bridge program memory: {error}"))?
+    .seal();
+    // The existing bridge helpers borrow a backing for the process lifetime.
+    // This test binary runs one campaign against this selected backing.
+    let backing = Box::leak(Box::new(
+        root.allocator(region).map_err(|error| error.to_string())?,
+    ));
     let mut counts = [0_u64; 5];
 
     for seed in 0..seeds {
@@ -170,10 +200,13 @@ fn configured_bridge_histories_preserve_authority_after_faults() -> Result<(), S
                             .run(env),
                     ), Exit::Success(true))
                     }
-                    1 => drive(provider_program::rpc_event_notification_loss(env)),
+                    1 => {
+                        drive(provider_program::rpc_event_notification_loss(env, backing))?;
+                        true
+                    }
                     2 => drive(provider_program::queue_workflow_race(env)),
                     3 => drive(provider_program::replica_observer_restart(env)),
-                    4 => drive(cluster_workflow_takeover::run(env)),
+                    4 => drive(cluster_workflow_takeover::run(env, backing)),
                     other => return Err(format!("unexpected bridge case: {other}")),
                 };
             assert!(

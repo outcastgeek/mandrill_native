@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex};
 
 /// Mutex-backed atomic compound operations over an owned value.
 ///
-/// The name follows the reference's AtomicRef, not a lock-free guarantee.
+/// The name follows the reference's `AtomicRef`, not a lock-free guarantee.
 /// A needs Send, not Clone or Sync. Callbacks run synchronously under this
 /// value's gate and must not re-enter the same reference. Returned values own
 /// their data; borrowed references cannot escape into an Effect result.
@@ -14,6 +14,7 @@ use std::sync::{Arc, Mutex};
 /// # Type parameters
 /// - `A`: Application value type. Bound or type: `Send + 'static`.
 pub struct AtomicRef<A: Send + 'static> {
+    /// Shared mutable value protected during atomic reference operations.
     value: Arc<Mutex<A>>,
 }
 
@@ -65,7 +66,7 @@ impl<A: Send + 'static> AtomicRef<A> {
         effect_sync! { body: move || Self::new(initial()), }
     }
 
-    /// Explicitly copy stored initial state per run. Prefer make_with for owned
+    /// Explicitly copy stored initial state per run. Prefer `make_with` for owned
     /// data that should be moved/created without copying.
     ///
     /// # Type parameters

@@ -37,7 +37,7 @@ where
     refresh_gate: Semaphore,
 }
 
-impl<A, E, R> Clone for AtomCache<A, E, R>
+impl<A, E, R> AtomCache<A, E, R>
 where
     A: Send + 'static,
     E: Send + 'static,
@@ -46,13 +46,18 @@ where
     ///
     /// # Returns
     /// Type: `Self`.
-    fn clone(&self) -> Self {
-        Self {
-            atom: self.atom.clone(),
+    ///
+    /// # Errors
+    ///
+    /// Returns a memory refusal if any retained ownership handle cannot be copied.
+    /// The original owner and its stored state remain unchanged.
+    pub fn try_clone(&self) -> Result<Self, crate::memory::MemoryError> {
+        Ok(Self {
+            atom: self.atom.try_clone()?,
             ttl: self.ttl,
             successful_at: Arc::clone(&self.successful_at),
-            refresh_gate: self.refresh_gate.clone(),
-        }
+            refresh_gate: self.refresh_gate.try_clone()?,
+        })
     }
 }
 
@@ -95,7 +100,7 @@ where
     ///
     /// # Returns
     /// Type: `&Atom<A, E, R>`.
-    pub fn atom(&self) -> &Atom<A, E, R> {
+    pub const fn atom(&self) -> &Atom<A, E, R> {
         &self.atom
     }
 
@@ -117,19 +122,24 @@ where
         &self,
         force: bool,
     ) -> Effect<bool, AtomCacheError<E, <R::Clock as WallClock>::Error>, R> {
-        let cache = self.clone();
+        let cache = match (self).try_clone() {
+            Ok(owner) => owner,
+            Err(error) => {
+                return crate::effect_fail! { error: AtomCacheError::Atom(AtomError::Memory(error)), };
+            }
+        };
         {
             let __dsl_program = effect_map_error! { program: self.refresh_gate
             .acquire(NonZeroUsize::MIN), map: AtomCacheError::Admission, };
-            effect! { let __dsl_program = __dsl_program.clone(); let cache = cache.clone(); let permit = __dsl_program.clone()?; {
-                let cache = cache.clone();
-                let action = { let __dsl_program = effect_map_error! { program: crate::effect! { wall_now; }, map: AtomCacheError::Clock, }; effect! { let __dsl_program = __dsl_program.clone(); let cache = cache.clone(); let now = __dsl_program.clone()?; {
-                        let cache = cache.clone();
-                        let cache_for_status = cache.clone();
+            effect! { let __dsl_program = __dsl_program.clone(); let checked_cache = (cache).try_clone().map_err(|error| AtomCacheError::Atom(AtomError::Memory(error))); let cache = crate::effect_from_result! { once; result: checked_cache, }?; let permit = __dsl_program.clone()?; {
+                let checked_cache = (cache).try_clone().map_err(|error| AtomCacheError::Atom(AtomError::Memory(error))); let cache = crate::effect_from_result! { once; result: checked_cache, }?;
+                let action = { let __dsl_program = effect_map_error! { program: crate::effect! { wall_now; }, map: AtomCacheError::Clock, }; effect! { let __dsl_program = __dsl_program.clone(); let checked_cache = (cache).try_clone().map_err(|error| AtomCacheError::Atom(AtomError::Memory(error))); let cache = crate::effect_from_result! { once; result: checked_cache, }?; let now = __dsl_program.clone()?; {
+                        let checked_cache = (cache).try_clone().map_err(|error| AtomCacheError::Atom(AtomError::Memory(error))); let cache = crate::effect_from_result! { once; result: checked_cache, }?;
+                        let checked_cache_for_status = (cache).try_clone().map_err(|error| AtomCacheError::Atom(AtomError::Memory(error))); let cache_for_status = crate::effect_from_result! { once; result: checked_cache_for_status, }?;
                         { let __dsl_program = effect_map_error! { program: cache
                             .atom
-                            .read(), map: AtomCacheError::Atom, }; effect! { let __dsl_program = __dsl_program.clone(); let cache_for_status = cache_for_status.clone(); let status = __dsl_program.clone()?; (move || {
-                                let cache = cache_for_status.clone();
+                            .read(), map: AtomCacheError::Atom, }; effect! { let __dsl_program = __dsl_program.clone(); let checked_cache_for_status = (cache_for_status).try_clone().map_err(|error| AtomCacheError::Atom(AtomError::Memory(error))); let cache_for_status = crate::effect_from_result! { once; result: checked_cache_for_status, }?; let status = __dsl_program.clone()?; (move || {
+                                let cache = match (cache_for_status).try_clone() { Ok(owner) => owner, Err(error) => return crate::effect_fail! { error: AtomCacheError::Atom(AtomError::Memory(error)), }, };
                                 let cached = *cache
                                     .successful_at
                                     .lock()
@@ -146,15 +156,15 @@ where
                                 if fresh && !force {
                                     return effect_sync! { body: || false, };
                                 }
-                                let cache_after = cache.clone();
-                                let cache_for_settled = cache.clone();
+                                let cache_after = match (cache).try_clone() { Ok(owner) => owner, Err(error) => return crate::effect_fail! { error: AtomCacheError::Atom(AtomError::Memory(error)), }, };
+                                let cache_for_settled = match (cache).try_clone() { Ok(owner) => owner, Err(error) => return crate::effect_fail! { error: AtomCacheError::Atom(AtomError::Memory(error)), }, };
                                 { let __dsl_program = { let __dsl_program = effect_map_error! { program: cache
                                     .atom
-                                    .refresh(), map: AtomCacheError::Atom, }; effect! { let cache_after = cache_after.clone(); let _ = __dsl_program.clone()?; {
+                                    .refresh(), map: AtomCacheError::Atom, }; effect! { let __dsl_program = __dsl_program.clone(); let checked_cache_after = (cache_after).try_clone().map_err(|error| AtomCacheError::Atom(AtomError::Memory(error))); let cache_after = crate::effect_from_result! { once; result: checked_cache_after, }?; let () = __dsl_program?; {
                                         effect_map_error! { program: cache_after.atom.read(), map: AtomCacheError::Atom, }
-                                    }? } }; effect! { let cache_for_settled = cache_for_settled.clone(); let settled = __dsl_program.clone()?; {
-                                        let cache = cache_for_settled.clone();
-                                        let cache_for_update = cache.clone();
+                                    }? } }; effect! { let __dsl_program = __dsl_program.clone(); let checked_cache_for_settled = (cache_for_settled).try_clone().map_err(|error| AtomCacheError::Atom(AtomError::Memory(error))); let cache_for_settled = crate::effect_from_result! { once; result: checked_cache_for_settled, }?; let settled = __dsl_program?; {
+                                        let checked_cache = (cache_for_settled).try_clone().map_err(|error| AtomCacheError::Atom(AtomError::Memory(error))); let cache = crate::effect_from_result! { once; result: checked_cache, }?;
+                                        let checked_cache_for_update = (cache).try_clone().map_err(|error| AtomCacheError::Atom(AtomError::Memory(error))); let cache_for_update = crate::effect_from_result! { once; result: checked_cache_for_update, }?;
                                         effect_map! { program: effect_map_error! { program: crate::effect! { wall_now; }, map: AtomCacheError::Clock, }, map: move |finished_at| {
                                                 if let Some(generation) = settled.generation()
                                                     && matches!(

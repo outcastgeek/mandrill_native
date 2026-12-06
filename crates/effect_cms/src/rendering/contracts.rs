@@ -11,9 +11,7 @@ use std::sync::Arc;
 use effect::{AtomicRef, Effect};
 use effect_server::Request;
 
-use crate::definitions::{
-    ResourceDefinition, ResourceKind, ResourceRouteSet, ResourceViewMode,
-};
+use crate::definitions::{ResourceDefinition, ResourceKind, ResourceRouteSet, ResourceViewMode};
 use crate::localization::TranslateKeyFunc;
 use crate::queries::{QueryService, ResourceDetailQuery, ResourceListQuery};
 use crate::routing::{
@@ -31,8 +29,8 @@ use super::list_vms::ResourceListPageVM;
 /// The effectful resolver returns a shared [`SEOView`] handle, so a caller that retains the
 /// same handle observes the render-props updates this owner applies (canonical URLs,
 /// alternate-language links) instead of receiving a detached copy.
-pub type ResourceSEOPropsResolver<E,R> =
-    Arc<dyn Fn(&Request, &ResourceKind) -> Effect<SEOView,E,R> + Send + Sync + 'static>;
+pub type ResourceSEOPropsResolver<E, R> =
+    Arc<dyn Fn(&Request, &ResourceKind) -> Effect<SEOView, E, R> + Send + Sync + 'static>;
 
 /// A shared handle to caller-retained render props.
 ///
@@ -49,7 +47,7 @@ pub struct SEOView {
 impl SEOView {
     /// No render props were supplied.
     #[must_use]
-    pub fn none() -> Self {
+    pub const fn none() -> Self {
         Self { handle: None }
     }
 
@@ -63,7 +61,7 @@ impl SEOView {
 
     /// Share one caller-retained render-props handle.
     #[must_use]
-    pub fn shared(handle: AtomicRef<SEOProps>) -> Self {
+    pub const fn shared(handle: AtomicRef<SEOProps>) -> Self {
         Self {
             handle: Some(handle),
         }
@@ -79,13 +77,13 @@ impl SEOView {
 
     /// Whether render props are present.
     #[must_use]
-    pub fn is_some(&self) -> bool {
+    pub const fn is_some(&self) -> bool {
         self.handle.is_some()
     }
 
     /// Whether render props are absent.
     #[must_use]
-    pub fn is_none(&self) -> bool {
+    pub const fn is_none(&self) -> bool {
         self.handle.is_none()
     }
 }
@@ -131,8 +129,7 @@ pub type ListPageValidator<E> =
     Arc<dyn Fn(&mut ResourceListPageVM) -> Result<(), E> + Send + Sync + 'static>;
 
 /// Validates and may mutate one completed detail page.
-pub type DetailPageValidator<E> =
-    Arc<dyn Fn(&mut PageVM) -> Result<(), E> + Send + Sync + 'static>;
+pub type DetailPageValidator<E> = Arc<dyn Fn(&mut PageVM) -> Result<(), E> + Send + Sync + 'static>;
 
 /// The consumer's rendering callbacks for frame/page assembly.
 pub struct RenderingCallbacks<E: Send + 'static, R: Send + Sync + 'static> {
@@ -182,7 +179,7 @@ pub trait RenderingService<E: Send + 'static> {
 /// Configures the W3 list page service.
 pub struct ListPageOptions<E: Send + 'static> {
     /// Detects a management request.
-    pub is_management_request: Option<Arc<dyn Fn(&Request) -> bool + Send + Sync + 'static>>,
+    pub is_management_request: Option<crate::routing::ManagementRequestDetector>,
     /// Resolves routes for the request.
     pub route_set_for_request: Option<RouteSetForRequestResolver>,
     /// Resolves routes for the selected surface.
@@ -228,7 +225,7 @@ impl<E: Send + 'static> Default for ListPageOptions<E> {
 /// Configures the W4 detail page service.
 pub struct DetailPageOptions<E: Send + 'static> {
     /// Detects a management request.
-    pub is_management_request: Option<Arc<dyn Fn(&Request) -> bool + Send + Sync + 'static>>,
+    pub is_management_request: Option<crate::routing::ManagementRequestDetector>,
     /// Resolves routes for the selected surface.
     pub route_set_for_mode: Option<RouteSetForModeResolver>,
     /// Resolves the management breadcrumb.
@@ -324,9 +321,9 @@ pub struct DefinitionResourcePageBuilderOptions<E: Send + 'static, R: Send + Syn
     /// The page/frame options.
     pub pages: PageBuilderOptions<E, R>,
     /// Resolves list render props.
-    pub list_seo: Option<ResourceSEOPropsResolver<E,R>>,
+    pub list_seo: Option<ResourceSEOPropsResolver<E, R>>,
     /// Resolves detail render props.
-    pub detail_seo: Option<ResourceSEOPropsResolver<E,R>>,
+    pub detail_seo: Option<ResourceSEOPropsResolver<E, R>>,
     /// Resolves the route names.
     pub route_set: Option<ResourceRouteSetResolver>,
     /// Resolves the alternate-language path.
@@ -372,8 +369,7 @@ pub(super) fn resolve_breadcrumb(
     definition: &ResourceDefinition,
     mode: &ResourceViewMode,
 ) -> ManagementBreadcrumbVM {
-    match builder {
-        Some(builder) => builder(request, definition, mode),
-        None => ManagementBreadcrumbVM::default(),
-    }
+    builder.map_or_else(ManagementBreadcrumbVM::default, |builder| {
+        builder(request, definition, mode)
+    })
 }

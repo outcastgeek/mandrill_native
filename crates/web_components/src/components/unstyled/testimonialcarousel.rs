@@ -1,3 +1,5 @@
+//! Testimonialcarousel markup, configuration, and rendering helpers.
+
 #![allow(non_snake_case)]
 
 use crate::components::unstyled::navigationarrow::{NavigationArrow, NavigationArrowProps};
@@ -7,6 +9,7 @@ use crate::components::{ComponentInfo, shared};
 use maud::{Markup, html};
 use std::collections::BTreeMap;
 
+/// Registry entries identifying the renderers exported by this module.
 pub const COMPONENTS: &[ComponentInfo] = &[
     ComponentInfo {
         family: "unstyled",
@@ -21,18 +24,28 @@ pub const COMPONENTS: &[ComponentInfo] = &[
 ];
 
 #[derive(Clone, Debug, PartialEq)]
+/// Configuration for rendering testimonial carousel markup.
 pub struct TestimonialCarouselProps {
+    /// Ordered testimonials rendered by this component.
     pub testimonials: Vec<TestimonialCardProps>,
+    /// Whether carousel slides advance automatically.
     pub auto_play: bool,
+    /// Delay between automatic carousel advances, in milliseconds.
     pub auto_play_delay: i32,
+    /// Whether to display pagination.
     pub show_pagination: bool,
+    /// Whether to display arrows.
     pub show_arrows: bool,
+    /// Client-side state-variable name used by generated interaction expressions.
     pub state_var: String,
+    /// Additional CSS classes merged into the rendered element's class list.
     pub class: String,
+    /// Additional named HTML attributes available to the renderer.
     pub attributes: BTreeMap<String, String>,
 }
 
 impl Default for TestimonialCarouselProps {
+    /// Creates the initial property values with `auto_play = false`, `show_pagination = true`, `show_arrows = true`.
     fn default() -> Self {
         Self {
             testimonials: Vec::new(),
@@ -49,53 +62,63 @@ impl Default for TestimonialCarouselProps {
 
 impl TestimonialCarouselProps {
     #[must_use]
+    /// Sets `testimonials` and returns the updated properties.
     pub fn with_testimonials(mut self, value: Vec<TestimonialCardProps>) -> Self {
         self.testimonials = value;
         self
     }
     #[must_use]
+    /// Sets `auto_play`, `auto_play_delay` and returns the updated properties.
     pub const fn with_auto_play(mut self, delay: i32) -> Self {
         self.auto_play = true;
         self.auto_play_delay = delay;
         self
     }
     #[must_use]
+    /// Computes without auto play for the component's markup or client-side bindings.
     pub const fn without_auto_play(mut self) -> Self {
         self.auto_play = false;
         self
     }
     #[must_use]
+    /// Sets `show_pagination` and returns the updated properties.
     pub const fn with_pagination(mut self, show: bool) -> Self {
         self.show_pagination = show;
         self
     }
     #[must_use]
+    /// Sets `show_arrows` and returns the updated properties.
     pub const fn with_arrows(mut self, show: bool) -> Self {
         self.show_arrows = show;
         self
     }
     #[must_use]
+    /// Sets `state_var` and returns the updated properties. Client-side state-variable name used by generated interaction expressions.
     pub fn with_state_var(mut self, value: impl Into<String>) -> Self {
         self.state_var = value.into();
         self
     }
     #[must_use]
+    /// Sets `class` and returns the updated properties. Additional CSS classes merged into the rendered element's class list.
     pub fn with_class(mut self, value: impl Into<String>) -> Self {
         self.class = value.into();
         self
     }
     #[must_use]
+    /// Adds or replaces one named attribute and returns the updated properties.
     pub fn with_attribute(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
         self.attributes.insert(name.into(), value.into());
         self
     }
     #[must_use]
+    /// Builds attributes from component configuration and supplied attribute values.
     pub fn build_attributes(&self) -> BTreeMap<String, String> {
         self.attributes.clone()
     }
 }
 
 #[must_use]
+/// Computes build datastar signals for the component's markup or client-side bindings.
 pub fn buildDatastarSignals(props: &TestimonialCarouselProps) -> String {
     format!(
         "{{{}Current: 0, {}Total: {}}}",
@@ -106,6 +129,7 @@ pub fn buildDatastarSignals(props: &TestimonialCarouselProps) -> String {
 }
 
 #[must_use]
+/// Computes build prev click for the component's markup or client-side bindings.
 pub fn buildPrevClick(state_var: &str) -> String {
     format!(
         "${state_var}Current = (${state_var}Current - 1 + ${state_var}Total) % ${state_var}Total"
@@ -113,16 +137,19 @@ pub fn buildPrevClick(state_var: &str) -> String {
 }
 
 #[must_use]
+/// Computes build next click for the component's markup or client-side bindings.
 pub fn buildNextClick(state_var: &str) -> String {
     format!("${state_var}Current = (${state_var}Current + 1) % ${state_var}Total")
 }
 
 #[must_use]
+/// Computes build visibility expression for the component's markup or client-side bindings.
 pub fn buildVisibilityExpression(state_var: &str, index: usize) -> String {
     format!("${state_var}Current === {index}")
 }
 
 #[must_use]
+/// Renders testimonial carousel markup. Initializes the client-side signals used by its bindings.
 pub fn TestimonialCarousel(props: &TestimonialCarouselProps) -> Markup {
     let attrs = props.build_attributes();
     html! {
@@ -158,24 +185,29 @@ pub fn TestimonialCarousel(props: &TestimonialCarouselProps) -> Markup {
                 }
             }
             @if props.show_pagination {
-                (PaginationDots(&PaginationDotsProps::default()
-                    .with_total(props.testimonials.len() as i32)
-                    .with_current(0)
-                    .with_state_var(format!("{}Current", props.state_var))))
+                @if let Ok(total) = i32::try_from(props.testimonials.len()) {
+                    (PaginationDots(&PaginationDotsProps::default()
+                        .with_total(total)
+                        .with_current(0)
+                        .with_state_var(format!("{}Current", props.state_var))))
+                }
             }
         }
     }
 }
 
 #[must_use]
+/// Renders simple testimonial carousel markup.
 pub fn SimpleTestimonialCarousel(testimonials: Vec<TestimonialCardProps>) -> Markup {
     TestimonialCarousel(&TestimonialCarouselProps::default().with_testimonials(testimonials))
 }
 
 #[cfg(test)]
+/// Rendering and property contract checks for this module.
 mod tests {
     use super::*;
 
+    /// Computes sample testimonials for the component's markup or client-side bindings.
     fn sample_testimonials() -> Vec<TestimonialCardProps> {
         vec![
             TestimonialCardProps::default()
@@ -190,6 +222,7 @@ mod tests {
     }
 
     #[test]
+    /// Verifies helpers cover defaults builders signals and expressions.
     fn helpers_cover_defaults_builders_signals_and_expressions() {
         let props = TestimonialCarouselProps::default();
         assert!(!props.auto_play);
@@ -241,6 +274,7 @@ mod tests {
     }
 
     #[test]
+    /// Verifies carousel renders cards arrows dots and datastar attributes.
     fn carousel_renders_cards_arrows_dots_and_datastar_attributes() {
         let rendered = TestimonialCarousel(
             &TestimonialCarouselProps::default()
@@ -275,6 +309,7 @@ mod tests {
     }
 
     #[test]
+    /// Verifies carousel can hide arrows and pagination and escape attrs.
     fn carousel_can_hide_arrows_and_pagination_and_escape_attrs() {
         let rendered = TestimonialCarousel(
             &TestimonialCarouselProps::default()
@@ -291,6 +326,7 @@ mod tests {
     }
 
     #[test]
+    /// Verifies simple carousel uses defaults.
     fn simple_carousel_uses_defaults() {
         let rendered = SimpleTestimonialCarousel(sample_testimonials()).into_string();
         assert!(rendered.contains("class=\"testimonial-carousel \""));

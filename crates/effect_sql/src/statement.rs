@@ -6,7 +6,7 @@ use effect::memory::{AdmissionBundle, MemoryError};
 use sqlx::{Arguments, Encode, Turso, TursoArguments, Type, Value};
 use std::collections::HashSet;
 
-/// Validated identifier path; each component is quoted with SQLite/Turso double quotes.
+/// Validated identifier path; each component is quoted with `SQLite`/Turso double quotes.
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[must_use]
 pub struct Identifier {
@@ -15,7 +15,13 @@ pub struct Identifier {
 }
 impl Identifier {
     /// Validate and quote a schema/table/column path. Quotes are escaped, NUL/empty parts rejected.
-    #[expect(clippy::result_large_err, reason = "retains the owned SQL error representation without an extra heap allocation")]
+    #[expect(
+        clippy::result_large_err,
+        reason = "retains the owned SQL error representation without an extra heap allocation"
+    )]
+    ///
+    /// # Errors
+    /// Returns an identifier error for NUL or empty path components, or a memory error if quoting cannot be reserved.
     pub fn new(value: impl AsRef<str>) -> Result<Self, SqlError> {
         let value = value.as_ref();
         if value.contains('\0') || value.split('.').any(|part| part.trim().is_empty()) {
@@ -25,17 +31,32 @@ impl Identifier {
         }
         let mut quote_bytes = 2usize;
         for byte in value.bytes() {
-            let extra = match byte { b'.' => 2, b'"' => 1, _ => 0 };
-            quote_bytes = quote_bytes.checked_add(extra).ok_or(SqlError::Memory(MemoryError::ArithmeticOverflow))?;
+            let extra = match byte {
+                b'.' => 2,
+                b'"' => 1,
+                _ => 0,
+            };
+            quote_bytes = quote_bytes
+                .checked_add(extra)
+                .ok_or(SqlError::Memory(MemoryError::ArithmeticOverflow))?;
         }
-        let size = value.len().checked_add(quote_bytes).ok_or(SqlError::Memory(MemoryError::ArithmeticOverflow))?;
+        let size = value
+            .len()
+            .checked_add(quote_bytes)
+            .ok_or(SqlError::Memory(MemoryError::ArithmeticOverflow))?;
         let mut quoted = String::new();
-        quoted.try_reserve_exact(size).map_err(|_| SqlError::Memory(MemoryError::CollectionReservationFailed))?;
+        quoted
+            .try_reserve_exact(size)
+            .map_err(|_| SqlError::Memory(MemoryError::CollectionReservationFailed))?;
         for (index, part) in value.split('.').enumerate() {
-            if index != 0 { quoted.push('.'); }
+            if index != 0 {
+                quoted.push('.');
+            }
             quoted.push('"');
             for character in part.chars() {
-                if character == '"' { quoted.push('"'); }
+                if character == '"' {
+                    quoted.push('"');
+                }
                 quoted.push(character);
             }
             quoted.push('"');
@@ -55,7 +76,13 @@ impl Identifier {
 pub struct TrustedSql(pub(crate) String);
 impl TrustedSql {
     /// Validate text for NUL; SQL correctness is still the native provider's responsibility.
-    #[expect(clippy::result_large_err, reason = "retains the owned SQL error representation without an extra heap allocation")]
+    #[expect(
+        clippy::result_large_err,
+        reason = "retains the owned SQL error representation without an extra heap allocation"
+    )]
+    ///
+    /// # Errors
+    /// Returns a configuration error if the text contains NUL.
     pub fn new(text: impl Into<String>) -> Result<Self, SqlError> {
         let text = text.into();
         if text.contains('\0') {
@@ -65,39 +92,53 @@ impl TrustedSql {
     }
 }
 
-/// Owned compiled statement. Values move once into SQLx; no Clone bound or payload copy is imposed.
+/// Owned compiled statement. Values move once into `SQLx`; no Clone bound or payload copy is imposed.
 #[must_use]
 pub struct SqlStatement {
     /// Provider SQL, kept out of public Debug and telemetry.
     pub(crate) text: String,
     /// Ordered typed native bindings, owned by this execution.
     pub(crate) arguments: TursoArguments,
+    /// Prepared source and admission owners that must survive native execution.
     pub(crate) retention: StatementRetention,
 }
 
-pub(crate) type MaterializationCharge = AdmissionBundle<'static, 1>;
+/// Admission held for a prepared statement's materialized execution lifetime.
+pub type MaterializationCharge = AdmissionBundle<'static, 1>;
 
 #[derive(Default)]
-pub(crate) struct StatementRetention {
+/// Owners that must survive SQL and argument extraction through native execution.
+pub struct StatementRetention {
+    /// Originating prepared statement retained through materialized execution.
     pub(crate) prepared_source: Option<crate::PreparedSqlStatement>,
+    /// Materialization admissions retained when composing executable fragments.
     charges: MaterializationCharges,
 }
 
 #[derive(Default)]
+/// Keep the first charge inline and retain additional charges when composing fragments.
 struct MaterializationCharges {
+    /// First materialization charge stored inline without a vector allocation.
     first: Option<MaterializationCharge>,
+    /// Additional materialization charges retained after fragment composition.
     rest: Vec<MaterializationCharge>,
 }
 
 impl MaterializationCharges {
+    /// Move fragment charges into this owner, reserving extra vector capacity before transfer.
     fn append(&mut self, other: &mut Self) -> Result<(), MemoryError> {
         if self.first.is_none() {
             *self = std::mem::take(other);
             return Ok(());
         }
-        let additional = other.rest.len().checked_add(usize::from(other.first.is_some()))
+        let additional = other
+            .rest
+            .len()
+            .checked_add(usize::from(other.first.is_some()))
             .ok_or(MemoryError::ArithmeticOverflow)?;
-        self.rest.try_reserve(additional).map_err(|_| MemoryError::CollectionReservationFailed)?;
+        self.rest
+            .try_reserve(additional)
+            .map_err(|_| MemoryError::CollectionReservationFailed)?;
         if let Some(first) = other.first.take() {
             self.rest.push(first);
         }
@@ -107,7 +148,8 @@ impl MaterializationCharges {
 }
 
 impl SqlStatement {
-    pub(crate) fn materialized(
+    /// Build an executable statement while retaining its originating prepared source and charge.
+    pub(crate) const fn materialized(
         text: String,
         arguments: TursoArguments,
         charge: Option<MaterializationCharge>,
@@ -117,7 +159,10 @@ impl SqlStatement {
             arguments,
             retention: StatementRetention {
                 prepared_source: None,
-                charges: MaterializationCharges { first: charge, rest: Vec::new() },
+                charges: MaterializationCharges {
+                    first: charge,
+                    rest: Vec::new(),
+                },
             },
         }
     }
@@ -132,7 +177,13 @@ impl SqlStatement {
         }
     }
     /// Construct a parameter-free caller-reviewed native statement.
-    #[expect(clippy::result_large_err, reason = "retains the owned SQL error representation without an extra heap allocation")]
+    #[expect(
+        clippy::result_large_err,
+        reason = "retains the owned SQL error representation without an extra heap allocation"
+    )]
+    ///
+    /// # Errors
+    /// Returns the first builder error, including NUL-containing or blank SQL text and allocation refusal.
     pub fn trusted(text: impl Into<String>) -> Result<Self, SqlError> {
         Self::builder().text(text).finish()
     }
@@ -141,12 +192,13 @@ impl SqlStatement {
     pub fn sql(&self) -> &str {
         &self.text
     }
-    /// Explicitly transfer copied parts for direct SQLx use. Effect-sql's
+    /// Explicitly transfer copied parts for direct `SQLx` use. Effect-sql's
     /// prepared-source lease and materialization charges are released here.
     #[must_use]
     pub fn into_parts(self) -> (String, TursoArguments) {
         (self.text, self.arguments)
     }
+    /// Move SQL, bindings, and all backing owners together into the execution boundary.
     pub(crate) fn into_retained_parts(self) -> (String, TursoArguments, StatementRetention) {
         (self.text, self.arguments, self.retention)
     }
@@ -196,8 +248,7 @@ impl StatementBuilder {
     /// Encode one native binding and append an anonymous placeholder preserving insertion order.
     pub fn param<T>(mut self, value: T) -> Self
     where
-        T: Type<Turso>,
-        for<'q> T: Encode<'q, Turso>,
+        T: Type<Turso> + for<'q> Encode<'q, Turso>,
     {
         if self.failure.is_none() {
             let result = match self.arguments.add(value) {
@@ -211,22 +262,28 @@ impl StatementBuilder {
         self
     }
     /// Append an already owned fragment, moving its bindings without cloning cells.
-    #[expect(clippy::result_large_err, reason = "retains the first owned SQL error without boxing")]
+    #[expect(
+        clippy::result_large_err,
+        reason = "retains the first owned SQL error without boxing"
+    )]
     pub fn fragment(mut self, mut fragment: SqlStatement) -> Self {
         if self.failure.is_none() {
             let result = (|| {
                 let empty_text = self.text.is_empty() && self.text.capacity() == 0;
                 if !empty_text {
-                    self.text.try_reserve(fragment.text.len())
+                    self.text
+                        .try_reserve(fragment.text.len())
                         .map_err(|_| SqlError::Memory(MemoryError::CollectionReservationFailed))?;
                 }
 
                 let empty_arguments = self.arguments.len() == 0;
                 if !empty_arguments {
-                    self.arguments.try_reserve_exact(fragment.arguments.len())
+                    self.arguments
+                        .try_reserve_exact(fragment.arguments.len())
                         .map_err(|_| SqlError::Memory(MemoryError::CollectionReservationFailed))?;
                 }
-                self.charges.append(&mut fragment.retention.charges)
+                self.charges
+                    .append(&mut fragment.retention.charges)
                     .map_err(SqlError::Memory)?;
                 if empty_text {
                     self.text = std::mem::take(&mut fragment.text);
@@ -236,7 +293,8 @@ impl StatementBuilder {
                 if empty_arguments {
                     self.arguments = std::mem::take(&mut fragment.arguments);
                 } else {
-                    self.arguments.append(std::mem::take(&mut fragment.arguments));
+                    self.arguments
+                        .append(std::mem::take(&mut fragment.arguments));
                 }
                 Ok(())
             })();
@@ -251,7 +309,13 @@ impl StatementBuilder {
         self.text(" WHERE ").fragment(predicate.0)
     }
     /// Return the checked owned statement, preserving the first configuration error.
-    #[expect(clippy::result_large_err, reason = "retains the owned SQL error representation without an extra heap allocation")]
+    #[expect(
+        clippy::result_large_err,
+        reason = "retains the owned SQL error representation without an extra heap allocation"
+    )]
+    ///
+    /// # Errors
+    /// Returns the first recorded validation, binding, or memory error, or a configuration error for blank SQL.
     pub fn finish(self) -> Result<SqlStatement, SqlError> {
         if let Some(error) = self.failure {
             return Err(error);
@@ -262,7 +326,10 @@ impl StatementBuilder {
         Ok(SqlStatement {
             text: self.text,
             arguments: self.arguments,
-            retention: StatementRetention { prepared_source: None, charges: self.charges },
+            retention: StatementRetention {
+                prepared_source: None,
+                charges: self.charges,
+            },
         })
     }
     /// Retain deterministic validation precedence without replacing an earlier diagnostic.
@@ -280,12 +347,17 @@ impl StatementBuilder {
 #[must_use]
 pub struct SqlPredicate(pub(crate) SqlStatement);
 impl SqlPredicate {
-    /// Bind equality, emitting IS NULL for an explicitly encoded SQL NULL.
-    #[expect(clippy::result_large_err, reason = "retains the owned SQL error representation without an extra heap allocation")]
+    /// Bind equality, emitting IS `NULL` for an explicitly encoded SQL `NULL`.
+    #[expect(
+        clippy::result_large_err,
+        reason = "retains the owned SQL error representation without an extra heap allocation"
+    )]
+    ///
+    /// # Errors
+    /// Returns an identifier, native binding encoding, or SQL storage reservation error.
     pub fn equal<T>(column: impl AsRef<str>, value: T) -> Result<Self, SqlError>
     where
-        T: Type<Turso>,
-        for<'q> T: Encode<'q, Turso>,
+        T: Type<Turso> + for<'q> Encode<'q, Turso>,
     {
         let column = Identifier::new(column)?;
         let mut arguments = TursoArguments::default();
@@ -304,11 +376,17 @@ impl SqlPredicate {
         }))
     }
     /// Use an explicit trusted predicate fragment whose placeholders already carry bindings.
-    pub fn trusted(statement: SqlStatement) -> Self {
+    pub const fn trusted(statement: SqlStatement) -> Self {
         Self(statement)
     }
     /// Combine predicates while preserving native parameter ordering.
-    #[expect(clippy::result_large_err, reason = "retains the owned SQL error representation without an extra heap allocation")]
+    #[expect(
+        clippy::result_large_err,
+        reason = "retains the owned SQL error representation without an extra heap allocation"
+    )]
+    ///
+    /// # Errors
+    /// Returns a validation or storage reservation error while combining the predicate descriptions.
     pub fn and(self, other: Self) -> Result<Self, SqlError> {
         Ok(Self(sql! {
             text("(");
@@ -343,11 +421,13 @@ impl MutationBuilder {
         }
     }
     /// Move one assignment into the description; native encoders retain original value types.
-    #[expect(clippy::result_large_err, reason = "retains the owned SQL error representation without an extra heap allocation")]
+    #[expect(
+        clippy::result_large_err,
+        reason = "retains the owned SQL error representation without an extra heap allocation"
+    )]
     pub fn value<T>(mut self, column: impl AsRef<str>, value: T) -> Self
     where
-        T: Type<Turso>,
-        for<'q> T: Encode<'q, Turso>,
+        T: Type<Turso> + for<'q> Encode<'q, Turso>,
     {
         if self.table.is_err() {
             return self;
@@ -357,9 +437,11 @@ impl MutationBuilder {
             if self.seen.contains(column.quoted()) {
                 return Err(SqlError::Configuration("duplicate mutation column".into()));
             }
-            self.seen.try_reserve(1)
+            self.seen
+                .try_reserve(1)
                 .map_err(|_| SqlError::Memory(MemoryError::CollectionReservationFailed))?;
-            self.columns.try_reserve(1)
+            self.columns
+                .try_reserve(1)
                 .map_err(|_| SqlError::Memory(MemoryError::CollectionReservationFailed))?;
             let mut key = String::new();
             append_sql(&mut key, &[column.quoted()])?;
@@ -377,7 +459,13 @@ impl MutationBuilder {
         self
     }
     /// Finish an INSERT; at least one unique column/value is required.
-    #[expect(clippy::result_large_err, reason = "retains the owned SQL error representation without an extra heap allocation")]
+    #[expect(
+        clippy::result_large_err,
+        reason = "retains the owned SQL error representation without an extra heap allocation"
+    )]
+    ///
+    /// # Errors
+    /// Returns the recorded identifier/binding error, a configuration error for missing values, or a storage reservation error.
     pub fn insert(self) -> Result<SqlStatement, SqlError> {
         let table = self.table?;
         if self.columns.is_empty() {
@@ -386,7 +474,10 @@ impl MutationBuilder {
         let mut text = String::new();
         append_sql(&mut text, &["INSERT INTO ", table.quoted(), " ("])?;
         for (index, column) in self.columns.iter().enumerate() {
-            append_sql(&mut text, &[if index == 0 { "" } else { ", " }, column.quoted()])?;
+            append_sql(
+                &mut text,
+                &[if index == 0 { "" } else { ", " }, column.quoted()],
+            )?;
         }
         append_sql(&mut text, &[") VALUES (?"])?;
         for _ in 1..self.columns.len() {
@@ -400,7 +491,13 @@ impl MutationBuilder {
         })
     }
     /// Finish a guarded UPDATE; this API requires one predicate rather than implicit full-table writes.
-    #[expect(clippy::result_large_err, reason = "retains the owned SQL error representation without an extra heap allocation")]
+    #[expect(
+        clippy::result_large_err,
+        reason = "retains the owned SQL error representation without an extra heap allocation"
+    )]
+    ///
+    /// # Errors
+    /// Returns the recorded identifier/binding error, a configuration error for missing assignments, or a storage reservation error.
     pub fn update(mut self, predicate: SqlPredicate) -> Result<SqlStatement, SqlError> {
         let table = self.table?;
         if self.columns.is_empty() {
@@ -411,25 +508,38 @@ impl MutationBuilder {
         let mut text = String::new();
         append_sql(&mut text, &["UPDATE ", table.quoted(), " SET "])?;
         for (index, column) in self.columns.iter().enumerate() {
-            append_sql(&mut text, &[if index == 0 { "" } else { ", " }, column.quoted(), " = ?"])?;
+            append_sql(
+                &mut text,
+                &[if index == 0 { "" } else { ", " }, column.quoted(), " = ?"],
+            )?;
         }
         append_sql(&mut text, &[" WHERE ", &predicate.0.text])?;
-        self.arguments.try_reserve_exact(predicate.0.arguments.len())
+        self.arguments
+            .try_reserve_exact(predicate.0.arguments.len())
             .map_err(|_| SqlError::Memory(MemoryError::CollectionReservationFailed))?;
         self.arguments.append(predicate.0.arguments);
         Ok(SqlStatement {
             text,
             arguments: self.arguments,
-            retention: StatementRetention { prepared_source: None, charges: predicate.0.retention.charges },
+            retention: StatementRetention {
+                prepared_source: None,
+                charges: predicate.0.retention.charges,
+            },
         })
     }
 }
 
-#[expect(clippy::result_large_err, reason = "retains the original SQL error representation without heap allocation")]
+#[expect(
+    clippy::result_large_err,
+    reason = "retains the original SQL error representation without heap allocation"
+)]
 fn append_sql(text: &mut String, parts: &[&str]) -> Result<(), SqlError> {
-    let len = parts.iter().try_fold(0usize, |len, part| len.checked_add(part.len()))
+    let len = parts
+        .iter()
+        .try_fold(0usize, |len, part| len.checked_add(part.len()))
         .ok_or(SqlError::Memory(MemoryError::ArithmeticOverflow))?;
-    text.try_reserve(len).map_err(|_| SqlError::Memory(MemoryError::CollectionReservationFailed))?;
+    text.try_reserve(len)
+        .map_err(|_| SqlError::Memory(MemoryError::CollectionReservationFailed))?;
     for part in parts {
         text.push_str(part);
     }

@@ -137,7 +137,10 @@ impl ContractPayloadMapper {
 
     /// Map localized text drafts into their descriptions.
     #[must_use]
-    pub fn text_description_map(&self, drafts: &[LocalizedTextDraft]) -> BTreeMap<String, InputBytes> {
+    pub fn text_description_map(
+        &self,
+        drafts: &[LocalizedTextDraft],
+    ) -> BTreeMap<String, InputBytes> {
         contract_string_map_from_localized_text_drafts(
             &self.required_language_keys,
             drafts,
@@ -325,7 +328,9 @@ pub fn contract_strings_complete(langs: &[String], values: &BTreeMap<String, Inp
         if lang.is_empty() {
             continue;
         }
-        let blank = values.get(lang).is_none_or(|value| trim_unicode_whitespace(value.as_bytes()).is_empty());
+        let blank = values
+            .get(lang)
+            .is_none_or(|value| trim_unicode_whitespace(value.as_bytes()).is_empty());
         if blank {
             return false;
         }
@@ -405,8 +410,8 @@ where
 
 /// The trimmed mapped language key of a draft.
 fn contract_payload_lang_key(lang: &str, lang_key: Option<NormalizerRef<'_>>) -> String {
-    match lang_key {
-        Some(normalize) => normalize(lang).trim().to_owned(),
-        None => lang.trim().to_owned(),
-    }
+    lang_key.map_or_else(
+        || lang.trim().to_owned(),
+        |normalize| normalize(lang).trim().to_owned(),
+    )
 }

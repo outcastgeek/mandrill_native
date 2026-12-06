@@ -3,12 +3,12 @@
 use super::{
     ClaimOptions, ClaimToken, ClusterExecutor, ClusterMessageStore, ClusterRequestId,
     CompletedReply, DurableClusterMessageStore, HasClusterExecutor, HasClusterMessageStore,
-    MessageClaim, StoreCompletion,
+    PreparedClusterClaim, StoreCompletion,
 };
 use crate::{Effect, HasTaskSpawner, HasWallClock, UtcMillis, WallClock};
 use crate::{
-    effect, effect_all_concurrent, effect_map, effect_map_error, effect_provide_some,
-    effect_try_sync, effect_uninterruptible, service,
+    effect, effect_map, effect_map_error, effect_provide_some, effect_try_sync,
+    effect_uninterruptible, service,
 };
 use std::num::NonZeroUsize;
 use std::sync::{Arc, Mutex};
@@ -70,6 +70,8 @@ pub enum ClusterRunnerError<Store, Execution, Clock> {
     },
     /// An owned input was already consumed.
     InputConsumed,
+    /// A retained request owner could not be admitted.
+    Memory(crate::memory::MemoryError),
 }
 
 /// The result of one runner attempt, including whether work was claimed or settled.
@@ -80,7 +82,9 @@ pub struct ClusterRunOutcome {
     pub completion: StoreCompletion,
 }
 
-/// One bounded local delivery pass. Store acceptance, execution and recorded
+/// One bounded local delivery pass.
+///
+/// Store acceptance, execution and recorded
 /// completion remain separate phases. Scheduling comes only from R, and each
 /// claim's failure is reported independently without concealing other work.
 pub struct ClusterRunner;
@@ -102,6 +106,13 @@ impl ClusterRunner {
     /// # Returns
     /// Type: `ClusterRunEffect<StoreError, ExecutionError, ClockError, R>`.
     pub fn run_once_durable<R, StoreError, ExecutionError, ClockError>(
+        storage: &crate::EffectConstruction<
+            R,
+            ClusterRunnerError<StoreError, ExecutionError, ClockError>,
+        >,
+        execution: &crate::PreparedScopedExecution<
+            ClusterRunnerError<StoreError, ExecutionError, ClockError>,
+        >,
         options: ClaimOptions,
         parallelism: NonZeroUsize,
     ) -> ClusterRunEffect<StoreError, ExecutionError, ClockError, R>
@@ -120,7 +131,7 @@ impl ClusterRunner {
         ExecutionError: Send + 'static,
         ClockError: Send + 'static,
     {
-        Self::run_once(options, parallelism)
+        Self::run_once(storage, execution, options, parallelism)
     }
 
     /// Claim and process one bounded batch of accepted cluster messages.
@@ -138,6 +149,13 @@ impl ClusterRunner {
     /// # Returns
     /// Type: `ClusterRunEffect<StoreError, ExecutionError, ClockError, R>`.
     pub fn run_once<R, StoreError, ExecutionError, ClockError>(
+        storage: &crate::EffectConstruction<
+            R,
+            ClusterRunnerError<StoreError, ExecutionError, ClockError>,
+        >,
+        execution: &crate::PreparedScopedExecution<
+            ClusterRunnerError<StoreError, ExecutionError, ClockError>,
+        >,
         options: ClaimOptions,
         parallelism: NonZeroUsize,
     ) -> ClusterRunEffect<StoreError, ExecutionError, ClockError, R>
@@ -156,11 +174,17 @@ impl ClusterRunner {
         ExecutionError: Send + 'static,
         ClockError: Send + 'static,
     {
+        let authority = match crate::scope::child::Authority::retain(storage, execution) {
+            Ok(authority) => authority,
+            Err(error) => return Effect::construction_refused(storage, error),
+        };
         let options = Mutex::new(Some(options));
         effect! {
         bind;
         program: service! { env: |env: &R| env.cluster_message_store(), },
         body: move |store| {
+                   let authority=match authority.try_clone(){Ok(authority)=>authority,Err(error)=>return Effect::construction_refused(&authority.storage,error)};
+                   let construction=match authority.storage.try_clone(){Ok(storage)=>storage,Err(error)=>return Effect::construction_refused(&authority.storage,error)};
                    let options = options
                        .lock()
                        .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -169,23 +193,21 @@ impl ClusterRunner {
                        return effect_try_sync! {
                            once;
                            body: || Err(()),
-                           on_error: |_| ClusterRunnerError::InputConsumed,
+                           on_error: |()| ClusterRunnerError::InputConsumed,
                        };
                    };
                    {
                        let __dsl_program = effect_provide_some! {
                        program: effect_map_error! {
                        program: store
-                       .claim(options), map: ClusterRunnerError::UncertainClaim, }, project: |_: &R| (), }; effect! {
-                           let claims = __dsl_program.clone()?; {
-                           let programs = claims
-                               .into_iter()
-                               .map(|claim| {
-                                   crate::effect! { either; program: run_claim::<R, StoreError, ExecutionError, ClockError>(claim), }
-                               })
-                               .collect();
-                           effect_all_concurrent! { concurrency: parallelism, items: programs, }
-                       }? } }
+                       .claim(options), map: ClusterRunnerError::UncertainClaim, }, project: |_: &R| (), }; crate::effect! { bind;
+                           storage: &construction,
+                           program: __dsl_program,
+                           body: move |claims| crate::parallel::for_each_concurrent_queue(
+                               &authority.storage, &authority.execution, parallelism, claims.into_dispatch(),
+                               |claim| crate::effect! { either; program: run_claim::<R, StoreError, ExecutionError, ClockError>(claim), },
+                           ),
+                       } }
                },
         }
     }
@@ -199,13 +221,13 @@ impl ClusterRunner {
 /// - `ClockError`: Error returned by the clock capability. Additional bound: `Send + 'static`.
 ///
 /// # Parameters
-/// - `claim` (`MessageClaim`): Fenced ownership token for the selected message.
+/// - `claim` (`PreparedClusterClaim`): Fenced ownership token for the selected message.
 ///
 /// # Returns
 /// Type: `Effect<ClusterRunOutcome, ClusterRunnerError<StoreError, ExecutionError, ClockError>, R>`.
 /// Returns a lazy `Effect` with the declared success, error, and environment types.
 fn run_claim<R, StoreError, ExecutionError, ClockError>(
-    claim: MessageClaim,
+    claim: PreparedClusterClaim,
 ) -> Effect<ClusterRunOutcome, ClusterRunnerError<StoreError, ExecutionError, ClockError>, R>
 where
     R: HasClusterMessageStore + HasClusterExecutor + HasWallClock + Send + Sync + 'static,
@@ -217,14 +239,18 @@ where
     ClockError: Send + 'static,
 {
     let token = claim.token;
-    let payload = claim.payload;
+    let payload = Mutex::new(Some(claim.payload));
+    let payload = effect_try_sync! {
+        body: move || payload.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take().ok_or(()),
+        on_error: |()| ClusterRunnerError::InputConsumed,
+    };
     {
         let __dsl_program =
             service! { env: |env: &R| (env.cluster_executor(), env.cluster_message_store()), };
         effect! {
                let __dsl_program = __dsl_program.clone(); let payload = payload.clone(); let token = token.clone(); let (executor , store) = __dsl_program?; {
                    let token = token.clone();
-                   let payload = Arc::clone(&payload);
+                   let payload = payload.clone()?;
                    {
                        let __dsl_program = effect_map_error! {
                        program: executor
@@ -259,7 +285,7 @@ where
                                        return effect_try_sync! {
                                            once;
                                            body: || Err(()),
-                                           on_error: |_| ClusterRunnerError::InputConsumed,
+                                           on_error: |()| ClusterRunnerError::InputConsumed,
                                        };
                                    };
                                    let completion = CompletedReply {

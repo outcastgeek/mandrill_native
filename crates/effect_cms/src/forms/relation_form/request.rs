@@ -11,6 +11,9 @@
 //! Values are inserted as quoted string literals; the action text itself is a
 //! `data-on` expression, not markup.
 
+// Literal JavaScript object and block braces are part of the action source.
+const RESTORE_FOCUS_ACTION_END: &str = "); focus?.focus({preventScroll:true}); } })()";
+
 /// Build the relation request action.
 #[must_use]
 pub fn relation_request_action(
@@ -55,6 +58,6 @@ pub fn relation_request_action(
     action.push_str(&quote(&format!("{id}-next")));
     action.push_str(") || document.getElementById(");
     action.push_str(&quote(&format!("{id}-selection")));
-    action.push_str("); focus?.focus({preventScroll:true}); } })()");
+    action.push_str(RESTORE_FOCUS_ACTION_END);
     action
 }

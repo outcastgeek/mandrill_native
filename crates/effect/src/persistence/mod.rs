@@ -8,13 +8,21 @@
 //! providers implement these contracts within one process, while durable
 //! provider markers require the external implementation to uphold recovery.
 
+/// Result storage requiring an explicitly durable provider.
 mod durable_result_store;
+/// Private persistence storage and delivery machinery.
 mod internal;
+/// Stable record identities, codecs, and version policy.
 mod persistable;
+/// Composition of memory cache with stored results.
 mod persisted_cache;
+/// Durable-capable queue identities, claims, retries, and dead letters.
 mod persisted_queue;
+/// Region-backed encoded records for the volatile key-value store contract.
 mod prepared_store;
+/// Fixed-window, token-bucket, and adaptive limits.
 mod rate_limiter;
+/// Typed stored outcomes over encoded key-value operations.
 mod result_store;
 
 use crate::{Effect, KeyError, Layer, SchemaIssue};
@@ -81,6 +89,9 @@ impl StoreRevision {
     ///
     /// # Returns
     /// Type: `Result<Self, StoreRevisionError>`.
+    ///
+    /// # Errors
+    /// Returns `StoreRevisionError::Zero` for a zero recorded revision.
     pub const fn from_recorded(value: u64) -> Result<Self, StoreRevisionError> {
         if value == 0 {
             Err(StoreRevisionError::Zero)
@@ -211,7 +222,9 @@ pub trait ConditionalKeyValueStore: KeyValueStore {
 
 /// An external provider explicitly warrants that an acknowledged write or
 /// removal survives its documented restart boundary and later reads recover
-/// the acknowledged state. No core memory store implements this trait.
+/// the acknowledged state.
+///
+/// No core memory store implements this trait.
 pub trait DurableKeyValueStore: KeyValueStore {}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

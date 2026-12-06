@@ -267,6 +267,8 @@ impl PreparedWorkflowCapacity {
     /// Inline tables and slot backing in the selected region. Region allocator
     /// headers and alignment overhead are charged by the enclosing memory plan.
     /// Encoded values retain caller backing within the stated byte limits.
+    /// # Errors
+    /// Returns layout or arithmetic overflow errors for unrepresentable prepared workflow capacities.
     pub fn storage_bytes(self) -> Result<Bytes, MemoryError> {
         Table::<(WorkflowDefinitionId, WorkflowVersion), Arc<[u8]>>::storage_bytes(
             self.definitions,
@@ -445,7 +447,7 @@ impl PreparedWorkflowHistoryPage {
 
     /// Read the next position while retaining this page.
     #[must_use]
-    pub fn next_cursor(&self) -> Option<&PreparedWorkflowHistoryCursor> {
+    pub const fn next_cursor(&self) -> Option<&PreparedWorkflowHistoryCursor> {
         self.next.as_ref()
     }
 
@@ -488,6 +490,8 @@ impl PreparedMemoryWorkflowEngine {
     /// Obtain the run header separately through the engine's header API.
     /// An append or in-place compensation settlement invalidates prior
     /// continuations; already returned pages remain valid.
+    /// # Errors
+    /// Returns missing-run, cursor mismatch, changed-history, page-width or actual memory admission/arithmetic errors.
     pub fn read_history_page(
         &self,
         run: &WorkflowRunId,
@@ -578,6 +582,7 @@ impl PreparedMemoryWorkflowEngine {
         for record in history.take(width) {
             records.push_reserved(record);
         }
+        drop(state);
         let next = (end < total).then(|| PreparedWorkflowHistoryCursor {
             engine,
             run: run.clone(),

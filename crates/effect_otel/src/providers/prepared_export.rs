@@ -1,7 +1,10 @@
 //! Explicit SDK processor and reader limits with regional wire batch storage.
 
 use super::{ProviderFactories, Signal};
-use effect::memory::{Buffer, Bytes, MemoryError, PreparedMemory, RegionId, SlotPool};
+use effect::memory::{
+    Buffer, Bytes, ErasedSharedFrame, FramePool, MemoryError, PreparedMemory, RegionId, SlotPool,
+};
+use futures_util::FutureExt;
 use opentelemetry_sdk::Resource;
 use opentelemetry_sdk::error::OTelSdkResult;
 use opentelemetry_sdk::logs::{self, BatchLogProcessor, LogBatch, LogExporter};
@@ -22,6 +25,7 @@ use std::sync::{
 };
 use std::time::Duration;
 
+/// Bounded SDK payload admission checks before processor queue insertion.
 mod ingress;
 use ingress::CheckedProcessor;
 
@@ -65,7 +69,7 @@ pub struct PreparedProviderLimits {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ExportConfigurationError {
     /// A native batch cannot be greater than its queue, and its cadence is positive.
-    Batch(Signal),
+    Batch(#[doc = "Signal whose batch configuration violated the required finite envelope."] Signal),
     /// The selected reader interval or cardinality is unsupported by the SDK.
     Metrics,
 }
@@ -80,12 +84,32 @@ pub struct PreparedExportCapacity {
 }
 
 impl PreparedExportCapacity {
-    /// Report regional bytes before partition allocator headers and alignment.
+    /// Report regional batch-buffer bytes before partition allocator headers and alignment.
+    ///
+    /// # Errors
+    /// Returns an invalid-layout or arithmetic-overflow error if batch backing
+    /// cannot be represented.
     pub fn storage_bytes(self) -> Result<Bytes, MemoryError> {
         let bytes = Layout::array::<u8>(self.bytes_per_batch.get())
             .map_err(|_| MemoryError::InvalidLayout)?;
         SlotPool::<Buffer<'static>>::storage_bytes(self.batches.get())?
             .checked_add(Bytes::new(bytes.size()).checked_mul(self.batches.get())?)
+    }
+
+    /// Include the physical frame that retains the supplied encoder and sender.
+    ///
+    /// # Errors
+    /// Returns a layout or arithmetic refusal for batch backing or the selected
+    /// encoder and sender frame.
+    pub fn storage_bytes_with_callbacks<Encode, SendBatch>(
+        self,
+        _encode: &Encode,
+        _send: &SendBatch,
+    ) -> Result<Bytes, MemoryError> {
+        self.storage_bytes()?.checked_add(FramePool::storage_bytes(
+            1,
+            Layout::new::<(Encode, SendBatch)>(),
+        )?)
     }
 }
 
@@ -107,17 +131,23 @@ pub enum PreparedExportBatch<'a> {
         resource: &'a Resource,
     },
     /// Data collected by the configured native metric reader.
-    Metrics(&'a ResourceMetrics),
+    Metrics(#[doc = "Borrowed resource-metric batch passed to the configured native encoder."] &'a ResourceMetrics),
 }
 
 /// Checked append-only byte destination for a selected telemetry encoder.
 pub struct ExportBuffer<'a> {
+    /// Backing bytes retained for this record, layout, or bounded output.
     bytes: &'a mut Buffer<'static>,
+    /// Physical command-admission refusal retained when native work could not start.
     refusal: Option<MemoryError>,
 }
 
 impl ExportBuffer<'_> {
     /// Append atomically, remembering the first capacity refusal for the batch.
+    ///
+    /// # Errors
+    /// Returns the first recorded capacity refusal, or records and returns a
+    /// refusal if the appended bytes exceed the prepared buffer.
     pub fn extend(&mut self, bytes: &[u8]) -> Result<(), MemoryError> {
         if let Some(error) = self.refusal {
             return Err(error);
@@ -129,64 +159,97 @@ impl ExportBuffer<'_> {
 }
 
 impl io::Write for ExportBuffer<'_> {
+    /// Write the retained payload to the selected output without discarding I/O or capacity failures.
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
         self.extend(bytes)
             .map(|()| bytes.len())
             .map_err(|_| io::ErrorKind::WriteZero.into())
     }
 
+    /// Flush the selected output or native signal providers and retain any reported failure.
     fn flush(&mut self) -> io::Result<()> {
         Ok(())
     }
 }
 
+/// Callback encoding one admitted SDK batch into caller-provided bounded export storage.
 type Encoder =
     dyn Fn(PreparedExportBatch<'_>, &mut ExportBuffer<'_>) -> OTelSdkResult + Send + Sync;
+/// Callback delivering one encoded signal batch to the application-selected destination.
 type Sender = dyn Fn(Signal, &[u8]) -> OTelSdkResult + Send + Sync;
+/// Type-erased accessor borrowing the encoder and sender from their retained callback frame.
+type ExportCallbacks = fn(&ErasedSharedFrame) -> Option<(&Encoder, &Sender)>;
 
 #[derive(Default)]
+/// Saturating counters for records and batches refused by prepared export admission.
 struct Discards {
+    /// Prepared record pool or retained ordered lifecycle report.
     records: AtomicUsize,
+    /// Prepared slots limiting simultaneously retained native export batches.
     batches: AtomicUsize,
 }
 
 /// Regional export work shared by the selected native signal pipelines.
+///
 /// The caller supplies direct encoding and synchronous delivery. The sender
 /// settles before returning, and any storage or retries inside it are its
 /// external contract. This adapter performs one send and retains no retry queue.
 pub struct PreparedExport {
+    /// Backing bytes retained for this record, layout, or bounded output.
     bytes: SlotPool<'static, Buffer<'static>>,
-    encode: Arc<Encoder>,
-    send: Arc<Sender>,
+    /// Retained application encoder and delivery callbacks.
+    callbacks: ErasedSharedFrame,
+    /// Type-erased callback accessor for the retained export frame.
+    select_callbacks: ExportCallbacks,
+    /// Discard counters for native trace records and batches.
     trace_discards: Discards,
+    /// Discard counters for native log records and batches.
     log_discards: Discards,
+    /// Discard counters for native metric records and batches.
     metric_discards: Discards,
 }
 
 impl PreparedExport {
     /// Provision actual export bytes before a native processor can deliver work.
-    pub fn prepare(
+    ///
+    /// # Errors
+    /// Returns the actual layout, arithmetic, frame, or regional allocation
+    /// refusal while provisioning batch buffers and callback ownership.
+    pub fn prepare<Encode, SendBatch>(
         memory: &PreparedMemory<'static>,
         region: RegionId,
         capacity: PreparedExportCapacity,
-        encode: impl Fn(PreparedExportBatch<'_>, &mut ExportBuffer<'_>) -> OTelSdkResult
-        + Send
-        + Sync
-        + 'static,
-        send: impl Fn(Signal, &[u8]) -> OTelSdkResult + Send + Sync + 'static,
-    ) -> Result<Self, MemoryError> {
-        capacity.storage_bytes()?;
+        encode: Encode,
+        send: SendBatch,
+    ) -> Result<Self, MemoryError>
+    where
+        Encode: Fn(PreparedExportBatch<'_>, &mut ExportBuffer<'_>) -> OTelSdkResult
+            + Send
+            + Sync
+            + 'static,
+        SendBatch: Fn(Signal, &[u8]) -> OTelSdkResult + Send + Sync + 'static,
+    {
+        capacity.storage_bytes_with_callbacks(&encode, &send)?;
+        let frames = memory.frames(region, 1, Layout::new::<(Encode, SendBatch)>())?;
+        let callbacks = frames
+            .reserve()?
+            .initialize_shared((encode, send))
+            .into_erased();
         Ok(Self {
             bytes: memory.buffers(region, capacity.batches.get(), capacity.bytes_per_batch)?,
-            encode: Arc::new(encode),
-            send: Arc::new(send),
+            callbacks,
+            select_callbacks: |callbacks| {
+                let (encode, send) = callbacks.downcast_ref::<(Encode, SendBatch)>()?;
+                Some((encode, send))
+            },
             trace_discards: Discards::default(),
             log_discards: Discards::default(),
             metric_discards: Discards::default(),
         })
     }
 
-    fn discards(&self, signal: Signal) -> &Discards {
+    /// Select the discard counters belonging to one telemetry signal.
+    const fn discards(&self, signal: Signal) -> &Discards {
         match signal {
             Signal::Traces => &self.trace_discards,
             Signal::Logs => &self.log_discards,
@@ -207,14 +270,17 @@ impl PreparedExport {
         self.discards(signal).records.load(Ordering::Relaxed)
     }
 
+    /// Increment the selected signal’s record-refusal counter without overflow.
     fn discard_record(&self, signal: Signal) {
         increment(&self.discards(signal).records);
     }
 
+    /// Increment the selected signal’s batch-refusal counter without overflow.
     fn discard_batch(&self, signal: Signal) {
         increment(&self.discards(signal).batches);
     }
 
+    /// Admit and deliver an SDK batch through the selected prepared export callbacks.
     fn export(
         &self,
         signal: Signal,
@@ -226,6 +292,10 @@ impl PreparedExport {
             self.discard_batch(signal);
             return Ok(());
         }
+        let Some((encode, send)) = (self.select_callbacks)(&self.callbacks) else {
+            self.discard_batch(signal);
+            return Ok(());
+        };
         let Ok(mut bytes) = self.bytes.try_checkout() else {
             self.discard_batch(signal);
             return Ok(());
@@ -235,113 +305,139 @@ impl PreparedExport {
             bytes: &mut bytes,
             refusal: None,
         };
-        let outcome = catch_unwind(AssertUnwindSafe(|| (self.encode)(batch, &mut writer)));
+        let outcome = catch_unwind(AssertUnwindSafe(|| encode(batch, &mut writer)));
         if writer.refusal.is_some() {
             self.discard_batch(signal);
             return Ok(());
         }
-        match outcome {
-            Ok(result) => result?,
-            Err(_) => {
-                self.discard_batch(signal);
-                return Ok(());
-            }
+        if let Ok(result) = outcome {
+            result?;
+        } else {
+            self.discard_batch(signal);
+            return Ok(());
         }
-        match catch_unwind(AssertUnwindSafe(|| (self.send)(signal, bytes.as_slice()))) {
-            Ok(result) => result,
-            Err(_) => {
-                self.discard_batch(signal);
-                Ok(())
-            }
-        }
+        catch_unwind(AssertUnwindSafe(|| send(signal, bytes.as_slice()))).unwrap_or_else(|_| {
+            self.discard_batch(signal);
+            Ok(())
+        })
     }
 }
 
+/// Increment an atomic discard counter while saturating at the largest representable value.
 fn increment(counter: &AtomicUsize) {
     let _ = counter.try_update(Ordering::Relaxed, Ordering::Relaxed, |count| {
         Some(count.saturating_add(1))
     });
 }
 
+/// SDK-facing exporter retaining prepared export admission and resource metadata.
 struct SdkExport {
+    /// Wrapped native capability retained by this adapter.
     inner: Arc<PreparedExport>,
+    /// Prepared record pool or retained ordered lifecycle report.
     records: NonZeroUsize,
+    /// Metric aggregation temporality selected by this export configuration.
     temporality: Temporality,
+    /// Native OpenTelemetry resource attached to exported batches.
     resource: Resource,
 }
 
 impl fmt::Debug for SdkExport {
+    /// Format this adapter value while preserving its retained diagnostic and ownership state.
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter
             .debug_struct("SdkExport")
             .field("records", &self.records)
-            .finish()
+            .finish_non_exhaustive()
     }
 }
 
 impl SpanExporter for SdkExport {
-    async fn export(&self, spans: Vec<SpanData>) -> OTelSdkResult {
-        self.inner.export(
-            Signal::Traces,
-            PreparedExportBatch::Traces {
-                records: &spans,
-                resource: &self.resource,
-            },
-            spans.len(),
-            self.records,
-        )
+    /// Admit and deliver an SDK batch through the selected prepared export callbacks.
+    fn export(
+        &self,
+        spans: Vec<SpanData>,
+    ) -> impl std::future::Future<Output = OTelSdkResult> + Send {
+        std::future::ready(spans).map(move |spans| {
+            self.inner.export(
+                Signal::Traces,
+                PreparedExportBatch::Traces {
+                    records: &spans,
+                    resource: &self.resource,
+                },
+                spans.len(),
+                self.records,
+            )
+        })
     }
 
+    /// Replace the resource metadata associated with later SDK exports.
     fn set_resource(&mut self, resource: &Resource) {
         self.resource = resource.clone();
     }
 }
 
 impl LogExporter for SdkExport {
-    async fn export(&self, logs: LogBatch<'_>) -> OTelSdkResult {
-        let count = logs
-            .iter()
-            .take(self.records.get().saturating_add(1))
-            .count();
-        self.inner.export(
-            Signal::Logs,
-            PreparedExportBatch::Logs {
-                records: logs,
-                resource: &self.resource,
-            },
-            count,
-            self.records,
-        )
+    /// Admit and deliver an SDK batch through the selected prepared export callbacks.
+    fn export(
+        &self,
+        logs: LogBatch<'_>,
+    ) -> impl std::future::Future<Output = OTelSdkResult> + Send {
+        std::future::ready(logs).map(move |logs| {
+            let count = logs
+                .iter()
+                .take(self.records.get().saturating_add(1))
+                .count();
+            self.inner.export(
+                Signal::Logs,
+                PreparedExportBatch::Logs {
+                    records: logs,
+                    resource: &self.resource,
+                },
+                count,
+                self.records,
+            )
+        })
     }
 
+    /// Replace the resource metadata associated with later SDK exports.
     fn set_resource(&mut self, resource: &Resource) {
         self.resource = resource.clone();
     }
 }
 
 impl PushMetricExporter for SdkExport {
-    async fn export(&self, metrics: &ResourceMetrics) -> OTelSdkResult {
-        let count = metrics
-            .scope_metrics()
-            .flat_map(|scope| scope.metrics())
-            .take(self.records.get().saturating_add(1))
-            .count();
-        self.inner.export(
-            Signal::Metrics,
-            PreparedExportBatch::Metrics(metrics),
-            count,
-            self.records,
-        )
+    /// Admit and deliver an SDK batch through the selected prepared export callbacks.
+    fn export(
+        &self,
+        metrics: &ResourceMetrics,
+    ) -> impl std::future::Future<Output = OTelSdkResult> + Send {
+        std::future::ready(metrics).map(move |metrics| {
+            let count = metrics
+                .scope_metrics()
+                .flat_map(opentelemetry_sdk::metrics::data::ScopeMetrics::metrics)
+                .take(self.records.get().saturating_add(1))
+                .count();
+            self.inner.export(
+                Signal::Metrics,
+                PreparedExportBatch::Metrics(metrics),
+                count,
+                self.records,
+            )
+        })
     }
 
+    /// Flush the wrapped SDK component or acknowledge the synchronous export boundary.
     fn force_flush(&self) -> OTelSdkResult {
         Ok(())
     }
 
+    /// Apply the SDK shutdown boundary using the supplied timeout where supported.
     fn shutdown_with_timeout(&self, _timeout: Duration) -> OTelSdkResult {
         Ok(())
     }
 
+    /// Select the metric exporter’s aggregation temporality.
     fn temporality(&self) -> Temporality {
         self.temporality
     }
@@ -352,6 +448,10 @@ impl ProviderFactories {
     /// with a prepared encoder and sender. Configuration is validated eagerly;
     /// the actual SDK providers and their native workers still start lazily.
     /// Borrowed SDK handles remain an explicit native interoperation boundary.
+    ///
+    /// # Errors
+    /// Returns a batch configuration error for unsupported trace or log limits,
+    /// or a metrics configuration error for unsupported interval or series limits.
     pub fn prepared_export(
         limits: PreparedProviderLimits,
         resource: Resource,

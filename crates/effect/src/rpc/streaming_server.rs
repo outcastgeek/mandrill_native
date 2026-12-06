@@ -40,9 +40,9 @@ type StreamInvoke<Q, C, T, E, R> =
 /// - `T`: Value or item type.
 pub enum RpcProduced<C, T> {
     /// Deliver one ordered chunk of stream data. Contains `C`.
-    Chunk(C),
+    Chunk(/** Next ordered value to encode and send. */ C),
     /// The stream or operation has reached its terminal state. Contains `T`.
-    Terminal(T),
+    Terminal(/** Final value to encode when production ends. */ T),
 }
 
 /// Pull is application-defined and may use any services in R. The server
@@ -110,7 +110,9 @@ where
     /// Publish owned chunks followed by the terminal value through one shared pull cursor.
     #[must_use]
     pub fn finite(chunks: Vec<C>, terminal: T, exhausted: crate::Defect) -> Self {
-        let values = chunks.into_iter().map(RpcProduced::Chunk)
+        let values = chunks
+            .into_iter()
+            .map(RpcProduced::Chunk)
             .chain(std::iter::once(RpcProduced::Terminal(terminal)))
             .collect::<VecDeque<_>>();
         let values = Arc::new(Mutex::new(values));
@@ -246,7 +248,7 @@ where
     ///
     /// # Returns
     /// Type: `&RpcStreamOperation<Q, C, T, E>`.
-    pub fn operation(&self) -> &RpcStreamOperation<Q, C, T, E> {
+    pub const fn operation(&self) -> &RpcStreamOperation<Q, C, T, E> {
         &self.operation
     }
 
@@ -307,28 +309,30 @@ where
 /// - `E`: Domain-error type.
 /// - `Backend`: Backend-specific error or provider type.
 pub enum RpcStreamServerError<E, Backend> {
+    /// Caller-selected prepared construction or execution storage was refused.
+    Memory(/** Refusal from the server's selected prepared storage. */ crate::memory::MemoryError),
     /// The registered typed handler failed. Retains the `E` detail.
-    Handler(E),
+    Handler(/** Expected application error returned by the registered handler. */ E),
     /// The request failed its declared schema validation. Retains the `SchemaIssue` detail.
-    RequestSchema(SchemaIssue),
+    RequestSchema(/** Diagnostic produced while decoding the inbound request. */ SchemaIssue),
     /// A stream chunk failed its declared schema validation. Retains the `SchemaIssue` detail.
-    ChunkSchema(SchemaIssue),
+    ChunkSchema(/** Diagnostic produced while encoding the next chunk. */ SchemaIssue),
     /// The stream’s terminal value failed schema validation. Retains the `SchemaIssue` detail.
-    TerminalSchema(SchemaIssue),
+    TerminalSchema(/** Diagnostic produced while encoding the terminal value. */ SchemaIssue),
     /// An expected-error payload failed schema validation. Retains the `SchemaIssue` detail.
-    ErrorSchema(SchemaIssue),
+    ErrorSchema(/** Diagnostic produced while encoding an application failure. */ SchemaIssue),
     /// RPC framing or envelope validation failed. Retains the `RpcWireError` detail.
-    Wire(RpcWireError),
+    Wire(/** Envelope framing or validation failure. */ RpcWireError),
     /// The selected transport provider failed. Retains the `Backend` detail.
-    Transport(Backend),
+    Transport(/** Failure supplied by the selected server transport. */ Backend),
     /// The remote connection ended before settlement.
     Disconnected,
     /// The operation differs from the required or recorded value.
     OperationMismatch,
     /// The received request kind is invalid in the current protocol state. Retains the `RpcEnvelopeKind` detail.
-    UnexpectedRequestKind(RpcEnvelopeKind),
+    UnexpectedRequestKind(/** Inbound envelope kind where the protocol expects a request. */ RpcEnvelopeKind),
     /// The received acknowledgement kind is invalid in the current protocol state. Retains the `RpcEnvelopeKind` detail.
-    UnexpectedAcknowledgementKind(RpcEnvelopeKind),
+    UnexpectedAcknowledgementKind(/** Inbound envelope kind where the protocol expects acknowledgement. */ RpcEnvelopeKind),
     /// The correlation differs from the required or recorded value.
     CorrelationMismatch,
     /// The required sequence is missing.
@@ -413,7 +417,7 @@ where
     ///
     /// # Returns
     /// Type: `Self`.
-    pub fn new(handler: RpcStreamHandler<Q, C, T, E, R>, policy: RpcEnvelopePolicy) -> Self {
+    pub const fn new(handler: RpcStreamHandler<Q, C, T, E, R>, policy: RpcEnvelopePolicy) -> Self {
         Self { handler, policy }
     }
 
@@ -436,12 +440,14 @@ where
     /// Returns a lazy `Effect` with the declared success, error, and environment types.
     pub fn serve<Session>(
         &self,
+        storage: &crate::EffectConstruction<R, RpcStreamServerError<E, Session::Error>>,
+        execution: &crate::PreparedScopedExecution<RpcStreamServerError<E, Session::Error>>,
         accepted: Arc<Session>,
     ) -> Effect<(), RpcStreamServerError<E, Session::Error>, R>
     where
         Session: RpcStreamSession,
     {
-        self.serve_with_first(accepted, None)
+        self.serve_with_first(storage, execution, accepted, None)
     }
 
     /// The protocol dispatcher has already read this frame to select the
@@ -464,13 +470,15 @@ where
     /// Returns a lazy `Effect` with the declared success, error, and environment types.
     pub fn serve_prefetched<Session>(
         &self,
+        storage: &crate::EffectConstruction<R, RpcStreamServerError<E, Session::Error>>,
+        execution: &crate::PreparedScopedExecution<RpcStreamServerError<E, Session::Error>>,
         accepted: Arc<Session>,
         first: Vec<u8>,
     ) -> Effect<(), RpcStreamServerError<E, Session::Error>, R>
     where
         Session: RpcStreamSession,
     {
-        self.serve_with_first(accepted, Some(first))
+        self.serve_with_first(storage, execution, accepted, Some(first))
     }
 
     ///
@@ -488,16 +496,21 @@ where
     /// Returns a lazy `Effect` with the declared success, error, and environment types.
     fn serve_with_first<Session>(
         &self,
+        storage: &crate::EffectConstruction<R, RpcStreamServerError<E, Session::Error>>,
+        execution: &crate::PreparedScopedExecution<RpcStreamServerError<E, Session::Error>>,
         accepted: Arc<Session>,
         first: Option<Vec<u8>>,
     ) -> Effect<(), RpcStreamServerError<E, Session::Error>, R>
     where
         Session: RpcStreamSession,
     {
+        let construction = crate::effect! { retain_construction; storage: &storage, };
         let server = self.clone();
         let first = first.map(|bytes| Arc::new(Mutex::new(Some(bytes))));
         effect_scope! {
+        storage: storage, execution: execution,
         body: move |scope| {
+                    let construction = construction.clone();
                     let accepted = Arc::clone(&accepted);
                     let server = server.clone();
                     let first = first.clone();
@@ -514,32 +527,27 @@ where
                                         .close(), map: RpcStreamServerError::Transport, }, project: |_: &R| (), }
                             },
         }; effect! {
-            let __dsl_program = __dsl_program.clone(); let first = first.clone(); let server = server.clone(); let resource = __dsl_program.clone()?; {
+            let construction = construction.clone(); let __dsl_program = __dsl_program.clone(); let first = first.clone(); let server = server.clone(); let storage = construction?; let resource = __dsl_program.clone()?; {
                             let server = server.clone();
                             let first = first.clone();
                             {
-                                let __dsl_program = resource.access(Arc::clone); effect! {
-                                let __dsl_program = __dsl_program.clone(); let first = first.clone(); let server = server.clone(); let session = __dsl_program.clone()?; {
+                                let __dsl_program = resource.access(&storage, Arc::clone); effect! {
+                                let __dsl_program = __dsl_program.clone(); let first = first.clone(); let server = server.clone(); let session = __dsl_program?; {
                                 let server = server.clone();
-                                let receive = match &first {
-                                    Some(first) => match first
-                                        .lock()
+                                let receive = first.as_ref().map_or_else(|| effect_provide_some! {
+                                program: effect_map_error! {
+                                program: session
+                                .receive_frame(), map: RpcStreamServerError::Transport, }, project: |_: &R| (), }, |first| {
+                                    let bytes = first.lock()
                                         .unwrap_or_else(std::sync::PoisonError::into_inner)
-                                        .take()
-                                    {
-                                        Some(bytes) => effect_sync! { once; body: move || Some(bytes), },
-                                        None => crate::effect_from_result! { once; result: Err(
-                                            RpcStreamServerError::InputConsumed,
-                                        ), },
-                                    },
-                                    None => effect_provide_some! {
-                                        program: effect_map_error! {
-                                        program: session
-                                        .receive_frame(), map: RpcStreamServerError::Transport, }, project: |_: &R| (), },
-                                };
+                                        .take();
+                                    bytes.map_or_else(|| crate::effect_from_result! { once; result: Err(
+                                        RpcStreamServerError::InputConsumed,
+                                    ), }, |bytes| effect_sync! { once; body: move || Some(bytes), })
+                                });
                                 {
                                     let __dsl_program = receive; effect! {
-                                    let __dsl_program = __dsl_program.clone(); let server = server.clone(); let session = session.clone(); let bytes = __dsl_program.clone()?; (move || {
+                                    let __dsl_program = __dsl_program.clone(); let server = server.clone(); let session = session.clone(); let bytes = __dsl_program?; (move || {
                                     let Some(bytes) = bytes else {
                                         return crate::effect_from_result! { once; result: Err(
                                             RpcStreamServerError::Disconnected,
@@ -687,9 +695,9 @@ where
 /// Returns a lazy `Effect` with the declared success, error, and environment types.
 fn send_error<Q, C, T, E, R, Session>(
     session: Arc<Session>,
-    operation: RpcStreamOperation<Q, C, T, E>,
+    operation: impl std::borrow::Borrow<RpcStreamOperation<Q, C, T, E>>,
     call: RpcCallId,
-    error: E,
+    error: impl std::borrow::Borrow<E>,
     policy: RpcEnvelopePolicy,
 ) -> Effect<(), RpcStreamServerError<E, Session::Error>, R>
 where
@@ -700,7 +708,9 @@ where
     R: Send + Sync + 'static,
     Session: RpcStreamSession,
 {
-    let payload = match operation.error_codec().encode_ref(&error) {
+    let error: &E = std::borrow::Borrow::borrow(&error);
+    let operation: &RpcStreamOperation<Q, C, T, E> = std::borrow::Borrow::borrow(&operation);
+    let payload = match operation.error_codec().encode_ref(error) {
         Ok(payload) => payload,
         Err(issue) => {
             return crate::effect_from_result! { once; result: Err(RpcStreamServerError::ErrorSchema(issue)), };
@@ -725,6 +735,50 @@ where
     )
 }
 
+fn send_terminal<Q, C, T, E, R, Session>(
+    session: &Arc<Session>,
+    operation: &RpcStreamOperation<Q, C, T, E>,
+    call: &RpcCallId,
+    value: &T,
+    policy: RpcEnvelopePolicy,
+) -> Effect<(), RpcStreamServerError<E, Session::Error>, R>
+where
+    Q: Send + 'static,
+    C: Send + 'static,
+    T: Send + 'static,
+    E: Send + 'static,
+    R: Send + Sync + 'static,
+    Session: RpcStreamSession,
+{
+    let payload = match operation.terminal_codec().encode_ref(value) {
+        Ok(payload) => payload,
+        Err(issue) => {
+            return crate::effect_from_result! { once; result: Err(
+                RpcStreamServerError::TerminalSchema(issue),
+            ), };
+        }
+    };
+    if let Err(issue) = crate::schema::internal::parser::check_limits(&payload, &operation.limits())
+    {
+        return crate::effect_from_result! { once; result: Err(
+            RpcStreamServerError::TerminalSchema(issue),
+        ), };
+    }
+    send_envelope(
+        Arc::clone(session),
+        RpcEnvelope {
+            operation: operation.spec().id.clone(),
+            version: operation.spec().version,
+            call: call.clone(),
+            kind: RpcEnvelopeKind::StreamEnd,
+            sequence: None,
+            payload,
+            metadata: BTreeMap::new(),
+        },
+        policy,
+    )
+}
+
 ///
 /// # Type parameters
 /// - `E`: Expected application-error type. Additional bound: `Send + 'static`.
@@ -740,7 +794,7 @@ where
 /// Type: `Effect<(), RpcStreamServerError<E, Session::Error>, R>`.
 /// Returns a lazy `Effect` with the declared success, error, and environment types.
 fn send_envelope<E, R, Session>(
-    session: Arc<Session>,
+    session: impl std::borrow::Borrow<Arc<Session>>,
     envelope: RpcEnvelope,
     policy: RpcEnvelopePolicy,
 ) -> Effect<(), RpcStreamServerError<E, Session::Error>, R>
@@ -749,6 +803,7 @@ where
     R: Send + Sync + 'static,
     Session: RpcStreamSession,
 {
+    let session: &Arc<Session> = std::borrow::Borrow::borrow(&session);
     let frame = match envelope.encode(policy) {
         Ok(frame) => frame,
         Err(error) => {
@@ -816,34 +871,7 @@ where
                         policy,
                     ),
                     Ok(RpcProduced::Terminal(value)) => {
-                        let payload = match operation.terminal_codec().encode_ref(&value) {
-                            Ok(payload) => payload,
-                            Err(issue) => {
-                                return crate::effect_from_result! { once; result: Err(
-                                    RpcStreamServerError::TerminalSchema(issue),
-                                ), };
-                            }
-                        };
-                        if let Err(issue) =
-                            crate::schema::internal::parser::check_limits(&payload, &operation.limits())
-                        {
-                            return crate::effect_from_result! { once; result: Err(
-                                RpcStreamServerError::TerminalSchema(issue),
-                            ), };
-                        }
-                        send_envelope(
-                            Arc::clone(&session),
-                            RpcEnvelope {
-                                operation: operation.spec().id.clone(),
-                                version: operation.spec().version,
-                                call: call.clone(),
-                                kind: RpcEnvelopeKind::StreamEnd,
-                                sequence: None,
-                                payload,
-                                metadata: BTreeMap::new(),
-                            },
-                            policy,
-                        )
+                        send_terminal(&session, &operation, &call, &value, policy)
                     }
                     Ok(RpcProduced::Chunk(value)) => {
                         let Some(sequence) = sequence else {
@@ -881,7 +909,7 @@ where
                         let call_for_ack = call.clone();
                         {
                             let __dsl_program = send_envelope(Arc::clone(&session), frame, policy); effect! {
-                            let __dsl_program = __dsl_program.clone(); let call_for_ack = call_for_ack.clone(); let operation_for_ack = operation_for_ack.clone(); let producer_for_ack = producer_for_ack.clone(); let session_for_ack = session_for_ack.clone(); let _ = __dsl_program?; {
+                            let __dsl_program = __dsl_program.clone(); let call_for_ack = call_for_ack.clone(); let operation_for_ack = operation_for_ack.clone(); let producer_for_ack = producer_for_ack.clone(); let session_for_ack = session_for_ack.clone(); let () = __dsl_program?; {
                             let session = Arc::clone(&session_for_ack);
                             let operation = operation_for_ack.clone();
                             let producer = producer_for_ack.clone();

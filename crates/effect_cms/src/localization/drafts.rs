@@ -198,18 +198,22 @@ pub fn localized_content_drafts_from_rows<T>(
                 lang: lang.clone(),
                 description: InputBytes::default(),
                 content: InputBytes::default(),
-                content_format: InputBytes::from(trim_unicode_whitespace(options.default_content_format.as_bytes())),
+                content_format: InputBytes::from(trim_unicode_whitespace(
+                    options.default_content_format.as_bytes(),
+                )),
                 required: true,
             };
             if let Some(row) = find_localized_row_for_route_lang(rows, lang, options) {
                 if let Some(description) = options.description.as_deref() {
-                    draft.description = InputBytes::from(trim_unicode_whitespace(description(row).as_bytes()));
+                    draft.description =
+                        InputBytes::from(trim_unicode_whitespace(description(row).as_bytes()));
                 }
                 if let Some(content) = options.content.as_deref() {
                     draft.content = content(row);
                 }
                 if let Some(content_format) = options.content_format.as_deref() {
-                    draft.content_format = InputBytes::from(trim_unicode_whitespace(content_format(row).as_bytes()));
+                    draft.content_format =
+                        InputBytes::from(trim_unicode_whitespace(content_format(row).as_bytes()));
                 }
             }
             draft
@@ -238,7 +242,8 @@ pub fn localized_text_drafts_from_rows<T>(
             if let Some(row) = find_localized_row_for_route_lang(rows, lang, options)
                 && let Some(description) = options.description.as_deref()
             {
-                draft.description = InputBytes::from(trim_unicode_whitespace(description(row).as_bytes()));
+                draft.description =
+                    InputBytes::from(trim_unicode_whitespace(description(row).as_bytes()));
             }
             draft
         })

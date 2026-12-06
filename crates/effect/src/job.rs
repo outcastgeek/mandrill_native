@@ -1,11 +1,15 @@
 //! Environment-provided CPU and blocking job execution.
 
+use crate::admission::CapacityPermit;
+use crate::internal::destruction::MetadataLock;
 use crate::internal::outcome;
 use crate::internal::runtime::{self, Context, Finish, Step};
-use crate::{Cancellation, Defect, Effect, Exit, LibraryDefect};
+use crate::internal::runtime_storage::{FutureReservation, Once};
+use crate::memory::{MemoryError, SharedFrameValue};
+use crate::{Cancellation, Defect, Effect, EffectConstruction, Exit, LibraryDefect};
 use std::future::poll_fn;
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::task::{Poll, Waker};
 
 /// Variants of job action used by job.
@@ -14,15 +18,28 @@ enum JobAction {
     Lost,
 }
 
-/// Type alias for settlement action in job.
-type SettlementAction = Option<Box<dyn FnOnce() + Send>>;
+#[derive(Default)]
+struct JobSettlement {
+    callback: Option<Box<dyn FnOnce() + Send>>,
+    permit: Option<CapacityPermit>,
+}
+
+impl JobSettlement {
+    fn finish(self) {
+        if let Some(callback) = self.callback {
+            callback();
+        }
+        drop(self.permit);
+    }
+}
+
 /// Type alias for action in job.
-type Action = Box<dyn FnOnce(JobAction, SettlementAction) + Send>;
+type Action = Once<(JobAction, JobSettlement), ()>;
 /// Typed pending job used by job.
 struct PendingJob {
     cancellation: Cancellation,
     action: Action,
-    settlement: Option<Box<dyn FnOnce() + Send>>,
+    settlement: JobSettlement,
 }
 
 /// An owned synchronous job with typed completion retained by Effect.
@@ -44,10 +61,15 @@ impl ScheduledJob {
     ///
     /// # Returns
     /// Type: `Result<(), Defect>`.
+    ///
+    /// # Errors
+    /// Returns a defect for an unwind at the worker boundary, such as notification or destruction of an unobserved outcome. An already published Effect outcome is unchanged.
     pub fn run(mut self) -> Result<(), Defect> {
         catch_unwind(AssertUnwindSafe(|| {
             if let Some(pending) = self.pending.take() {
-                (pending.action)(JobAction::Run(pending.cancellation), pending.settlement);
+                pending
+                    .action
+                    .call((JobAction::Run(pending.cancellation), pending.settlement));
             }
         }))
         .map_err(Defect::from_panic)
@@ -62,13 +84,20 @@ impl ScheduledJob {
     /// Type: `Self`.
     pub fn on_settled(mut self, action: impl FnOnce() + Send + 'static) -> Self {
         if let Some(pending) = &mut self.pending {
-            let previous = pending.settlement.take();
-            pending.settlement = Some(Box::new(move || {
+            let previous = pending.settlement.callback.take();
+            pending.settlement.callback = Some(Box::new(move || {
                 if let Some(previous) = previous {
                     previous();
                 }
                 action();
             }));
+        }
+        self
+    }
+
+    pub(crate) fn with_permit(mut self, permit: CapacityPermit) -> Self {
+        if let Some(pending) = &mut self.pending {
+            pending.settlement.permit = Some(permit);
         }
         self
     }
@@ -85,17 +114,25 @@ impl ScheduledJob {
     }
 
     /// Retire requested queued work without starting its user callback. If no
-    /// request exists, return the still-owned job to its provider unchanged.
-    /// Ok carries the same worker-boundary diagnostic as run. Err retains a job
-    /// whose cancellation has not been requested.
+    /// request exists, leave the still-owned job unchanged.
+    /// Some carries the same worker-boundary diagnostic as run and leaves this
+    /// guard empty. None retains a job whose cancellation was not requested.
     ///
     /// # Returns
-    /// Type: `Result<Result<(), Defect>, Self>`.
-    pub fn cancel_before_start(self) -> Result<Result<(), Defect>, Self> {
+    /// Type: `Option<Result<(), Defect>>`.
+    ///
+    /// # Errors
+    /// On cancellation, the inner result reports any worker-boundary defect.
+    pub fn cancel_before_start(&mut self) -> Option<Result<(), Defect>> {
         if self.is_cancelled() {
-            Ok(self.run())
+            Some(
+                Self {
+                    pending: self.pending.take(),
+                }
+                .run(),
+            )
         } else {
-            Err(self)
+            None
         }
     }
 }
@@ -108,9 +145,11 @@ impl Drop for ScheduledJob {
         if let Some(pending) = self.pending.take() {
             // The loss outcome commits before notification. Drop has no result
             // channel for a panicking wake or unobserved payload destructor.
-            let _ = catch_unwind(AssertUnwindSafe(|| {
-                (pending.action)(JobAction::Lost, pending.settlement)
-            }));
+            if let Err(payload) = catch_unwind(AssertUnwindSafe(|| {
+                pending.action.call((JobAction::Lost, pending.settlement))
+            })) {
+                crate::defect::retire_panic_payload(payload);
+            }
         }
     }
 }
@@ -121,7 +160,7 @@ impl Drop for ScheduledJob {
 /// completion. Ok transfers ownership until run/cancel-before-start/drop. Err
 /// rejects without starting and drops the job before returning. Admission and
 /// actual worker limits are explicit provider policy. No fallback pool exists.
-/// Queued cancellation may use cancel_before_start; running callbacks receive
+/// Queued cancellation may use `cancel_before_start`; running callbacks receive
 /// cooperative cancellation and must return before Effect publishes settlement.
 pub trait CpuExecutor: Send + Sync + 'static {
     /// # Parameters
@@ -129,6 +168,9 @@ pub trait CpuExecutor: Send + Sync + 'static {
     ///
     /// # Returns
     /// Type: `Result<(), Defect>`.
+    ///
+    /// # Errors
+    /// Returns the provider's submission defect when admission is refused; the rejected job must be dropped without starting its callback.
     fn submit(&self, job: ScheduledJob) -> Result<(), Defect>;
 }
 
@@ -141,8 +183,10 @@ pub trait HasCpuExecutor {
     fn cpu_executor(&self) -> &Self::Executor;
 }
 
-/// Blocking jobs have the same ownership/admission contract as CpuExecutor,
-/// with a separately selected provider and capacity policy in R. Providers must
+/// Blocking jobs have the same ownership/admission contract as `CpuExecutor`,
+/// with a separately selected provider and capacity policy in R.
+///
+/// Providers must
 /// not occupy async poll workers or hold CPU admission while waiting for I/O.
 pub trait BlockingExecutor: Send + Sync + 'static {
     /// # Parameters
@@ -150,6 +194,9 @@ pub trait BlockingExecutor: Send + Sync + 'static {
     ///
     /// # Returns
     /// Type: `Result<(), Defect>`.
+    ///
+    /// # Errors
+    /// Returns the provider's submission defect when admission is refused; the rejected job must be dropped without starting its callback.
     fn submit(&self, job: ScheduledJob) -> Result<(), Defect>;
 }
 
@@ -217,7 +264,7 @@ impl<R: HasBlockingExecutor> Capability<R> for Blocking {
 /// - `A`: Application value type.
 /// - `E`: Domain-error type.
 struct Completion<A, E> {
-    state: Mutex<CompletionState<A, E>>,
+    state: MetadataLock<CompletionState<A, E>>,
 }
 /// Typed completion state used by job.
 ///
@@ -228,7 +275,29 @@ struct CompletionState<A, E> {
     outcome: Option<Exit<A, E>>,
     waiter: Option<Waker>,
 }
+
+enum CompletionOwner<A: Send + 'static, E: Send + 'static> {
+    Ordinary(Arc<Completion<A, E>>),
+    Stored(SharedFrameValue<Completion<A, E>>),
+}
+
+impl<A: Send + 'static, E: Send + 'static> CompletionOwner<A, E> {
+    fn value(&self) -> &Completion<A, E> {
+        match self {
+            Self::Ordinary(value) => value,
+            Self::Stored(value) => value.value(),
+        }
+    }
+}
 impl<A, E> Completion<A, E> {
+    const fn new() -> Self {
+        Self {
+            state: MetadataLock::new(CompletionState {
+                outcome: None,
+                waiter: None,
+            }),
+        }
+    }
     ///
     /// # Type parameters
     /// - `A`: Success or application-value type.
@@ -241,10 +310,7 @@ impl<A, E> Completion<A, E> {
     /// Type: `()`.
     fn publish(&self, outcome: Exit<A, E>) {
         let waiter = {
-            let mut state = self
-                .state
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut state = self.state.lock();
             state.outcome = Some(outcome);
             state.waiter.take()
         };
@@ -264,21 +330,26 @@ impl<A, E> Completion<A, E> {
     /// Returns `Exit<A, E>`.
     async fn wait(&self) -> Exit<A, E> {
         poll_fn(|cx| {
-            let mut state = self
-                .state
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if let Some(outcome) = state.outcome.take() {
-                return Poll::Ready(outcome);
-            }
-            if !state
-                .waiter
-                .as_ref()
-                .is_some_and(|waker| waker.will_wake(cx.waker()))
             {
-                state.waiter = Some(cx.waker().clone());
+                let mut state = self.state.lock();
+                if let Some(outcome) = state.outcome.take() {
+                    return Poll::Ready(outcome);
+                }
+                if state
+                    .waiter
+                    .as_ref()
+                    .is_some_and(|waiter| waiter.will_wake(cx.waker()))
+                {
+                    return Poll::Pending;
+                }
             }
-            Poll::Pending
+            let waiter = cx.waker().clone();
+            let (result, retired) = self.state.with(|state| match state.outcome.take() {
+                Some(outcome) => (Poll::Ready(outcome), Some(waiter)),
+                None => (Poll::Pending, state.waiter.replace(waiter)),
+            });
+            drop(retired);
+            result
         })
         .await
     }
@@ -294,8 +365,10 @@ impl Drop for Owner {
     /// # Returns
     /// Type: `()`.
     fn drop(&mut self) {
-        if !self.settled {
-            let _ = catch_unwind(AssertUnwindSafe(|| self.cancellation.request()));
+        if !self.settled
+            && let Err(payload) = catch_unwind(AssertUnwindSafe(|| self.cancellation.request()))
+        {
+            crate::defect::retire_panic_payload(payload);
         }
         self.cancellation.unlink();
     }
@@ -320,6 +393,65 @@ fn discarded<A, E>(callback: impl Send, primary: Exit<A, E>) -> Exit<A, E> {
     }
 }
 
+#[cfg(test)]
+mod settlement_tests {
+    use super::*;
+    use crate::telemetry::counted_test_allocations;
+    use crate::{
+        AdmissionCapacity, DiagnosticCapacity, DiagnosticOverflow, Diagnostics, ProviderAdmission,
+    };
+    use std::num::NonZeroUsize;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[test]
+    fn provider_attaches_a_job_permit_without_allocating() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let provider = ProviderAdmission::new(AdmissionCapacity::Bounded(NonZeroUsize::MIN));
+        let callbacks = Arc::new(AtomicUsize::new(0));
+        let settled = Arc::new(AtomicUsize::new(0));
+        for run in [true, false] {
+            let permit = provider.admit().map_err(|_| "provider admission refused")?;
+            let published = provider.try_clone()?;
+            let completions = Arc::clone(&settled);
+            let settling = provider.try_clone()?;
+            let calls = Arc::clone(&callbacks);
+            let job = ScheduledJob {
+                pending: Some(PendingJob {
+                    cancellation: Cancellation::try_new()?,
+                    action: Once::system(
+                        move |(action, settlement): (JobAction, JobSettlement)| {
+                            assert_eq!(matches!(action, JobAction::Run(_)), run);
+                            settlement.finish();
+                            assert_eq!(published.active(), 0);
+                            completions.fetch_add(1, Ordering::SeqCst);
+                        },
+                    ),
+                    settlement: JobSettlement::default(),
+                }),
+            }
+            .on_settled(move || {
+                assert_eq!(settling.active(), 1);
+                calls.fetch_add(1, Ordering::SeqCst);
+            });
+            let diagnostics = Diagnostics::new(
+                DiagnosticCapacity::Unbounded,
+                DiagnosticOverflow::DiscardOldest,
+            );
+            let (job, allocations) = counted_test_allocations(|| permit.job(job, diagnostics));
+            assert_eq!(allocations, 0);
+            if run {
+                job.run();
+            } else {
+                drop(job);
+            }
+            assert_eq!(provider.active(), 0);
+        }
+        assert_eq!(callbacks.load(Ordering::SeqCst), 2);
+        assert_eq!(settled.load(Ordering::SeqCst), 2);
+        Ok(())
+    }
+}
+
 ///
 /// # Type parameters
 /// - `A`: Successful application-value type. Additional bound: `Send + 'static`.
@@ -338,9 +470,10 @@ fn discarded<A, E>(callback: impl Send, primary: Exit<A, E>) -> Exit<A, E> {
 /// Returns `Step`.
 fn dispatch<A, E, R, C>(
     env: Arc<R>,
-    context: Context,
+    context: impl std::borrow::Borrow<Context>,
     finish: Finish<A, E>,
     callback: impl FnOnce(Cancellation) -> Exit<A, E> + Send + 'static,
+    captured: Option<OrdinaryJobContext>,
 ) -> Step
 where
     A: Send + 'static,
@@ -348,79 +481,265 @@ where
     R: Send + Sync + 'static,
     C: Capability<R>,
 {
-    let completion = Arc::new(Completion {
-        state: Mutex::new(CompletionState {
-            outcome: None,
-            waiter: None,
-        }),
-    });
-    let completed = Arc::clone(&completion);
-    // Accepted jobs retain their provider environment even if their awaiting
-    // interpreter is abandoned. No second provider configuration is introduced.
-    let job_env = Arc::clone(&env);
-    // Re-enter native context on the provider worker, rather than carrying a
-    // thread-local guard across submission or awaiting the completion future.
-    let instrumentation = context.instrumentation.clone();
-    let native_trace = context.trace.clone();
-    let mut owner = Owner {
-        cancellation: context.cancellation.child(),
+    let context: &Context = std::borrow::Borrow::borrow(&context);
+    if context.frames().is_some() {
+        return dispatch_stored::<A, E, R, C, _>(env, context, finish, None, || Ok(Some(callback)));
+    }
+    let captured = match captured {
+        Some(captured) => captured,
+        None => match OrdinaryJobContext::capture(context) {
+            Ok(captured) => captured,
+            Err(error) => return runtime::finish(finish, Exit::Die(Defect::from(error))),
+        },
+    };
+    let completion = Arc::new(Completion::new());
+    let completed = CompletionOwner::Ordinary(Arc::clone(&completion));
+    let OrdinaryJobContext {
+        captured,
+        cancellation,
+        worker_cancellation,
+    } = captured;
+    let owner = Owner {
+        cancellation,
         settled: false,
     };
-    let job = ScheduledJob {
-        pending: Some(PendingJob {
-            cancellation: owner.cancellation.clone(),
-            settlement: None,
-            action: Box::new(move |action, settlement| {
-                let outcome = match action {
-                    JobAction::Run(cancellation) if cancellation.is_requested() => {
-                        discarded(callback, Exit::Interrupted)
-                    }
-                    JobAction::Run(cancellation) => catch_unwind(AssertUnwindSafe(|| {
-                        let _guard = instrumentation
-                            .as_ref()
-                            .map(|hook| hook.enter(&native_trace));
-                        callback(cancellation)
-                    }))
-                    .unwrap_or_else(|panic| Exit::Die(Defect::from_panic(panic))),
-                    JobAction::Lost => discarded(
-                        callback,
-                        Exit::Die(Defect::from(LibraryDefect::ScheduledJobDropped)),
-                    ),
-                };
-                let outcome = discarded(job_env, outcome);
-                let outcome = match settlement {
-                    Some(settlement) => match catch_unwind(AssertUnwindSafe(settlement)) {
-                        Ok(()) => outcome,
-                        Err(panic) => {
-                            outcome::append_cleanup(outcome, Exit::Die(Defect::from_panic(panic)))
-                        }
-                    },
-                    None => outcome,
-                };
-                completed.publish(outcome);
-            }),
-        }),
-    };
-    let submission = match catch_unwind(AssertUnwindSafe(|| C::submit(&env, job))) {
-        Ok(result) => result,
-        Err(panic) => Err(Defect::from_panic(panic)),
-    };
+    let action = Once::system(job_action(callback, Arc::clone(&env), captured, completed));
+    let submission = submit::<R, C>(&env, worker_cancellation, action);
     Step::suspended(Box::pin(async move {
-        // Always await accepted work, including after a running callback receives
-        // cancellation. Rejection/panic also waits for capture destruction.
-        let completed = completion.wait().await;
-        owner.settled = true;
-        drop(owner);
-        let result = match submission {
-            Ok(()) => completed,
-            Err(defect) => {
-                let failures = outcome::failures(completed);
-                outcome::append_failures(Exit::Die(defect), failures)
-            }
-        };
-        drop(env); // Keep the current environment/provider alive through settlement.
+        let result = wait_for_job(
+            env,
+            CompletionOwner::Ordinary(completion),
+            owner,
+            submission,
+        )
+        .await;
         runtime::finish(finish, result)
     }))
+}
+
+fn dispatch_stored<A, E, R, C, F>(
+    env: Arc<R>,
+    context: &Context,
+    finish: Finish<A, E>,
+    on_capacity: Option<fn(MemoryError) -> E>,
+    claim: impl FnOnce() -> Result<Option<F>, MemoryError>,
+) -> Step
+where
+    A: Send + 'static,
+    E: Send + 'static,
+    R: Send + Sync + 'static,
+    C: Capability<R>,
+    F: FnOnce(Cancellation) -> Exit<A, E> + Send + 'static,
+{
+    let refuse = |finish: Finish<A, E>, error| {
+        finish
+            .call(runtime::frame_capacity_failure(on_capacity, error))
+            .unwrap_or(Step::Done)
+    };
+    let admitted = (|| {
+        let captured = JobContext::capture(context)?;
+        let pool = context.frames().ok_or(MemoryError::MissingRuntimeStorage)?;
+        let action = pool.reserve()?;
+        let future = FutureReservation::reserve(pool)?;
+        let completion = pool.reserve()?.initialize_shared(Completion::new());
+        let completed = completion.try_clone()?;
+        let cancellation = context.reserve_linked_cancellation()?;
+        let worker_cancellation = cancellation.try_clone()?;
+        Ok::<_, MemoryError>((
+            action,
+            future,
+            completion,
+            completed,
+            cancellation,
+            worker_cancellation,
+            captured,
+        ))
+    })();
+    let (action, future, completion, completed, cancellation, worker_cancellation, captured) =
+        match admitted {
+            Ok(admitted) => admitted,
+            Err(error) => return refuse(finish, error),
+        };
+    let callback = match claim() {
+        Ok(Some(callback)) => callback,
+        Ok(None) => {
+            return future.complete(Exit::Die(LibraryDefect::JobCallbackConsumed.into()), finish);
+        }
+        Err(error) => return refuse(finish, error),
+    };
+    let action = Once::prepared(
+        action,
+        job_action(
+            callback,
+            Arc::clone(&env),
+            captured,
+            CompletionOwner::Stored(completed),
+        ),
+    );
+    let owner = Owner {
+        cancellation,
+        settled: false,
+    };
+    let submission = submit::<R, C>(&env, worker_cancellation, action);
+    future.start(
+        move || wait_for_job(env, CompletionOwner::Stored(completion), owner, submission),
+        finish,
+    )
+}
+
+fn dispatch_once<A, E, R, C, F>(
+    env: Arc<R>,
+    context: Context,
+    finish: Finish<A, E>,
+    take: impl FnOnce() -> Option<F>,
+) -> Step
+where
+    A: Send + 'static,
+    E: Send + 'static,
+    R: Send + Sync + 'static,
+    C: Capability<R>,
+    F: FnOnce(Cancellation) -> Exit<A, E> + Send + 'static,
+{
+    if context.frames().is_some() {
+        return dispatch_stored::<A, E, R, C, _>(env, &context, finish, None, || Ok(take()));
+    }
+    let captured = match OrdinaryJobContext::capture(&context) {
+        Ok(captured) => captured,
+        Err(error) => return runtime::finish(finish, Exit::Die(Defect::from(error))),
+    };
+    match take() {
+        Some(callback) => dispatch::<A, E, R, C>(env, context, finish, callback, Some(captured)),
+        None => runtime::finish(finish, Exit::Die(LibraryDefect::JobCallbackConsumed.into())),
+    }
+}
+
+struct OrdinaryJobContext {
+    captured: JobContext,
+    cancellation: Cancellation,
+    worker_cancellation: Cancellation,
+}
+impl OrdinaryJobContext {
+    fn capture(context: &Context) -> Result<Self, MemoryError> {
+        let captured = JobContext::capture(context)?;
+        let cancellation = context.cancellation.try_child()?;
+        let worker_cancellation = cancellation.try_clone()?;
+        Ok(Self {
+            captured,
+            cancellation,
+            worker_cancellation,
+        })
+    }
+}
+
+struct JobContext {
+    trace: crate::TraceContext,
+    instrumentation: Option<runtime::OwnedPollInstrumentation>,
+}
+impl JobContext {
+    fn capture(context: &Context) -> Result<Self, MemoryError> {
+        Ok(Self {
+            trace: context.trace.try_clone()?,
+            instrumentation: context
+                .instrumentation
+                .as_ref()
+                .map(runtime::OwnedPollInstrumentation::try_capture)
+                .transpose()?,
+        })
+    }
+}
+
+fn job_action<A, E, R, F>(
+    callback: F,
+    job_env: Arc<R>,
+    captured: JobContext,
+    completed: CompletionOwner<A, E>,
+) -> impl FnOnce((JobAction, JobSettlement)) + Send + 'static + use<A, E, R, F>
+where
+    A: Send + 'static,
+    E: Send + 'static,
+    R: Send + Sync + 'static,
+    F: FnOnce(Cancellation) -> Exit<A, E> + Send + 'static,
+{
+    // Accepted jobs retain their provider environment even if their awaiting
+    // interpreter is abandoned. No second provider configuration is introduced.
+    // Re-enter native context on the provider worker, rather than carrying a
+    // thread-local guard across submission or awaiting the completion future.
+    let JobContext {
+        trace: native_trace,
+        instrumentation,
+    } = captured;
+    move |(action, settlement)| {
+        let outcome = match action {
+            JobAction::Run(cancellation) if cancellation.is_requested() => {
+                discarded(callback, Exit::Interrupted)
+            }
+            JobAction::Run(cancellation) => {
+                catch_unwind(AssertUnwindSafe(|| match &instrumentation {
+                    Some(hook) => hook
+                        .with_scope(&native_trace, || callback(cancellation))
+                        .unwrap_or_else(Exit::Die),
+                    None => callback(cancellation),
+                }))
+                .unwrap_or_else(|panic| Exit::Die(Defect::from_panic(panic)))
+            }
+            JobAction::Lost => discarded(
+                callback,
+                Exit::Die(Defect::from(LibraryDefect::ScheduledJobDropped)),
+            ),
+        };
+        let outcome = discarded(job_env, outcome);
+        let outcome = match catch_unwind(AssertUnwindSafe(|| settlement.finish())) {
+            Ok(()) => outcome,
+            Err(panic) => outcome::append_cleanup(outcome, Exit::Die(Defect::from_panic(panic))),
+        };
+        completed.value().publish(outcome);
+    }
+}
+
+fn submit<R, C: Capability<R>>(
+    env: &R,
+    cancellation: Cancellation,
+    action: Action,
+) -> Result<(), Defect> {
+    let job = ScheduledJob {
+        pending: Some(PendingJob {
+            cancellation,
+            settlement: JobSettlement::default(),
+            action,
+        }),
+    };
+    match catch_unwind(AssertUnwindSafe(|| C::submit(env, job))) {
+        Ok(result) => result,
+        Err(panic) => Err(Defect::from_panic(panic)),
+    }
+}
+
+async fn wait_for_job<A: Send + 'static, E: Send + 'static, R: Send + Sync + 'static>(
+    env: Arc<R>,
+    completion: CompletionOwner<A, E>,
+    mut owner: Owner,
+    submission: Result<(), Defect>,
+) -> Exit<A, E> {
+    // Always await accepted work, including after a running callback receives
+    // cancellation. Rejection/panic also waits for capture destruction.
+    let completed = completion.value().wait().await;
+    owner.settled = true;
+    drop(owner);
+    let result = match submission {
+        Ok(()) => completed,
+        Err(defect) => match completed {
+            Exit::FinalizationFailed(mut details) => {
+                details.primary = crate::PrimaryOutcome::Defected(defect);
+                Exit::FinalizationFailed(details)
+            }
+            other @ (Exit::Success(_) | Exit::Fail(_) | Exit::Die(_) | Exit::Interrupted) => {
+                drop(other);
+                Exit::Die(defect)
+            }
+        },
+    };
+    drop(env); // Keep the current environment/provider alive through settlement.
+    result
 }
 
 ///
@@ -448,9 +767,13 @@ where
     let callback = Arc::new(callback);
     Effect::new(move |env, context, finish| {
         let callback = Arc::clone(&callback);
-        dispatch::<A, E, R, C>(env, context, finish, move |cancellation| {
-            callback(cancellation)
-        })
+        dispatch::<A, E, R, C>(
+            env,
+            context,
+            finish,
+            move |cancellation| callback(cancellation),
+            None,
+        )
     })
 }
 
@@ -476,19 +799,34 @@ where
     R: Send + Sync + 'static,
     C: Capability<R>,
 {
-    let callback = Mutex::new(Some(callback));
+    let callback = MetadataLock::new(Some(callback));
     Effect::new(move |env, context, finish| {
-        let callback = callback
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .take();
-        match callback {
-            Some(callback) => dispatch::<A, E, R, C>(env, context, finish, callback),
-            None => runtime::finish(
-                finish,
-                Exit::Die(Defect::from(LibraryDefect::JobCallbackConsumed)),
-            ),
-        }
+        dispatch_once::<A, E, R, C, _>(env, context, finish, || callback.with(Option::take))
+    })
+}
+
+fn try_once_stored<A, E, R, C, X>(
+    storage: &EffectConstruction<R, E>,
+    callback: impl FnOnce(Cancellation) -> Result<A, X> + Send + 'static,
+    on_error: impl FnOnce(X) -> E + Send + 'static,
+) -> Effect<A, E, R>
+where
+    A: Send + 'static,
+    E: Send + 'static,
+    R: Send + Sync + 'static,
+    C: Capability<R>,
+{
+    let capture = MetadataLock::new(Some((callback, on_error)));
+    let on_capacity = storage.on_capacity;
+    Effect::new_in(storage, move |env, context, finish| {
+        dispatch_stored::<A, E, R, C, _>(env, &context, finish, Some(on_capacity), || {
+            Ok(capture.with(Option::take).map(|(callback, on_error)| {
+                move |cancel| match callback(cancel) {
+                    Ok(value) => Exit::Success(value),
+                    Err(error) => Exit::Fail(on_error(error)),
+                }
+            }))
+        })
     })
 }
 
@@ -538,7 +876,7 @@ where
         })
     }
     /// Consume an owned, potentially non-Sync callback once. Reuse reports
-    /// JobCallbackConsumed; pre-cancelled execution does not consume it.
+    /// `JobCallbackConsumed`; pre-cancelled execution does not consume it.
     ///
     /// # Type parameters
     /// - `E`: Domain-error type.
@@ -575,6 +913,15 @@ where
             Ok(value) => Exit::Success(value),
             Err(error) => Exit::Fail(on_error(error)),
         })
+    }
+
+    /// Admit the worker controls before claiming a one-use CPU callback.
+    pub fn try_cpu_once_with_storage<X>(
+        storage: &EffectConstruction<R, E>,
+        callback: impl FnOnce(Cancellation) -> Result<A, X> + Send + 'static,
+        on_error: impl FnOnce(X) -> E + Send + 'static,
+    ) -> Self {
+        try_once_stored::<A, E, R, Cpu, X>(storage, callback, on_error)
     }
 }
 
@@ -622,6 +969,37 @@ where
             Err(error) => Exit::Fail(on_error(error)),
         })
     }
+
+    /// Retain a reusable blocking callback and preadmit its interpreter and worker controls.
+    pub fn try_blocking_with_storage<X>(
+        storage: &EffectConstruction<R, E>,
+        callback: impl Fn(Cancellation) -> Result<A, X> + Send + Sync + 'static,
+        on_error: impl Fn(X) -> E + Send + Sync + 'static,
+    ) -> Self {
+        let retained = match storage.capture((callback, on_error)) {
+            Ok(retained) => retained,
+            Err(error) => return Self::construction_refused(storage, error),
+        };
+        let on_capacity = storage.on_capacity;
+        Self::new_in(storage, move |env, context, finish| {
+            dispatch_stored::<A, E, R, Blocking, _>(
+                env,
+                &context,
+                finish,
+                Some(on_capacity),
+                || {
+                    let retained = retained.try_clone()?;
+                    Ok(Some(move |cancel| {
+                        let (callback, on_error) = retained.value();
+                        match callback(cancel) {
+                            Ok(value) => Exit::Success(value),
+                            Err(error) => Exit::Fail(on_error(error)),
+                        }
+                    }))
+                },
+            )
+        })
+    }
     /// Move owned input/captures without imposing Clone or Sync. A new recipe
     /// constructed inside each effect! run can consume a fresh callback.
     ///
@@ -661,6 +1039,15 @@ where
             Err(error) => Exit::Fail(on_error(error)),
         })
     }
+
+    /// Claim a one-use synchronous callback only after its worker controls are admitted.
+    pub fn try_blocking_once_with_storage<X>(
+        storage: &EffectConstruction<R, E>,
+        callback: impl FnOnce(Cancellation) -> Result<A, X> + Send + 'static,
+        on_error: impl FnOnce(X) -> E + Send + 'static,
+    ) -> Self {
+        try_once_stored::<A, E, R, Blocking, X>(storage, callback, on_error)
+    }
 }
 
 impl<A: Send + 'static, E: Send + 'static, R: HasCpuExecutor + Send + Sync + 'static>
@@ -685,10 +1072,17 @@ impl<A: Send + 'static, E: Send + 'static, R: HasCpuExecutor + Send + Sync + 'st
         let callback = Arc::new(callback);
         Self::new(move |env, context, finish| {
             let callback = Arc::clone(&callback);
-            let trace = context.trace.clone();
-            dispatch::<A, E, R, Cpu>(env, context, finish, move |cancel| {
-                Exit::Success(callback(cancel, trace))
-            })
+            let trace = match context.trace.try_clone() {
+                Ok(trace) => trace,
+                Err(error) => return runtime::finish(finish, Exit::Die(Defect::from(error))),
+            };
+            dispatch::<A, E, R, Cpu>(
+                env,
+                context,
+                finish,
+                move |cancel| Exit::Success(callback(cancel, trace)),
+                None,
+            )
         })
     }
     /// Submit CPU work with the current trace context attached.
@@ -714,13 +1108,20 @@ impl<A: Send + 'static, E: Send + 'static, R: HasCpuExecutor + Send + Sync + 'st
         Self::new(move |env, context, finish| {
             let callback = Arc::clone(&callback);
             let on_error = Arc::clone(&on_error);
-            let trace = context.trace.clone();
-            dispatch::<A, E, R, Cpu>(env, context, finish, move |cancel| {
-                match callback(cancel, trace) {
+            let trace = match context.trace.try_clone() {
+                Ok(trace) => trace,
+                Err(error) => return runtime::finish(finish, Exit::Die(Defect::from(error))),
+            };
+            dispatch::<A, E, R, Cpu>(
+                env,
+                context,
+                finish,
+                move |cancel| match callback(cancel, trace) {
                     Ok(value) => Exit::Success(value),
                     Err(error) => Exit::Fail(on_error(error)),
-                }
-            })
+                },
+                None,
+            )
         })
     }
     /// Submit one owned CPU callback with its trace context.
@@ -738,24 +1139,17 @@ impl<A: Send + 'static, E: Send + 'static, R: HasCpuExecutor + Send + Sync + 'st
     pub fn cpu_once_with_context(
         callback: impl FnOnce(Cancellation, crate::TraceContext) -> A + Send + 'static,
     ) -> Self {
-        let candidate = Mutex::new(Some(callback));
+        let candidate = MetadataLock::new(Some(callback));
         Self::new(move |env, context, finish| {
-            let candidate = candidate
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .take();
-            match candidate {
-                Some(callback) => {
-                    let trace = context.trace.clone();
-                    dispatch::<A, E, R, Cpu>(env, context, finish, move |cancel| {
-                        Exit::Success(callback(cancel, trace))
-                    })
-                }
-                None => runtime::finish(
-                    finish,
-                    Exit::Die(Defect::from(LibraryDefect::JobCallbackConsumed)),
-                ),
-            }
+            let trace = match context.trace.try_clone() {
+                Ok(trace) => trace,
+                Err(error) => return runtime::finish(finish, Exit::Die(Defect::from(error))),
+            };
+            dispatch_once::<A, E, R, Cpu, _>(env, context, finish, || {
+                candidate
+                    .with(Option::take)
+                    .map(|callback| move |cancel| Exit::Success(callback(cancel, trace)))
+            })
         })
     }
 }
@@ -780,10 +1174,17 @@ impl<A: Send + 'static, E: Send + 'static, R: HasBlockingExecutor + Send + Sync 
         let callback = Arc::new(callback);
         Self::new(move |env, context, finish| {
             let callback = Arc::clone(&callback);
-            let trace = context.trace.clone();
-            dispatch::<A, E, R, Blocking>(env, context, finish, move |cancel| {
-                Exit::Success(callback(cancel, trace))
-            })
+            let trace = match context.trace.try_clone() {
+                Ok(trace) => trace,
+                Err(error) => return runtime::finish(finish, Exit::Die(Defect::from(error))),
+            };
+            dispatch::<A, E, R, Blocking>(
+                env,
+                context,
+                finish,
+                move |cancel| Exit::Success(callback(cancel, trace)),
+                None,
+            )
         })
     }
     /// Submit fallible blocking work with the current trace context.
@@ -809,13 +1210,20 @@ impl<A: Send + 'static, E: Send + 'static, R: HasBlockingExecutor + Send + Sync 
         Self::new(move |env, context, finish| {
             let callback = Arc::clone(&callback);
             let on_error = Arc::clone(&on_error);
-            let trace = context.trace.clone();
-            dispatch::<A, E, R, Blocking>(env, context, finish, move |cancel| {
-                match callback(cancel, trace) {
+            let trace = match context.trace.try_clone() {
+                Ok(trace) => trace,
+                Err(error) => return runtime::finish(finish, Exit::Die(Defect::from(error))),
+            };
+            dispatch::<A, E, R, Blocking>(
+                env,
+                context,
+                finish,
+                move |cancel| match callback(cancel, trace) {
                     Ok(value) => Exit::Success(value),
                     Err(error) => Exit::Fail(on_error(error)),
-                }
-            })
+                },
+                None,
+            )
         })
     }
     /// Submit one owned blocking callback with its trace context.
@@ -833,24 +1241,17 @@ impl<A: Send + 'static, E: Send + 'static, R: HasBlockingExecutor + Send + Sync 
     pub fn blocking_once_with_context(
         callback: impl FnOnce(Cancellation, crate::TraceContext) -> A + Send + 'static,
     ) -> Self {
-        let candidate = Mutex::new(Some(callback));
+        let candidate = MetadataLock::new(Some(callback));
         Self::new(move |env, context, finish| {
-            let candidate = candidate
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .take();
-            match candidate {
-                Some(callback) => {
-                    let trace = context.trace.clone();
-                    dispatch::<A, E, R, Blocking>(env, context, finish, move |cancel| {
-                        Exit::Success(callback(cancel, trace))
-                    })
-                }
-                None => runtime::finish(
-                    finish,
-                    Exit::Die(Defect::from(LibraryDefect::JobCallbackConsumed)),
-                ),
-            }
+            let trace = match context.trace.try_clone() {
+                Ok(trace) => trace,
+                Err(error) => return runtime::finish(finish, Exit::Die(Defect::from(error))),
+            };
+            dispatch_once::<A, E, R, Blocking, _>(env, context, finish, || {
+                candidate
+                    .with(Option::take)
+                    .map(|callback| move |cancel| Exit::Success(callback(cancel, trace)))
+            })
         })
     }
 }

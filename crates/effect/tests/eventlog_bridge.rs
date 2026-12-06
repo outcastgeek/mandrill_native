@@ -41,6 +41,7 @@ impl HasAtomicProjectionStore<usize> for Environment {
 }
 
 #[test]
+/// Verify journal append drives projections and notifications while retaining journal authority.
 fn append_projects_and_notifies_without_moving_authority_from_journal() -> Result<(), String> {
     let limit = NonZeroUsize::MIN.saturating_add(1);
     let environment = Arc::new(Environment {
@@ -125,10 +126,15 @@ fn append_projects_and_notifies_without_moving_authority_from_journal() -> Resul
         matches!(projected, Exit::Success(ProjectionAdvance::Advanced { snapshot, .. }) if *snapshot.state == 1 && snapshot.checkpoint.value() == 1)
     );
 
-    let observation = EventObservation::new(registry.clone(), {
-        let invalidation = invalidation.clone();
-        move |_| vec![invalidation.clone()]
-    });
+    let observation = EventObservation::new(
+        registry
+            .try_clone()
+            .map_err(|error| format!("invalidation owner: {error:?}"))?,
+        {
+            let invalidation = invalidation.clone();
+            move |_| vec![invalidation.clone()]
+        },
+    );
     let observed = block_on(
         observation
             .reconcile(stream.clone(), JournalCursor::new(0), limit)

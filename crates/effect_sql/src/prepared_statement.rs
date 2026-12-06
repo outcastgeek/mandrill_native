@@ -5,7 +5,8 @@ use crate::{
     statement::MaterializationCharge,
 };
 use effect::memory::{
-    Admission, Buffer, Bytes, CapacityUnit, FixedVector, MemoryError, PreparedMemory, RegionId, SlotPool, Text,
+    Admission, Buffer, Bytes, CapacityUnit, FixedVector, MemoryError, PreparedMemory, RegionId,
+    SlotPool, Text,
 };
 use sqlx::Arguments;
 use std::ops::Range;
@@ -25,7 +26,10 @@ pub struct PreparedSqlStatementCapacity {
 }
 impl PreparedSqlStatementCapacity {
     /// Region slots, descriptors and payload bytes; excludes allocator overhead,
-    /// alignment rounding, outer Arc controls and native materialization.
+    /// alignment rounding, outer `Arc` controls and native materialization.
+    ///
+    /// # Errors
+    /// Returns a memory error if a binding layout or combined storage byte count overflows.
     pub fn demand(self) -> Result<Bytes, MemoryError> {
         let descriptors = std::alloc::Layout::array::<Binding>(self.bindings)
             .map_err(|_| MemoryError::InvalidLayout)?;
@@ -40,7 +44,10 @@ impl PreparedSqlStatementCapacity {
 #[derive(Clone, Copy, Debug)]
 pub enum PreparedSqlStatementError {
     /// Actual backing or arithmetic refusal.
-    Memory(MemoryError),
+    Memory(
+        /// Reason prepared statement construction could not proceed.
+        MemoryError,
+    ),
     /// Empty or NUL-containing identifier component.
     InvalidIdentifier,
     /// Empty or NUL-containing SQL text.
@@ -69,24 +76,48 @@ impl From<MemoryError> for PreparedSqlStatementError {
     }
 }
 
+/// Inline scalar or range into the statement's fixed byte buffer; no binding borrows caller payloads.
 enum Binding {
+    /// Bind a SQL null without retaining payload bytes.
     Null,
-    Integer(i64),
-    Real(f64),
-    Text(Range<usize>),
-    Blob(Range<usize>),
+    /// Bind a native signed integer inline.
+    Integer(
+        /// The integer to pass to the driver.
+        i64,
+    ),
+    /// Bind a native floating-point value inline.
+    Real(
+        /// The real value to pass to the driver.
+        f64,
+    ),
+    /// Bind UTF-8 text from the prepared byte buffer.
+    Text(
+        /// The byte range in the statement storage.
+        Range<usize>,
+    ),
+    /// Bind binary data from the prepared byte buffer.
+    Blob(
+        /// The byte range in the statement storage.
+        Range<usize>,
+    ),
 }
+/// Reusable fixed SQL, payload-byte, and binding-descriptor storage for one statement.
 struct StatementStorage {
+    /// Fixed-capacity SQL syntax retained in the prepared statement slot.
     sql: Text<'static>,
+    /// Fixed byte buffer owning text/blob binding payloads.
     bytes: Buffer<'static>,
+    /// Inline scalar or byte-range descriptors in native binding order.
     bindings: FixedVector<'static, Binding>,
 }
 impl StatementStorage {
+    /// Retire initialized SQL and bindings while retaining every prepared allocation for reuse.
     fn clear(&mut self) {
         self.sql.clear();
         self.bytes.clear();
         self.bindings.clear();
     }
+    /// Check SQL byte capacity and arithmetic before appending syntax.
     fn sql_room(&self, add: usize) -> Result<(), MemoryError> {
         let requested = self
             .sql
@@ -106,21 +137,30 @@ impl StatementStorage {
 }
 /// Startup-owned physical statement slots.
 pub struct PreparedSqlStatementPool {
+    /// Prepared reusable statement storage registry.
     slots: SlotPool<'static, StatementStorage>,
+    /// Optional slot admission coupled to actual prepared statement checkout.
     admission: Option<Admission<'static, 1>>,
+    /// Optional execution admission selected before native materialization.
     materialization_admission: Option<Arc<Admission<'static, 1>>>,
 }
 /// Builder holding an exclusive statement slot until its first error.
 pub struct PreparedSqlStatementBuilder {
+    /// Prepared statement owner retained by this construction view.
     statement: Result<PreparedSqlStatement, PreparedSqlStatementError>,
 }
 /// Immutable SQL and typed bindings retaining the actual prepared storage.
 pub struct PreparedSqlStatement {
+    /// Exclusive prepared statement backing retained by this owner.
     storage: SqlPreparedSlot<StatementStorage>,
+    /// Optional execution admission selected before native materialization.
     materialization_admission: Option<Arc<Admission<'static, 1>>>,
 }
 impl PreparedSqlStatementPool {
     /// Prepare every fixed SQL, binding-byte and descriptor buffer at startup.
+    ///
+    /// # Errors
+    /// Returns a memory error if the requested layout is invalid or the selected region cannot prepare the statement buffers.
     pub fn prepare(
         memory: &PreparedMemory<'static>,
         region: RegionId,
@@ -141,23 +181,33 @@ impl PreparedSqlStatementPool {
         })
     }
     /// Couple each checked-out statement slot to one Slots work unit.
+    ///
+    /// # Errors
+    /// Returns `MemoryError::UnsupportedRunContract` unless the admission resource uses slot units.
     pub fn with_admission(mut self, admission: Admission<'static, 1>) -> Result<Self, MemoryError> {
         validate_slot_admission(&admission)?;
         self.admission = Some(admission);
         Ok(self)
     }
-    /// Select a shared byte admission for each live SQLx materialization.
+    /// Select a shared byte admission for each live `SQLx` materialization.
+    ///
+    /// # Errors
+    /// Returns `MemoryError::UnsupportedRunContract` unless the admission resource uses byte units.
     pub fn with_materialization_admission(
         mut self,
         admission: Arc<Admission<'static, 1>>,
     ) -> Result<Self, MemoryError> {
-        if admission.capacities().first().map(|capacity| capacity.unit) != Some(CapacityUnit::Bytes) {
+        if admission.capacities().first().map(|capacity| capacity.unit) != Some(CapacityUnit::Bytes)
+        {
             return Err(MemoryError::UnsupportedRunContract);
         }
         self.materialization_admission = Some(admission);
         Ok(self)
     }
     /// Claim one physical statement slot without growing backing.
+    ///
+    /// # Errors
+    /// Returns a memory error if no statement slot or selected work admission is available.
     pub fn reserve(&self) -> Result<PreparedSqlStatementBuilder, MemoryError> {
         Ok(PreparedSqlStatementBuilder {
             statement: Ok(PreparedSqlStatement {
@@ -168,6 +218,7 @@ impl PreparedSqlStatementPool {
     }
 }
 impl PreparedSqlStatementBuilder {
+    /// Apply a builder operation to live storage and preserve the first failure.
     fn apply(
         mut self,
         operation: impl FnOnce(&mut StatementStorage) -> Result<(), PreparedSqlStatementError>,
@@ -190,7 +241,7 @@ impl PreparedSqlStatementBuilder {
             Ok(())
         })
     }
-    /// Append a dotted, SQL-quoted identifier without a temporary String.
+    /// Append a dotted, SQL-quoted identifier without a temporary `String`.
     #[must_use]
     pub fn identifier(self, value: &str) -> Self {
         self.apply(|storage| {
@@ -227,6 +278,7 @@ impl PreparedSqlStatementBuilder {
             Ok(())
         })
     }
+    /// Check descriptor and byte capacity, copy the payload, and record one positional binding.
     fn bind(self, value: Binding, bytes: &[u8]) -> Self {
         self.apply(|storage| {
             if storage.bindings.len() == storage.bindings.capacity() {
@@ -257,7 +309,7 @@ impl PreparedSqlStatementBuilder {
             Ok(())
         })
     }
-    /// Bind SQL NULL.
+    /// Bind SQL `NULL`.
     #[must_use]
     pub fn null(self) -> Self {
         self.bind(Binding::Null, &[])
@@ -283,6 +335,9 @@ impl PreparedSqlStatementBuilder {
         self.bind(Binding::Blob(0..0), value)
     }
     /// Return the first error or the same immutable statement lease.
+    ///
+    /// # Errors
+    /// Returns the first builder failure, or `InvalidSql` if the completed SQL is blank.
     pub fn finish(self) -> Result<PreparedSqlStatement, PreparedSqlStatementError> {
         let statement = self.statement?;
         if statement.storage.sql.as_str().trim().is_empty() {
@@ -297,12 +352,15 @@ impl PreparedSqlStatement {
     pub fn sql(&self) -> &str {
         self.storage.sql.as_str()
     }
-    /// Materialize a native SQLx statement. A selected admission charges each
+    /// Materialize a native `SQLx` statement. A selected admission charges each
     /// copy's requested SQL, binding payload and argument descriptor bytes.
     #[expect(
         clippy::result_large_err,
         reason = "retains the owned SQL error representation without an extra heap allocation"
     )]
+    ///
+    /// # Errors
+    /// Returns an admission, layout, allocation, binding encoding, or stored payload validation error during native materialization.
     pub fn materialize(&self) -> Result<SqlStatement, SqlError> {
         self.materialize_reserved(self.reserve_materialization()?)
     }
@@ -311,7 +369,10 @@ impl PreparedSqlStatement {
         clippy::result_large_err,
         reason = "retains the owned SQL error representation without an extra heap allocation"
     )]
-    pub(crate) fn reserve_materialization(&self) -> Result<Option<MaterializationCharge>, SqlError> {
+    /// Acquire the optional materialization charge before converting prepared bindings into native ownership.
+    pub(crate) fn reserve_materialization(
+        &self,
+    ) -> Result<Option<MaterializationCharge>, SqlError> {
         if let Some(admission) = self.materialization_admission.as_deref() {
             let layout = std::alloc::Layout::array::<sqlx::TursoValue>(self.storage.bindings.len())
                 .map_err(|_| SqlError::Memory(MemoryError::InvalidLayout))?;
@@ -319,7 +380,10 @@ impl PreparedSqlStatement {
                 .checked_add(Bytes::new(self.storage.bytes.len()))
                 .and_then(|bytes| bytes.checked_add(Bytes::new(layout.size())))
                 .map_err(SqlError::Memory)?;
-            admission.reserve([requested.get()], [0]).map(Some).map_err(SqlError::Memory)
+            admission
+                .reserve([requested.get()], [0])
+                .map(Some)
+                .map_err(SqlError::Memory)
         } else {
             Ok(None)
         }
@@ -329,7 +393,11 @@ impl PreparedSqlStatement {
         clippy::result_large_err,
         reason = "retains the owned SQL error representation without an extra heap allocation"
     )]
-    pub(crate) fn materialize_reserved(&self, charge: Option<MaterializationCharge>) -> Result<SqlStatement, SqlError> {
+    /// Build native SQL and bindings under the supplied charge while retaining the prepared source.
+    pub(crate) fn materialize_reserved(
+        &self,
+        charge: Option<MaterializationCharge>,
+    ) -> Result<SqlStatement, SqlError> {
         let mut arguments = sqlx::TursoArguments::default();
         arguments
             .try_reserve_exact(self.storage.bindings.len())

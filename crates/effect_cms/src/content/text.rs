@@ -216,13 +216,15 @@ pub fn json_text_object_value(raw: &str, key: &str) -> String {
     let Some(document) = crate::json_text::normalize_json_string_tokens(raw.as_bytes()) else {
         return String::new();
     };
-    match serde_json::from_slice::<BTreeMap<String, Option<String>>>(&document) {
-        Ok(payload) => payload
-            .get(key)
-            .and_then(std::option::Option::as_deref)
-            .map_or_else(String::new, |value| value.trim().to_owned()),
-        Err(_) => String::new(),
-    }
+    serde_json::from_slice::<BTreeMap<String, Option<String>>>(&document).map_or_else(
+        |_| String::new(),
+        |payload| {
+            payload
+                .get(key)
+                .and_then(std::option::Option::as_deref)
+                .map_or_else(String::new, |value| value.trim().to_owned())
+        },
+    )
 }
 
 /// Encode paired delimited values as a JSON record list.
@@ -345,10 +347,7 @@ fn push_trimmed(values: &mut Vec<String>, value: &str) {
 
 /// The trimmed value at an index, or the empty string.
 fn string_at(values: &[String], index: usize) -> &str {
-    values
-        .get(index)
-        .map(|value| value.trim())
-        .unwrap_or_default()
+    values.get(index).map_or_default(|value| value.trim())
 }
 
 /// Encode one JSON object with its members in sorted key order.

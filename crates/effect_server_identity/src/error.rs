@@ -43,16 +43,16 @@ pub enum CapabilityName {
 pub enum IdentityError {
     /// Inert definition or selected native policy was invalid.
     #[effect_error_label("invalid identity configuration")]
-    Configuration(&'static str),
+    Configuration(#[doc = "Static invalid definition or policy category."] &'static str),
     /// Selected workflow admission refused before native work.
     #[effect_error_label("identity workflow capacity unavailable")]
-    Admission(effect::PreparedAdmissionError),
+    Admission(#[doc = "Original workflow admission refusal."] effect::PreparedAdmissionError),
     /// An explicitly optional capability was not installed.
     #[effect_error_label("identity capability not selected")]
-    MissingCapability(CapabilityName),
+    MissingCapability(#[doc = "Exact optional capability that was not installed."] CapabilityName),
     /// A native replacement point was deliberately left unselected.
     #[effect_error_label("identity capability not selected")]
-    MissingPolicy(&'static str),
+    MissingPolicy(#[doc = "Exact native replacement point that was not selected."] &'static str),
     /// A selected handle/grant belongs to another storage/definition owner.
     #[effect_error_label("identity owner mismatch")]
     WrongConfiguration,
@@ -64,33 +64,33 @@ pub enum IdentityError {
     StaleGrant,
     /// Native validation/manager rejection, preserved without replacing its vocabulary.
     #[effect_error_label("identity operation rejected")]
-    Native(IdentityResult),
+    Native(#[doc = "Original native manager or validation rejection."] IdentityResult),
     /// Narrow native store category outside an invocation diagnostic scope.
     #[effect_error_label("identity persistence failed")]
-    Store(StoreError),
+    Store(#[doc = "Original narrowed native store failure."] StoreError),
     /// Retained owned SQL primary/cleanup/uncertain acknowledgment diagnostic tree.
     #[cfg(feature = "sqlx-turso")]
     #[effect_error_label("identity persistence failed")]
-    Sql(Box<SqlError>),
+    Sql(#[doc = "Complete original SQL failure and cleanup tree."] Box<SqlError>),
     /// Native browser/protocol policy rejected the request before application work.
     #[effect_error_label("identity request policy rejected")]
-    Policy(http::StatusCode),
+    Policy(#[doc = "Native browser or protocol rejection status."] http::StatusCode),
     /// Retained owned auxiliary persistence/codec failure with its original diagnostics.
     #[cfg(feature = "sqlx-turso")]
     #[effect_error_label("identity persistence failed")]
-    Record(Box<crate::store::records::RecordError>),
+    Record(#[doc = "Original auxiliary record codec or persistence failure."] Box<crate::store::records::RecordError>),
     /// Native Server input/body ownership failure, preserving its actual diagnostics.
     #[effect_error_label("identity request input failed")]
-    Input(effect_server::ServerError),
+    Input(#[doc = "Original request input or body ownership failure."] effect_server::ServerError),
     /// Native token verification/provider failure; outages remain distinct from rejection.
     #[effect_error_label("identity token verification failed")]
-    Bearer(identity_rs::identity::tokens::BearerTokenError),
+    Bearer(#[doc = "Original native bearer verifier or provider failure."] identity_rs::identity::tokens::BearerTokenError),
     /// Native ticket protection, transport or current-user validation failure.
     #[effect_error_label("identity session verification failed")]
-    Ticket(identity_rs::identity::ticket::TicketError),
+    Ticket(#[doc = "Original native ticket protection or validation failure."] identity_rs::identity::ticket::TicketError),
     /// Selected native factor/provider execution failed; distinct from false proof.
     #[effect_error_label("identity provider execution failed")]
-    Token(identity_rs::identity::tokens::TokenProviderError),
+    Token(#[doc = "Original native factor provider execution failure."] identity_rs::identity::tokens::TokenProviderError),
 }
 impl std::error::Error for IdentityError {
     /// Preserve actual backend/codec sources for explicit trusted diagnostic consumers.
@@ -124,7 +124,7 @@ pub(crate) fn restore_sql_result<A>(
 impl IdentityError {
     /// Restore native defects/interruption/finalization at the outer Effect boundary.
     #[must_use]
-    pub fn into_exit<A>(self) -> effect::Exit<A, Self> {
+    pub const fn into_exit<A>(self) -> effect::Exit<A, Self> {
         match self {
             #[cfg(feature = "sqlx-turso")]
             Self::Sql(error) => (*error)

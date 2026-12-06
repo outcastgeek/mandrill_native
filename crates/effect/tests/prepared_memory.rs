@@ -25,36 +25,42 @@ thread_local! {
 
 struct LocalCounter;
 
-// SAFETY: forwards the exact allocator contracts to System. The counter is
+static PROCESS_ALLOCATOR: effect::memory::ProgramAllocator =
+    effect::memory::ProgramAllocator::with_process_root(effect::memory::Bytes::new(
+        64 * 1024 * 1024,
+    ));
+
+// SAFETY: forwards the exact allocator contracts to the process region. The counter is
 // const-initialized thread-local storage and invokes no allocator itself.
 unsafe impl GlobalAlloc for LocalCounter {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
         count();
         // SAFETY: GlobalAlloc caller supplied the same valid allocation layout.
-        unsafe { System.alloc(layout) }
+        unsafe { PROCESS_ALLOCATOR.alloc(layout) }
     }
 
     unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
         count();
         // SAFETY: GlobalAlloc caller supplied the same valid allocation layout.
-        unsafe { System.alloc_zeroed(layout) }
+        unsafe { PROCESS_ALLOCATOR.alloc_zeroed(layout) }
     }
 
     unsafe fn dealloc(&self, pointer: *mut u8, layout: Layout) {
-        // SAFETY: the caller supplies a live System pointer and its layout.
-        unsafe { System.dealloc(pointer, layout) }
+        // SAFETY: the caller supplies a live pointer and its layout.
+        unsafe { PROCESS_ALLOCATOR.dealloc(pointer, layout) }
     }
 
     unsafe fn realloc(&self, pointer: *mut u8, layout: Layout, size: usize) -> *mut u8 {
         count();
         // SAFETY: the pointer, prior layout and requested size are forwarded unchanged.
-        unsafe { System.realloc(pointer, layout, size) }
+        unsafe { PROCESS_ALLOCATOR.realloc(pointer, layout, size) }
     }
 }
 
 #[global_allocator]
 static ALLOCATOR: LocalCounter = LocalCounter;
 
+/// Increment this thread's allocation count only while measurement is enabled.
 fn count() {
     let _ = ALLOCATIONS.try_with(|count| {
         if let Some(allocations) = count.get() {
@@ -63,6 +69,7 @@ fn count() {
     });
 }
 
+/// Prepare an aligned validation region using the selected size and memory policy.
 fn arena(size: usize, policy: MemoryPolicy) -> Result<PreparedMemory<'static>, MemoryError> {
     let size = Bytes::new(size);
     let regions = [Partition {
@@ -73,10 +80,15 @@ fn arena(size: usize, policy: MemoryPolicy) -> Result<PreparedMemory<'static>, M
         .metadata(REGION)?
         .alignment(64)?
         .policy(policy)
-        .prepare()
+        .prepare_in(
+            PROCESS_ALLOCATOR
+                .active_region_allocator()
+                .ok_or(MemoryError::MissingRuntimeStorage)?,
+        )
 }
 
 #[test]
+/// Verify capacity accounts for alignment padding and released ranges can be reused.
 fn exact_exhaustion_charges_padding_and_reuses_the_range() -> Result<(), Box<dyn std::error::Error>>
 {
     let prepared = arena(4096, MemoryPolicy::BoundedAllocation)?;
@@ -159,6 +171,7 @@ impl Drop for CountDrop {
 }
 
 #[test]
+/// Verify partial initialization releases initialized values on both errors and panics.
 fn partial_initialization_rollback_includes_error_and_unwind() -> Result<(), MemoryError> {
     let prepared = arena(4096, MemoryPolicy::PreparedReuse)?;
     let drops = Arc::new(AtomicUsize::new(0));
@@ -195,6 +208,7 @@ fn partial_initialization_rollback_includes_error_and_unwind() -> Result<(), Mem
 }
 
 #[test]
+/// Verify raw-parts round trips preserve allocator provenance and sealed resize refusal.
 fn allocator_provenance_survives_raw_parts_and_sealed_resize_refusal() -> Result<(), MemoryError> {
     let prepared = arena(4096, MemoryPolicy::PreparedReuse)?;
     let allocator = prepared.allocator(REGION)?;
@@ -243,6 +257,7 @@ fn allocator_provenance_survives_raw_parts_and_sealed_resize_refusal() -> Result
 }
 
 #[test]
+/// Verify bundle admission rolls back on failure and closing work leaves control storage live.
 fn failed_bundle_rolls_back_and_control_survives_work_close() -> Result<(), MemoryError> {
     let memory = arena(4096, MemoryPolicy::PreparedReuse)?;
     let admission = Admission::prepare(
@@ -292,6 +307,7 @@ fn failed_bundle_rolls_back_and_control_survives_work_close() -> Result<(), Memo
 }
 
 #[test]
+/// Verify concurrent alias retirement returns a slot once and pool closure retains live values.
 fn concurrent_last_alias_returns_once_and_closed_pool_retains_live_value()
 -> Result<(), Box<dyn std::error::Error>> {
     let memory = arena(4096, MemoryPolicy::PreparedReuse)?;
@@ -352,6 +368,7 @@ impl Future for PinnedProbe {
 }
 
 #[test]
+/// Verify prepared frame storage remains stable and reuse performs no measured allocations.
 fn stable_frames_and_reuse_are_allocation_free_on_this_thread() -> Result<(), MemoryError> {
     let prepared = arena(4096, MemoryPolicy::PreparedReuse)?;
     let frames = prepared.frames(REGION, 1, Layout::new::<PinnedProbe>())?;
@@ -388,6 +405,7 @@ fn stable_frames_and_reuse_are_allocation_free_on_this_thread() -> Result<(), Me
 }
 
 #[test]
+/// Verify drop guards release ownership on error, unwinding, and unpolled-future retirement.
 fn guards_cover_error_unwind_and_never_polled_ownership() {
     let cleanup = Cell::new(0);
     let error = || -> io::Result<()> {
@@ -430,6 +448,7 @@ const SHRINK_MARKER: &str = "starting infallible shrink of sealed vector";
 
 #[test]
 #[ignore = "invoked as a dedicated allocation-abort child"]
+/// Exercise the infallible shrink failure path inside the isolated child process.
 fn infallible_shrink_child() -> Result<(), MemoryError> {
     if std::env::var_os(SHRINK_CHILD).is_none() {
         return Ok(());
@@ -444,6 +463,7 @@ fn infallible_shrink_child() -> Result<(), MemoryError> {
 }
 
 #[test]
+/// Verify infallible shrink aborts its child process without terminating the test runner.
 fn infallible_shrink_abort_is_isolated() -> io::Result<()> {
     let child = std::process::Command::new(std::env::current_exe()?)
         .args([
@@ -461,5 +481,46 @@ fn infallible_shrink_abort_is_isolated() -> io::Result<()> {
         diagnostics.contains("memory allocation of 16 bytes failed"),
         "{diagnostics}"
     );
+    Ok(())
+}
+
+#[test]
+/// Verify startup layout and fresh-partition demand match the backing storage actually reserved.
+fn exact_startup_layout_and_fresh_partition_demand_match_actual_backing() -> Result<(), MemoryError>
+{
+    use effect::memory::RegionAllocator;
+    const CONTROL: RegionId = RegionId(77);
+    let payload = Layout::from_size_align(257, 64).map_err(|_| MemoryError::InvalidLayout)?;
+    let capacity = RegionAllocator::fresh_partition_capacity(payload)?;
+    let mut partitions = [
+        Partition {
+            id: CONTROL,
+            capacity: Bytes::new(0),
+        },
+        Partition {
+            id: REGION,
+            capacity,
+        },
+    ];
+    let shape = MemoryPlan::new(Bytes::new(0), &partitions)?;
+    let control = shape.control_layout_in::<System>()?;
+    let metadata = control.size().div_ceil(payload.align()) * payload.align();
+    partitions[0].capacity = Bytes::new(metadata);
+    let total = Bytes::new(metadata).checked_add(capacity)?;
+    let plan = MemoryPlan::new(total, &partitions)?
+        .alignment(payload.align())?
+        .metadata(CONTROL)?;
+    let layout = plan.allocation_layout_in::<System>()?;
+    assert_eq!(layout.size(), total.get());
+    assert!(layout.align() >= payload.align());
+    let memory = plan.prepare_in(System)?;
+    let allocation = memory.allocate(REGION, payload)?;
+    assert_eq!(memory.usage(REGION)?.active_backing, capacity);
+    assert!(matches!(
+        memory.allocate(REGION, Layout::new::<u8>()),
+        Err(MemoryError::Exhausted { .. })
+    ));
+    drop(allocation);
+    assert_eq!(memory.usage(REGION)?.active_backing, Bytes::new(0));
     Ok(())
 }

@@ -1,3 +1,8 @@
+//! `SQLx` encode/decode implementations for native and prepared Turso values.
+//!
+//! Prepared text and blob cells retain immutable regional bytes; conversion back
+//! to the native binding API creates native-owned payloads when required.
+
 use sqlx_core::impl_encode_for_option;
 use std::{borrow::Cow, sync::Arc};
 #[cfg(feature = "time")]
@@ -13,63 +18,127 @@ use sqlx_core::{
     value::ValueRef,
 };
 
-use crate::{Turso, TursoAdapterError, TursoTypeInfo, prepared_rows::RowBytes};
+use crate::{
+    Turso, TursoAdapterError, TursoTypeInfo,
+    prepared_rows::{RowBytes, metadata::Owner},
+};
 use std::{
     fmt,
     ops::{Deref, Range},
+    ptr::NonNull,
 };
 
+/// A checked immutable projection retaining the exact frozen byte allocation.
+/// The containing module is private, and only checked text/blob constructors
+/// create spans; neither the projection nor its owner exposes mutable access.
+pub struct PreparedSpan<T: ?Sized> {
+    /// Counted frozen byte allocation retaining the complete projected span.
+    owner: Owner<RowBytes>,
+    /// Validated immutable text/blob projection into the retained owner.
+    projection: NonNull<T>,
+}
+impl<T: ?Sized> Clone for PreparedSpan<T> {
+    /// Share the backing owner while retaining the same validated projection.
+    fn clone(&self) -> Self {
+        Self {
+            owner: self.owner.clone(),
+            projection: self.projection,
+        }
+    }
+}
+// SAFETY: checked constructors project immutable bytes retained by owner. Sharing
+// prevents Owner::get_mut from clearing/reallocating those bytes; the stored owner
+// is private and never mutated even if it becomes unique. T is read only, and
+// the owner retains its own transfer/shared-access requirements.
+unsafe impl<T: ?Sized + Sync> Send for PreparedSpan<T> where Owner<RowBytes>: Send + Sync {}
+// SAFETY: immutable projected access borrows for &self; the same retained owner
+// keeps its fixed allocation live through all shared accesses and last drop.
+unsafe impl<T: ?Sized + Sync> Sync for PreparedSpan<T> where Owner<RowBytes>: Send + Sync {}
+impl<T: ?Sized> Deref for PreparedSpan<T> {
+    /// Value projected from the retained row backing.
+    type Target = T;
+    /// Borrow the validated projection while this handle owns the backing.
+    fn deref(&self) -> &T {
+        // SAFETY: constructors validate the complete projection in this owner's
+        // frozen byte allocation. No mutable owner escapes; clones retain before
+        // copying the projection, keeping it live for this borrow.
+        unsafe { self.projection.as_ref() }
+    }
+}
+
 #[derive(Clone)]
-pub(crate) enum TextValue {
-    Native(String),
-    Prepared(Arc<RowBytes>, Range<usize>),
+/// Owned text that either uses a native `String` or retains an immutable prepared byte span.
+pub enum TextValue {
+    /// Ordinary native-owned UTF-8 payload.
+    Native(
+        /// Owned UTF-8 bytes from the native row.
+        String,
+    ),
+    /// Validated UTF-8 projection retaining its prepared allocation.
+    Prepared(
+        /// Retained span of validated UTF-8 row bytes.
+        PreparedSpan<str>,
+    ),
+}
+impl TextValue {
+    /// Validate a span against frozen row bytes and retain their owner; invalid bounds are rejected.
+    pub(crate) fn prepared(owner: Owner<RowBytes>, range: Range<usize>) -> Option<Self> {
+        let text = std::str::from_utf8(owner.0.get(range)?).ok()?;
+        let projection = NonNull::from(text);
+        Some(Self::Prepared(PreparedSpan { owner, projection }))
+    }
 }
 impl Deref for TextValue {
+    /// String slice of the owned or prepared UTF-8 payload.
     type Target = str;
-    #[expect(
-        clippy::unreachable,
-        reason = "prepared spans are checked while copying valid UTF-8 and frozen before publication"
-    )]
+    /// Borrow text from either native or prepared storage.
     fn deref(&self) -> &str {
         match self {
             Self::Native(s) => s,
-            Self::Prepared(bytes, range) => std::str::from_utf8(
-                bytes
-                    .0
-                    .get(range.clone())
-                    .unwrap_or_else(|| unreachable!("validated text span")),
-            )
-            .unwrap_or_else(|_| unreachable!("validated UTF-8")),
+            Self::Prepared(span) => span,
         }
     }
 }
 impl fmt::Debug for TextValue {
+    /// Format the borrowed text without copying prepared backing.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         fmt::Debug::fmt(&**self, f)
     }
 }
 #[derive(Clone)]
-pub(crate) enum BlobValue {
-    Native(Vec<u8>),
-    Prepared(Arc<RowBytes>, Range<usize>),
+/// Owned blob that either uses a native vector or retains an immutable prepared byte span.
+pub enum BlobValue {
+    /// Ordinary native-owned binary payload.
+    Native(
+        /// Owned native binary bytes.
+        Vec<u8>,
+    ),
+    /// Binary projection retaining its prepared allocation.
+    Prepared(
+        /// Retained span of prepared binary row bytes.
+        PreparedSpan<[u8]>,
+    ),
+}
+impl BlobValue {
+    /// Validate a span against frozen row bytes and retain their owner; invalid bounds are rejected.
+    pub(crate) fn prepared(owner: Owner<RowBytes>, range: Range<usize>) -> Option<Self> {
+        let projection = NonNull::from(owner.0.get(range)?);
+        Some(Self::Prepared(PreparedSpan { owner, projection }))
+    }
 }
 impl Deref for BlobValue {
+    /// Byte slice of the owned or prepared binary payload.
     type Target = [u8];
-    #[expect(
-        clippy::unreachable,
-        reason = "prepared spans are checked before frozen byte publication"
-    )]
+    /// Borrow bytes from either native or prepared storage.
     fn deref(&self) -> &[u8] {
         match self {
             Self::Native(s) => s,
-            Self::Prepared(bytes, range) => bytes
-                .0
-                .get(range.clone())
-                .unwrap_or_else(|| unreachable!("validated blob span")),
+            Self::Prepared(span) => span,
         }
     }
 }
 impl fmt::Debug for BlobValue {
+    /// Format the borrowed bytes without copying prepared backing.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         fmt::Debug::fmt(&**self, f)
     }
@@ -78,30 +147,51 @@ impl fmt::Debug for BlobValue {
 /// Owned Turso value
 #[derive(Clone, Debug, Default)]
 pub struct TursoValue {
+    /// Declared or inferred type metadata used by `SQLx` compatibility checks.
     type_info: TursoTypeInfo,
+    /// Storage-class payload independent of declared type metadata.
     kind: TursoValueKind,
 }
 
 #[derive(Clone, Debug, Default)]
-pub(crate) enum TursoValueKind {
+/// `SQLite` storage-class payload independent of the column's declared type metadata.
+pub enum TursoValueKind {
     #[default]
+    /// SQL `NULL`, carrying no scalar payload.
     Null,
-    Integer(i64),
-    Real(f64),
-    Text(TextValue),
-    Blob(BlobValue),
+    /// Signed 64-bit `INTEGER` storage.
+    Integer(
+        /// Signed SQL integer.
+        i64,
+    ),
+    /// Double-precision `REAL` storage.
+    Real(
+        /// Double-precision SQL scalar.
+        f64,
+    ),
+    /// UTF-8 `TEXT` with owned or retained prepared backing.
+    Text(
+        /// Text and the backing that retains its bytes.
+        TextValue,
+    ),
+    /// Opaque `BLOB` with owned or retained prepared backing.
+    Blob(
+        /// Binary bytes and their retained backing.
+        BlobValue,
+    ),
 }
 
 impl TursoValue {
-    /// Creates a NULL value
+    /// Creates a `NULL` value
     #[must_use]
-    pub fn null() -> Self {
+    pub const fn null() -> Self {
         Self {
             type_info: TursoTypeInfo::NULL,
             kind: TursoValueKind::Null,
         }
     }
 
+    /// Move a native cell into adapter ownership and infer its storage-class type name.
     pub(crate) fn from_turso(value: turso::Value) -> Self {
         match value {
             turso::Value::Null => Self::null(),
@@ -124,10 +214,12 @@ impl TursoValue {
         }
     }
 
-    pub(crate) fn prepared(kind: TursoValueKind, type_info: TursoTypeInfo) -> Self {
-        Self { kind, type_info }
+    /// Combine retained prepared payload backing with already captured declared type metadata.
+    pub(crate) const fn prepared(kind: TursoValueKind, type_info: TursoTypeInfo) -> Self {
+        Self { type_info, kind }
     }
 
+    /// Override storage-class metadata with the result column's declared type.
     pub(crate) fn with_type_info(mut self, type_info: TursoTypeInfo) -> Self {
         if !type_info.is_null() {
             self.type_info = type_info;
@@ -136,20 +228,23 @@ impl TursoValue {
         self
     }
 
-    pub(crate) fn integer(value: i64) -> Self {
+    /// Construct an `INTEGER` binding without narrowing the signed 64-bit payload.
+    pub(crate) const fn integer(value: i64) -> Self {
         Self {
             type_info: TursoTypeInfo::new("INTEGER"),
             kind: TursoValueKind::Integer(value),
         }
     }
 
-    pub(crate) fn real(value: f64) -> Self {
+    /// Construct a `REAL` binding with native floating-point storage.
+    pub(crate) const fn real(value: f64) -> Self {
         Self {
             type_info: TursoTypeInfo::new("REAL"),
             kind: TursoValueKind::Real(value),
         }
     }
 
+    /// Construct a `TEXT` binding by taking ownership of its UTF-8 string.
     pub(crate) fn text(value: impl Into<String>) -> Self {
         Self {
             type_info: TursoTypeInfo::new("TEXT"),
@@ -157,6 +252,7 @@ impl TursoValue {
         }
     }
 
+    /// Construct a `BLOB` binding by taking ownership of its byte vector.
     pub(crate) fn blob(value: impl Into<Vec<u8>>) -> Self {
         Self {
             type_info: TursoTypeInfo::new("BLOB"),
@@ -164,6 +260,7 @@ impl TursoValue {
         }
     }
 
+    /// Consume a cell into native ownership, copying spans when the payload uses prepared backing.
     pub(crate) fn into_turso(self) -> turso::Value {
         match self.kind {
             TursoValueKind::Null => turso::Value::Null,
@@ -201,16 +298,20 @@ impl TursoValue {
 }
 
 impl Value for TursoValue {
+    /// Driver database whose storage and type metadata this value represents.
     type Database = Turso;
 
+    /// Borrow this cell without retaining another owner.
     fn as_ref(&self) -> TursoValueRef<'_> {
         TursoValueRef::new(self)
     }
 
+    /// Borrow declared type metadata from the owned cell.
     fn type_info(&self) -> Cow<'_, TursoTypeInfo> {
         Cow::Borrowed(&self.type_info)
     }
 
+    /// Check for native SQL `NULL` independently of declared affinity.
     fn is_null(&self) -> bool {
         matches!(self.kind, TursoValueKind::Null)
     }
@@ -219,15 +320,18 @@ impl Value for TursoValue {
 /// Borrowed Turso value
 #[derive(Clone, Copy, Debug)]
 pub struct TursoValueRef<'r> {
+    /// Borrowed owned cell whose lifetime bounds every decoded reference.
     value: &'r TursoValue,
 }
 
 impl<'r> TursoValueRef<'r> {
-    pub(crate) fn new(value: &'r TursoValue) -> Self {
+    /// Borrow a cell without extending the lifetime of its payload or prepared backing.
+    pub(crate) const fn new(value: &'r TursoValue) -> Self {
         Self { value }
     }
 
-    fn integer(&self) -> Result<i64, BoxDynError> {
+    /// Read `INTEGER` storage or return a typed incompatibility error without coercing another storage class.
+    fn integer(self) -> Result<i64, BoxDynError> {
         match &self.value.kind {
             TursoValueKind::Integer(value) => Ok(*value),
             TursoValueKind::Null
@@ -239,10 +343,21 @@ impl<'r> TursoValueRef<'r> {
         }
     }
 
-    fn real(&self) -> Result<f64, BoxDynError> {
+    /// Read numeric storage for floating-point decoding, accepting `INTEGER` or `REAL` cells.
+    fn real(self) -> Result<f64, BoxDynError> {
         match &self.value.kind {
             TursoValueKind::Real(value) => Ok(*value),
-            TursoValueKind::Integer(value) => Ok(*value as f64),
+            TursoValueKind::Integer(value) => {
+                let [high0, high1, high2, high3, low0, low1, low2, low3] = value.to_be_bytes();
+                let high = i32::from_be_bytes([high0, high1, high2, high3]);
+                let low = u32::from_be_bytes([low0, low1, low2, low3]);
+                // Each term is exact; only the final sum rounds to binary64.
+                Ok(f64::mul_add(
+                    f64::from(high),
+                    4_294_967_296.0,
+                    f64::from(low),
+                ))
+            }
             TursoValueKind::Null | TursoValueKind::Text(_) | TursoValueKind::Blob(_) => {
                 Err(Box::new(TursoAdapterError::unsupported(
                     "decoding non-real Turso value as float",
@@ -251,7 +366,8 @@ impl<'r> TursoValueRef<'r> {
         }
     }
 
-    fn text(&self) -> Result<&'r str, BoxDynError> {
+    /// Borrow UTF-8 `TEXT` storage while retaining the originating row borrow.
+    fn text(self) -> Result<&'r str, BoxDynError> {
         match &self.value.kind {
             TursoValueKind::Text(value) => Ok(value),
             TursoValueKind::Null
@@ -263,7 +379,8 @@ impl<'r> TursoValueRef<'r> {
         }
     }
 
-    fn blob(&self) -> Result<&'r [u8], BoxDynError> {
+    /// Borrow `BLOB` storage while retaining the originating row borrow.
+    fn blob(self) -> Result<&'r [u8], BoxDynError> {
         match &self.value.kind {
             TursoValueKind::Blob(value) => Ok(value),
             TursoValueKind::Null
@@ -276,15 +393,18 @@ impl<'r> TursoValueRef<'r> {
     }
 
     #[cfg(any(feature = "chrono", feature = "time"))]
-    /// Preserve temporal storage classes; only chrono consumes a REAL's Julian-day value.
-    fn text_or_integer_or_real(&self) -> Result<TursoTemporalValue<'r>, BoxDynError> {
+    /// Preserve temporal storage classes; only chrono consumes a `REAL`'s Julian-day value.
+    fn text_or_integer_or_real(self) -> Result<TursoTemporalValue<'r>, BoxDynError> {
         match &self.value.kind {
             TursoValueKind::Text(value) => Ok(TursoTemporalValue::Text(value)),
             TursoValueKind::Integer(value) => Ok(TursoTemporalValue::Integer(*value)),
-            TursoValueKind::Real(_value) => Ok(TursoTemporalValue::Real {
-                #[cfg(feature = "chrono")]
-                value: *_value,
-            }),
+            TursoValueKind::Real(value) => {
+                let _ = value;
+                Ok(TursoTemporalValue::Real {
+                    #[cfg(feature = "chrono")]
+                    value: *value,
+                })
+            }
             TursoValueKind::Null | TursoValueKind::Blob(_) => Err(Box::new(
                 TursoAdapterError::unsupported("decoding non-temporal Turso value as temporal"),
             )),
@@ -296,10 +416,11 @@ impl<'r> TursoValueRef<'r> {
 /// Native temporal storage classes without carrying unsupported conversion payloads.
 enum TursoTemporalValue<'r> {
     /// Borrowed temporal text.
-    Text(&'r str),
+    Text(/** Native text borrowed for the row lifetime. */ &'r str),
     /// Integer Unix timestamp.
-    Integer(i64),
-    /// REAL remains distinct from integer even when the selected decoder rejects it.
+    /// Signed 64-bit `INTEGER` storage.
+    Integer(/** Unix timestamp in seconds. */ i64),
+    /// `REAL` remains distinct from integer even when the selected decoder rejects it.
     Real {
         /// Julian-day value consumed by chrono's existing conversion.
         #[cfg(feature = "chrono")]
@@ -308,21 +429,26 @@ enum TursoTemporalValue<'r> {
 }
 
 impl<'r> ValueRef<'r> for TursoValueRef<'r> {
+    /// Driver database whose storage and type metadata this value represents.
     type Database = Turso;
 
+    /// Clone the cell, retaining prepared backing when the payload is shared.
     fn to_owned(&self) -> TursoValue {
         self.value.clone()
     }
 
+    /// Borrow declared type metadata from the referenced cell.
     fn type_info(&self) -> Cow<'_, TursoTypeInfo> {
         self.value.type_info()
     }
 
+    /// Check for native SQL `NULL` independently of declared affinity.
     fn is_null(&self) -> bool {
         self.value.is_null()
     }
 }
 
+/// Implement `INTEGER` bindings and checked signed decoders for the selected Rust integer types.
 macro_rules! impl_integer_type {
     ($($ty:ty),+ $(,)?) => {
         $(
@@ -357,6 +483,7 @@ macro_rules! impl_integer_type {
 
 impl_integer_type!(i8, i16, i32, i64);
 
+/// Implement unsigned `INTEGER` compatibility with checked conversion at the signed native boundary.
 macro_rules! impl_unsigned_type {
     ($($ty:ty),+ $(,)?) => {
         $(
@@ -392,16 +519,19 @@ macro_rules! impl_unsigned_type {
 impl_unsigned_type!(u8, u16, u32);
 
 impl Type<Turso> for u64 {
+    /// Advertise `INTEGER` as the canonical parameter type.
     fn type_info() -> TursoTypeInfo {
         TursoTypeInfo::new("INTEGER")
     }
 
+    /// Accept declared integer affinity for this Rust type.
     fn compatible(ty: &TursoTypeInfo) -> bool {
         ty.has_integer_affinity()
     }
 }
 
 impl Encode<'_, Turso> for u64 {
+    /// Append a signed native integer if this unsigned value fits.
     fn encode_by_ref(
         &self,
         buf: &mut <Turso as sqlx_core::database::Database>::ArgumentBuffer,
@@ -412,22 +542,26 @@ impl Encode<'_, Turso> for u64 {
 }
 
 impl<'r> Decode<'r, Turso> for u64 {
+    /// Read an integer and reject negative values.
     fn decode(value: TursoValueRef<'r>) -> Result<Self, BoxDynError> {
         Ok(value.integer()?.try_into()?)
     }
 }
 
 impl Type<Turso> for bool {
+    /// Advertise `BOOLEAN` as the canonical parameter type.
     fn type_info() -> TursoTypeInfo {
         TursoTypeInfo::new("BOOLEAN")
     }
 
+    /// Accept declared boolean or integer affinity for this Rust type.
     fn compatible(ty: &TursoTypeInfo) -> bool {
         ty.has_bool_affinity() || ty.has_integer_affinity()
     }
 }
 
 impl Encode<'_, Turso> for bool {
+    /// Encode false as zero and true as one in native integer storage.
     fn encode_by_ref(
         &self,
         buf: &mut <Turso as sqlx_core::database::Database>::ArgumentBuffer,
@@ -438,11 +572,13 @@ impl Encode<'_, Turso> for bool {
 }
 
 impl<'r> Decode<'r, Turso> for bool {
+    /// Interpret any nonzero native integer as true.
     fn decode(value: TursoValueRef<'r>) -> Result<Self, BoxDynError> {
         Ok(value.integer()? != 0)
     }
 }
 
+/// Implement `REAL` bindings and decoders with the selected floating-point narrowing check.
 macro_rules! impl_float_type {
     ($($ty:ty),+ $(,)?) => {
         $(
@@ -466,28 +602,88 @@ macro_rules! impl_float_type {
                 }
             }
 
-            impl<'r> Decode<'r, Turso> for $ty {
-                fn decode(value: TursoValueRef<'r>) -> Result<Self, BoxDynError> {
-                    Ok(value.real()? as $ty)
-                }
-            }
         )+
     };
 }
 
 impl_float_type!(f32, f64);
 
+// IEEE round-to-nearest, ties-to-even, without an intermediate floating cast.
+/// Reject a finite f64 value that would overflow the narrower floating-point representation.
+fn narrow_real(value: f64) -> f32 {
+    let [head, second, third, fourth, fifth, ..] = value.to_be_bytes();
+    let sign = u32::from(head & 0x80) << 24;
+    let exponent = (u16::from(head & 0x7f) << 4) | u16::from(second >> 4);
+    let fraction = value.to_bits() & 0x000f_ffff_ffff_ffff;
+    if exponent == 0x7ff {
+        let payload = if fraction == 0 {
+            0
+        } else {
+            let high = u32::from_be_bytes([head, second, third, fourth]);
+            ((high & 0x000f_ffff) << 3) | u32::from(fifth >> 5) | 0x0040_0000
+        };
+        return f32::from_bits(sign | 0x7f80_0000 | payload);
+    }
+    if exponent < 873 {
+        return f32::from_bits(sign);
+    }
+    if exponent > 1150 {
+        return f32::from_bits(sign | 0x7f80_0000);
+    }
+    let normal = exponent >= 897;
+    // The surviving finite range gives shifts 29 or 30..=53, so every
+    // shift and mask below is representable and includes a rounding bit.
+    let shift = if normal {
+        29
+    } else {
+        u32::from(926 - exponent)
+    };
+    let significand = (1_u64 << 52) | fraction;
+    let retained = significand >> shift;
+    let discarded = significand & ((1_u64 << shift) - 1);
+    let halfway = 1_u64 << (shift - 1);
+    let rounded =
+        retained + u64::from(discarded > halfway || (discarded == halfway && retained & 1 != 0));
+    // At most 24 retained bits plus a carry remain after the right shift.
+    let [_, _, _, _, lower0, lower1, lower2, lower3] = rounded.to_be_bytes();
+    let rounded = u32::from_be_bytes([lower0, lower1, lower2, lower3]);
+    let base = if normal {
+        u32::from(exponent - 897) << 23
+    } else {
+        0
+    };
+    // Carry naturally produces the smallest normal or infinity at the edges.
+    f32::from_bits(sign | (base + rounded))
+}
+
+impl<'r> Decode<'r, Turso> for f32 {
+    /// Round a native real or integer cell to binary32.
+    fn decode(value: TursoValueRef<'r>) -> Result<Self, BoxDynError> {
+        Ok(narrow_real(value.real()?))
+    }
+}
+
+impl<'r> Decode<'r, Turso> for f64 {
+    /// Read real storage or convert an integer cell to binary64.
+    fn decode(value: TursoValueRef<'r>) -> Result<Self, BoxDynError> {
+        value.real()
+    }
+}
+
 impl Type<Turso> for str {
+    /// Advertise `TEXT` as the canonical parameter type.
     fn type_info() -> TursoTypeInfo {
         TursoTypeInfo::new("TEXT")
     }
 
+    /// Accept declared text affinity for this Rust type.
     fn compatible(ty: &TursoTypeInfo) -> bool {
         ty.has_text_affinity()
     }
 }
 
 impl Encode<'_, Turso> for &'_ str {
+    /// Copy the borrowed string into a native text binding.
     fn encode_by_ref(
         &self,
         buf: &mut <Turso as sqlx_core::database::Database>::ArgumentBuffer,
@@ -498,22 +694,26 @@ impl Encode<'_, Turso> for &'_ str {
 }
 
 impl<'r> Decode<'r, Turso> for &'r str {
+    /// Borrow text from the row without copying.
     fn decode(value: TursoValueRef<'r>) -> Result<Self, BoxDynError> {
         value.text()
     }
 }
 
 impl Type<Turso> for String {
+    /// Advertise `TEXT` as the canonical parameter type.
     fn type_info() -> TursoTypeInfo {
         <str as Type<Turso>>::type_info()
     }
 
+    /// Accept declared text affinity for this Rust type.
     fn compatible(ty: &TursoTypeInfo) -> bool {
         <str as Type<Turso>>::compatible(ty)
     }
 }
 
 impl Encode<'_, Turso> for String {
+    /// Move the owned UTF-8 text into the argument buffer.
     fn encode(
         self,
         buf: &mut <Turso as sqlx_core::database::Database>::ArgumentBuffer,
@@ -522,6 +722,7 @@ impl Encode<'_, Turso> for String {
         Ok(IsNull::No)
     }
 
+    /// Clone the UTF-8 text into the argument buffer.
     fn encode_by_ref(
         &self,
         buf: &mut <Turso as sqlx_core::database::Database>::ArgumentBuffer,
@@ -532,12 +733,14 @@ impl Encode<'_, Turso> for String {
 }
 
 impl<'r> Decode<'r, Turso> for String {
+    /// Copy the row text into a new owned string.
     fn decode(value: TursoValueRef<'r>) -> Result<Self, BoxDynError> {
         Ok(value.text()?.to_owned())
     }
 }
 
 impl Encode<'_, Turso> for Arc<str> {
+    /// Copy the shared string into a native text binding.
     fn encode_by_ref(
         &self,
         buf: &mut <Turso as sqlx_core::database::Database>::ArgumentBuffer,
@@ -548,16 +751,19 @@ impl Encode<'_, Turso> for Arc<str> {
 }
 
 impl Type<Turso> for [u8] {
+    /// Advertise `BLOB` as the canonical parameter type.
     fn type_info() -> TursoTypeInfo {
         TursoTypeInfo::new("BLOB")
     }
 
+    /// Accept declared blob affinity for this Rust type.
     fn compatible(ty: &TursoTypeInfo) -> bool {
         ty.has_blob_affinity() || ty.has_text_affinity()
     }
 }
 
 impl Encode<'_, Turso> for &'_ [u8] {
+    /// Copy the borrowed bytes into a native binary binding.
     fn encode_by_ref(
         &self,
         buf: &mut <Turso as sqlx_core::database::Database>::ArgumentBuffer,
@@ -568,22 +774,26 @@ impl Encode<'_, Turso> for &'_ [u8] {
 }
 
 impl<'r> Decode<'r, Turso> for &'r [u8] {
+    /// Borrow binary storage from the row without copying.
     fn decode(value: TursoValueRef<'r>) -> Result<Self, BoxDynError> {
         value.blob()
     }
 }
 
 impl Type<Turso> for Vec<u8> {
+    /// Advertise `BLOB` as the canonical parameter type.
     fn type_info() -> TursoTypeInfo {
         <[u8] as Type<Turso>>::type_info()
     }
 
+    /// Accept declared blob affinity for this Rust type.
     fn compatible(ty: &TursoTypeInfo) -> bool {
         <[u8] as Type<Turso>>::compatible(ty)
     }
 }
 
 impl Encode<'_, Turso> for Vec<u8> {
+    /// Move the owned byte vector into the argument buffer.
     fn encode(
         self,
         buf: &mut <Turso as sqlx_core::database::Database>::ArgumentBuffer,
@@ -592,6 +802,7 @@ impl Encode<'_, Turso> for Vec<u8> {
         Ok(IsNull::No)
     }
 
+    /// Clone the byte vector into the argument buffer.
     fn encode_by_ref(
         &self,
         buf: &mut <Turso as sqlx_core::database::Database>::ArgumentBuffer,
@@ -602,11 +813,13 @@ impl Encode<'_, Turso> for Vec<u8> {
 }
 
 impl<'r> Decode<'r, Turso> for Vec<u8> {
+    /// Copy the row bytes into a new owned vector.
     fn decode(value: TursoValueRef<'r>) -> Result<Self, BoxDynError> {
         Ok(value.blob()?.to_vec())
     }
 }
 
+/// Encode optional value families as `TEXT` and decode through their `Display`/`FromStr` conventions.
 macro_rules! impl_text_display_parse_type {
     ($feature:literal, $ty:path, $prefix:literal) => {
         #[cfg(feature = $feature)]
@@ -642,6 +855,7 @@ macro_rules! impl_text_display_parse_type {
     };
 }
 
+/// Implement decimal `TEXT` tagging and compatible native text/integer decoding.
 macro_rules! impl_decimal_type {
     ($feature:literal, $ty:path) => {
         #[cfg(feature = $feature)]
@@ -674,10 +888,10 @@ macro_rules! impl_decimal_type {
             fn decode(value: TursoValueRef<'r>) -> Result<Self, BoxDynError> {
                 let encoded = match &value.value.kind {
                     TursoValueKind::Text(text) => {
-                        text.strip_prefix("decimal:").unwrap_or(text).to_owned()
+                        Cow::Borrowed(text.strip_prefix("decimal:").unwrap_or(text))
                     }
-                    TursoValueKind::Integer(integer) => integer.to_string(),
-                    TursoValueKind::Real(real) => real.to_string(),
+                    TursoValueKind::Integer(integer) => Cow::Owned(integer.to_string()),
+                    TursoValueKind::Real(real) => Cow::Owned(real.to_string()),
                     TursoValueKind::Null | TursoValueKind::Blob(_) => {
                         return Err(Box::new(TursoAdapterError::unsupported(
                             "decoding non-numeric Turso value as decimal",
@@ -698,10 +912,12 @@ impl_text_display_parse_type!("mac_address", sqlx_core::types::mac_address::MacA
 
 #[cfg(feature = "bit-vec")]
 impl Type<Turso> for sqlx_core::types::BitVec {
+    /// Advertise `TEXT` as the canonical parameter type.
     fn type_info() -> TursoTypeInfo {
         TursoTypeInfo::new("TEXT")
     }
 
+    /// Accept declared text affinity for this Rust type.
     fn compatible(ty: &TursoTypeInfo) -> bool {
         ty.has_text_affinity()
     }
@@ -709,6 +925,7 @@ impl Type<Turso> for sqlx_core::types::BitVec {
 
 #[cfg(feature = "bit-vec")]
 impl Encode<'_, Turso> for sqlx_core::types::BitVec {
+    /// Encode the bits as a sequence of ASCII zeroes and ones.
     fn encode_by_ref(
         &self,
         buf: &mut <Turso as sqlx_core::database::Database>::ArgumentBuffer,
@@ -724,6 +941,7 @@ impl Encode<'_, Turso> for sqlx_core::types::BitVec {
 
 #[cfg(feature = "bit-vec")]
 impl<'r> Decode<'r, Turso> for sqlx_core::types::BitVec {
+    /// Parse ASCII zeroes and ones, rejecting any other byte.
     fn decode(value: TursoValueRef<'r>) -> Result<Self, BoxDynError> {
         value
             .text()?
@@ -741,10 +959,12 @@ impl<'r> Decode<'r, Turso> for sqlx_core::types::BitVec {
 
 #[cfg(feature = "uuid")]
 impl Type<Turso> for uuid::Uuid {
+    /// Advertise `BLOB` as the canonical parameter type.
     fn type_info() -> TursoTypeInfo {
         TursoTypeInfo::new("BLOB")
     }
 
+    /// Accept declared blob affinity for this Rust type.
     fn compatible(ty: &TursoTypeInfo) -> bool {
         <[u8] as Type<Turso>>::compatible(ty)
     }
@@ -752,6 +972,7 @@ impl Type<Turso> for uuid::Uuid {
 
 #[cfg(feature = "uuid")]
 impl Encode<'_, Turso> for uuid::Uuid {
+    /// Copy the sixteen identifier bytes into a native binary binding.
     fn encode_by_ref(
         &self,
         buf: &mut <Turso as sqlx_core::database::Database>::ArgumentBuffer,
@@ -763,10 +984,11 @@ impl Encode<'_, Turso> for uuid::Uuid {
 
 #[cfg(feature = "uuid")]
 impl<'r> Decode<'r, Turso> for uuid::Uuid {
+    /// Parse a sixteen-byte blob or textual UUID.
     fn decode(value: TursoValueRef<'r>) -> Result<Self, BoxDynError> {
         match &value.value.kind {
-            TursoValueKind::Blob(_) => Ok(uuid::Uuid::from_slice(value.blob()?)?),
-            TursoValueKind::Text(_) => Ok(uuid::Uuid::parse_str(value.text()?)?),
+            TursoValueKind::Blob(_) => Ok(Self::from_slice(value.blob()?)?),
+            TursoValueKind::Text(_) => Ok(Self::parse_str(value.text()?)?),
             TursoValueKind::Null | TursoValueKind::Integer(_) | TursoValueKind::Real(_) => {
                 Err(Box::new(TursoAdapterError::unsupported(
                     "decoding non-blob/text Turso value as uuid",
@@ -778,10 +1000,12 @@ impl<'r> Decode<'r, Turso> for uuid::Uuid {
 
 #[cfg(feature = "uuid")]
 impl Type<Turso> for uuid::fmt::Hyphenated {
+    /// Advertise `TEXT` as the canonical parameter type.
     fn type_info() -> TursoTypeInfo {
         TursoTypeInfo::new("TEXT")
     }
 
+    /// Accept declared text affinity for this Rust type.
     fn compatible(ty: &TursoTypeInfo) -> bool {
         <str as Type<Turso>>::compatible(ty)
     }
@@ -789,6 +1013,7 @@ impl Type<Turso> for uuid::fmt::Hyphenated {
 
 #[cfg(feature = "uuid")]
 impl Encode<'_, Turso> for uuid::fmt::Hyphenated {
+    /// Bind the hyphenated UUID representation as native text.
     fn encode_by_ref(
         &self,
         buf: &mut <Turso as sqlx_core::database::Database>::ArgumentBuffer,
@@ -800,6 +1025,7 @@ impl Encode<'_, Turso> for uuid::fmt::Hyphenated {
 
 #[cfg(feature = "uuid")]
 impl<'r> Decode<'r, Turso> for uuid::fmt::Hyphenated {
+    /// Parse the text UUID and retain its hyphenated formatting view.
     fn decode(value: TursoValueRef<'r>) -> Result<Self, BoxDynError> {
         Ok(uuid::Uuid::parse_str(value.text()?)?.hyphenated())
     }
@@ -807,10 +1033,12 @@ impl<'r> Decode<'r, Turso> for uuid::fmt::Hyphenated {
 
 #[cfg(feature = "uuid")]
 impl Type<Turso> for uuid::fmt::Simple {
+    /// Advertise `TEXT` as the canonical parameter type.
     fn type_info() -> TursoTypeInfo {
         TursoTypeInfo::new("TEXT")
     }
 
+    /// Accept declared text affinity for this Rust type.
     fn compatible(ty: &TursoTypeInfo) -> bool {
         <str as Type<Turso>>::compatible(ty)
     }
@@ -818,6 +1046,7 @@ impl Type<Turso> for uuid::fmt::Simple {
 
 #[cfg(feature = "uuid")]
 impl Encode<'_, Turso> for uuid::fmt::Simple {
+    /// Bind the unhyphenated UUID representation as native text.
     fn encode_by_ref(
         &self,
         buf: &mut <Turso as sqlx_core::database::Database>::ArgumentBuffer,
@@ -829,6 +1058,7 @@ impl Encode<'_, Turso> for uuid::fmt::Simple {
 
 #[cfg(feature = "uuid")]
 impl<'r> Decode<'r, Turso> for uuid::fmt::Simple {
+    /// Parse the text UUID and retain its unhyphenated formatting view.
     fn decode(value: TursoValueRef<'r>) -> Result<Self, BoxDynError> {
         Ok(uuid::Uuid::parse_str(value.text()?)?.simple())
     }
@@ -836,10 +1066,12 @@ impl<'r> Decode<'r, Turso> for uuid::fmt::Simple {
 
 #[cfg(feature = "json")]
 impl<T> Type<Turso> for sqlx_core::types::Json<T> {
+    /// Advertise `TEXT` as the canonical parameter type.
     fn type_info() -> TursoTypeInfo {
         TursoTypeInfo::new("TEXT")
     }
 
+    /// Accept declared text affinity for this Rust type.
     fn compatible(ty: &TursoTypeInfo) -> bool {
         <str as Type<Turso>>::compatible(ty)
     }
@@ -850,6 +1082,7 @@ impl<T> Encode<'_, Turso> for sqlx_core::types::Json<T>
 where
     T: serde::Serialize,
 {
+    /// Serialize the JSON payload into a native text binding.
     fn encode_by_ref(
         &self,
         buf: &mut <Turso as sqlx_core::database::Database>::ArgumentBuffer,
@@ -864,6 +1097,7 @@ impl<'r, T> Decode<'r, Turso> for sqlx_core::types::Json<T>
 where
     T: 'r + serde::Deserialize<'r>,
 {
+    /// Deserialize JSON from native text or binary storage.
     fn decode(value: TursoValueRef<'r>) -> Result<Self, BoxDynError> {
         match &value.value.kind {
             TursoValueKind::Text(_) => Self::decode_from_string(value.text()?),
@@ -882,10 +1116,12 @@ impl<Tz> Type<Turso> for chrono::DateTime<Tz>
 where
     Tz: chrono::TimeZone,
 {
+    /// Advertise `DATETIME` as the canonical parameter type.
     fn type_info() -> TursoTypeInfo {
         TursoTypeInfo::new("DATETIME")
     }
 
+    /// Accept declared datetime, text, integer or real affinity for this Rust type.
     fn compatible(ty: &TursoTypeInfo) -> bool {
         <chrono::NaiveDateTime as Type<Turso>>::compatible(ty)
     }
@@ -897,6 +1133,7 @@ where
     Tz: chrono::TimeZone,
     Tz::Offset: std::fmt::Display,
 {
+    /// Bind the timestamp as RFC 3339 text with its explicit offset.
     fn encode_by_ref(
         &self,
         buf: &mut <Turso as sqlx_core::database::Database>::ArgumentBuffer,
@@ -912,6 +1149,7 @@ where
 
 #[cfg(feature = "chrono")]
 impl<'r> Decode<'r, Turso> for chrono::DateTime<chrono::FixedOffset> {
+    /// Decode supported native temporal storage and retain the represented offset.
     fn decode(value: TursoValueRef<'r>) -> Result<Self, BoxDynError> {
         decode_chrono_datetime(value)
     }
@@ -919,6 +1157,7 @@ impl<'r> Decode<'r, Turso> for chrono::DateTime<chrono::FixedOffset> {
 
 #[cfg(feature = "chrono")]
 impl<'r> Decode<'r, Turso> for chrono::DateTime<chrono::Utc> {
+    /// Decode supported native temporal storage and convert the instant to UTC.
     fn decode(value: TursoValueRef<'r>) -> Result<Self, BoxDynError> {
         use chrono::TimeZone;
 
@@ -928,6 +1167,7 @@ impl<'r> Decode<'r, Turso> for chrono::DateTime<chrono::Utc> {
 
 #[cfg(feature = "chrono")]
 impl<'r> Decode<'r, Turso> for chrono::DateTime<chrono::Local> {
+    /// Decode supported native temporal storage and convert the instant to local time.
     fn decode(value: TursoValueRef<'r>) -> Result<Self, BoxDynError> {
         use chrono::TimeZone;
 
@@ -937,10 +1177,12 @@ impl<'r> Decode<'r, Turso> for chrono::DateTime<chrono::Local> {
 
 #[cfg(feature = "chrono")]
 impl Type<Turso> for chrono::NaiveDateTime {
+    /// Advertise `DATETIME` as the canonical parameter type.
     fn type_info() -> TursoTypeInfo {
         TursoTypeInfo::new("DATETIME")
     }
 
+    /// Accept declared datetime, text, integer or real affinity for this Rust type.
     fn compatible(ty: &TursoTypeInfo) -> bool {
         ty.has_datetime_affinity()
             || ty.has_text_affinity()
@@ -951,6 +1193,7 @@ impl Type<Turso> for chrono::NaiveDateTime {
 
 #[cfg(feature = "chrono")]
 impl Encode<'_, Turso> for chrono::NaiveDateTime {
+    /// Bind the wall-clock datetime as text with fractional seconds when present.
     fn encode_by_ref(
         &self,
         buf: &mut <Turso as sqlx_core::database::Database>::ArgumentBuffer,
@@ -962,6 +1205,7 @@ impl Encode<'_, Turso> for chrono::NaiveDateTime {
 
 #[cfg(feature = "chrono")]
 impl<'r> Decode<'r, Turso> for chrono::NaiveDateTime {
+    /// Decode the wall-clock datetime without retaining the decoded offset.
     fn decode(value: TursoValueRef<'r>) -> Result<Self, BoxDynError> {
         Ok(decode_chrono_datetime(value)?.naive_local())
     }
@@ -969,10 +1213,12 @@ impl<'r> Decode<'r, Turso> for chrono::NaiveDateTime {
 
 #[cfg(feature = "chrono")]
 impl Type<Turso> for chrono::NaiveDate {
+    /// Advertise `DATE` as the canonical parameter type.
     fn type_info() -> TursoTypeInfo {
         TursoTypeInfo::new("DATE")
     }
 
+    /// Accept declared date or text affinity for this Rust type.
     fn compatible(ty: &TursoTypeInfo) -> bool {
         ty.has_date_affinity() || ty.has_text_affinity()
     }
@@ -980,6 +1226,7 @@ impl Type<Turso> for chrono::NaiveDate {
 
 #[cfg(feature = "chrono")]
 impl Encode<'_, Turso> for chrono::NaiveDate {
+    /// Bind the calendar date as year-month-day text.
     fn encode_by_ref(
         &self,
         buf: &mut <Turso as sqlx_core::database::Database>::ArgumentBuffer,
@@ -991,17 +1238,20 @@ impl Encode<'_, Turso> for chrono::NaiveDate {
 
 #[cfg(feature = "chrono")]
 impl<'r> Decode<'r, Turso> for chrono::NaiveDate {
+    /// Parse a calendar date from year-month-day text.
     fn decode(value: TursoValueRef<'r>) -> Result<Self, BoxDynError> {
-        Ok(chrono::NaiveDate::parse_from_str(value.text()?, "%F")?)
+        Ok(Self::parse_from_str(value.text()?, "%F")?)
     }
 }
 
 #[cfg(feature = "chrono")]
 impl Type<Turso> for chrono::NaiveTime {
+    /// Advertise `TIME` as the canonical parameter type.
     fn type_info() -> TursoTypeInfo {
         TursoTypeInfo::new("TIME")
     }
 
+    /// Accept declared time or text affinity for this Rust type.
     fn compatible(ty: &TursoTypeInfo) -> bool {
         ty.has_time_affinity() || ty.has_text_affinity()
     }
@@ -1009,6 +1259,7 @@ impl Type<Turso> for chrono::NaiveTime {
 
 #[cfg(feature = "chrono")]
 impl Encode<'_, Turso> for chrono::NaiveTime {
+    /// Bind the time of day as text with fractional seconds when present.
     fn encode_by_ref(
         &self,
         buf: &mut <Turso as sqlx_core::database::Database>::ArgumentBuffer,
@@ -1020,11 +1271,12 @@ impl Encode<'_, Turso> for chrono::NaiveTime {
 
 #[cfg(feature = "chrono")]
 impl<'r> Decode<'r, Turso> for chrono::NaiveTime {
+    /// Parse the time of day using the supported native time formats.
     fn decode(value: TursoValueRef<'r>) -> Result<Self, BoxDynError> {
         let sqlite_time_formats = ["%T.f", "%T%.f", "%R", "%RZ", "%T%.fZ", "%R%:z", "%T%.f%:z"];
 
         for format in sqlite_time_formats {
-            if let Ok(time) = chrono::NaiveTime::parse_from_str(value.text()?, format) {
+            if let Ok(time) = Self::parse_from_str(value.text()?, format) {
                 return Ok(time);
             }
         }
@@ -1044,14 +1296,11 @@ fn decode_chrono_datetime(
         TursoTemporalValue::Real { value } => decode_chrono_datetime_from_real(value),
     };
 
-    if let Some(datetime) = datetime {
-        Ok(datetime)
-    } else {
-        Err("invalid datetime".into())
-    }
+    datetime.ok_or_else(|| "invalid datetime".into())
 }
 
 #[cfg(feature = "chrono")]
+/// Parse supported native textual timestamp layouts into a chrono date/time value.
 fn decode_chrono_datetime_from_text(value: &str) -> Option<chrono::DateTime<chrono::FixedOffset>> {
     use chrono::{Offset, TimeZone};
 
@@ -1088,6 +1337,7 @@ fn decode_chrono_datetime_from_text(value: &str) -> Option<chrono::DateTime<chro
 }
 
 #[cfg(feature = "chrono")]
+/// Interpret a native `INTEGER` timestamp through chrono with checked range conversion.
 fn decode_chrono_datetime_from_int(value: i64) -> Option<chrono::DateTime<chrono::FixedOffset>> {
     use chrono::{Offset, TimeZone};
 
@@ -1095,6 +1345,7 @@ fn decode_chrono_datetime_from_int(value: i64) -> Option<chrono::DateTime<chrono
 }
 
 #[cfg(feature = "chrono")]
+/// Convert native Julian-day `REAL` storage into a chrono timestamp, preserving fractional days.
 fn decode_chrono_datetime_from_real(value: f64) -> Option<chrono::DateTime<chrono::FixedOffset>> {
     use chrono::{Offset, TimeZone};
 
@@ -1103,22 +1354,35 @@ fn decode_chrono_datetime_from_real(value: f64) -> Option<chrono::DateTime<chron
         return None;
     }
 
-    let mut seconds = timestamp.floor() as i64;
-    let mut nanos = ((timestamp - seconds as f64) * 1E9).round() as u32;
-    if nanos == 1_000_000_000 {
-        seconds += 1;
-        nanos = 0;
-    }
+    let whole = timestamp.floor();
+    let magnitude = std::time::Duration::try_from_secs_f64(whole.abs())
+        .ok()?
+        .as_secs();
+    let magnitude = i128::from(magnitude);
+    let seconds = i64::try_from(if whole.is_sign_negative() {
+        -magnitude
+    } else {
+        magnitude
+    })
+    .ok()?;
+    let rounded_nanos = ((timestamp - whole) * 1E9).round();
+    let fractional = std::time::Duration::try_from_secs_f64(rounded_nanos / 1E9).ok()?;
+    let seconds = seconds.checked_add(i64::try_from(fractional.as_secs()).ok()?)?;
 
-    chrono::Utc.fix().timestamp_opt(seconds, nanos).single()
+    chrono::Utc
+        .fix()
+        .timestamp_opt(seconds, fractional.subsec_nanos())
+        .single()
 }
 
 #[cfg(feature = "time")]
 impl Type<Turso> for time::OffsetDateTime {
+    /// Advertise `DATETIME` as the canonical parameter type.
     fn type_info() -> TursoTypeInfo {
         TursoTypeInfo::new("DATETIME")
     }
 
+    /// Accept declared datetime, text or integer affinity for this Rust type.
     fn compatible(ty: &TursoTypeInfo) -> bool {
         <time::PrimitiveDateTime as Type<Turso>>::compatible(ty)
     }
@@ -1126,6 +1390,7 @@ impl Type<Turso> for time::OffsetDateTime {
 
 #[cfg(feature = "time")]
 impl Encode<'_, Turso> for time::OffsetDateTime {
+    /// Bind the timestamp as RFC 3339 text with its explicit offset.
     fn encode_by_ref(
         &self,
         buf: &mut <Turso as sqlx_core::database::Database>::ArgumentBuffer,
@@ -1139,6 +1404,7 @@ impl Encode<'_, Turso> for time::OffsetDateTime {
 
 #[cfg(feature = "time")]
 impl<'r> Decode<'r, Turso> for time::OffsetDateTime {
+    /// Decode native temporal text or an integer timestamp into an offset datetime.
     fn decode(value: TursoValueRef<'r>) -> Result<Self, BoxDynError> {
         decode_time_offset_datetime(value)
     }
@@ -1146,10 +1412,12 @@ impl<'r> Decode<'r, Turso> for time::OffsetDateTime {
 
 #[cfg(feature = "time")]
 impl Type<Turso> for time::PrimitiveDateTime {
+    /// Advertise `DATETIME` as the canonical parameter type.
     fn type_info() -> TursoTypeInfo {
         TursoTypeInfo::new("DATETIME")
     }
 
+    /// Accept declared datetime, text or integer affinity for this Rust type.
     fn compatible(ty: &TursoTypeInfo) -> bool {
         ty.has_datetime_affinity() || ty.has_text_affinity() || ty.has_integer_affinity()
     }
@@ -1157,6 +1425,7 @@ impl Type<Turso> for time::PrimitiveDateTime {
 
 #[cfg(feature = "time")]
 impl Encode<'_, Turso> for time::PrimitiveDateTime {
+    /// Bind the wall-clock datetime as text with a fractional second.
     fn encode_by_ref(
         &self,
         buf: &mut <Turso as sqlx_core::database::Database>::ArgumentBuffer,
@@ -1170,6 +1439,7 @@ impl Encode<'_, Turso> for time::PrimitiveDateTime {
 
 #[cfg(feature = "time")]
 impl<'r> Decode<'r, Turso> for time::PrimitiveDateTime {
+    /// Decode native temporal text or an integer timestamp into a wall-clock datetime.
     fn decode(value: TursoValueRef<'r>) -> Result<Self, BoxDynError> {
         decode_time_primitive_datetime(value)
     }
@@ -1177,10 +1447,12 @@ impl<'r> Decode<'r, Turso> for time::PrimitiveDateTime {
 
 #[cfg(feature = "time")]
 impl Type<Turso> for time::Date {
+    /// Advertise `DATE` as the canonical parameter type.
     fn type_info() -> TursoTypeInfo {
         TursoTypeInfo::new("DATE")
     }
 
+    /// Accept declared date or text affinity for this Rust type.
     fn compatible(ty: &TursoTypeInfo) -> bool {
         ty.has_date_affinity() || ty.has_text_affinity()
     }
@@ -1188,6 +1460,7 @@ impl Type<Turso> for time::Date {
 
 #[cfg(feature = "time")]
 impl Encode<'_, Turso> for time::Date {
+    /// Bind a calendar date as year-month-day text.
     fn encode_by_ref(
         &self,
         buf: &mut <Turso as sqlx_core::database::Database>::ArgumentBuffer,
@@ -1200,18 +1473,21 @@ impl Encode<'_, Turso> for time::Date {
 
 #[cfg(feature = "time")]
 impl<'r> Decode<'r, Turso> for time::Date {
+    /// Parse a calendar date from year-month-day text.
     fn decode(value: TursoValueRef<'r>) -> Result<Self, BoxDynError> {
         let format = format_description!("[year]-[month]-[day]");
-        Ok(time::Date::parse(value.text()?, &format)?)
+        Ok(Self::parse(value.text()?, &format)?)
     }
 }
 
 #[cfg(feature = "time")]
 impl Type<Turso> for time::Time {
+    /// Advertise `TIME` as the canonical parameter type.
     fn type_info() -> TursoTypeInfo {
         TursoTypeInfo::new("TIME")
     }
 
+    /// Accept declared time or text affinity for this Rust type.
     fn compatible(ty: &TursoTypeInfo) -> bool {
         ty.has_time_affinity() || ty.has_text_affinity()
     }
@@ -1219,6 +1495,7 @@ impl Type<Turso> for time::Time {
 
 #[cfg(feature = "time")]
 impl Encode<'_, Turso> for time::Time {
+    /// Bind a time of day with hours, minutes, seconds and a fractional second.
     fn encode_by_ref(
         &self,
         buf: &mut <Turso as sqlx_core::database::Database>::ArgumentBuffer,
@@ -1231,6 +1508,7 @@ impl Encode<'_, Turso> for time::Time {
 
 #[cfg(feature = "time")]
 impl<'r> Decode<'r, Turso> for time::Time {
+    /// Parse the allowed times of day, including values without seconds.
     fn decode(value: TursoValueRef<'r>) -> Result<Self, BoxDynError> {
         let sqlite_time_formats = [
             format_description!("[hour]:[minute]:[second].[subsecond]"),
@@ -1239,7 +1517,7 @@ impl<'r> Decode<'r, Turso> for time::Time {
         ];
 
         for format in sqlite_time_formats {
-            if let Ok(time) = time::Time::parse(value.text()?, &format) {
+            if let Ok(time) = Self::parse(value.text()?, &format) {
                 return Ok(time);
             }
         }
@@ -1249,15 +1527,18 @@ impl<'r> Decode<'r, Turso> for time::Time {
 }
 
 #[cfg(feature = "time")]
-/// Decode text or integer instants while preserving sqlx time's rejection of REAL values.
+/// Decode text or integer instants while preserving sqlx time's rejection of `REAL` values.
 fn decode_time_offset_datetime(
     value: TursoValueRef<'_>,
 ) -> Result<time::OffsetDateTime, BoxDynError> {
     use time::format_description::well_known::Rfc3339;
 
     let datetime = match value.text_or_integer_or_real()? {
-        TursoTemporalValue::Text(value) => time::OffsetDateTime::parse(value, &Rfc3339)
-            .or_else(|_| decode_time_primitive_datetime_from_text(value).map(|dt| dt.assume_utc())),
+        TursoTemporalValue::Text(value) => {
+            time::OffsetDateTime::parse(value, &Rfc3339).or_else(|_| {
+                decode_time_primitive_datetime_from_text(value).map(time::PlainDateTime::assume_utc)
+            })
+        }
         TursoTemporalValue::Integer(value) => Ok(time::OffsetDateTime::from_unix_timestamp(value)?),
         TursoTemporalValue::Real { .. } => {
             Err("REAL datetimes are not supported by sqlx time".into())
@@ -1268,7 +1549,7 @@ fn decode_time_offset_datetime(
 }
 
 #[cfg(feature = "time")]
-/// Decode text or integer timestamps while preserving sqlx time's rejection of REAL values.
+/// Decode text or integer timestamps while preserving sqlx time's rejection of `REAL` values.
 fn decode_time_primitive_datetime(
     value: TursoValueRef<'_>,
 ) -> Result<time::PrimitiveDateTime, BoxDynError> {
@@ -1287,6 +1568,7 @@ fn decode_time_primitive_datetime(
 }
 
 #[cfg(feature = "time")]
+/// Parse supported native timestamp text into the optional time crate representation.
 fn decode_time_primitive_datetime_from_text(
     value: &str,
 ) -> Result<time::PrimitiveDateTime, BoxDynError> {
@@ -1303,10 +1585,12 @@ fn decode_time_primitive_datetime_from_text(
 impl_encode_for_option!(Turso);
 
 #[cfg(all(test, feature = "chrono"))]
+/// Temporal decoding edge cases at the native numeric storage boundary.
 mod tests {
     use super::decode_chrono_datetime_from_real;
 
     #[test]
+    /// Verify a negative fractional Julian-day value retains the correct date and time rather than truncating toward zero.
     fn decodes_negative_fractional_julian_day_timestamp() -> Result<(), &'static str> {
         let julian_day = 2_440_587.5 - (0.5 / 86_400.0);
         let datetime = decode_chrono_datetime_from_real(julian_day)

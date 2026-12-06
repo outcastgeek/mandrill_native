@@ -1,9 +1,12 @@
+//! Command markup, configuration, and rendering helpers.
+
 #![allow(non_snake_case)]
 
 use crate::components::{ComponentInfo, shared};
 use maud::{Markup, html};
 use std::collections::BTreeMap;
 
+/// Registry entries identifying the renderers exported by this module.
 pub const COMPONENTS: &[ComponentInfo] = &[
     ComponentInfo {
         family: "unstyled",
@@ -38,29 +41,37 @@ pub const COMPONENTS: &[ComponentInfo] = &[
 ];
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
+/// Configuration for rendering command markup.
 pub struct CommandProps {
+    /// Whether the disclosure or overlay starts open.
     pub open: bool,
+    /// Additional CSS classes merged into the rendered element's class list.
     pub class: String,
+    /// Additional named HTML attributes available to the renderer.
     pub attributes: BTreeMap<String, String>,
 }
 
 impl CommandProps {
     #[must_use]
+    /// Sets `open` and returns the updated properties. Whether the disclosure or overlay starts open.
     pub const fn with_open(mut self, value: bool) -> Self {
         self.open = value;
         self
     }
     #[must_use]
+    /// Sets `class` and returns the updated properties. Additional CSS classes merged into the rendered element's class list.
     pub fn with_class(mut self, value: impl Into<String>) -> Self {
         self.class = value.into();
         self
     }
     #[must_use]
+    /// Adds or replaces one named attribute and returns the updated properties.
     pub fn with_attribute(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
         self.attributes.insert(name.into(), value.into());
         self
     }
     #[must_use]
+    /// Computes classes from `class`.
     pub fn build_classes(&self) -> String {
         shared::build_classes(&[
             "flex h-full w-full flex-col overflow-hidden rounded-md bg-popover text-popover-foreground",
@@ -68,6 +79,7 @@ impl CommandProps {
         ])
     }
     #[must_use]
+    /// Builds attributes from component configuration and supplied attribute values.
     pub fn build_attributes(&self) -> BTreeMap<String, String> {
         let mut attrs = self.attributes.clone();
         attrs.insert("role".to_string(), "dialog".to_string());
@@ -76,29 +88,37 @@ impl CommandProps {
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
+/// Configuration for rendering command input markup.
 pub struct CommandInputProps {
+    /// Prompt displayed while the input has no value.
     pub placeholder: String,
+    /// Additional CSS classes merged into the rendered element's class list.
     pub class: String,
+    /// Additional named HTML attributes available to the renderer.
     pub attributes: BTreeMap<String, String>,
 }
 
 impl CommandInputProps {
     #[must_use]
+    /// Sets `placeholder` and returns the updated properties. Prompt displayed while the input has no value.
     pub fn with_placeholder(mut self, value: impl Into<String>) -> Self {
         self.placeholder = value.into();
         self
     }
     #[must_use]
+    /// Sets `class` and returns the updated properties. Additional CSS classes merged into the rendered element's class list.
     pub fn with_class(mut self, value: impl Into<String>) -> Self {
         self.class = value.into();
         self
     }
     #[must_use]
+    /// Adds or replaces one named attribute and returns the updated properties.
     pub fn with_attribute(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
         self.attributes.insert(name.into(), value.into());
         self
     }
     #[must_use]
+    /// Computes classes from `class`.
     pub fn build_classes(&self) -> String {
         shared::build_classes(&[
             "flex h-11 w-full rounded-md bg-transparent py-3 text-sm outline-none placeholder:text-muted-foreground disabled:cursor-not-allowed disabled:opacity-50",
@@ -106,29 +126,36 @@ impl CommandInputProps {
         ])
     }
     #[must_use]
+    /// Builds attributes from component configuration and supplied attribute values.
     pub fn build_attributes(&self) -> BTreeMap<String, String> {
         self.attributes.clone()
     }
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
+/// Configuration for rendering command list markup.
 pub struct CommandListProps {
+    /// Additional CSS classes merged into the rendered element's class list.
     pub class: String,
+    /// Additional named HTML attributes available to the renderer.
     pub attributes: BTreeMap<String, String>,
 }
 
 impl CommandListProps {
     #[must_use]
+    /// Sets `class` and returns the updated properties. Additional CSS classes merged into the rendered element's class list.
     pub fn with_class(mut self, value: impl Into<String>) -> Self {
         self.class = value.into();
         self
     }
     #[must_use]
+    /// Adds or replaces one named attribute and returns the updated properties.
     pub fn with_attribute(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
         self.attributes.insert(name.into(), value.into());
         self
     }
     #[must_use]
+    /// Computes classes from `class`.
     pub fn build_classes(&self) -> String {
         shared::build_classes(&[
             "max-h-[300px] overflow-y-auto overflow-x-hidden",
@@ -136,6 +163,7 @@ impl CommandListProps {
         ])
     }
     #[must_use]
+    /// Builds attributes from component configuration and supplied attribute values.
     pub fn build_attributes(&self) -> BTreeMap<String, String> {
         let mut attrs = self.attributes.clone();
         attrs.insert("role".to_string(), "listbox".to_string());
@@ -144,33 +172,42 @@ impl CommandListProps {
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
+/// Configuration for rendering command group markup.
 pub struct CommandGroupProps {
+    /// Heading used when rendering this component.
     pub heading: String,
+    /// Additional CSS classes merged into the rendered element's class list.
     pub class: String,
+    /// Additional named HTML attributes available to the renderer.
     pub attributes: BTreeMap<String, String>,
 }
 
 impl CommandGroupProps {
     #[must_use]
+    /// Sets `heading` and returns the updated properties.
     pub fn with_heading(mut self, value: impl Into<String>) -> Self {
         self.heading = value.into();
         self
     }
     #[must_use]
+    /// Sets `class` and returns the updated properties. Additional CSS classes merged into the rendered element's class list.
     pub fn with_class(mut self, value: impl Into<String>) -> Self {
         self.class = value.into();
         self
     }
     #[must_use]
+    /// Adds or replaces one named attribute and returns the updated properties.
     pub fn with_attribute(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
         self.attributes.insert(name.into(), value.into());
         self
     }
     #[must_use]
+    /// Computes classes from `class`.
     pub fn build_classes(&self) -> String {
         shared::build_classes(&["overflow-hidden p-1 text-foreground", self.class.as_str()])
     }
     #[must_use]
+    /// Builds attributes from component configuration and supplied attribute values.
     pub fn build_attributes(&self) -> BTreeMap<String, String> {
         let mut attrs = self.attributes.clone();
         attrs.insert("role".to_string(), "group".to_string());
@@ -179,41 +216,53 @@ impl CommandGroupProps {
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
+/// Configuration for rendering command item markup.
 pub struct CommandItemProps {
+    /// Current value used to render the component.
     pub value: String,
+    /// Whether the control is rendered in its disabled state.
     pub disabled: bool,
+    /// Shortcut used when rendering this component.
     pub shortcut: String,
+    /// Additional CSS classes merged into the rendered element's class list.
     pub class: String,
+    /// Additional named HTML attributes available to the renderer.
     pub attributes: BTreeMap<String, String>,
 }
 
 impl CommandItemProps {
     #[must_use]
+    /// Sets `value` and returns the updated properties. Current value used to render the component.
     pub fn with_value(mut self, value: impl Into<String>) -> Self {
         self.value = value.into();
         self
     }
     #[must_use]
+    /// Sets `disabled` and returns the updated properties. Whether the control is rendered in its disabled state.
     pub const fn with_disabled(mut self, value: bool) -> Self {
         self.disabled = value;
         self
     }
     #[must_use]
+    /// Sets `shortcut` and returns the updated properties.
     pub fn with_shortcut(mut self, value: impl Into<String>) -> Self {
         self.shortcut = value.into();
         self
     }
     #[must_use]
+    /// Sets `class` and returns the updated properties. Additional CSS classes merged into the rendered element's class list.
     pub fn with_class(mut self, value: impl Into<String>) -> Self {
         self.class = value.into();
         self
     }
     #[must_use]
+    /// Adds or replaces one named attribute and returns the updated properties.
     pub fn with_attribute(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
         self.attributes.insert(name.into(), value.into());
         self
     }
     #[must_use]
+    /// Computes classes from `disabled`, `class`.
     pub fn build_classes(&self) -> String {
         shared::build_classes(&[
             "relative flex cursor-default select-none items-center rounded-sm px-2 py-1.5 text-sm outline-none aria-selected:bg-accent aria-selected:text-accent-foreground",
@@ -226,6 +275,7 @@ impl CommandItemProps {
         ])
     }
     #[must_use]
+    /// Builds attributes from component configuration and supplied attribute values.
     pub fn build_attributes(&self) -> BTreeMap<String, String> {
         let mut attrs = self.attributes.clone();
         attrs.insert("role".to_string(), "option".to_string());
@@ -239,16 +289,19 @@ impl CommandItemProps {
     }
 }
 
+/// Computes attr for the component's markup or client-side bindings.
 fn attr<'a>(attrs: &'a BTreeMap<String, String>, name: &str) -> Option<&'a str> {
     shared::attr_value(attrs, name)
 }
 
 #[must_use]
+/// Returns command aria label for the current component configuration.
 pub const fn resolveCommandAriaLabel() -> &'static str {
     "Command menu"
 }
 
 #[must_use]
+/// Returns command placeholder for the current component configuration.
 pub fn resolveCommandPlaceholder(props: &CommandInputProps) -> String {
     if props.placeholder.is_empty() {
         "Type a command or search...".to_string()
@@ -258,7 +311,9 @@ pub fn resolveCommandPlaceholder(props: &CommandInputProps) -> String {
 }
 
 #[must_use]
-pub fn Command(props: &CommandProps, children: Markup) -> Markup {
+/// Renders command markup. Emits client-side event bindings for its controls.
+pub fn Command(props: &CommandProps, children: impl std::borrow::Borrow<Markup>) -> Markup {
+    let children = children.borrow();
     let attrs = props.build_attributes();
     html! {
         @if props.open {
@@ -280,6 +335,7 @@ pub fn Command(props: &CommandProps, children: Markup) -> Markup {
 }
 
 #[must_use]
+/// Renders command input markup. Emits client-side event bindings for its controls.
 pub fn CommandInput(props: &CommandInputProps) -> Markup {
     let attrs = props.build_attributes();
     html! {
@@ -302,7 +358,9 @@ pub fn CommandInput(props: &CommandInputProps) -> Markup {
 }
 
 #[must_use]
-pub fn CommandList(props: &CommandListProps, children: Markup) -> Markup {
+/// Renders command list markup.
+pub fn CommandList(props: &CommandListProps, children: impl std::borrow::Borrow<Markup>) -> Markup {
+    let children = children.borrow();
     let attrs = props.build_attributes();
     html! {
         div
@@ -316,7 +374,12 @@ pub fn CommandList(props: &CommandListProps, children: Markup) -> Markup {
 }
 
 #[must_use]
-pub fn CommandGroup(props: &CommandGroupProps, children: Markup) -> Markup {
+/// Renders command group markup.
+pub fn CommandGroup(
+    props: &CommandGroupProps,
+    children: impl std::borrow::Borrow<Markup>,
+) -> Markup {
+    let children = children.borrow();
     let attrs = props.build_attributes();
     html! {
         div
@@ -335,11 +398,13 @@ pub fn CommandGroup(props: &CommandGroupProps, children: Markup) -> Markup {
 }
 
 #[must_use]
+/// Renders command item markup.
 pub fn CommandItem(props: &CommandItemProps, children: Markup) -> Markup {
     render_command_item(props, None, children)
 }
 
 #[must_use]
+/// Renders command item with icon markup.
 pub fn CommandItemWithIcon(
     props: &CommandItemProps,
     icon: Option<Markup>,
@@ -348,7 +413,13 @@ pub fn CommandItemWithIcon(
     render_command_item(props, icon, children)
 }
 
-fn render_command_item(props: &CommandItemProps, icon: Option<Markup>, children: Markup) -> Markup {
+/// Render command item for the component's rendered output.
+fn render_command_item(
+    props: &CommandItemProps,
+    icon: Option<Markup>,
+    children: impl std::borrow::Borrow<Markup>,
+) -> Markup {
+    let children = children.borrow();
     let attrs = props.build_attributes();
     html! {
         div
@@ -373,10 +444,12 @@ fn render_command_item(props: &CommandItemProps, icon: Option<Markup>, children:
 }
 
 #[cfg(test)]
+/// Rendering and property contract checks for this module.
 mod tests {
     use super::*;
 
     #[test]
+    /// Verifies command helpers cover defaults attrs roles classes and branches.
     fn command_helpers_cover_defaults_attrs_roles_classes_and_branches() {
         let command = CommandProps::default()
             .with_open(true)
@@ -451,6 +524,7 @@ mod tests {
     }
 
     #[test]
+    /// Verifies command renders only when open and escapes children.
     fn command_renders_only_when_open_and_escapes_children() {
         let closed = Command(&CommandProps::default(), html! { p { "Hidden" } }).into_string();
         assert_eq!(closed, "");
@@ -470,6 +544,7 @@ mod tests {
     }
 
     #[test]
+    /// Verifies command parts render input list group items icons shortcuts and attrs.
     fn command_parts_render_input_list_group_items_icons_shortcuts_and_attrs() {
         let input = CommandInput(
             &CommandInputProps::default()

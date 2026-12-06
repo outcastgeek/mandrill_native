@@ -2,8 +2,8 @@
 
 use super::{
     CompareExchange, ConditionalKeyValueStore, DurableKeyValueStore, HasDurableKeyValueStore,
-    KeyValueStore, Persistable, PersistenceError, StoreRevision, StoredLookup,
-    StoredValue, result_store,
+    KeyValueStore, Persistable, PersistenceError, StoreRevision, StoredLookup, StoredValue,
+    result_store,
 };
 use crate::effect_provide_some;
 use crate::{Effect, KeyDomain, StoredOutcome, UtcMillis};

@@ -39,9 +39,14 @@
 //! of this child owner; this module is its deliberate public surface, re-exported by
 //! the validation owner.
 
+/// Relation-validation binding, observation and service construction.
 mod bindings;
+/// Relation-row decoding and admission checks.
 mod decoding;
+/// Relation row input, detached draft, private validated authority and rejection
+/// evidence.
 mod rows;
+/// The relation-validation sequence over a decoded row draft.
 mod workflow;
 
 pub use self::bindings::{
@@ -52,9 +57,9 @@ pub use self::bindings::{
     observe_relation_rows_validated,
 };
 pub use self::rows::{
-    RelationRowInput, RelationRowIssue, RelationRowsClaim, RelationRowsDraft,
-    RelationRowsRejected, RelationValidationCause, RelationValidationContractError,
-    RelationValidationInput, RelationValidationOutcome, ValidatedRelationRows,
+    RelationRowInput, RelationRowIssue, RelationRowsClaim, RelationRowsDraft, RelationRowsRejected,
+    RelationValidationCause, RelationValidationContractError, RelationValidationInput,
+    RelationValidationOutcome, ValidatedRelationRows,
 };
 
 /// Compile-time witness that the child owner keeps its capability, effect and
@@ -66,21 +71,24 @@ const _: fn() = || {
 
     use crate::definitions::Registry;
 
+    type RelationValidationConstructor<E, R> =
+        fn(
+            Arc<dyn Registry + Send + Sync>,
+            RelationValidationBinding<E, R>,
+        ) -> Result<RelationValidationService<E, R>, RelationValidationContractError>;
+    type RelationValidationExecutor<E, R> =
+        fn(
+            &RelationValidationService<E, R>,
+            RelationValidationInput,
+        ) -> Effect<Option<RelationValidationOutcome<E>>, E, R>;
+
     fn witness<E, R>()
     where
         E: Send + 'static,
         R: Send + Sync + 'static,
     {
-        let _: fn(
-            Arc<dyn Registry + Send + Sync>,
-            RelationValidationBinding<E, R>,
-        ) -> Result<RelationValidationService<E, R>, RelationValidationContractError> =
-            new_relation_validation_service::<E, R>;
-        let _: fn(
-            &RelationValidationService<E, R>,
-            RelationValidationInput,
-        ) -> Effect<Option<RelationValidationOutcome<E>>, E, R> =
-            RelationValidationService::validate;
+        let _: RelationValidationConstructor<E, R> = new_relation_validation_service::<E, R>;
+        let _: RelationValidationExecutor<E, R> = RelationValidationService::validate;
         let _: fn(&ValidatedRelationRows) -> Option<RelationRowsClaim> =
             ValidatedRelationRows::claim;
     }

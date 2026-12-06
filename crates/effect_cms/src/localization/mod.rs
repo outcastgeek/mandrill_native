@@ -64,10 +64,15 @@ use std::sync::Arc;
 use effect::Effect;
 use effect_server::{Request, ServerError};
 
+/// Localized authoring values, row options and localized selection.
 mod drafts;
+/// Localized description JSON: decoding and encoding.
 mod json;
+/// Language normalization and localized field naming.
 mod normalizer;
+/// Region-backed localized authoring drafts.
 mod prepared_drafts;
+/// Request-backed localized draft collection.
 mod request;
 
 pub use self::drafts::{
@@ -75,7 +80,10 @@ pub use self::drafts::{
     LOCALIZED_DESCRIPTION_FIELD_KEY, LocalizedContentDraft, LocalizedRowOptions,
     LocalizedTextDraft, RowAccessor, ValueRowAccessor,
 };
-pub use self::normalizer::{ContractLanguageNormalizerOptions, FormatNormalizer, FormatNormalizerRef, Normalizer, NormalizerRef};
+pub use self::normalizer::{
+    ContractLanguageNormalizerOptions, FormatNormalizer, FormatNormalizerRef, Normalizer,
+    NormalizerRef,
+};
 pub use self::prepared_drafts::{
     LocalizedDraftCapacity, LocalizedDraftFields, LocalizedDraftSnapshot, LocalizedDraftView,
     PreparedLocalizedDrafts,

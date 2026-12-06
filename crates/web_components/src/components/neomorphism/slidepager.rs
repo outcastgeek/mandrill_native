@@ -1,3 +1,5 @@
+//! Neomorphic slidepager markup built on the unstyled component contracts.
+
 #![allow(non_snake_case)]
 #![allow(clippy::needless_pass_by_value)]
 
@@ -11,6 +13,7 @@ pub use base::{
     SlideThumbnailStripProps,
 };
 
+/// Registry entries identifying the renderers exported by this module.
 pub const COMPONENTS: &[ComponentInfo] = &[
     ComponentInfo {
         family: "neomorphism",
@@ -40,6 +43,7 @@ pub const COMPONENTS: &[ComponentInfo] = &[
 ];
 
 #[must_use]
+/// Clones the base properties and merges component classes with the caller's classes.
 fn addPagerNeomorphClasses(props: &SlidePagerProps) -> SlidePagerProps {
     let mut props = props.clone();
     props.class = shared::build_classes(&[props.class.as_str(), "neomorph-flat"]);
@@ -47,12 +51,14 @@ fn addPagerNeomorphClasses(props: &SlidePagerProps) -> SlidePagerProps {
 }
 
 #[must_use]
+/// Renders `SlidePager` using the base markup with this family's styling applied.
 pub fn SlidePager(props: &SlidePagerProps, children: Markup) -> Markup {
     let neo_props = addPagerNeomorphClasses(props);
     base::SlidePager(&neo_props, children)
 }
 
 #[must_use]
+/// Clones the base properties and merges component classes with the caller's classes.
 fn addCounterNeomorphClasses(props: &SlideCounterProps) -> SlideCounterProps {
     let mut props = props.clone();
     props.class = shared::build_classes(&[props.class.as_str(), "neomorph-flat"]);
@@ -60,12 +66,14 @@ fn addCounterNeomorphClasses(props: &SlideCounterProps) -> SlideCounterProps {
 }
 
 #[must_use]
+/// Renders `SlideCounter` using the base markup with this family's styling applied.
 pub fn SlideCounter(props: &SlideCounterProps) -> Markup {
     let neo_props = addCounterNeomorphClasses(props);
     base::SlideCounter(&neo_props)
 }
 
 #[must_use]
+/// Clones the base properties and merges component classes with the caller's classes.
 fn addThumbnailNeomorphClasses(props: &SlideThumbnailStripProps) -> SlideThumbnailStripProps {
     let mut props = props.clone();
     props.class = shared::build_classes(&[props.class.as_str(), "neomorph-flat"]);
@@ -73,15 +81,18 @@ fn addThumbnailNeomorphClasses(props: &SlideThumbnailStripProps) -> SlideThumbna
 }
 
 #[must_use]
+/// Renders `SlideThumbnailStrip` using the base markup with this family's styling applied.
 pub fn SlideThumbnailStrip(props: &SlideThumbnailStripProps) -> Markup {
     let neo_props = addThumbnailNeomorphClasses(props);
     base::SlideThumbnailStrip(&neo_props)
 }
 
 #[cfg(test)]
+/// Rendering and property contract checks for this module.
 mod tests {
     use super::*;
     use maud::html;
+    /// Asserts no placeholder markers in rendered HTML, reporting the output on failure.
     fn assert_no_placeholder_markers(html: &str) {
         assert!(
             !html.contains("data-family="),
@@ -98,6 +109,7 @@ mod tests {
     }
 
     #[test]
+    /// Verifies registry matches neomorphism source components.
     fn registry_matches_neomorphism_source_components() {
         assert_eq!(COMPONENTS.len(), 5);
         assert!(
@@ -134,6 +146,7 @@ mod tests {
     }
 
     #[test]
+    /// Verifies wrapped components render unstyled html with neomorphism classes.
     fn wrapped_components_render_unstyled_html_with_neomorphism_classes() {
         let html = SlidePager(&SlidePagerProps::default(), html! { "child" }).into_string();
         assert_no_placeholder_markers(&html);

@@ -12,15 +12,21 @@ use crate::{
     SchemaIssue, SchemaIssueKind,
 };
 use std::num::{NonZeroU32, NonZeroU64};
+use std::ptr::NonNull;
 use std::sync::Arc;
 
 /// A refusal at the physical, framing, envelope or operation-schema boundary.
 #[derive(Debug)]
 pub enum PreparedRpcWireError {
+    /// Physical storage admission or bounded output failure.
     Memory(MemoryError),
+    /// Framing, envelope shape, or wire validation failure.
     Wire(RpcWireError),
+    /// Operation payload encoding or schema validation failure.
     Payload(SchemaIssue),
+    /// Input did not contain the required complete frame.
     MissingFrame,
+    /// Input contained more than the single expected frame.
     ExtraFrames,
 }
 
@@ -42,10 +48,15 @@ impl From<PreparedFrameError> for PreparedRpcWireError {
 /// Borrowed correlation and framing metadata for one message.
 #[derive(Clone, Copy, Debug)]
 pub struct PreparedRpcHeader<'a> {
+    /// Stable operation identifier carried by the envelope.
     pub operation: &'a str,
+    /// Operation wire version carried by the envelope.
     pub version: RpcVersion,
+    /// Call identity used to correlate request and response.
     pub call: &'a str,
+    /// Request, success, error, or stream-message role.
     pub kind: RpcEnvelopeKind,
+    /// Sequence identity for envelope kinds that require stream ordering.
     pub sequence: Option<NonZeroU64>,
 }
 
@@ -58,6 +69,7 @@ pub struct PreparedRpcWire {
 
 impl PreparedRpcWire {
     #[must_use]
+    /// Select the prepared writer, parser, and validation pools used by this wire path.
     pub const fn new(
         writers: Arc<PreparedJsonWriterPool>,
         parser: Arc<PreparedJsonParserPool>,
@@ -71,6 +83,9 @@ impl PreparedRpcWire {
     }
 
     /// Claim the operation and envelope writer/parser owners before calling a codec.
+    ///
+    /// # Errors
+    /// Returns actual payload/envelope writer, parser, or ownership admission refusal before a codec runs.
     pub fn reserve_encode(
         &self,
         policy: RpcEnvelopePolicy,
@@ -92,6 +107,9 @@ impl PreparedRpcWire {
     }
 
     /// Claim borrowed envelope decoding and the later typed payload limit check.
+    ///
+    /// # Errors
+    /// Returns actual envelope parser, payload-validation, or ownership admission refusal.
     pub fn reserve_decode(
         &self,
         policy: RpcEnvelopePolicy,
@@ -126,6 +144,9 @@ pub struct PreparedRpcEncoder {
 impl PreparedRpcEncoder {
     /// Write into an admitted destination, preserving its prefix on failure.
     /// The codec writes one payload into the selected operation writer.
+    ///
+    /// # Errors
+    /// Returns header/sequence validation, payload codec, strict envelope/frame limit, or destination byte-capacity failure.
     pub fn encode<'a>(
         self,
         header: PreparedRpcHeader<'_>,
@@ -221,6 +242,9 @@ pub struct PreparedRpcDecoder {
 
 impl PreparedRpcDecoder {
     /// Decode one complete message without materializing a frame vector or a native JSON DOM.
+    ///
+    /// # Errors
+    /// Returns missing/extra/invalid frame, strict JSON, header, or metadata validation failure.
     pub fn decode(self, frame: &[u8]) -> Result<PreparedRpcEnvelope, PreparedRpcWireError> {
         let payload =
             match complete_frames(frame, self.policy.frame).map_err(RpcWireError::Frame)? {
@@ -235,11 +259,19 @@ impl PreparedRpcDecoder {
             .get(wire::METADATA)
             .ok_or(RpcWireError::InvalidEnvelope)?;
         validate_metadata(metadata)?;
+        let payload_index = document
+            .root()
+            .get(wire::PAYLOAD)
+            .ok_or(RpcWireError::InvalidEnvelope)?
+            .node_index();
         Ok(PreparedRpcEnvelope {
             version: header.version,
             kind: header.kind,
             sequence: header.sequence,
+            operation: NonNull::from(header.operation),
+            call: NonNull::from(header.call),
             document,
+            payload_index,
             payload: Some(self.payload),
         })
     }
@@ -248,30 +280,47 @@ impl PreparedRpcDecoder {
 /// A parsed envelope retaining its regional node and decoded text backing.
 pub struct PreparedRpcEnvelope {
     document: PreparedJsonDocument,
+    operation: NonNull<str>,
+    call: NonNull<str>,
+    payload_index: usize,
     version: RpcVersion,
     kind: RpcEnvelopeKind,
     sequence: Option<NonZeroU64>,
     payload: Option<PreparedJsonLimitsReservation>,
 }
 
+// SAFETY: decode projects both validated strings from this envelope's own
+// document. Its retained exclusive storage lease keeps immutable regional text
+// at stable addresses; moving the document moves only its owner, not the backing.
+// Payload validation borrows that backing and uses unrelated scratch. Transfer
+// preserves the existing thread-safety requirements of both retained owners.
+unsafe impl Send for PreparedRpcEnvelope
+where
+    PreparedJsonDocument: Send + Sync,
+    PreparedJsonLimitsReservation: Send + Sync,
+{
+}
+// SAFETY: header exposes only immutable strings borrowed for &self; no document
+// mutation or retirement can occur while that borrow lives. The retained owners
+// must themselves remain safe for shared access and cross-thread destruction.
+unsafe impl Sync for PreparedRpcEnvelope
+where
+    PreparedJsonDocument: Send + Sync,
+    PreparedJsonLimitsReservation: Send + Sync,
+{
+}
+
 impl PreparedRpcEnvelope {
     /// Borrow validated header fields without creating correlation owners.
     #[must_use]
-    #[expect(
-        clippy::expect_used,
-        reason = "decode checks both string fields before exposing the envelope"
-    )]
-    pub fn header(&self) -> PreparedRpcHeader<'_> {
-        let root = self.document.root();
+    pub const fn header(&self) -> PreparedRpcHeader<'_> {
         PreparedRpcHeader {
-            operation: root
-                .get(wire::OPERATION)
-                .and_then(PreparedJsonValue::as_str)
-                .expect("validated operation"),
-            call: root
-                .get(wire::CALL)
-                .and_then(PreparedJsonValue::as_str)
-                .expect("validated call"),
+            // SAFETY: decode obtained these complete string projections from
+            // this retained immutable document. They remain valid throughout
+            // this borrow; no raw pointer or longer-lived reference escapes.
+            operation: unsafe { self.operation.as_ref() },
+            // SAFETY: the call projection has the same retained-document proof.
+            call: unsafe { self.call.as_ref() },
             version: self.version,
             kind: self.kind,
             sequence: self.sequence,
@@ -280,15 +329,10 @@ impl PreparedRpcEnvelope {
 
     /// Borrow the payload from the admitted document.
     #[must_use]
-    #[expect(
-        clippy::expect_used,
-        reason = "envelope validation requires a payload field"
-    )]
     pub fn payload(&self) -> PreparedJsonValue<'_> {
-        self.document
-            .root()
-            .get(wire::PAYLOAD)
-            .expect("validated payload")
+        // Decode resolves this index from this exact retained document only
+        // after validating its header and metadata. The backing is immutable.
+        self.document.value_at(self.payload_index)
     }
 
     /// Borrow metadata in wire order without collecting or copying entries.
@@ -306,6 +350,9 @@ impl PreparedRpcEnvelope {
     }
 
     /// Use the preadmitted payload limit check after operation and correlation validation.
+    ///
+    /// # Errors
+    /// Returns invalid-definition failure if payload validation was already consumed, or the actual selected payload limit failure.
     pub fn check_payload(&mut self) -> Result<(), SchemaIssue> {
         let check = self
             .payload

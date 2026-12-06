@@ -4,6 +4,7 @@ use super::{ContentMediaItem, ContentVideo, ContentVideoMetadata, ContentVideoPr
 use serde::de::{DeserializeSeed, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use std::fmt;
 
+/// Folds a short stored key into scratch space for matching, or returns an empty key when it cannot fit.
 fn field_key<'a>(key: &str, storage: &'a mut [u8; 16]) -> &'a str {
     let mut length = 0;
     for character in key.chars() {
@@ -25,33 +26,47 @@ fn field_key<'a>(key: &str, storage: &'a mut [u8; 16]) -> &'a str {
         .unwrap_or("")
 }
 
+/// A destination that accepts ordered updates from a stored JSON object.
 trait Object {
+    /// Applies recognized entries in wire order, leaving absent entries untouched.
     fn read_map<'de, M: MapAccess<'de>>(&mut self, map: M) -> Result<(), M::Error>;
 }
 
-struct ObjectSeed<'a, T>(&'a mut T);
+/// Deserializes an optional object directly into an existing destination.
+struct ObjectSeed<'a, T>(
+    /// Destination whose members receive non-null updates.
+    &'a mut T
+);
 impl<'de, T: Object> DeserializeSeed<'de> for ObjectSeed<'_, T> {
+    /// The destination receives updates in place instead of returning a replacement.
     type Value = ();
+    /// Dispatches a null or object value to the in-place visitor.
     fn deserialize<D: serde::Deserializer<'de>>(self, decoder: D) -> Result<(), D::Error> {
         decoder.deserialize_option(self)
     }
 }
 impl<'de, T: Object> Visitor<'de> for ObjectSeed<'_, T> {
+    /// Deserialization updates the borrowed destination in place.
     type Value = ();
+    /// Reports the optional stored media object accepted by this visitor.
     fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter.write_str("a stored media object or null")
     }
+    /// Leaves the destination unchanged for a null object.
     fn visit_none<E: serde::de::Error>(self) -> Result<(), E> {
         Ok(())
     }
+    /// Reads the present value as a JSON map.
     fn visit_some<D: serde::Deserializer<'de>>(self, decoder: D) -> Result<(), D::Error> {
         decoder.deserialize_map(self)
     }
+    /// Applies the object's recognized members to the destination.
     fn visit_map<M: MapAccess<'de>>(self, map: M) -> Result<(), M::Error> {
         self.0.read_map(map)
     }
 }
 
+/// Builds a map reader that applies non-null members in order and consumes unknown entries.
 macro_rules! object_fields {
     ($object:ty, {$($key:literal => $field:ident : $value:ty),* $(,)?}) => {
         impl Object for $object {
@@ -99,17 +114,24 @@ object_fields!(ContentMediaItem, {
     "height" => height: i64,
 });
 
+/// Updates a video together with its nested provider, metadata and tags.
 struct VideoReader<'a> {
+    /// Video updated in place as recognized members arrive.
     video: &'a mut ContentVideo,
+    /// Optional admission limit for the video tag sequence.
     tags: Option<&'a mut TagBudget>,
 }
 
+/// Tracks the maximum tag count and identifies capacity failures to the outer decoder.
 struct TagBudget {
+    /// Maximum number of tag entries admitted from a sequence.
     limit: usize,
+    /// Whether the input contained an entry beyond the admitted tag count.
     full: bool,
 }
 
 impl Object for VideoReader<'_> {
+    /// Applies top-level video members and trims reused tag slots to the decoded length.
     fn read_map<'de, M: MapAccess<'de>>(&mut self, mut map: M) -> Result<(), M::Error> {
         let mut tags_length = self.video.tags.len();
         while let Some(key) = map.next_key::<String>()? {
@@ -151,30 +173,41 @@ impl Object for VideoReader<'_> {
     }
 }
 
+/// Fills or reuses video tag slots while tracking the new logical end.
 struct TagsSeed<'a> {
+    /// Tag vector whose existing slots may be reused by later updates.
     values: &'a mut Vec<String>,
+    /// Logical tag count to apply after decoding the containing video.
     length: &'a mut usize,
+    /// Optional budget that rejects excess tags before growing the vector.
     budget: Option<&'a mut TagBudget>,
 }
 impl<'de> DeserializeSeed<'de> for TagsSeed<'_> {
+    /// The decoded sequence is written to the borrowed tag slots.
     type Value = ();
+    /// Dispatches a null or string array to the in-place tag visitor.
     fn deserialize<D: serde::Deserializer<'de>>(self, decoder: D) -> Result<(), D::Error> {
         decoder.deserialize_option(self)
     }
 }
 impl<'de> Visitor<'de> for TagsSeed<'_> {
+    /// The visitor updates the tag slots rather than returning a new list.
     type Value = ();
+    /// Reports the accepted shape when a tag value cannot be read.
     fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter.write_str("a string array or null")
     }
+    /// Clears the reusable tag slots and the logical count for null.
     fn visit_none<E: serde::de::Error>(self) -> Result<(), E> {
         self.values.clear();
         *self.length = 0;
         Ok(())
     }
+    /// Reads the present value as a sequence of optional strings.
     fn visit_some<D: serde::Deserializer<'de>>(self, decoder: D) -> Result<(), D::Error> {
         decoder.deserialize_seq(self)
     }
+    /// Reuses the existing slots, enforcing tag capacity before accepting another item.
     fn visit_seq<S: SeqAccess<'de>>(mut self, mut sequence: S) -> Result<(), S::Error> {
         let mut length = 0;
         loop {
@@ -210,24 +243,35 @@ impl<'de> Visitor<'de> for TagsSeed<'_> {
     }
 }
 
-struct ItemsSeed<'a>(&'a mut Option<Vec<ContentMediaItem>>);
+/// Reads an optional stored media list into an owned vector.
+struct ItemsSeed<'a>(
+    /// Result slot left empty for a null document.
+    &'a mut Option<Vec<ContentMediaItem>>
+);
 impl<'de> DeserializeSeed<'de> for ItemsSeed<'_> {
+    /// The decoded media array is published through the borrowed result slot.
     type Value = ();
+    /// Reads the optional stored media collection.
     fn deserialize<D: serde::Deserializer<'de>>(self, decoder: D) -> Result<(), D::Error> {
         decoder.deserialize_option(self)
     }
 }
 impl<'de> Visitor<'de> for ItemsSeed<'_> {
+    /// The visitor writes the decoded list to the result slot.
     type Value = ();
+    /// Reports the accepted stored media list shape.
     fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter.write_str("a stored media array or null")
     }
+    /// Leaves the result slot unchanged for null.
     fn visit_none<E: serde::de::Error>(self) -> Result<(), E> {
         Ok(())
     }
+    /// Dispatches a present media collection to the sequence visitor.
     fn visit_some<D: serde::Deserializer<'de>>(self, decoder: D) -> Result<(), D::Error> {
         decoder.deserialize_seq(self)
     }
+    /// Builds media items in wire order, defaulting fields of null entries.
     fn visit_seq<S: SeqAccess<'de>>(self, mut sequence: S) -> Result<(), S::Error> {
         let mut items = Vec::new();
         loop {
@@ -242,17 +286,20 @@ impl<'de> Visitor<'de> for ItemsSeed<'_> {
     }
 }
 
+/// Normalizes legacy JSON string tokens and integer negative zeros before decoding.
 fn document(raw: &[u8]) -> Vec<u8> {
     let repaired =
         crate::json_text::normalize_json_string_tokens(raw).unwrap_or_else(|| raw.to_vec());
     crate::json_text::normalize_integer_negative_zero(&repaired)
 }
 
+/// Normalizes and decodes one stored video document.
 pub(super) fn video(raw: &[u8]) -> Result<ContentVideo, serde_json::Error> {
     let document = document(raw);
     video_document(&document)
 }
 
+/// Decodes a normalized video object and rejects trailing JSON content.
 pub(super) fn video_document(document: &[u8]) -> Result<ContentVideo, serde_json::Error> {
     let mut decoder = serde_json::Deserializer::from_slice(document);
     let mut video = ContentVideo::default();
@@ -265,6 +312,7 @@ pub(super) fn video_document(document: &[u8]) -> Result<ContentVideo, serde_json
     Ok(video)
 }
 
+/// Decodes video metadata while enforcing the caller's tag limit.
 pub(super) fn bounded_video_document(
     document: &[u8],
     maximum_tags: usize,
@@ -290,6 +338,7 @@ pub(super) fn bounded_video_document(
     Ok(video)
 }
 
+/// Normalizes and decodes an optional media item list.
 pub(super) fn items(raw: &[u8]) -> Result<Option<Vec<ContentMediaItem>>, serde_json::Error> {
     let document = document(raw);
     let mut decoder = serde_json::Deserializer::from_slice(&document);
@@ -299,32 +348,42 @@ pub(super) fn items(raw: &[u8]) -> Result<Option<Vec<ContentMediaItem>>, serde_j
     Ok(items)
 }
 
+/// Decodes an optional media list directly into bounded item storage.
 struct FixedItems<'a, 'memory> {
+    /// Prepared item vector that receives decoded records in wire order.
     output: &'a mut effect::memory::FixedVector<'memory, ContentMediaItem>,
+    /// Capacity flag used to distinguish overflow from invalid JSON.
     full: &'a mut bool,
 }
 impl<'de> DeserializeSeed<'de> for FixedItems<'_, '_> {
+    /// Indicates whether an array was present.
     type Value = bool;
 
+    /// Dispatches the bounded item decoder across null and present values.
     fn deserialize<D: serde::Deserializer<'de>>(self, decoder: D) -> Result<bool, D::Error> {
         decoder.deserialize_option(self)
     }
 }
 impl<'de> Visitor<'de> for FixedItems<'_, '_> {
+    /// True when a list was present, even if it contained no items.
     type Value = bool;
 
+    /// Reports the optional bounded list shape accepted by this visitor.
     fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter.write_str("a bounded stored media array or null")
     }
 
+    /// Returns absence for null and leaves the prepared vector untouched.
     fn visit_none<E: serde::de::Error>(self) -> Result<bool, E> {
         Ok(false)
     }
 
+    /// Reads present media items as an array.
     fn visit_some<D: serde::Deserializer<'de>>(self, decoder: D) -> Result<bool, D::Error> {
         decoder.deserialize_seq(self)
     }
 
+    /// Consumes records up to capacity and checks for overflow before publishing success.
     fn visit_seq<S: SeqAccess<'de>>(self, mut sequence: S) -> Result<bool, S::Error> {
         while self.output.len() < self.output.capacity() {
             let mut item = ContentMediaItem::default();
@@ -344,6 +403,7 @@ impl<'de> Visitor<'de> for FixedItems<'_, '_> {
     }
 }
 
+/// Decodes a media item array into prepared storage and distinguishes capacity from JSON errors.
 pub(super) fn fixed_items(
     document: &[u8],
     output: &mut effect::memory::FixedVector<'_, ContentMediaItem>,

@@ -31,9 +31,9 @@ pub const DEFAULT_STEP_MINUTES: i64 = 1;
 /// The default maximum in minutes; `0` means unlimited.
 pub const DEFAULT_MAX_MINUTES: i64 = 0;
 
-const MINUTES_PER_HOUR: i64 = 60;
-const MINUTES_PER_DAY: i64 = 24 * MINUTES_PER_HOUR;
-const MINUTES_PER_WEEK: i64 = 7 * MINUTES_PER_DAY;
+const MINUTES_PER_HOUR: u16 = 60;
+const MINUTES_PER_DAY: u16 = 24 * MINUTES_PER_HOUR;
+const MINUTES_PER_WEEK: u16 = 7 * MINUTES_PER_DAY;
 
 /// A parsed duration value.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -63,9 +63,18 @@ fn digits_then(value: &str, suffix: char) -> Option<(i64, &str)> {
     if digits == 0 {
         return None;
     }
-    let number = value.get(..digits)?.parse::<i64>().unwrap_or(0);
+    let number = value.get(..digits)?.parse::<i64>().ok()?;
     let rest = value.get(digits..)?.strip_prefix(suffix)?;
     Some((number, rest))
+}
+
+/// Combine nonnegative duration parts without accepting an overflowing total.
+fn checked_duration_minutes(weeks: i64, days: i64, hours: i64, minutes: i64) -> Option<i64> {
+    weeks
+        .checked_mul(i64::from(MINUTES_PER_WEEK))?
+        .checked_add(days.checked_mul(i64::from(MINUTES_PER_DAY))?)?
+        .checked_add(hours.checked_mul(i64::from(MINUTES_PER_HOUR))?)?
+        .checked_add(minutes)
 }
 
 /// Parse the ISO duration form (`p2w3dt4h5m`); `total > 0` is required.
@@ -97,7 +106,7 @@ fn parse_iso_duration(value: &str) -> Option<i64> {
     if !rest.is_empty() {
         return None;
     }
-    Some(weeks * MINUTES_PER_WEEK + days * MINUTES_PER_DAY + hours * MINUTES_PER_HOUR + minutes)
+    checked_duration_minutes(weeks, days, hours, minutes)
 }
 
 /// Parse the `H:MM` form; minutes must be below 60.
@@ -113,10 +122,10 @@ fn parse_colon_duration(value: &str) -> Option<i64> {
     }
     let hours = hours_text.parse::<i64>().ok()?;
     let minutes = minutes_text.parse::<i64>().ok()?;
-    if minutes >= MINUTES_PER_HOUR {
+    if minutes >= i64::from(MINUTES_PER_HOUR) {
         return None;
     }
-    Some(hours * MINUTES_PER_HOUR + minutes)
+    checked_duration_minutes(0, 0, hours, minutes)
 }
 
 /// Parse the compact `2h30` form; minutes must be below 60.
@@ -134,10 +143,10 @@ fn parse_compact_duration(value: &str) -> Option<i64> {
     }
     let hours = hours_text.parse::<i64>().ok()?;
     let minutes = minutes_text.parse::<i64>().ok()?;
-    if minutes >= MINUTES_PER_HOUR {
+    if minutes >= i64::from(MINUTES_PER_HOUR) {
         return None;
     }
-    Some(hours * MINUTES_PER_HOUR + minutes)
+    checked_duration_minutes(0, 0, hours, minutes)
 }
 
 /// Parse the tokenized multilingual form.
@@ -195,7 +204,7 @@ fn parse_tokenized_duration(value: &str) -> Option<i64> {
             return None;
         }
         let numeric = value.get(number_start..number_end)?.parse::<f64>().ok()?;
-        if numeric < 0.0 {
+        if !numeric.is_finite() || numeric < 0.0 {
             return None;
         }
         let unit = value.get(unit_start..unit_end)?;
@@ -203,7 +212,11 @@ fn parse_tokenized_duration(value: &str) -> Option<i64> {
             return None;
         }
         let unit_minutes = duration_unit_minutes(unit);
-        total = total.checked_add((numeric * unit_minutes + 0.5) as i64)?;
+        let rounded = f64::mul_add(numeric, unit_minutes, 0.5).trunc();
+        let minutes = std::time::Duration::try_from_secs_f64(rounded)
+            .ok()?
+            .as_secs();
+        total = total.checked_add(i64::try_from(minutes).ok()?)?;
         last_end = unit_end;
         found = true;
     }
@@ -253,12 +266,12 @@ fn valid_duration_separator(segment: &str) -> bool {
 fn duration_unit_minutes(unit: &str) -> f64 {
     match unit.trim().trim_end_matches('.').to_lowercase().as_str() {
         "w" | "wk" | "wks" | "week" | "weeks" | "sem" | "sems" | "semaine" | "semaines"
-        | "semana" | "semanas" => MINUTES_PER_WEEK as f64,
+        | "semana" | "semanas" => f64::from(MINUTES_PER_WEEK),
         "d" | "day" | "days" | "jour" | "jours" | "dia" | "dias" | "día" | "días" => {
-            MINUTES_PER_DAY as f64
+            f64::from(MINUTES_PER_DAY)
         }
         "h" | "hr" | "hrs" | "hour" | "hours" | "heure" | "heures" | "hora" | "horas" => {
-            MINUTES_PER_HOUR as f64
+            f64::from(MINUTES_PER_HOUR)
         }
         _ => 1.0,
     }
@@ -339,13 +352,12 @@ pub fn parse_duration(value: &str) -> ParsedDuration {
             valid: true,
         };
     }
-    match parse_tokenized_duration(&lowered) {
-        Some(total) => ParsedDuration {
+    parse_tokenized_duration(&lowered).map_or_else(ParsedDuration::default, |total| {
+        ParsedDuration {
             minutes: total,
             valid: total > 0,
-        },
-        None => ParsedDuration::default(),
-    }
+        }
+    })
 }
 
 /// Parse a duration into canonical minutes.
@@ -415,7 +427,7 @@ pub fn canonical_minutes_from_structured_parts(
     ) else {
         return (String::new(), 0, false);
     };
-    if minutes >= MINUTES_PER_HOUR {
+    if minutes >= i64::from(MINUTES_PER_HOUR) {
         return (String::new(), 0, false);
     }
 
@@ -428,8 +440,9 @@ pub fn canonical_minutes_from_structured_parts(
         return (String::new(), 0, false);
     }
 
-    let total =
-        weeks * MINUTES_PER_WEEK + days * MINUTES_PER_DAY + hours * MINUTES_PER_HOUR + minutes;
+    let Some(total) = checked_duration_minutes(weeks, days, hours, minutes) else {
+        return (String::new(), 0, false);
+    };
     normalize_minutes(total, max_minutes)
 }
 
@@ -450,12 +463,12 @@ pub fn breakdown_duration(total_minutes: i64) -> DurationParts {
     if total_minutes <= 0 {
         return DurationParts::default();
     }
-    let weeks = total_minutes / MINUTES_PER_WEEK;
-    let remainder = total_minutes % MINUTES_PER_WEEK;
-    let days = remainder / MINUTES_PER_DAY;
-    let remainder = remainder % MINUTES_PER_DAY;
-    let hours = remainder / MINUTES_PER_HOUR;
-    let minutes = remainder % MINUTES_PER_HOUR;
+    let weeks = total_minutes / i64::from(MINUTES_PER_WEEK);
+    let remainder = total_minutes % i64::from(MINUTES_PER_WEEK);
+    let days = remainder / i64::from(MINUTES_PER_DAY);
+    let remainder = remainder % i64::from(MINUTES_PER_DAY);
+    let hours = remainder / i64::from(MINUTES_PER_HOUR);
+    let minutes = remainder % i64::from(MINUTES_PER_HOUR);
     DurationParts {
         weeks,
         days,
@@ -475,10 +488,14 @@ fn localized_duration_parts<C: TemporalContext + ?Sized>(ctx: &C, minutes: i64) 
         if value <= 0 {
             return;
         }
-        let mut unit = ctx.translate(plural, &[]);
-        if value == 1 {
-            unit = ctx.translate(singular, &[]);
-        }
+        let unit = ctx.translate(plural, &[]);
+        let unit = if value == 1 {
+            let singular = ctx.translate(singular, &[]);
+            drop(unit);
+            singular
+        } else {
+            unit
+        };
         localized.push(format!("{value} {unit}"));
     };
     append(parts.weeks, WEEK_SINGULAR_KEY, WEEK_PLURAL_KEY);
@@ -538,10 +555,8 @@ pub fn normalize_duration_form_values(
     let minutes = minutes.trim();
 
     if !raw_text.is_empty() {
-        return match normalize_duration_value(raw_text) {
-            Some(canonical) => (canonical, true),
-            None => (String::new(), false),
-        };
+        return normalize_duration_value(raw_text)
+            .map_or_else(|| (String::new(), false), |canonical| (canonical, true));
     }
 
     if !weeks.is_empty() || !days.is_empty() || !hours.is_empty() || !minutes.is_empty() {
@@ -561,16 +576,15 @@ pub fn normalize_duration_form_values(
     }
 
     if !raw_canonical.is_empty() {
-        return match normalize_duration_value(raw_canonical) {
-            Some(canonical) => (canonical, true),
-            None => (String::new(), false),
-        };
+        return normalize_duration_value(raw_canonical)
+            .map_or_else(|| (String::new(), false), |canonical| (canonical, true));
     }
 
     (String::new(), true)
 }
 
 /// Format a canonical or legacy value as localized human text.
+///
 /// An unparseable value is returned trimmed, a zero value formats as empty, and the
 /// rendered parts keep the `"<value> <unit>"` shape joined by the translated part
 /// joiner (defaulting to a single space).

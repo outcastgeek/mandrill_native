@@ -11,11 +11,15 @@
 //! The supplied record catalog projects `R = ()` and `Infallible` explicitly into the café's
 //! request environment/error channel; absence and authorization remain separate domain failures.
 
+#[path = "../../effect/examples/support/program_memory.rs"]
+mod program_memory;
+
 use effect::{
-    codec, effect, effect_die, effect_from_result, effect_map_error, effect_provide_some, effect_resource,
-    effect_sync, effect_try_sync, service,
+    codec, effect, effect_die, effect_from_result, effect_map_error, effect_provide_some,
+    effect_resource, effect_sync, effect_try_sync, service,
 };
 #[path = "../../effect_otel/examples/cafe_telemetry/mod.rs"]
+/// Shared café telemetry providers and finite local export support.
 pub mod cafe_telemetry;
 use cafe_telemetry::TelemetryCapacity;
 use effect::effect_try_future;
@@ -86,7 +90,9 @@ pub(crate) enum CafeError {
 }
 /// Native request/provider composition selected by the outer host.
 mod cafe_runtime;
-pub(crate) use cafe_runtime::{Cafe, drain_providers, environment, order_policy};
+#[cfg(test)]
+pub(crate) use cafe_runtime::environment;
+pub(crate) use cafe_runtime::{Cafe, drain_providers, order_policy};
 /// One reversible codec enforces positive order IDs for routing and reverse links.
 fn order_id() -> Scalar<OrderId> {
     Scalar::new(
@@ -214,6 +220,7 @@ fn record_request_outcome(
 }
 /// Inert DSL-led assembly demonstrates typed routes, extracted modules and anonymous metadata.
 pub(crate) fn describe(
+    propagation_frames: &effect::memory::FramePool<'static>,
     protocols: HttpProtocols,
     body: BodyPolicy,
     host: HostPolicy,
@@ -222,10 +229,14 @@ pub(crate) fn describe(
     let policy = pipeline! { set_header(http::HeaderName::from_static("x-cafe"),http::HeaderValue::from_static("neighborhood")); before |request| {begin_request(request)?;} on_exit(record_request_outcome); };
     let orders = router! {pipe_through:policy, on_error(error_reply); get(order_route()?,get_order); get("/health",health);};
     let cafe_routes = routes! {include(orders);};
-    let binding = server! { request_binding; body: |request: Request| {
+    let binding = server! {
+        request_binding; body: |request: Request| {
         service! {
             env: move |root: &Cafe| {
             Arc::new(Cafe {
+                recipes: Arc::clone(&root.recipes),
+                host_execution: Arc::clone(&root.host_execution),
+                host_frames: Arc::clone(&root.host_frames),
                 telemetry: root.telemetry.clone(),
                 json: root.json,
                 cancellation: request.cancellation().clone(),
@@ -241,17 +252,23 @@ pub(crate) fn describe(
     let policy = server! { policy; body_policy: body, host_policy: host, native_error: CafeError::Http, on_error: error_reply, };
     let server = server! { policy: policy, environment: binding, listen: std::net::SocketAddr::from(([127,0,0,1],0)), protocols: protocols, routes: cafe_routes, }?;
     let propagation = effect_otel::Propagation::new(
+        propagation_frames,
         opentelemetry_sdk::propagation::TraceContextPropagator::new(),
-    );
+    )
+    .map_err(ServerError::Memory)?;
+    let construction: effect::EffectConstruction<Cafe, CafeError> = effect! {construction;pool:propagation_frames,on_capacity:|error| CafeError::Http(ServerError::Memory(error)),}.map_err(ServerError::Memory)?;
     let observability = RequestHooks::new(
+        &construction,
         |_| RequestSpan {
             name: Arc::from("cafe.http"),
             attributes: Vec::new(),
         },
         |_| effect_sync! { body: || (), },
         CafeError::Otel,
-    );
-    Ok(otel! { install_request_hooks; hooks: observability, server: server, propagation: propagation, })
+    )
+    .map_err(ServerError::Memory)?;
+    otel! { install_request_hooks; hooks: observability, server: server, propagation: propagation, }
+        .map_err(ServerError::Memory)
 }
 /// Native client support for this finite example; the caller selects method, fields and body.
 pub(crate) async fn exchange(
@@ -278,6 +295,7 @@ const _: fn() -> Result<(), Box<dyn std::error::Error>> = main;
 
 /// Execute once at the outer host boundary, then drain providers and shut down caller-owned SDKs.
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let backing = program_memory::initialize(64 * 1024 * 1024)?;
     let link = order_route()?.path(&OrderId(42))?;
     let chunk_bytes = NonZeroUsize::new(std::env::var("CAFE_CHUNK_BYTES")?.parse()?)
         .ok_or("CAFE_CHUNK_BYTES must be positive")?;
@@ -297,7 +315,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .build();
     let metrics = opentelemetry_sdk::metrics::SdkMeterProvider::builder().build();
     let logs = opentelemetry_sdk::logs::SdkLoggerProvider::builder().build();
-    let root = environment(
+    let root = cafe_runtime::environment_with(
         runtime.clone(),
         BorrowedProviders::new(&traces, &metrics, &logs),
         order_policy(json_bytes),
@@ -306,8 +324,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             metric_descriptors: telemetry,
             series_per_descriptor: telemetry,
         },
+        |plan| plan.prepare_in(backing),
     )?;
     let host = describe(
+        root.recipes.as_ref(),
         HttpProtocols::Http1,
         BodyPolicy {
             frames: NonZeroUsize::MIN,
@@ -316,7 +336,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         HostPolicy { drain },
     )?;
     let execution = server! {
-        with_host; source: host, body: move |host| {
+        with_host; source: host,
+        storage: &effect! { construction; pool: root.recipes.as_ref(), on_capacity: |error| CafeError::Http(ServerError::Memory(error)), }?,
+        execution: root.host_execution.as_ref(), body: move |host| {
             let link = link.clone();
             effect_try_future! {
                 once; body: move |_| async move {
@@ -332,7 +354,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         },
     };
     let exit = runtime.block_on(effect! { run; program: &execution, environment: root.clone(), });
-    runtime.block_on(drain_providers(&root));
+    runtime.block_on(drain_providers(&root))?;
     traces.force_flush()?;
     use std::io::Write;
     writeln!(

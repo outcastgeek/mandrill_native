@@ -2,6 +2,7 @@
 
 use std::convert::Infallible;
 
+/// Decode exactly four hexadecimal bytes at the requested offset, rejecting truncation or non-hex digits.
 fn unicode_unit(raw: &[u8], start: usize) -> Option<u16> {
     let mut value = 0u16;
     for &digit in raw.get(start..start.checked_add(4)?)? {
@@ -16,6 +17,7 @@ fn unicode_unit(raw: &[u8], start: usize) -> Option<u16> {
     Some(value)
 }
 
+/// Recognize a standalone `-0` token using JSON value boundaries on both sides.
 fn integer_zero_at(raw: &[u8], index: usize) -> bool {
     let boundary_before = index == 0
         || raw.get(index - 1).is_some_and(|byte| {
@@ -32,7 +34,7 @@ fn integer_zero_at(raw: &[u8], index: usize) -> bool {
 
 /// Visit repaired JSON bytes without materializing a separate text or document.
 /// Returns false for malformed string syntax, so prepared callers can roll back.
-pub(crate) fn write_normalized_json<E>(
+pub fn write_normalized_json<E>(
     raw: &[u8],
     integer_zero: bool,
     mut emit: impl FnMut(&[u8]) -> Result<(), E>,
@@ -108,7 +110,9 @@ pub(crate) fn write_normalized_json<E>(
     Ok(!in_string)
 }
 
-pub(crate) fn normalize_json_string_tokens(raw: &[u8]) -> Option<Vec<u8>> {
+/// Repair malformed UTF-8 and unpaired surrogate escapes in JSON strings; reject malformed string syntax.
+/// This scans string tokens rather than validating the complete JSON document.
+pub fn normalize_json_string_tokens(raw: &[u8]) -> Option<Vec<u8>> {
     let mut output = Vec::with_capacity(raw.len());
     let Ok(valid) = write_normalized_json(raw, false, |bytes| {
         output.extend_from_slice(bytes);
@@ -117,9 +121,9 @@ pub(crate) fn normalize_json_string_tokens(raw: &[u8]) -> Option<Vec<u8>> {
     valid.then_some(output)
 }
 
-/// serde_json classifies the integer spelling -0 as a float. The source accepts
+/// `serde_json` classifies the integer spelling -0 as a float. The source accepts
 /// that integer spelling, but rejects decimal/exponent spellings for integer fields.
-pub(crate) fn normalize_integer_negative_zero(document: &[u8]) -> Vec<u8> {
+pub fn normalize_integer_negative_zero(document: &[u8]) -> Vec<u8> {
     let mut normalized = Vec::with_capacity(document.len());
     let mut in_string = false;
     let mut index = 0;

@@ -1,11 +1,15 @@
+//! Starrating markup, configuration, and rendering helpers.
+
 #![allow(non_snake_case)]
 
 use crate::components::{ComponentInfo, shared};
 use maud::{Markup, html};
 use std::collections::BTreeMap;
 
+/// SVG path reused to draw each star in the rating control.
 const STAR_PATH: &str = "M9.049 2.927c.3-.921 1.603-.921 1.902 0l1.07 3.292a1 1 0 00.95.69h3.462c.969 0 1.371 1.24.588 1.81l-2.8 2.034a1 1 0 00-.364 1.118l1.07 3.292c.3.921-.755 1.688-1.54 1.118l-2.8-2.034a1 1 0 00-1.175 0l-2.8 2.034c-.784.57-1.838-.197-1.539-1.118l1.07-3.292a1 1 0 00-.364-1.118L2.98 8.72c-.783-.57-.38-1.81.588-1.81h3.461a1 1 0 00.951-.69l1.07-3.292z";
 
+/// Registry entries identifying the renderers exported by this module.
 pub const COMPONENTS: &[ComponentInfo] = &[
     ComponentInfo {
         family: "unstyled",
@@ -25,21 +29,34 @@ pub const COMPONENTS: &[ComponentInfo] = &[
 ];
 
 #[derive(Clone, Debug, PartialEq)]
+/// Configuration for rendering star rating markup.
 pub struct StarRatingProps {
+    /// Rating value represented by the rendered stars or score.
     pub rating: f64,
+    /// Upper bound of the rating scale.
     pub max_rating: i32,
+    /// Size token used to choose dimensions, spacing, or typography.
     pub size: &'static str,
+    /// Color used when rendering this component.
     pub color: String,
+    /// Custom color used when rendering this component.
     pub custom_color: String,
+    /// Whether to display value.
     pub show_value: bool,
+    /// Value position used when rendering this component.
     pub value_position: String,
+    /// Whether to enable interactive for this component.
     pub interactive: bool,
+    /// On rating change used when rendering this component.
     pub on_rating_change: String,
+    /// Additional CSS classes merged into the rendered element's class list.
     pub class: String,
+    /// Additional named HTML attributes available to the renderer.
     pub attributes: BTreeMap<String, String>,
 }
 
 impl Default for StarRatingProps {
+    /// Creates the initial property values with `size = shared::SIZE_MD`, `show_value = false`, `interactive = false`.
     fn default() -> Self {
         Self {
             rating: 5.0,
@@ -59,30 +76,35 @@ impl Default for StarRatingProps {
 
 impl StarRatingProps {
     #[must_use]
+    /// Sets `rating` and returns the updated properties. Rating value represented by the rendered stars or score.
     pub const fn with_rating(mut self, value: f64) -> Self {
         self.rating = value;
         self
     }
 
     #[must_use]
+    /// Sets `max_rating` and returns the updated properties. Upper bound of the rating scale.
     pub const fn with_max_rating(mut self, value: i32) -> Self {
         self.max_rating = value;
         self
     }
 
     #[must_use]
+    /// Sets `size` and returns the updated properties. Size token used to choose dimensions, spacing, or typography.
     pub const fn with_size(mut self, value: &'static str) -> Self {
         self.size = value;
         self
     }
 
     #[must_use]
+    /// Sets `color` and returns the updated properties.
     pub fn with_color(mut self, value: impl Into<String>) -> Self {
         self.color = value.into();
         self
     }
 
     #[must_use]
+    /// Sets `color`, `custom_color` and returns the updated properties.
     pub fn with_custom_color(mut self, value: impl Into<String>) -> Self {
         self.color = "custom".to_string();
         self.custom_color = value.into();
@@ -90,6 +112,7 @@ impl StarRatingProps {
     }
 
     #[must_use]
+    /// Computes showing value for the component's markup or client-side bindings.
     pub fn showing_value(mut self, position: impl Into<String>) -> Self {
         self.show_value = true;
         self.value_position = position.into();
@@ -97,6 +120,7 @@ impl StarRatingProps {
     }
 
     #[must_use]
+    /// Sets `interactive`, `on_rating_change` and returns the updated properties.
     pub fn with_interactive(mut self, on_change: impl Into<String>) -> Self {
         self.interactive = true;
         self.on_rating_change = on_change.into();
@@ -104,18 +128,21 @@ impl StarRatingProps {
     }
 
     #[must_use]
+    /// Sets `class` and returns the updated properties. Additional CSS classes merged into the rendered element's class list.
     pub fn with_class(mut self, value: impl Into<String>) -> Self {
         self.class = value.into();
         self
     }
 
     #[must_use]
+    /// Adds or replaces one named attribute and returns the updated properties.
     pub fn with_attribute(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
         self.attributes.insert(name.into(), value.into());
         self
     }
 
     #[must_use]
+    /// Computes classes from `size`, `color`, `custom_color`.
     pub fn build_classes(&self) -> String {
         let size_class = match self.size {
             shared::SIZE_SM => "w-4 h-4",
@@ -136,12 +163,14 @@ impl StarRatingProps {
     }
 
     #[must_use]
+    /// Builds attributes from component configuration and supplied attribute values.
     pub fn build_attributes(&self) -> BTreeMap<String, String> {
         self.attributes.clone()
     }
 }
 
 #[must_use]
+/// Computes rating aria label for the component's markup or client-side bindings.
 pub fn ratingAriaLabel(props: &StarRatingProps) -> String {
     format!(
         "Rating: {:.1} out of {} stars",
@@ -149,6 +178,7 @@ pub fn ratingAriaLabel(props: &StarRatingProps) -> String {
     )
 }
 
+/// Computes full star for the component's markup or client-side bindings.
 fn full_star(classes: &str) -> Markup {
     html! {
         svg class=(classes) fill="currentColor" viewBox="0 0 20 20" aria-hidden="true" {
@@ -157,6 +187,7 @@ fn full_star(classes: &str) -> Markup {
     }
 }
 
+/// Computes half star for the component's markup or client-side bindings.
 fn half_star(classes: &str, index: i32) -> Markup {
     html! {
         svg class=(classes) fill="currentColor" viewBox="0 0 20 20" aria-hidden="true" {
@@ -171,6 +202,7 @@ fn half_star(classes: &str, index: i32) -> Markup {
     }
 }
 
+/// Computes empty star for the component's markup or client-side bindings.
 fn empty_star(classes: &str) -> Markup {
     html! {
         svg class=(format!("{classes} opacity-30")) fill="currentColor" viewBox="0 0 20 20" aria-hidden="true" {
@@ -180,6 +212,7 @@ fn empty_star(classes: &str) -> Markup {
 }
 
 #[must_use]
+/// Renders star rating markup.
 pub fn StarRating(props: &StarRatingProps) -> Markup {
     let attrs = props.build_attributes();
     let classes = props.build_classes();
@@ -212,11 +245,13 @@ pub fn StarRating(props: &StarRatingProps) -> Markup {
 }
 
 #[must_use]
+/// Renders simple star rating markup.
 pub fn SimpleStarRating(rating: f64) -> Markup {
     StarRating(&StarRatingProps::default().with_rating(rating))
 }
 
 #[must_use]
+/// Renders star rating with value markup.
 pub fn StarRatingWithValue(rating: f64) -> Markup {
     StarRating(
         &StarRatingProps::default()
@@ -226,10 +261,12 @@ pub fn StarRatingWithValue(rating: f64) -> Markup {
 }
 
 #[cfg(test)]
+/// Rendering and property contract checks for this module.
 mod tests {
     use super::*;
 
     #[test]
+    /// Verifies helpers cover defaults build classes attributes and aria label.
     fn helpers_cover_defaults_build_classes_attributes_and_aria_label() {
         let props = StarRatingProps::default();
         assert_eq!(props.rating, 5.0);
@@ -278,6 +315,7 @@ mod tests {
     }
 
     #[test]
+    /// Verifies star rating renders full half empty stars value attrs and escaping.
     fn star_rating_renders_full_half_empty_stars_value_attrs_and_escaping() {
         let rendered = StarRating(
             &StarRatingProps::default()
@@ -308,6 +346,7 @@ mod tests {
     }
 
     #[test]
+    /// Verifies simple and value variants render expected html.
     fn simple_and_value_variants_render_expected_html() {
         let simple = SimpleStarRating(2.0).into_string();
         assert_eq!(simple.matches("<svg ").count(), 5);

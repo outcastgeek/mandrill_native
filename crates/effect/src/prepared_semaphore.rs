@@ -1,5 +1,6 @@
 //! Weighted FIFO semaphore with explicitly prepared waiters.
-use crate::internal::waiting::{Position, Waiting};
+use crate::internal::destruction::MetadataLock;
+use crate::internal::waiting::{Position, PreparedWaiting};
 use crate::memory::{
     Bytes, MemoryError, PreparedMemory, RegionId, SharedSlot, SlotPool, prepared_notification,
 };
@@ -7,7 +8,6 @@ use crate::{Exit, PreparedCancellationObservation, SemaphoreError};
 use std::future::Future;
 use std::num::NonZeroUsize;
 use std::pin::Pin;
-use std::sync::Mutex;
 use std::task::{Context, Poll};
 
 struct Waiter {
@@ -19,17 +19,19 @@ struct Value {
     issued: usize,
     next_id: Option<u64>,
     closed: bool,
-    waiters: Waiting<Waiter>,
+    waiters: PreparedWaiting<Waiter>,
 }
 struct State {
-    value: Mutex<Value>,
+    value: MetadataLock<Value>,
     capacity: NonZeroUsize,
     changed: prepared_notification::Event,
 }
 /// Bounded synchronization admission failure, separate from semaphore semantics.
 #[derive(Debug)]
 pub enum PreparedSemaphoreError {
+    /// Physical permit or waiter storage admission failed.
     Memory(MemoryError),
+    /// The permit request violated semaphore state or capacity.
     Semaphore(SemaphoreError),
 }
 /// Weighted FIFO semaphore backed by prepared physical waiters.
@@ -52,12 +54,20 @@ pub struct PreparedSemaphorePermit {
 }
 impl PreparedSemaphore {
     /// Layout payload bytes excluding region allocator headers and padding.
+    ///
+    /// # Errors
+    /// Returns a layout or arithmetic error if the semaphore, waiter, and
+    /// notification pool sizes cannot be represented.
     pub fn storage_bytes(waiters: usize) -> Result<Bytes, MemoryError> {
         SlotPool::<State>::storage_bytes(1)?
-            .checked_add(Waiting::<Waiter>::payload_bytes(waiters)?)?
+            .checked_add(PreparedWaiting::<Waiter>::payload_bytes(waiters)?)?
             .checked_add(prepared_notification::Event::storage_bytes(waiters)?)
     }
     /// Prepare the selected permit capacity and number of concurrent waiters.
+    ///
+    /// # Errors
+    /// Returns `InvalidInitialPermits` if initial permits exceed capacity,
+    /// or a memory error if the regional control and waiter storage cannot be prepared.
     pub fn prepare(
         memory: &PreparedMemory<'static>,
         region: RegionId,
@@ -71,8 +81,8 @@ impl PreparedSemaphore {
             ));
         }
         let _ = Self::storage_bytes(waiters).map_err(PreparedSemaphoreError::Memory)?;
-        let waiting =
-            Waiting::prepare(memory, region, waiters).map_err(PreparedSemaphoreError::Memory)?;
+        let waiting = PreparedWaiting::prepare(memory, region, waiters)
+            .map_err(PreparedSemaphoreError::Memory)?;
         let changed = prepared_notification::Event::prepare(memory, region, waiters)
             .map_err(PreparedSemaphoreError::Memory)?;
         let mut waiting = Some(waiting);
@@ -80,7 +90,7 @@ impl PreparedSemaphore {
         let states = memory
             .slots(region, 1, |_| {
                 Ok(State {
-                    value: Mutex::new(Value {
+                    value: MetadataLock::new(Value {
                         available: initially_available,
                         issued: initially_available,
                         next_id: Some(0),
@@ -100,6 +110,9 @@ impl PreparedSemaphore {
         })
     }
     /// Retain the same prepared semaphore without allocating.
+    ///
+    /// # Errors
+    /// Returns the owner-retention error if the semaphore control cannot be shared.
     pub fn try_clone(&self) -> Result<Self, MemoryError> {
         Ok(Self {
             state: self.state.try_clone()?,
@@ -111,25 +124,36 @@ impl PreparedSemaphore {
         if !self.state.is_unique() {
             return false;
         }
-        let value = self
-            .state
-            .value
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let value = self.state.value.lock();
         value.available == self.state.capacity.get() && value.waiters.is_empty()
     }
     pub(crate) fn reset_idle_partition(&self) -> Result<(), MemoryError> {
         if !self.is_idle_indexed() {
             return Err(MemoryError::Busy);
         }
-        let mut value = self
-            .state
-            .value
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut value = self.state.value.lock();
         value.closed = false;
         value.next_id = Some(0);
         value.issued = self.state.capacity.get();
+        Ok(())
+    }
+    /// Reinitialize only after the enclosing instance lease and every permit/
+    /// acquisition has returned. No pending worker can observe a new generation.
+    pub(crate) fn reset_instance(&self, initially_available: usize) -> Result<(), MemoryError> {
+        if !self.state.is_unique() {
+            return Err(MemoryError::Busy);
+        }
+        let mut value = self.state.value.lock();
+        if initially_available > self.state.capacity.get()
+            || value.available != value.issued
+            || !value.waiters.is_empty()
+        {
+            return Err(MemoryError::Busy);
+        }
+        value.available = initially_available;
+        value.issued = initially_available;
+        value.next_id = Some(0);
+        value.closed = false;
         Ok(())
     }
     /// The configured total permit capacity.
@@ -140,19 +164,15 @@ impl PreparedSemaphore {
     /// Currently available permits.
     #[must_use]
     pub fn available_now(&self) -> usize {
-        self.state
-            .value
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .available
+        self.state.value.lock().available
     }
     /// Add permits without exceeding the configured total capacity.
+    ///
+    /// # Errors
+    /// Returns `Closed` after shutdown or `CapacityExceeded` if the additional
+    /// permits overflow accounting or exceed the configured total capacity.
     pub fn add_permits_now(&self, count: NonZeroUsize) -> Result<(), SemaphoreError> {
-        let mut state = self
-            .state
-            .value
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut state = self.state.value.lock();
         if state.closed {
             return Err(SemaphoreError::Closed);
         }
@@ -170,11 +190,7 @@ impl PreparedSemaphore {
     /// Close admission and notify all queued waiters.
     #[must_use]
     pub fn close_now(&self) -> bool {
-        let mut state = self
-            .state
-            .value
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut state = self.state.value.lock();
         let first = !state.closed;
         state.closed = true;
         while state.waiters.pop_front().is_some() {}
@@ -185,6 +201,11 @@ impl PreparedSemaphore {
         first
     }
     /// Acquire immediately only if no earlier waiter would be bypassed.
+    ///
+    /// # Errors
+    /// Returns `RequestExceedsCapacity` for an oversized request, a memory error
+    /// if the permit owner cannot be retained, or `Closed` after shutdown.
+    /// Insufficient available permits or earlier waiters produce `Ok(None)`.
     pub fn try_acquire_now(
         &self,
         count: NonZeroUsize,
@@ -198,11 +219,7 @@ impl PreparedSemaphore {
             .state
             .try_clone()
             .map_err(PreparedSemaphoreError::Memory)?;
-        let mut state = self
-            .state
-            .value
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut state = self.state.value.lock();
         if state.closed {
             return Err(PreparedSemaphoreError::Semaphore(SemaphoreError::Closed));
         }
@@ -217,6 +234,11 @@ impl PreparedSemaphore {
         }))
     }
     /// Admit an acquisition, retaining its permit owner and, when needed, waiter.
+    ///
+    /// # Errors
+    /// Returns `RequestExceedsCapacity` for an oversized request, `Closed` after
+    /// shutdown, or `WaiterIdExhausted` if a queued waiter cannot receive an ID.
+    /// Memory errors report owner-retention, listener, or waiter-slot refusal.
     pub fn acquire(
         &self,
         count: NonZeroUsize,
@@ -231,11 +253,7 @@ impl PreparedSemaphore {
             .try_clone()
             .map_err(PreparedSemaphoreError::Memory)?;
         {
-            let mut state = self
-                .state
-                .value
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut state = self.state.value.lock();
             if state.closed {
                 return Err(PreparedSemaphoreError::Semaphore(SemaphoreError::Closed));
             }
@@ -256,11 +274,7 @@ impl PreparedSemaphore {
             .changed
             .listen()
             .map_err(PreparedSemaphoreError::Memory)?;
-        let mut state = self
-            .state
-            .value
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut state = self.state.value.lock();
         if state.closed {
             return Err(PreparedSemaphoreError::Semaphore(SemaphoreError::Closed));
         }
@@ -307,10 +321,7 @@ impl Future for PreparedSemaphoreAcquire {
         let Some(owner) = this.state.as_ref() else {
             return Poll::Pending;
         };
-        let mut state = owner
-            .value
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut state = owner.value.lock();
         if state.closed && !this.granted {
             if let Some(position) = this.position.take() {
                 let _ = state
@@ -319,8 +330,7 @@ impl Future for PreparedSemaphoreAcquire {
             }
             return Poll::Ready(Err(SemaphoreError::Closed));
         }
-        let mut granted_from_queue = false;
-        if !this.granted
+        let granted_from_queue = if !this.granted
             && state
                 .waiters
                 .front()
@@ -330,8 +340,10 @@ impl Future for PreparedSemaphoreAcquire {
             this.position = None;
             state.available -= this.count.get();
             this.granted = true;
-            granted_from_queue = true;
-        }
+            true
+        } else {
+            false
+        };
         if !this.granted {
             return Poll::Pending;
         }
@@ -398,10 +410,7 @@ impl Drop for PreparedSemaphoreAcquire {
         let Some(owner) = self.state.as_ref() else {
             return;
         };
-        let mut state = owner
-            .value
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut state = owner.value.lock();
         let changed = if let Some(position) = self.position.take() {
             state
                 .waiters
@@ -415,23 +424,26 @@ impl Drop for PreparedSemaphoreAcquire {
             false
         };
         drop(state);
-        if changed {
-            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                owner.changed.notify_all()
-            }));
+        if changed
+            && let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                owner.changed.notify_all();
+            }))
+        {
+            crate::defect::retire_panic_payload(payload);
         }
     }
 }
 impl PreparedSemaphorePermit {
     /// Return permits exactly once, retaining the owner if accounting fails.
+    ///
+    /// # Errors
+    /// Returns `PermitAccountingViolation` if returning this permit would overflow
+    /// available permits or exceed the issued total. The permit remains owned on error.
     pub fn release_now(&mut self) -> Result<bool, SemaphoreError> {
         let Some(owner) = self.state.as_ref() else {
             return Ok(false);
         };
-        let mut state = owner
-            .value
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut state = owner.value.lock();
         let available = state
             .available
             .checked_add(self.count.get())
@@ -448,6 +460,10 @@ impl PreparedSemaphorePermit {
 }
 impl Drop for PreparedSemaphorePermit {
     fn drop(&mut self) {
-        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.release_now()));
+        if let Err(payload) =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.release_now()))
+        {
+            crate::defect::retire_panic_payload(payload);
+        }
     }
 }

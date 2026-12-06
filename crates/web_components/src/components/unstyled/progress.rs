@@ -1,9 +1,12 @@
+//! Progress markup, configuration, and rendering helpers.
+
 #![allow(non_snake_case)]
 
 use crate::components::{ComponentInfo, shared};
 use maud::{Markup, html};
 use std::collections::BTreeMap;
 
+/// Registry entries identifying the renderers exported by this module.
 pub const COMPONENTS: &[ComponentInfo] = &[
     ComponentInfo {
         family: "unstyled",
@@ -48,22 +51,36 @@ pub const COMPONENTS: &[ComponentInfo] = &[
 ];
 
 #[derive(Clone, Debug, Eq, PartialEq)]
+/// Configuration for rendering progress markup.
 pub struct ProgressProps {
+    /// Current value used to render the component.
     pub value: i32,
+    /// Upper bound used by the control or value calculation.
     pub max: i32,
+    /// Whether progress is shown without a known completion percentage.
     pub indeterminate: bool,
+    /// Size token used to choose dimensions, spacing, or typography.
     pub size: &'static str,
+    /// Visual variant token used to choose colors and emphasis.
     pub variant: &'static str,
+    /// Whether to display label.
     pub show_label: bool,
+    /// Visible label displayed alongside the component's value or control.
     pub label: String,
+    /// Whether animation classes are applied to the rendered indicator.
     pub animated: bool,
+    /// Additional CSS classes merged into the rendered element's class list.
     pub class: String,
+    /// Additional named HTML attributes available to the renderer.
     pub attributes: BTreeMap<String, String>,
+    /// Accessible name supplied to assistive technology.
     pub aria_label: String,
+    /// IDs of elements that provide an accessible description.
     pub aria_described_by: String,
 }
 
 impl Default for ProgressProps {
+    /// Creates the initial property values with `value = 0`, `indeterminate = false`, `size = shared::SIZE_MD`, `variant = shared::VARIANT_PRIMARY`, `show_label = false`.
     fn default() -> Self {
         Self {
             value: 0,
@@ -84,78 +101,91 @@ impl Default for ProgressProps {
 
 impl ProgressProps {
     #[must_use]
+    /// Sets `value` and returns the updated properties. Current value used to render the component.
     pub const fn with_value(mut self, value: i32) -> Self {
         self.value = value;
         self
     }
 
     #[must_use]
+    /// Sets `max` and returns the updated properties. Upper bound used by the control or value calculation.
     pub const fn with_max(mut self, max: i32) -> Self {
         self.max = max;
         self
     }
 
     #[must_use]
+    /// Sets `indeterminate` and returns the updated properties. Whether progress is shown without a known completion percentage.
     pub const fn with_indeterminate(mut self, indeterminate: bool) -> Self {
         self.indeterminate = indeterminate;
         self
     }
 
     #[must_use]
-    pub fn with_size(mut self, size: &'static str) -> Self {
+    /// Sets `size` and returns the updated properties. Size token used to choose dimensions, spacing, or typography.
+    pub const fn with_size(mut self, size: &'static str) -> Self {
         self.size = size;
         self
     }
 
     #[must_use]
-    pub fn with_variant(mut self, variant: &'static str) -> Self {
+    /// Sets `variant` and returns the updated properties. Visual variant token used to choose colors and emphasis.
+    pub const fn with_variant(mut self, variant: &'static str) -> Self {
         self.variant = variant;
         self
     }
 
     #[must_use]
+    /// Sets `show_label` and returns the updated properties.
     pub const fn with_show_label(mut self, show_label: bool) -> Self {
         self.show_label = show_label;
         self
     }
 
     #[must_use]
+    /// Sets `label` and returns the updated properties. Visible label displayed alongside the component's value or control.
     pub fn with_label(mut self, label: impl Into<String>) -> Self {
         self.label = label.into();
         self
     }
 
     #[must_use]
+    /// Sets `animated` and returns the updated properties. Whether animation classes are applied to the rendered indicator.
     pub const fn with_animated(mut self, animated: bool) -> Self {
         self.animated = animated;
         self
     }
 
     #[must_use]
+    /// Sets `class` and returns the updated properties. Additional CSS classes merged into the rendered element's class list.
     pub fn with_class(mut self, class: impl Into<String>) -> Self {
         self.class = class.into();
         self
     }
 
     #[must_use]
+    /// Adds or replaces one named attribute and returns the updated properties.
     pub fn with_attribute(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
         self.attributes.insert(name.into(), value.into());
         self
     }
 
     #[must_use]
+    /// Sets `aria_label` and returns the updated properties. Accessible name supplied to assistive technology.
     pub fn with_aria_label(mut self, aria_label: impl Into<String>) -> Self {
         self.aria_label = aria_label.into();
         self
     }
 
     #[must_use]
+    /// Sets `aria_described_by` and returns the updated properties. IDs of elements that provide an accessible description.
     pub fn with_aria_described_by(mut self, aria_described_by: impl Into<String>) -> Self {
         self.aria_described_by = aria_described_by.into();
         self
     }
 
     #[must_use]
+    /// Computes container classes from `size`, `class`.
     pub fn build_container_classes(&self) -> String {
         shared::build_classes(&[
             "w-full overflow-hidden bg-muted rounded-full",
@@ -165,6 +195,7 @@ impl ProgressProps {
     }
 
     #[must_use]
+    /// Computes bar classes from `variant`, `animated`, `indeterminate`.
     pub fn build_bar_classes(&self) -> String {
         shared::build_classes(&[
             "h-full transition-all duration-300 ease-in-out",
@@ -179,6 +210,7 @@ impl ProgressProps {
     }
 
     #[must_use]
+    /// Builds attributes from component configuration and supplied attribute values.
     pub fn build_attributes(&self) -> BTreeMap<String, String> {
         let mut attrs = self.attributes.clone();
         attrs.insert("role".to_string(), "progressbar".to_string());
@@ -200,6 +232,7 @@ impl ProgressProps {
     }
 
     #[must_use]
+    /// Returns percentage for the current component configuration.
     pub fn get_percentage(&self) -> i32 {
         if self.max == 0 {
             return 0;
@@ -208,6 +241,7 @@ impl ProgressProps {
     }
 
     #[must_use]
+    /// Returns label text for the current component configuration.
     pub fn get_label_text(&self) -> String {
         if !self.label.is_empty() {
             return self.label.clone();
@@ -220,6 +254,7 @@ impl ProgressProps {
 }
 
 #[must_use]
+/// Computes get size class for the component's markup or client-side bindings.
 pub fn getSizeClass(size: &str) -> &'static str {
     match size {
         shared::SIZE_XS => "h-4 w-4",
@@ -231,6 +266,7 @@ pub fn getSizeClass(size: &str) -> &'static str {
 }
 
 #[must_use]
+/// Renders progress markup.
 pub fn Progress(props: &ProgressProps) -> Markup {
     let attrs = props.build_attributes();
     let bar_style = if props.indeterminate {
@@ -265,6 +301,7 @@ pub fn Progress(props: &ProgressProps) -> Markup {
 }
 
 #[must_use]
+/// Renders progress with label markup.
 pub fn ProgressWithLabel(props: &ProgressProps) -> Markup {
     let mut next = props.clone();
     next.show_label = true;
@@ -272,6 +309,7 @@ pub fn ProgressWithLabel(props: &ProgressProps) -> Markup {
 }
 
 #[must_use]
+/// Renders circular progress markup.
 pub fn CircularProgress(
     size: &'static str,
     variant: &'static str,
@@ -293,6 +331,7 @@ pub fn CircularProgress(
 }
 
 #[must_use]
+/// Renders primary progress markup. Selects the `VARIANT_PRIMARY` visual variant.
 pub fn PrimaryProgress(value: i32, max: i32, size: &'static str, show_label: bool) -> Markup {
     Progress(
         &ProgressProps::default()
@@ -305,6 +344,7 @@ pub fn PrimaryProgress(value: i32, max: i32, size: &'static str, show_label: boo
 }
 
 #[must_use]
+/// Renders success progress markup. Selects the `VARIANT_SUCCESS` visual variant.
 pub fn SuccessProgress(value: i32, max: i32, size: &'static str, show_label: bool) -> Markup {
     Progress(
         &ProgressProps::default()
@@ -317,6 +357,7 @@ pub fn SuccessProgress(value: i32, max: i32, size: &'static str, show_label: boo
 }
 
 #[must_use]
+/// Renders warning progress markup. Selects the `VARIANT_WARNING` visual variant.
 pub fn WarningProgress(value: i32, max: i32, size: &'static str, show_label: bool) -> Markup {
     Progress(
         &ProgressProps::default()
@@ -329,6 +370,7 @@ pub fn WarningProgress(value: i32, max: i32, size: &'static str, show_label: boo
 }
 
 #[must_use]
+/// Renders info progress markup. Selects the `VARIANT_INFO` visual variant.
 pub fn InfoProgress(value: i32, max: i32, size: &'static str, show_label: bool) -> Markup {
     Progress(
         &ProgressProps::default()
@@ -341,6 +383,7 @@ pub fn InfoProgress(value: i32, max: i32, size: &'static str, show_label: bool) 
 }
 
 #[must_use]
+/// Renders indeterminate progress markup. Selects the `variant` visual variant.
 pub fn IndeterminateProgress(size: &'static str, variant: &'static str) -> Markup {
     Progress(
         &ProgressProps::default()
@@ -352,9 +395,11 @@ pub fn IndeterminateProgress(size: &'static str, variant: &'static str) -> Marku
 }
 
 #[cfg(test)]
+/// Rendering and property contract checks for this module.
 mod tests {
     use super::*;
 
+    /// Supported sizes exercised by the rendering contract checks.
     const SIZES: &[(&str, &str, &str)] = &[
         (shared::SIZE_XS, "h-2", "h-4 w-4"),
         (shared::SIZE_SM, "h-1", "h-6 w-6"),
@@ -362,6 +407,7 @@ mod tests {
         (shared::SIZE_LG, "h-4", "h-10 w-10"),
         (shared::SIZE_XL, "h-2", "h-12 w-12"),
     ];
+    /// Supported variants exercised by the rendering contract checks.
     const VARIANTS: &[&str] = &[
         shared::VARIANT_PRIMARY,
         shared::VARIANT_SECONDARY,
@@ -373,6 +419,7 @@ mod tests {
     ];
 
     #[test]
+    /// Verifies default props match go defaults.
     fn default_props_match_go_defaults() {
         let props = ProgressProps::default();
         assert_eq!(props.value, 0);
@@ -384,6 +431,7 @@ mod tests {
     }
 
     #[test]
+    /// Verifies helper methods cover sizes variants animated indeterminate and attrs.
     fn helper_methods_cover_sizes_variants_animated_indeterminate_and_attrs() {
         for &(size, container_size, circular_size) in SIZES {
             assert_eq!(getSizeClass(size), circular_size);
@@ -423,6 +471,7 @@ mod tests {
     }
 
     #[test]
+    /// Verifies percentage and label text cover clamping zero max custom and indeterminate.
     fn percentage_and_label_text_cover_clamping_zero_max_custom_and_indeterminate() {
         assert_eq!(ProgressProps::default().with_value(50).get_percentage(), 50);
         assert_eq!(
@@ -459,6 +508,7 @@ mod tests {
     }
 
     #[test]
+    /// Verifies progress renders determinate and indeterminate html.
     fn progress_renders_determinate_and_indeterminate_html() {
         let determinate = Progress(
             &ProgressProps::default()
@@ -491,6 +541,7 @@ mod tests {
     }
 
     #[test]
+    /// Verifies circular progress renders sizes variants and accessible label.
     fn circular_progress_renders_sizes_variants_and_accessible_label() {
         for &(size, _, circular_size) in SIZES {
             let html = CircularProgress(size, shared::VARIANT_SUCCESS, "spin").into_string();
@@ -503,6 +554,7 @@ mod tests {
     }
 
     #[test]
+    /// Verifies convenience progress components render expected variants.
     fn convenience_progress_components_render_expected_variants() {
         assert!(
             PrimaryProgress(1, 2, shared::SIZE_MD, true)
@@ -532,6 +584,7 @@ mod tests {
     }
 
     #[test]
+    /// Verifies progress with label forces label on.
     fn progress_with_label_forces_label_on() {
         let html = ProgressWithLabel(&ProgressProps::default().with_value(10)).into_string();
         assert!(html.contains(">10%</span>"));

@@ -7,7 +7,7 @@ use std::sync::Arc;
 /// Stable identity for one logical request. Its bytes come from a validated
 /// namespaced key, not a process hash or a generated source location.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub struct RequestKey(Arc<[u8]>);
+pub struct RequestKey(/** Immutable validated namespaced identity bytes. */ Arc<[u8]>);
 
 impl RequestKey {
     #[must_use]
@@ -38,7 +38,7 @@ impl RequestKey {
 /// Stable batch partition. Two requests may be resolved together only when
 /// their group identities match under the same resolver/environment scope.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct RequestGroup(Arc<[u8]>);
+pub struct RequestGroup(/** Immutable group identity used to partition compatible request batches. */ Arc<[u8]>);
 
 impl RequestGroup {
     #[must_use]
@@ -66,10 +66,12 @@ impl RequestGroup {
     }
 }
 
-/// One owned request tied to its success and expected-error types. Q moves
+/// One owned request tied to its success and expected-error types.
+///
+/// Q moves
 /// into the batch runner only for a newly admitted load; duplicate observers
 /// share the pending result without requiring Q, A or E to implement Clone.
-/// Within one RequestScope, equal keys must name semantically equivalent
+/// Within one `RequestScope`, equal keys must name semantically equivalent
 /// requests and the same result contract; a key is not a payload hash.
 ///
 /// # Type parameters
@@ -77,9 +79,13 @@ impl RequestGroup {
 /// - `A`: Application value type.
 /// - `E`: Domain-error type.
 pub struct Request<Q, A, E> {
+    /// Caller-supplied logical request identity.
     key: RequestKey,
+    /// Resolver grouping identity used for compatible batching.
     group: RequestGroup,
+    /// Owned application request passed to its resolver.
     payload: Q,
+    /// Tracks the expected success and error types without storing either.
     result: PhantomData<fn() -> (A, E)>,
 }
 
@@ -116,7 +122,7 @@ impl<Q, A, E> Request<Q, A, E> {
     ///
     /// # Returns
     /// Type: `&RequestKey`.
-    pub fn key(&self) -> &RequestKey {
+    pub const fn key(&self) -> &RequestKey {
         &self.key
     }
 
@@ -130,7 +136,7 @@ impl<Q, A, E> Request<Q, A, E> {
     ///
     /// # Returns
     /// Type: `&RequestGroup`.
-    pub fn group(&self) -> &RequestGroup {
+    pub const fn group(&self) -> &RequestGroup {
         &self.group
     }
 
@@ -144,7 +150,7 @@ impl<Q, A, E> Request<Q, A, E> {
     ///
     /// # Returns
     /// Type: `&Q`.
-    pub fn payload(&self) -> &Q {
+    pub const fn payload(&self) -> &Q {
         &self.payload
     }
 

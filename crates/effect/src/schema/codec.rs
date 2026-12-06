@@ -29,7 +29,9 @@ type Encoder<A, Encoded> =
 /// # Type parameters
 /// - `A`: Application value type.
 type DirectWriter<A> = Arc<dyn Fn(&A, &mut JsonWriter) -> Result<(), SchemaIssue> + Send + Sync>;
+/// Semantic equality witness comparing typed values without requiring representation identity.
 type Equivalence<A> = Arc<dyn Fn(&A, &A) -> bool + Send + Sync>;
+/// Independent borrowed type-side validation callback with optional invocation context.
 type TypeValidator<A> =
     Arc<dyn Fn(&A, Option<&ParseContext>) -> Result<(), SchemaIssue> + Send + Sync>;
 /// Type alias for effect decoder in schema codec.
@@ -55,11 +57,17 @@ type EffectEncoder<A, Encoded, Env> =
 /// witnesses. Ordinary [`Self::validate_ref`] may encode as a fallback; defaults
 /// and witness-dependent compositions require genuine independent validation.
 pub struct PureCodec<A, Encoded> {
+    /// Encoded representation metadata retained with the codec; it is not an unchecked constructor for the application type.
     ast: SchemaAst,
+    /// Typed decoding callback mapping encoded input into the application value and schema issue channel.
     decode: Decoder<A, Encoded>,
+    /// Typed encoding callback mapping the application value into the selected encoded representation.
     encode: Encoder<A, Encoded>,
+    /// Optional independent borrowed validator used without constructing an encoded value.
     validate_type: Option<TypeValidator<A>>,
+    /// Selected direct/counting writer or genuine witness retained through this operation.
     writer: Option<DirectWriter<A>>,
+    /// Semantic equivalence callback used when comparing decoded application values.
     equivalent: Option<Equivalence<A>>,
 }
 
@@ -109,6 +117,7 @@ impl<A: Send + 'static, Encoded: Send + 'static> PureCodec<A, Encoded> {
     }
 
     #[doc(hidden)]
+    /// Construct a codec with context-aware borrowed decode and encode callbacks.
     pub fn with_context_ast(
         ast: SchemaAst,
         decode: impl Fn(&Encoded, Option<&ParseContext>) -> Result<A, SchemaIssue>
@@ -149,6 +158,8 @@ impl<A: Send + 'static, Encoded: Send + 'static> PureCodec<A, Encoded> {
         }
     }
     #[doc(hidden)]
+    #[must_use]
+    /// Install a borrowed type validator receiving the active parse context.
     pub fn with_context_type_validator(
         mut self,
         validate: impl Fn(&A, Option<&ParseContext>) -> Result<(), SchemaIssue> + Send + Sync + 'static,
@@ -157,6 +168,7 @@ impl<A: Send + 'static, Encoded: Send + 'static> PureCodec<A, Encoded> {
         self
     }
     #[doc(hidden)]
+    /// Charge a context visit and decode the borrowed representation.
     pub fn decode_in_ref(
         &self,
         value: &Encoded,
@@ -168,6 +180,7 @@ impl<A: Send + 'static, Encoded: Send + 'static> PureCodec<A, Encoded> {
         (self.decode)(value, context)
     }
     #[doc(hidden)]
+    /// Charge a context visit and encode the borrowed application value.
     pub fn encode_in_ref(
         &self,
         value: &A,
@@ -179,6 +192,7 @@ impl<A: Send + 'static, Encoded: Send + 'static> PureCodec<A, Encoded> {
         (self.encode)(value, context)
     }
     #[doc(hidden)]
+    /// Charge a context visit and invoke the installed borrowed type validator.
     pub fn validate_in_ref(
         &self,
         value: &A,
@@ -205,6 +219,7 @@ impl<A: Send + 'static, Encoded: Send + 'static> PureCodec<A, Encoded> {
         self.equivalent = Some(Arc::new(equivalent));
         self
     }
+    /// Borrows the independent semantic-equivalence witness selected for this codec, if one exists.
     pub(crate) fn equivalence(&self) -> Option<Equivalence<A>> {
         self.equivalent.as_ref().map(Arc::clone)
     }
@@ -230,25 +245,34 @@ impl<A: Send + 'static, Encoded: Send + 'static> PureCodec<A, Encoded> {
     ///
     /// Returns `MissingValidator` when absent, rather than encoding or decoding the
     /// value. This allows defaults to retain ownership and avoid encode capabilities.
+    ///
+    /// # Errors
+    /// Returns `MissingValidator` when no independent validator exists, or the validator's schema issue.
     pub fn validate_default_ref(&self, value: &A) -> Result<(), SchemaIssue> {
-        match &self.validate_type {
-            Some(validate) => validate(value, None),
-            None => Err(SchemaIssue::new(SchemaIssueKind::MissingValidator)),
-        }
+        self.validate_type.as_ref().map_or_else(
+            || Err(SchemaIssue::new(SchemaIssueKind::MissingValidator)),
+            |validate| validate(value, None),
+        )
     }
 
     /// Check application constraints using the borrowed validator when supplied.
     ///
     /// Without that witness, encodes the value and discards the representation. Use
     /// [`Self::validate_default_ref`] when representation replay is forbidden.
+    ///
+    /// # Errors
+    /// Returns the borrowed validator's issue, or an encoding issue when validation uses the encoder.
     pub fn validate_ref(&self, value: &A) -> Result<(), SchemaIssue> {
-        match &self.validate_type {
-            Some(validate) => validate(value, None),
-            None => self.encode_ref(value).map(|_| ()),
-        }
+        self.validate_type.as_ref().map_or_else(
+            || self.encode_ref(value).map(|_| ()),
+            |validate| validate(value, None),
+        )
     }
 
     /// Inspect a borrowed encoded input and return an owned application value or a typed schema issue.
+    ///
+    /// # Errors
+    /// Returns the decoder's schema issue.
     pub fn decode_ref(&self, encoded: &Encoded) -> Result<A, SchemaIssue> {
         (self.decode)(encoded, None)
     }
@@ -256,6 +280,9 @@ impl<A: Send + 'static, Encoded: Send + 'static> PureCodec<A, Encoded> {
     /// Decode a borrowed value with the caller's active traversal state.
     /// Nested codecs share its paths and budgets; the encoded representation is
     /// checked by the boundary that created the context.
+    ///
+    /// # Errors
+    /// Returns a decoder issue or a traversal policy/backing refusal from the supplied context.
     pub fn decode_ref_in(
         &self,
         encoded: &Encoded,
@@ -265,18 +292,24 @@ impl<A: Send + 'static, Encoded: Send + 'static> PureCodec<A, Encoded> {
     }
 
     /// Encode a borrowed value with the caller's active traversal state.
+    ///
+    /// # Errors
+    /// Returns an encoder issue or a traversal policy/backing refusal from the supplied context.
     pub fn encode_ref_in(&self, value: &A, context: &ParseContext) -> Result<Encoded, SchemaIssue> {
         self.encode_in_ref(value, Some(context))
     }
 
     /// Inspect a borrowed application value and return an independently owned representation, applying the encoder's checks.
+    ///
+    /// # Errors
+    /// Returns the encoder's schema issue.
     pub fn encode_ref(&self, value: &A) -> Result<Encoded, SchemaIssue> {
         (self.encode)(value, None)
     }
 
     /// Borrow immutable encoded-side metadata for inspection and preparation.
     #[must_use]
-    pub fn ast(&self) -> &SchemaAst {
+    pub const fn ast(&self) -> &SchemaAst {
         &self.ast
     }
 
@@ -348,6 +381,9 @@ impl<A: Send + 'static, Encoded: Send + 'static> PureCodec<A, Encoded> {
     /// Returns `UnsupportedRepresentation` when unavailable. Enforces one value in
     /// the existing root/container and poisons on callback or boundary failure; the
     /// caller's writer policy and containers remain authoritative.
+    ///
+    /// # Errors
+    /// Returns an unsupported-writer issue, writer admission/capacity issue, or the writer callback's schema issue.
     pub fn write_into(&self, value: &A, writer: &mut JsonWriter) -> Result<(), SchemaIssue> {
         let Some(write) = &self.writer else {
             return Err(SchemaIssue::new(
@@ -367,6 +403,9 @@ impl<A: Send + 'static, Encoded: Send + 'static> PureCodec<A, Encoded> {
     ///
     /// Requires a direct-writer witness and never falls back to ordinary encoding.
     /// Invalid structure or a resource error returns no partial document.
+    ///
+    /// # Errors
+    /// Returns an unsupported-writer issue, writer policy/capacity issue, or the writer callback's schema issue.
     pub fn write(&self, value: &A, policy: JsonWriterPolicy) -> Result<Vec<u8>, SchemaIssue> {
         if !self.has_writer() {
             return Err(SchemaIssue::new(
@@ -386,12 +425,18 @@ impl<A: Send + 'static> PureCodec<A, JsonValue> {
     ///
     /// Invalid UTF-8, syntax, structural bounds or schema constraints return a typed
     /// issue; bytes are not lossily repaired.
+    ///
+    /// # Errors
+    /// Returns a schema preparation, UTF-8/JSON parsing, policy limit, or decoder issue.
     pub fn parse_utf8(&self, bytes: &[u8], policy: ParsePolicy) -> Result<A, SchemaIssue> {
         self.ast.prepare(policy.limits)?;
         self.decode_ref(&super::internal::parser::parse_json_bytes(bytes, policy)?)
     }
 
     /// Prepare metadata, parse JSON under the supplied limits and field policy, then decode the resulting tree.
+    ///
+    /// # Errors
+    /// Returns a schema preparation, JSON parsing, policy limit, or decoder issue.
     pub fn parse_str(&self, text: &str, policy: ParsePolicy) -> Result<A, SchemaIssue> {
         self.ast.prepare(policy.limits)?;
         let encoded = super::internal::parser::parse_json(text, policy)?;
@@ -399,6 +444,9 @@ impl<A: Send + 'static> PureCodec<A, JsonValue> {
     }
 
     /// Parse serialized JSON and decode it with one caller-supplied context.
+    ///
+    /// # Errors
+    /// Returns a schema preparation, JSON parsing, traversal policy/backing, or decoder issue.
     pub fn parse_str_in(&self, text: &str, context: &ParseContext) -> Result<A, SchemaIssue> {
         let policy = context.policy().parse;
         self.ast.prepare(policy.limits)?;
@@ -406,7 +454,6 @@ impl<A: Send + 'static> PureCodec<A, JsonValue> {
         context.check_json(&encoded)?;
         self.decode_ref_in(&encoded, context)
     }
-
 }
 
 impl<A: Send + 'static, Encoded: Send + 'static> PureCodec<A, Encoded> {
@@ -416,6 +463,9 @@ impl<A: Send + 'static, Encoded: Send + 'static> PureCodec<A, Encoded> {
     /// from a typed reference. Invalid metadata or construction fails eagerly. Nested
     /// built-in calls retain the active context; independent validation and writing
     /// are usable only when the body actually provides them.
+    ///
+    /// # Errors
+    /// Returns a recursive schema definition error or the codec builder's schema issue.
     pub fn recursive(
         name: impl Into<Arc<str>>,
         shape: impl FnOnce(SchemaReference) -> SchemaShape,
@@ -449,9 +499,11 @@ impl<A: Send + 'static, Encoded: Send + 'static> PureCodec<A, Encoded> {
             writer_cell
                 .upgrade()
                 .and_then(|cell| {
-                    cell.get().map(|codec| match &codec.writer {
-                        Some(write) => write(value, writer),
-                        None => Err(SchemaIssue::new(SchemaIssueKind::MissingValidator)),
+                    cell.get().map(|codec| {
+                        codec.writer.as_ref().map_or_else(
+                            || Err(SchemaIssue::new(SchemaIssueKind::MissingValidator)),
+                            |write| write(value, writer),
+                        )
                     })
                 })
                 .unwrap_or_else(|| Err(SchemaIssue::new(SchemaIssueKind::InvalidDefinition)))
@@ -513,6 +565,7 @@ impl<A: Send + 'static, Encoded: Send + 'static> PureCodec<A, Encoded> {
     /// Failure returns `InvalidValue` with `name`. The refined codec retains an
     /// independent validator or writer only when the source has that witness; the
     /// predicate does not fabricate missing type validation.
+    #[must_use]
     pub fn refine(
         self,
         name: impl Into<Arc<str>>,
@@ -625,7 +678,6 @@ impl<A: Send + 'static, Encoded: Send + 'static> PureCodec<A, Encoded> {
             transformed
         }
     }
-
 }
 
 impl<A: Send + 'static> PureCodec<A, JsonValue> {
@@ -639,8 +691,10 @@ impl<A: Send + 'static> PureCodec<A, JsonValue> {
     }
 }
 
+/// Effectful borrowed validation witness carrying its declared application/environment types.
 type EffectValidator<A, R> =
     Arc<dyn Fn(A, Option<ParseContext>) -> Effect<A, SchemaIssue, R> + Send + Sync>;
+/// Effectful direct-writing witness using the caller-selected JSON writer.
 type EffectWriter<A, R> =
     Arc<dyn Fn(A, JsonWriter) -> Effect<JsonWriter, SchemaIssue, R> + Send + Sync>;
 
@@ -657,11 +711,17 @@ pub struct Codec<
     DecodeEnv: Send + Sync + 'static,
     EncodeEnv: Send + Sync + 'static,
 > {
+    /// Encoded representation metadata retained with the codec; it is not an unchecked constructor for the application type.
     ast: SchemaAst,
+    /// Typed decoding callback mapping encoded input into the application value and schema issue channel.
     decode: EffectDecoder<A, Encoded, DecodeEnv>,
+    /// Typed encoding callback mapping the application value into the selected encoded representation.
     encode: EffectEncoder<A, Encoded, EncodeEnv>,
+    /// Independent validation witness retained for borrowed application values.
     validate: Option<EffectValidator<A, EncodeEnv>>,
+    /// Optional pure validation witness available without entering the effectful codec graph.
     pure_validate: Option<TypeValidator<A>>,
+    /// Selected direct/counting writer or genuine witness retained through this operation.
     writer: Option<EffectWriter<A, EncodeEnv>>,
 }
 
@@ -758,6 +818,9 @@ impl<
     /// `shape` supplies recursive metadata and `build` constructs the body. Values need
     /// no Clone bound. Optional validation/writer capabilities propagate only from the
     /// body's genuine witnesses; invalid preparation or body construction fails eagerly.
+    ///
+    /// # Errors
+    /// Returns a recursive schema definition error or the codec builder's schema issue.
     pub fn recursive(
         name: impl Into<Arc<str>>,
         shape: impl FnOnce(SchemaReference) -> SchemaShape,
@@ -771,44 +834,41 @@ impl<
         let writer = Arc::downgrade(&cell);
         let mut reference = Self::with_context(
             ast.clone(),
-            move |value, context| match decode
+            move |value, context| {
+                decode
                 .upgrade()
                 .and_then(|cell| cell.get().map(|body| (body.decode)(value, context)))
-            {
-                Some(effect) => effect,
-                None => crate::effect_fail! { error: SchemaIssue::new(SchemaIssueKind::InvalidDefinition), },
+                .unwrap_or_else(|| crate::effect_fail! { error: SchemaIssue::new(SchemaIssueKind::InvalidDefinition), })
             },
-            move |value, context| match encode
+            move |value, context| {
+                encode
                 .upgrade()
                 .and_then(|cell| cell.get().map(|body| (body.encode)(value, context)))
-            {
-                Some(effect) => effect,
-                None => crate::effect_fail! { error: SchemaIssue::new(SchemaIssueKind::InvalidDefinition), },
+                .unwrap_or_else(|| crate::effect_fail! { error: SchemaIssue::new(SchemaIssueKind::InvalidDefinition), })
             },
         );
         reference.validate = Some(Arc::new(move |value, context| {
-            match validate.upgrade().and_then(|cell| {
+            validate.upgrade().and_then(|cell| {
                 cell.get()
                     .and_then(|body| body.validate.as_ref())
                     .map(|validate| validate(value, context))
-            }) {
-                Some(effect) => effect,
-                None => crate::effect_fail! { error: SchemaIssue::new(SchemaIssueKind::MissingValidator), },
-            }
+            }).unwrap_or_else(|| crate::effect_fail! { error: SchemaIssue::new(SchemaIssueKind::MissingValidator), })
         }));
         reference.writer = Some(Arc::new(move |value, output| {
-            match writer.upgrade().and_then(|cell| {
-                cell.get()
-                    .and_then(|body| body.writer.as_ref())
-                    .map(|write| write(value, output))
-            }) {
-                Some(effect) => effect,
-                None => crate::effect_fail! {
-                    error: SchemaIssue::new(SchemaIssueKind::UnsupportedRepresentation {
-                        kind: "direct_json_writer".into(),
-                    }),
-                },
-            }
+            writer
+                .upgrade()
+                .and_then(|cell| {
+                    cell.get()
+                        .and_then(|body| body.writer.as_ref())
+                        .map(|write| write(value, output))
+                })
+                .unwrap_or_else(|| {
+                    crate::effect_fail! {
+                        error: SchemaIssue::new(SchemaIssueKind::UnsupportedRepresentation {
+                            kind: "direct_json_writer".into(),
+                        }),
+                    }
+                })
         }));
         let body = build(reference)?;
         let has_validator = body.validate.is_some();
@@ -822,33 +882,33 @@ impl<
         let writer = Arc::clone(&cell);
         let mut result = Self::with_context(
             ast,
-            move |value, context| match decode.get() {
-                Some(body) => (body.decode)(value, context),
-                None => crate::effect_fail! { error: SchemaIssue::new(SchemaIssueKind::InvalidDefinition), },
+            move |value, context| {
+                decode.get().map_or_else(
+                || crate::effect_fail! { error: SchemaIssue::new(SchemaIssueKind::InvalidDefinition), },
+                |body| (body.decode)(value, context),
+            )
             },
-            move |value, context| match encode.get() {
-                Some(body) => (body.encode)(value, context),
-                None => crate::effect_fail! { error: SchemaIssue::new(SchemaIssueKind::InvalidDefinition), },
+            move |value, context| {
+                encode.get().map_or_else(
+                || crate::effect_fail! { error: SchemaIssue::new(SchemaIssueKind::InvalidDefinition), },
+                |body| (body.encode)(value, context),
+            )
             },
         );
         if has_validator {
             result.validate = Some(Arc::new(move |value, context| {
-                match validate.get().and_then(|body| body.validate.as_ref()) {
-                    Some(validate) => validate(value, context),
-                    None => {
-                        crate::effect_fail! { error: SchemaIssue::new(SchemaIssueKind::MissingValidator), }
-                    }
-                }
+                validate.get().and_then(|body| body.validate.as_ref()).map_or_else(
+                    || crate::effect_fail! { error: SchemaIssue::new(SchemaIssueKind::MissingValidator), },
+                    |validate| validate(value, context),
+                )
             }));
         }
         if has_writer {
             result.writer = Some(Arc::new(move |value, output| {
-                match writer.get().and_then(|body| body.writer.as_ref()) {
-                    Some(write) => write(value, output),
-                    None => {
-                        crate::effect_fail! { error: SchemaIssue::new(SchemaIssueKind::InvalidDefinition), }
-                    }
-                }
+                writer.get().and_then(|body| body.writer.as_ref()).map_or_else(
+                    || crate::effect_fail! { error: SchemaIssue::new(SchemaIssueKind::InvalidDefinition), },
+                    |write| write(value, output),
+                )
             }));
         }
         result.pure_validate = pure_validate;
@@ -887,37 +947,36 @@ impl<
         value: A,
         mut writer: JsonWriter,
     ) -> Effect<JsonWriter, SchemaIssue, EncodeEnv> {
-        match self.writer.as_ref().map(Arc::clone) {
-            Some(write) => {
-                let boundary = match writer.boundary() {
-                    Ok(boundary) => Arc::new(boundary),
-                    Err(issue) => {
-                        return crate::effect_from_result! { once; result: Err(issue), };
-                    }
-                };
-                let input = effect_try_sync! {
-                    once;
-                    body: move || Ok((value, writer)),
-                    on_error: std::convert::identity,
-                };
-                effect! {
-                    let input = input.clone();
-                    let write = Arc::clone(&write);
-                    let boundary = Arc::clone(&boundary);
-                    let (value, writer) = input?;
-                    let mut writer = write(value, writer)?;
-                    effect_try_sync! {
-                        once;
-                        body: move || writer.complete_value(&boundary).map(|()| writer),
-                        on_error: std::convert::identity,
-                    }?
+        if let Some(write) = self.writer.as_ref().map(Arc::clone) {
+            let boundary = match writer.boundary() {
+                Ok(boundary) => Arc::new(boundary),
+                Err(issue) => {
+                    return crate::effect_from_result! { once; result: Err(issue), };
                 }
+            };
+            let input = effect_try_sync! {
+                once;
+                body: move || Ok((value, writer)),
+                on_error: std::convert::identity,
+            };
+            effect! {
+                let input = input.clone();
+                let write = Arc::clone(&write);
+                let boundary = Arc::clone(&boundary);
+                let (value, writer) = input?;
+                let mut writer = write(value, writer)?;
+                effect_try_sync! {
+                    once;
+                    body: move || writer.complete_value(&boundary).map(|()| writer),
+                    on_error: std::convert::identity,
+                }?
             }
-            None => crate::effect_fail! {
+        } else {
+            crate::effect_fail! {
                 error: SchemaIssue::new(SchemaIssueKind::UnsupportedRepresentation {
                     kind: "direct_json_writer".into(),
                 }),
-            },
+            }
         }
     }
     /// Lazily write a complete document in `EncodeEnv` using the supplied output bounds.
@@ -941,6 +1000,9 @@ impl<
     }
 
     /// Add immutable annotation metadata while preserving directional witnesses.
+    ///
+    /// # Errors
+    /// Returns a schema annotation preparation error.
     pub fn annotate(
         mut self,
         name: impl Into<Arc<str>>,
@@ -967,6 +1029,9 @@ impl<
     ///
     /// Requires the independent pure witness, as propagated by [`PureCodec::into_effect`];
     /// a standalone owned validator is insufficient and yields `MissingValidator`.
+    ///
+    /// # Errors
+    /// Returns `MissingValidator` when no independent validator exists, or the validator's schema issue.
     pub fn validate_default_ref(&self, value: &A) -> Result<(), SchemaIssue> {
         self.validate_default_in_ref(value, None)
     }
@@ -975,6 +1040,9 @@ impl<
     /// A supplied context charges one schema visit before validation. Returns
     /// `MissingValidator` when no pure witness exists; never invokes an encoder or
     /// acquires encode-environment capabilities. Used by generated native defaults.
+    ///
+    /// # Errors
+    /// Returns a context visit refusal, `MissingValidator` when no witness exists, or the validator's schema issue.
     pub fn validate_default_in_ref(
         &self,
         value: &A,
@@ -983,10 +1051,10 @@ impl<
         if let Some(context) = context {
             context.visit()?;
         }
-        match &self.pure_validate {
-            Some(validate) => validate(value, context),
-            None => Err(SchemaIssue::new(SchemaIssueKind::MissingValidator)),
-        }
+        self.pure_validate.as_ref().map_or_else(
+            || Err(SchemaIssue::new(SchemaIssueKind::MissingValidator)),
+            |validate| validate(value, context),
+        )
     }
 
     /// Install owned validation that explicitly retains the optional invocation context.
@@ -1013,6 +1081,7 @@ impl<
         self.validate_in(value, None)
     }
 
+    /// Validates with the supplied invocation context, preserving its shared limits and path while avoiding encoder fallback.
     pub(crate) fn validate_in(
         &self,
         value: A,
@@ -1062,7 +1131,7 @@ impl<
     }
 
     /// Encode one owned value under the caller's optional traversal context.
-    /// The same context and directional EncodeEnv cross nested codec callbacks;
+    /// The same context and directional `EncodeEnv` cross nested codec callbacks;
     /// visits and cumulative budgets retain their existing checks. No payload copy,
     /// context reset or validator/writer witness is introduced by this adapter.
     pub fn encode_in(
@@ -1119,11 +1188,11 @@ impl<
 
     /// Borrow the immutable encoded-side AST without acquiring directional capabilities.
     #[must_use]
-    pub fn ast(&self) -> &SchemaAst {
+    pub const fn ast(&self) -> &SchemaAst {
         &self.ast
     }
 
-    /// Project an outer environment into DecodeEnv while preserving the encode, validation and writer directions.
+    /// Project an outer environment into `DecodeEnv` while preserving the encode, validation and writer directions.
     #[must_use]
     pub fn provide_decode<Outer: Send + Sync + 'static>(
         &self,
@@ -1142,7 +1211,7 @@ impl<
         codec
     }
 
-    /// Project an outer environment into EncodeEnv for encode, owned validation and writing; decode remains independent.
+    /// Project an outer environment into `EncodeEnv` for encode, owned validation and writing; decode remains independent.
     #[must_use]
     pub fn provide_encode<Outer: Send + Sync + 'static>(
         &self,
@@ -1294,7 +1363,9 @@ impl<
 /// text can run repeatedly. It does not convert effectful callbacks into a blocking
 /// pure schema or supply an encoder.
 pub struct EffectSchema<A: Send + 'static, DecodeEnv: Send + Sync + 'static> {
+    /// Encoded representation metadata retained with the codec; it is not an unchecked constructor for the application type.
     ast: SchemaAst,
+    /// Typed decoding callback mapping encoded input into the application value and schema issue channel.
     decode: EffectDecoder<A, JsonValue, DecodeEnv>,
 }
 
@@ -1313,7 +1384,7 @@ impl<A: Send + 'static, DecodeEnv: Send + Sync + 'static> Clone for EffectSchema
 impl<A: Send + 'static, DecodeEnv: Send + Sync + 'static> EffectSchema<A, DecodeEnv> {
     /// Borrow the underlying JSON decode metadata.
     #[must_use]
-    pub fn ast(&self) -> &SchemaAst {
+    pub const fn ast(&self) -> &SchemaAst {
         &self.ast
     }
 
@@ -1325,25 +1396,25 @@ impl<A: Send + 'static, DecodeEnv: Send + Sync + 'static> EffectSchema<A, Decode
         let decode = Arc::clone(&self.decode);
         let input = Mutex::new(Some(input));
         {
-            let __dsl_factory = move || match input
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .take()
-            {
-                Some(value) => decode(value, None),
-                None => {
-                    crate::effect_fail! { error: SchemaIssue::new(SchemaIssueKind::InputConsumed), }
-                }
+            let __dsl_factory = move || {
+                let value = input
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .take();
+                value.map_or_else(
+                    || crate::effect_fail! { error: SchemaIssue::new(SchemaIssueKind::InputConsumed), },
+                    |value| decode(value, None),
+                )
             };
             effect! { __dsl_factory()? }
         }
     }
 
-    /// Lazily parse shared immutable JSON text and decode in DecodeEnv on each execution.
+    /// Lazily parse shared immutable JSON text and decode in `DecodeEnv` on each execution.
     ///
     /// Prepares metadata and enforces the supplied parse policy before decoding. Use
-    /// Codec::configured for independent schema/JSON depth and cumulative configured
-    /// pattern budgets; this compatibility surface carries only ParsePolicy.
+    /// `Codec::configured` for independent schema/JSON depth and cumulative configured
+    /// pattern budgets; this compatibility surface carries only `ParsePolicy`.
     pub fn parse(
         &self,
         text: impl Into<Arc<str>>,
@@ -1367,7 +1438,7 @@ impl<A: Send + 'static, DecodeEnv: Send + Sync + 'static> EffectSchema<A, Decode
 impl<A: Send + 'static, DecodeEnv: Send + Sync + 'static, EncodeEnv: Send + Sync + 'static>
     Codec<A, JsonValue, DecodeEnv, EncodeEnv>
 {
-    /// Expose a one-way effectful JSON decode view, preserving DecodeEnv and immutable metadata.
+    /// Expose a one-way effectful JSON decode view, preserving `DecodeEnv` and immutable metadata.
     #[must_use]
     pub fn as_effect_schema(&self) -> EffectSchema<A, DecodeEnv> {
         EffectSchema {

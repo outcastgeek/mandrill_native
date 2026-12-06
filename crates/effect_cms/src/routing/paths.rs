@@ -107,10 +107,10 @@ pub fn translate(
     if key.is_empty() {
         return String::new();
     }
-    match translate_key {
-        Some(translate_key) => translate_key(request, key),
-        None => key.to_owned(),
-    }
+    translate_key.map_or_else(
+        || key.to_owned(),
+        |translate_key| translate_key(request, key),
+    )
 }
 
 /// Resolve the translated title for a surface.

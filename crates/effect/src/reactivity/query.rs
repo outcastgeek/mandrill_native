@@ -1,20 +1,19 @@
 //! Typed reactive query descriptions and refresh behavior.
 
 use super::{
-    AsyncResult, InvalidationBatch, InvalidationError, InvalidationKey, InvalidationRegistry,
+    AsyncResult, InvalidationBatch, InvalidationError, InvalidationKey, InvalidationKeys,
+    InvalidationRegistry,
 };
+use crate::internal::runtime;
 use crate::pub_sub::{Subscription, SubscriptionEvent};
-use crate::{Chunk, Effect, Exit, ResourceValue, Scope, SharedValue, Stream, StreamReader};
-use crate::{
-    effect, effect_die, effect_map, effect_map_error, effect_resource, effect_scope_acquire,
-    effect_sync,
-};
+use crate::{Chunk, Effect, Exit, ResourceValue, SharedValue, Stream};
 use std::num::NonZeroU64;
-use std::sync::{Arc, Mutex};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 /// A source, dependency, or evaluation failure in a reactive query.
 pub enum ReactiveQueryError {
+    /// Retaining prepared resource ownership exceeded its physical bound.
+    Memory(crate::memory::MemoryError),
     /// The ation failed validation. Carries `InvalidationError`.
     Invalidation(InvalidationError),
     /// Another stream pull is already in progress.
@@ -46,7 +45,286 @@ struct QueryState<A: Send + 'static> {
     seen_revision: Option<NonZeroU64>,
 }
 
+/// Caller-selected simultaneous query descriptions and open readers.
+#[derive(Clone, Copy, Debug)]
+pub struct ReactiveQueryMemoryCapacity {
+    /// Maximum query instances admitted by the selected memory.
+    pub queries: usize,
+    /// Maximum dependency keys retained by each query.
+    pub keys_per_query: usize,
+    /// Maximum simultaneously retained query-reader records.
+    pub readers: usize,
+    /// Cells retained by current successes, escaped observers and pending evaluations.
+    pub results: usize,
+    /// Cells retained by expected errors, cleanup errors and pending evaluations.
+    pub errors: usize,
+    /// Simultaneously retained compound outcomes, including active evaluations.
+    pub cleanup_outcomes: usize,
+    /// Later cleanup failures retained per outcome, plus an overflow summary.
+    pub cleanup_entries: usize,
+    /// Concrete evaluator frame layout selected before constructing query work.
+    pub evaluator_layout: std::alloc::Layout,
+}
+/// Startup-provisioned payload, cursor and operation authority.
+pub struct ReactiveQueryMemory<A: Send + 'static, E: Send + 'static> {
+    keys: crate::memory::SlotPool<'static, crate::memory::FixedVector<'static, InvalidationKey>>,
+    evaluators: crate::memory::FramePool<'static>,
+    operations: crate::memory::SharedFrameValue<QueryOperations<A, E>>,
+}
+struct QueryOperations<A: Send + 'static, E: Send + 'static> {
+    states: crate::memory::FramePool<'static>,
+    outcomes: crate::cache::PreparedOutcomePool<A, E>,
+    recipes: crate::memory::FramePool<'static>,
+    cleanup: crate::PreparedCleanupConfig<ReactiveQueryError>,
+    execution: crate::PreparedScopedExecution<ReactiveQueryError>,
+}
+impl<A: Send + 'static, E: Send + 'static> QueryOperations<A, E> {
+    fn construction<R>(
+        &self,
+    ) -> Result<crate::EffectConstruction<R, ReactiveQueryError>, crate::memory::MemoryError> {
+        crate::effect! {construction;pool:&self.recipes,on_capacity:ReactiveQueryError::Memory,}
+    }
+    fn subscription<R>(
+        &self,
+    ) -> Result<crate::EffectConstruction<R, crate::PubSubError>, crate::memory::MemoryError> {
+        crate::effect! {construction;pool:&self.recipes,on_capacity:crate::PubSubError::Memory,}
+    }
+}
+impl<A: Send + 'static, E: Send + 'static> ReactiveQueryMemory<A, E> {
+    ///
+    /// # Errors
+    ///
+    /// Propagates selected-region allocation, layout and capacity failures, or
+    /// refusal to retain the selected recipe, cleanup or execution storage.
+    pub fn prepare(
+        memory: &crate::memory::PreparedMemory<'static>,
+        region: crate::memory::RegionId,
+        limits: ReactiveQueryMemoryCapacity,
+        recipes: &crate::memory::FramePool<'static>,
+        cleanup: &crate::PreparedCleanupConfig<ReactiveQueryError>,
+        execution: &crate::PreparedScopedExecution<ReactiveQueryError>,
+    ) -> Result<Self, crate::memory::MemoryError> {
+        use std::alloc::Layout;
+
+        let control = memory.frames(region, 1, Layout::new::<QueryOperations<A, E>>())?;
+        let states = memory.frames(
+            region,
+            limits.readers,
+            Layout::new::<crate::internal::destruction::MetadataLock<QueryState<A>>>(),
+        )?;
+        let outcomes = crate::cache::PreparedOutcomePool::prepare(
+            memory,
+            region,
+            &crate::cache::PreparedOutcomeCapacity {
+                active: limits.readers,
+                values: limits.results,
+                errors: limits.errors,
+                cleanup: limits.cleanup_outcomes,
+                retained: limits.cleanup_entries,
+            },
+        )?;
+        let operations = control.reserve()?.initialize_shared(QueryOperations {
+            states,
+            outcomes,
+            recipes: recipes.try_clone()?,
+            cleanup: cleanup.try_clone()?,
+            execution: execution.try_clone()?,
+        });
+        Ok(Self {
+            keys: memory.slots(region, limits.queries, |_| {
+                crate::memory::FixedVector::prepare(
+                    memory.allocator(region)?,
+                    limits.keys_per_query,
+                )
+            })?,
+            evaluators: memory.frames(region, limits.queries, limits.evaluator_layout)?,
+            operations,
+        })
+    }
+    ///
+    /// # Errors
+    ///
+    /// Returns a memory refusal if any retained ownership handle cannot be copied.
+    /// The original owner and its stored state remain unchanged.
+    pub fn try_clone(&self) -> Result<Self, crate::memory::MemoryError> {
+        Ok(Self {
+            keys: self.keys.try_clone()?,
+            evaluators: self.evaluators.try_clone()?,
+            operations: self.operations.try_clone()?,
+        })
+    }
+}
+type QueryStateOwner<A> =
+    crate::memory::SharedFrameValue<crate::internal::destruction::MetadataLock<QueryState<A>>>;
+
+const fn initial_state<A: Send + 'static>() -> QueryState<A> {
+    QueryState {
+        stage: QueryStage::Initial,
+        generation: None,
+        previous_success: None,
+        seen_revision: None,
+    }
+}
+enum QueryStep<A: Send + 'static, E: Send + 'static> {
+    Immediate(Chunk<AsyncResult<A, E>>),
+    Evaluate(NonZeroU64),
+    Wait,
+}
+fn advance<A: Send + 'static, E: Send + 'static>(
+    state: &QueryStateOwner<A>,
+) -> Result<QueryStep<A, E>, ReactiveQueryError> {
+    let mut state = state.value().lock();
+    match state.stage {
+        QueryStage::Initial => {
+            state.stage = QueryStage::NeedEvaluation;
+            Ok(QueryStep::Immediate(Chunk::One(AsyncResult::Initial)))
+        }
+        QueryStage::NeedEvaluation => {
+            let generation = state
+                .generation
+                .map_or(Some(NonZeroU64::MIN), |value| {
+                    value.get().checked_add(1).and_then(NonZeroU64::new)
+                })
+                .ok_or(ReactiveQueryError::GenerationExhausted)?;
+            let previous_success = state
+                .previous_success
+                .as_ref()
+                .map(SharedValue::try_clone)
+                .transpose()
+                .map_err(ReactiveQueryError::Memory)?;
+            state.generation = Some(generation);
+            state.stage = QueryStage::Evaluating;
+            Ok(QueryStep::Immediate(Chunk::One(AsyncResult::Running {
+                generation,
+                refreshing: previous_success.is_some(),
+                previous_success,
+            })))
+        }
+        QueryStage::Evaluating => {
+            let generation = state.generation.ok_or(ReactiveQueryError::ConcurrentPull)?;
+            state.stage = QueryStage::EvaluationActive;
+            Ok(QueryStep::Evaluate(generation))
+        }
+        QueryStage::EvaluationActive => Err(ReactiveQueryError::ConcurrentPull),
+        QueryStage::Waiting => Ok(QueryStep::Wait),
+    }
+}
+fn settle<A: Send + 'static, E: Send + 'static>(
+    state: &QueryStateOwner<A>,
+    generation: NonZeroU64,
+    before: Option<NonZeroU64>,
+    after: Option<NonZeroU64>,
+    outcome: Exit<SharedValue<A>, SharedValue<E>>,
+) -> Result<Chunk<AsyncResult<A, E>>, ReactiveQueryError> {
+    let mut state = state.value().lock();
+    if state.generation != Some(generation) || !matches!(state.stage, QueryStage::EvaluationActive)
+    {
+        return Ok(Chunk::Values(Vec::new()));
+    }
+    let previous_success = state
+        .previous_success
+        .as_ref()
+        .map(SharedValue::try_clone)
+        .transpose()
+        .map_err(ReactiveQueryError::Memory)?;
+    let success = match &outcome {
+        Exit::Success(value) => Some(value.try_clone().map_err(ReactiveQueryError::Memory)?),
+        Exit::Fail(_) | Exit::Die(_) | Exit::Interrupted | Exit::FinalizationFailed(_) => None,
+    };
+    if let Some(value) = success {
+        state.previous_success = Some(value);
+    }
+    state.seen_revision = after;
+    state.stage = if after == before {
+        QueryStage::Waiting
+    } else {
+        QueryStage::NeedEvaluation
+    };
+    Ok(Chunk::One(AsyncResult::Settled {
+        generation,
+        outcome,
+        previous_success,
+    }))
+}
+fn observe<A: Send + 'static>(
+    dependencies: &InvalidationKeys,
+    state: &QueryStateOwner<A>,
+    event: SubscriptionEvent<InvalidationBatch>,
+) -> Result<(), ReactiveQueryError> {
+    let relevant = match event {
+        SubscriptionEvent::Item(batch) => {
+            let seen = state.value().lock().seen_revision;
+            Some(batch.revision) > seen
+                && batch
+                    .keys
+                    .iter()
+                    .any(|key| dependencies.binary_search(key).is_ok())
+        }
+        SubscriptionEvent::Lagged(_) => true,
+        SubscriptionEvent::End => return Err(ReactiveQueryError::SubscriptionEnded),
+    };
+    if relevant {
+        state.value().lock().stage = QueryStage::NeedEvaluation;
+    }
+    Ok(())
+}
+struct EvaluationReset<'a, A: Send + 'static> {
+    state: &'a QueryStateOwner<A>,
+    generation: NonZeroU64,
+}
+impl<A: Send + 'static> Drop for EvaluationReset<'_, A> {
+    fn drop(&mut self) {
+        let mut state = self.state.value().lock();
+        if state.generation == Some(self.generation)
+            && matches!(state.stage, QueryStage::EvaluationActive)
+        {
+            state.stage = QueryStage::NeedEvaluation;
+        }
+    }
+}
+struct QueryCursor<A: Send + 'static> {
+    subscription: Subscription<InvalidationBatch>,
+    state: QueryStateOwner<A>,
+}
+
+struct QueryEvaluator<A: Send + 'static, E: Send + 'static, R: Send + Sync + 'static> {
+    owner: crate::memory::ErasedSharedFrame,
+    invoke: fn(&crate::memory::ErasedSharedFrame) -> Effect<A, E, R>,
+}
+impl<A: Send + 'static, E: Send + 'static, R: Send + Sync + 'static> QueryEvaluator<A, E, R> {
+    fn try_clone(&self) -> Result<Self, crate::memory::MemoryError> {
+        Ok(Self {
+            owner: self.owner.try_clone()?,
+            invoke: self.invoke,
+        })
+    }
+    fn call(&self) -> Effect<A, E, R> {
+        (self.invoke)(&self.owner)
+    }
+    fn new<F: Fn() -> Effect<A, E, R> + Send + Sync + 'static>(
+        frame: crate::memory::FrameReservation<'static, F>,
+        evaluate: F,
+    ) -> Self {
+        fn invoke<
+            A: Send + 'static,
+            E: Send + 'static,
+            R: Send + Sync + 'static,
+            F: Fn() -> Effect<A, E, R> + Send + Sync + 'static,
+        >(
+            owner: &crate::memory::ErasedSharedFrame,
+        ) -> Effect<A, E, R> {
+            // SAFETY: construction stamps precisely F into this retained frame.
+            unsafe { owner.typed_ref_unchecked::<F>()() }
+        }
+        Self {
+            owner: frame.initialize_shared(evaluate).into_erased(),
+            invoke: invoke::<A, E, R, F>,
+        }
+    }
+}
+
 /// An inert description of a query and its stable invalidation dependencies.
+///
 /// Each stream open creates independent state and subscribes before the first
 /// evaluation. The evaluation itself remains an Effect in R.
 ///
@@ -56,56 +334,90 @@ struct QueryState<A: Send + 'static> {
 /// - `R`: Environment type. Bound or type: `Send + Sync + 'static`.
 pub struct ReactiveQuery<A: Send + 'static, E: Send + 'static, R: Send + Sync + 'static> {
     registry: InvalidationRegistry,
-    dependencies: Arc<[InvalidationKey]>,
-    evaluate: Arc<dyn Fn() -> Effect<A, E, R> + Send + Sync>,
+    dependencies: InvalidationKeys,
+    evaluate: QueryEvaluator<A, E, R>,
+    memory: crate::memory::SharedFrameValue<QueryOperations<A, E>>,
 }
 
-impl<A: Send + 'static, E: Send + 'static, R: Send + Sync + 'static> Clone
-    for ReactiveQuery<A, E, R>
-{
+impl<A: Send + 'static, E: Send + 'static, R: Send + Sync + 'static> ReactiveQuery<A, E, R> {
     ///
     /// # Returns
     /// Type: `Self`.
-    fn clone(&self) -> Self {
-        Self {
-            registry: self.registry.clone(),
-            dependencies: Arc::clone(&self.dependencies),
-            evaluate: Arc::clone(&self.evaluate),
-        }
+    ///
+    /// # Errors
+    ///
+    /// Returns a memory refusal if any retained ownership handle cannot be copied.
+    /// The original owner and its stored state remain unchanged.
+    pub fn try_clone(&self) -> Result<Self, crate::memory::MemoryError> {
+        Ok(Self {
+            registry: self.registry.try_clone()?,
+            dependencies: self.dependencies.try_clone()?,
+            evaluate: self.evaluate.try_clone()?,
+            memory: self.memory.try_clone()?,
+        })
     }
 }
 
 impl<A: Send + 'static, E: Send + 'static, R: Send + Sync + 'static> ReactiveQuery<A, E, R> {
-    #[must_use]
-    /// Construct a `ReactiveQuery` from its required inputs and explicit policies.
+    /// Admit a fresh query in startup-provisioned storage before normalizing
+    /// dependency input. The registry also needs prepared subscription and
+    /// revision storage. The evaluator stays inert until the evaluation stage.
     ///
-    /// # Type parameters
-    /// - `A`: Success or application-value type.
-    /// - `E`: Domain-error type.
-    /// - `R`: Environment type.
+    /// # Errors
     ///
-    /// # Parameters
-    /// - `registry` (`InvalidationRegistry`): Registry that owns definitions and rejects identity conflicts.
-    /// - `dependencies` (`impl IntoIterator<Item = InvalidationKey>`): The dependencies supplied to this operation.
-    /// - `evaluate` (`impl Fn() -> Effect<A, E, R> + Send + Sync + 'static`): The evaluate supplied to this operation.
-    ///
-    /// # Returns
-    /// Type: `Self`.
-    pub fn new(
+    /// Returns a memory error if stored invalidation is missing, query admission
+    /// is refused, or dependency keys exceed the selected storage.
+    pub fn new<F>(
         registry: InvalidationRegistry,
         dependencies: impl IntoIterator<Item = InvalidationKey>,
-        evaluate: impl Fn() -> Effect<A, E, R> + Send + Sync + 'static,
-    ) -> Self {
-        let ordered = dependencies
-            .into_iter()
-            .collect::<std::collections::BTreeSet<_>>()
-            .into_iter()
-            .collect::<Vec<_>>();
-        Self {
-            registry,
-            dependencies: Arc::from(ordered),
-            evaluate: Arc::new(evaluate),
+        evaluate: F,
+        memory: &ReactiveQueryMemory<A, E>,
+    ) -> Result<Self, ReactiveQueryError>
+    where
+        F: Fn() -> Effect<A, E, R> + Send + Sync + 'static,
+    {
+        if !registry.has_stored_invalidation() {
+            return Err(ReactiveQueryError::Memory(
+                crate::memory::MemoryError::MissingRuntimeStorage,
+            ));
         }
+        let operations = memory
+            .operations
+            .try_clone()
+            .map_err(ReactiveQueryError::Memory)?;
+        let frame = memory
+            .evaluators
+            .reserve::<F>()
+            .map_err(ReactiveQueryError::Memory)?;
+        let buffer = memory
+            .keys
+            .try_checkout()
+            .map_err(ReactiveQueryError::Memory)?;
+        let dependencies = InvalidationKeys::from_iter_in(dependencies, buffer)
+            .map_err(ReactiveQueryError::Memory)?;
+        Ok(Self {
+            registry,
+            dependencies,
+            evaluate: QueryEvaluator::new(frame, evaluate),
+            memory: operations,
+        })
+    }
+
+    /// Admit a query using the selected memory authority.
+    ///
+    /// # Errors
+    ///
+    /// Returns the same missing-storage or admission failures as [`Self::new`].
+    pub fn new_with_memory<F>(
+        registry: InvalidationRegistry,
+        dependencies: impl IntoIterator<Item = InvalidationKey>,
+        evaluate: F,
+        memory: &ReactiveQueryMemory<A, E>,
+    ) -> Result<Self, ReactiveQueryError>
+    where
+        F: Fn() -> Effect<A, E, R> + Send + Sync + 'static,
+    {
+        Self::new(registry, dependencies, evaluate, memory)
     }
 
     /// The first pull publishes Initial, the second Running, and the third
@@ -121,277 +433,130 @@ impl<A: Send + 'static, E: Send + 'static, R: Send + Sync + 'static> ReactiveQue
     /// Type: `Stream<AsyncResult<A, E>, ReactiveQueryError, R>`.
     /// Returns a scoped stream with the declared item, error, and environment types.
     pub fn stream(&self) -> Stream<AsyncResult<A, E>, ReactiveQueryError, R> {
-        let query = self.clone();
-        Stream::new(move |scope: Scope<ReactiveQueryError>| {
-            let query = query.clone();
-            let subscription = effect_map_error! {
-            program: query
-            .registry
-            .subscribe(), map: ReactiveQueryError::Invalidation, };
-            effect_map! {
-                            program: effect_scope_acquire! {
-            scope: scope, acquire: subscription, release: |subscription| {
-                                crate::Release::sync(move || {
-                                    subscription.close_now();
-                                })
-                            },
-            }, map: move |subscription| {
-                                let state = Arc::new(Mutex::new(QueryState {
-                                    stage: QueryStage::Initial,
-                                    generation: None,
-                                    previous_success: None,
-                                    seen_revision: None,
-                                }));
-                                let query = query.clone();
-                                StreamReader::new(query_pull(query, subscription, state))
-                            }, }
-        })
+        regional_stream(self, self.memory.value())
     }
 }
 
-///
-/// # Type parameters
-/// - `A`: Successful application-value type. Additional bound: `Send + 'static`.
-/// - `E`: Expected application-error type. Additional bound: `Send + 'static`.
-/// - `R`: Environment type supplying required capabilities. Additional bound: `Send + Sync + 'static`.
-///
-/// # Parameters
-/// - `query` (`ReactiveQuery<A, E, R>`): The query supplied to this operation.
-/// - `subscription` (`ResourceValue<Subscription<InvalidationBatch>>`): The subscription supplied to this operation.
-/// - `state` (`Arc<Mutex<QueryState<A>>>`): Current or replacement state owned by this operation.
-///
-/// # Returns
-/// Type: `Effect<Chunk<AsyncResult<A, E>>, ReactiveQueryError, R>`.
-/// Returns a lazy `Effect` with the declared success, error, and environment types.
-fn query_pull<A, E, R>(
-    query: ReactiveQuery<A, E, R>,
-    subscription: ResourceValue<Subscription<InvalidationBatch>>,
-    state: Arc<Mutex<QueryState<A>>>,
-) -> Effect<Chunk<AsyncResult<A, E>>, ReactiveQueryError, R>
-where
-    A: Send + 'static,
-    E: Send + 'static,
-    R: Send + Sync + 'static,
-{
-    {
-        let __dsl_factory = move || {
-            let query = query.clone();
-            let subscription = subscription.clone();
-            let state = Arc::clone(&state);
-            let stage = {
-                let mut state = state
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                match state.stage {
-                    QueryStage::Initial => {
-                        state.stage = QueryStage::NeedEvaluation;
-                        return effect_sync! { body: || Chunk::Values(vec![AsyncResult::Initial]), };
-                    }
-                    QueryStage::NeedEvaluation => {
-                        let next = match state.generation {
-                            None => Some(NonZeroU64::MIN),
-                            Some(generation) => {
-                                generation.get().checked_add(1).and_then(NonZeroU64::new)
-                            }
-                        };
-                        let Some(generation) = next else {
-                            return crate::effect_from_result! { once; result: Err(
-                                ReactiveQueryError::GenerationExhausted,
-                            ), };
-                        };
-                        state.generation = Some(generation);
-                        state.stage = QueryStage::Evaluating;
-                        let previous_success = state.previous_success.clone();
-                        return effect_sync! {
-                            once; body: move || {
-                            Chunk::Values(vec![AsyncResult::Running {
-                                generation,
-                                refreshing: previous_success.is_some(),
-                                previous_success,
-                            }])
-                        }, };
-                    }
-                    QueryStage::Evaluating => {
-                        state.stage = QueryStage::EvaluationActive;
-                        QueryStage::Evaluating
-                    }
-                    QueryStage::EvaluationActive => QueryStage::EvaluationActive,
-                    QueryStage::Waiting => QueryStage::Waiting,
-                }
-            };
-            match stage {
-                QueryStage::Evaluating => evaluate_query(query, subscription, state),
-                QueryStage::Waiting => wait_invalidation(query, subscription, state),
-                QueryStage::Initial | QueryStage::NeedEvaluation | QueryStage::EvaluationActive => {
-                    crate::effect_from_result! { once; result: Err(ReactiveQueryError::ConcurrentPull), }
-                }
-            }
-        };
-        effect! { __dsl_factory()? }
-    }
-}
-
-///
-/// # Type parameters
-/// - `A`: Successful application-value type. Additional bound: `Send + 'static`.
-/// - `E`: Expected application-error type. Additional bound: `Send + 'static`.
-/// - `R`: Environment type supplying required capabilities. Additional bound: `Send + Sync + 'static`.
-///
-/// # Parameters
-/// - `query` (`ReactiveQuery<A, E, R>`): The query supplied to this operation.
-/// - `_subscription` (`ResourceValue<Subscription<InvalidationBatch>>`): The subscription supplied to this operation.
-/// - `state` (`Arc<Mutex<QueryState<A>>>`): Current or replacement state owned by this operation.
-///
-/// # Returns
-/// Type: `Effect<Chunk<AsyncResult<A, E>>, ReactiveQueryError, R>`.
-/// Returns a lazy `Effect` with the declared success, error, and environment types.
-fn evaluate_query<A, E, R>(
-    query: ReactiveQuery<A, E, R>,
-    _subscription: ResourceValue<Subscription<InvalidationBatch>>,
-    state: Arc<Mutex<QueryState<A>>>,
-) -> Effect<Chunk<AsyncResult<A, E>>, ReactiveQueryError, R>
-where
-    A: Send + 'static,
-    E: Send + 'static,
-    R: Send + Sync + 'static,
-{
-    let generation = state
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .generation;
-    let Some(generation) = generation else {
-        return crate::effect_from_result! { once; result: Err(ReactiveQueryError::ConcurrentPull), };
-    };
-    let dependencies = Arc::clone(&query.dependencies);
-    let registry = query.registry.clone();
-    let evaluate = Arc::clone(&query.evaluate);
-    let state_for_cleanup = Arc::clone(&state);
-    let program = effect! {
-        let registry = registry.clone();
-        let dependencies = Arc::clone(&dependencies);
-        let evaluate = Arc::clone(&evaluate);
-        let state = Arc::clone(&state);
-        let before = effect_map_error! {
-            program: registry.revision_of(Arc::clone(&dependencies)),
-            map: ReactiveQueryError::Invalidation,
-        }?;
-        let outcome = effect_map_error! {
-            program: evaluate().materialize_exit(),
-            map: |never: std::convert::Infallible| match never {},
-        }?;
-        let after = effect_map_error! {
-            program: registry.revision_of(dependencies),
-            map: ReactiveQueryError::Invalidation,
-        }?;
-        let chunk = {
-            let mut state = state
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if state.generation != Some(generation)
-                || !matches!(state.stage, QueryStage::EvaluationActive)
-            {
-                Chunk::Values(Vec::new())
-            } else {
-                let previous = state.previous_success.clone();
-                let result = AsyncResult::settle(generation, outcome, previous);
-                if let AsyncResult::Settled {
-                    outcome: Exit::Success(value),
-                    ..
-                } = &result
-                {
-                    state.previous_success = Some(value.clone());
-                }
-                state.seen_revision = after;
-                state.stage = if after != before {
-                    QueryStage::NeedEvaluation
-                } else {
-                    QueryStage::Waiting
-                };
-                Chunk::Values(vec![result])
-            }
-        };
-        effect_sync! {
-            once;
-            body: move || chunk,
-        }?
-    };
-    let cleanup = effect_sync! {
-        body: move || {
-            let mut state = state_for_cleanup
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if state.generation == Some(generation)
-                && matches!(state.stage, QueryStage::EvaluationActive)
-            {
-                state.stage = QueryStage::NeedEvaluation;
-            }
-        },
-    };
-    effect_resource! {
-        acquire: effect_sync! { body: || (), },
-        release: move |(), _| cleanup.clone(),
-        body: move |_| program.clone(),
-    }
-}
-
-///
-/// # Type parameters
-/// - `A`: Successful application-value type. Additional bound: `Send + 'static`.
-/// - `E`: Expected application-error type. Additional bound: `Send + 'static`.
-/// - `R`: Environment type supplying required capabilities. Additional bound: `Send + Sync + 'static`.
-///
-/// # Parameters
-/// - `query` (`ReactiveQuery<A, E, R>`): The query supplied to this operation.
-/// - `subscription` (`ResourceValue<Subscription<InvalidationBatch>>`): The subscription supplied to this operation.
-/// - `state` (`Arc<Mutex<QueryState<A>>>`): Current or replacement state owned by this operation.
-///
-/// # Returns
-/// Type: `Effect<Chunk<AsyncResult<A, E>>, ReactiveQueryError, R>`.
-/// Returns a lazy `Effect` with the declared success, error, and environment types.
-fn wait_invalidation<A, E, R>(
-    query: ReactiveQuery<A, E, R>,
-    subscription: ResourceValue<Subscription<InvalidationBatch>>,
-    state: Arc<Mutex<QueryState<A>>>,
-) -> Effect<Chunk<AsyncResult<A, E>>, ReactiveQueryError, R>
-where
-    A: Send + 'static,
-    E: Send + 'static,
-    R: Send + Sync + 'static,
-{
-    let next = match subscription.with(|value| value.take::<R>()) {
-        Ok(next) => {
-            effect_map_error! { program: next, map: |error| ReactiveQueryError::Invalidation(InvalidationError::PubSub(error)), }
+fn regional_stream<A: Send + 'static, E: Send + 'static, R: Send + Sync + 'static>(
+    query: &ReactiveQuery<A, E, R>,
+    memory: &QueryOperations<A, E>,
+) -> Stream<AsyncResult<A, E>, ReactiveQueryError, R> {
+    let storage = match memory.construction() {
+        Ok(storage) => storage,
+        Err(error) => {
+            return Stream::capacity_refused(error, ReactiveQueryError::Memory);
         }
-        Err(defect) => return effect_die! { defect: defect, },
     };
-    {
-        let __dsl_program = next;
-        effect! {
-            let __dsl_program = __dsl_program.clone(); let query = query.clone(); let state = state.clone(); let subscription = subscription.clone(); let event = __dsl_program?; (move || {
-            let relevant = match event {
-                SubscriptionEvent::Item(batch) => {
-                    let seen = state
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner)
-                        .seen_revision;
-                    Some(batch.revision) > seen
-                        && batch
-                            .keys
-                            .iter()
-                            .any(|key| query.dependencies.binary_search(key).is_ok())
-                }
-                SubscriptionEvent::Lagged(_) => true,
-                SubscriptionEvent::End => {
-                    return crate::effect_from_result! { once; result: Err(ReactiveQueryError::SubscriptionEnded), };
-                }
-            };
-            if relevant {
-                state
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .stage = QueryStage::NeedEvaluation;
+    let query = match query.try_clone() {
+        Ok(query) => query,
+        Err(error) => {
+            return Stream::capacity_refused(error, storage.on_capacity);
+        }
+    };
+    let reads = match query.try_clone() {
+        Ok(query) => query,
+        Err(error) => {
+            return Stream::capacity_refused(error, storage.on_capacity);
+        }
+    };
+    let acquire = crate::effect_future! {exit_with_context;storage:&storage,body:move |environment,native| {
+        let admitted=query.try_clone().and_then(|query| {
+            let frame=query.memory.value().states.reserve::<crate::internal::destruction::MetadataLock<QueryState<A>>>()?;
+            Ok((query,frame))
+        });
+        async move {
+            let (query,frame)=match admitted {Ok(value)=>value,Err(error)=>return Exit::Fail(ReactiveQueryError::Memory(error))};
+            match native.run(query.registry.subscribe(),environment).await.into_failure::<QueryCursor<A>>() {
+                Ok(subscription)=>Exit::Success(QueryCursor {subscription,state:frame.initialize_shared(crate::internal::destruction::MetadataLock::new(initial_state()))}),
+                Err(failure)=>failure.map_error(ReactiveQueryError::Invalidation),
             }
-            query_pull(query.clone(), subscription.clone(), Arc::clone(&state))
-        })()? }
+        }
+    },};
+    crate::stream! {pull_future;storage:&storage,cleanup:&memory.cleanup,pull:acquire,
+        read:move |resource| regional_pull(&reads,resource),
+        release:|cursor,_,_,_|{cursor.subscription.close_now();drop(cursor);std::future::ready(Exit::Success(()))},
     }
+}
+fn regional_pull<A: Send + 'static, E: Send + 'static, R: Send + Sync + 'static>(
+    query: &ReactiveQuery<A, E, R>,
+    resource: ResourceValue<QueryCursor<A>>,
+) -> Effect<Chunk<AsyncResult<A, E>>, ReactiveQueryError, R> {
+    enum AdmissionError {
+        Memory(crate::memory::MemoryError),
+        Defect(crate::Defect),
+    }
+    let memory = query.memory.value();
+    let storage = match memory.construction() {
+        Ok(storage) => storage,
+        Err(error) => return Effect::capacity_refused(error, ReactiveQueryError::Memory),
+    };
+    let query = match query.try_clone() {
+        Ok(query) => query,
+        Err(error) => return Effect::construction_refused(&storage, error),
+    };
+    crate::effect_future! {exit_with_context;storage:&storage,body:move |environment,native| {
+        let admitted=(|| {
+            let query=query.try_clone().map_err(AdmissionError::Memory)?;
+            let resource=resource.try_clone().map_err(AdmissionError::Memory)?;
+            let state=resource.with(|cursor|cursor.state.try_clone()).map_err(AdmissionError::Defect)?.map_err(AdmissionError::Memory)?;
+            let memory = query.memory.value();
+            let execution=memory.execution.try_clone().map_err(AdmissionError::Memory)?;
+            let subscription=memory.subscription().map_err(AdmissionError::Memory)?;
+            Ok::<_,AdmissionError>((query,resource,state,execution,subscription))
+        })();
+        async move {
+            let (query,resource,state,execution,subscription)=match admitted {
+                Ok(value)=>value,
+                Err(AdmissionError::Memory(error))=>return Exit::Fail(ReactiveQueryError::Memory(error)),
+                Err(AdmissionError::Defect(defect))=>return Exit::Die(defect),
+            };
+            native.run_scoped(&execution,ReactiveQueryError::Memory,move |_,native|async move {
+                let memory = query.memory.value();
+                loop {
+                    let masked = match native.cancellation_is_masked() { Ok(masked) => masked, Err(error) => return Exit::Fail(ReactiveQueryError::Memory(error)) };
+                            let cancellation = match native.cancellation() { Ok(token) => token, Err(error) => return Exit::Fail(ReactiveQueryError::Memory(error)) };
+                            if !masked && cancellation.is_requested() { return Exit::Interrupted; }
+                    if let Err(defect)=resource.with(|_|()){return Exit::Die(defect);}
+                    match advance(&state) {
+                        Ok(QueryStep::Immediate(chunk))=>return Exit::Success(chunk),
+                        Err(error)=>return Exit::Fail(error),
+                        Ok(QueryStep::Evaluate(generation))=>{
+                            let _reset=EvaluationReset {state:&state,generation};
+                            let publication = match memory.outcomes.reserve() {
+                                Ok(publication) => publication,
+                                Err(error) => return Exit::Fail(ReactiveQueryError::Memory(error)),
+                            };
+                            let before_keys=match query.dependencies.try_clone(){Ok(keys)=>keys,Err(error)=>return Exit::Fail(ReactiveQueryError::Memory(error))};
+                            let after_keys=match query.dependencies.try_clone(){Ok(keys)=>keys,Err(error)=>return Exit::Fail(ReactiveQueryError::Memory(error))};
+                            let before=match native.run(query.registry.revision_of(before_keys),environment.clone()).await.into_failure::<Chunk<AsyncResult<A,E>>>() {Ok(value)=>value,Err(failure)=>return failure.map_error(ReactiveQueryError::Invalidation)};
+                            let evaluation = query.evaluate.call();
+                            let on_capacity = evaluation.capacity_mapper();
+                            let outcome = match native.try_run(evaluation, environment.clone()).await {
+                                Ok(outcome) => outcome,
+                                Err(error) => match on_capacity {
+                                    Some(mapper) => runtime::capacity_failure(mapper, error),
+                                    None => return Exit::Fail(ReactiveQueryError::Memory(error)),
+                                },
+                            };
+                            let after=match native.run(query.registry.revision_of(after_keys),environment.clone()).await.into_failure::<Chunk<AsyncResult<A,E>>>() {Ok(value)=>value,Err(failure)=>return failure.map_error(ReactiveQueryError::Invalidation)};
+                            let masked = match native.cancellation_is_masked() { Ok(masked) => masked, Err(error) => return Exit::Fail(ReactiveQueryError::Memory(error)) };
+                            let cancellation = match native.cancellation() { Ok(token) => token, Err(error) => return Exit::Fail(ReactiveQueryError::Memory(error)) };
+                            if !masked && cancellation.is_requested() { return Exit::Interrupted; }
+                            let outcome=publication.publish(outcome,None);
+                            return match resource.with(|_| settle(&state, generation, before, after, outcome)) {
+                                Ok(Ok(chunk)) => Exit::Success(chunk),
+                                Ok(Err(error)) => Exit::Fail(error),
+                                Err(defect) => Exit::Die(defect),
+                            };
+                        }
+                        Ok(QueryStep::Wait)=>{
+                            let next=match resource.with(|cursor|cursor.subscription.take_with_storage(&subscription)){Ok(next)=>next,Err(defect)=>return Exit::Die(defect)};
+                            let event=match native.run(next,environment.clone()).await.into_failure::<Chunk<AsyncResult<A,E>>>() {Ok(event)=>event,Err(failure)=>return failure.map_error(|error|ReactiveQueryError::Invalidation(InvalidationError::PubSub(error)))};
+                            if let Err(error)=observe(&query.dependencies,&state,event){return Exit::Fail(error);}
+                        }
+                    }
+                }
+            }).await
+        }
+    },}
 }

@@ -1,9 +1,12 @@
+//! Label markup, configuration, and rendering helpers.
+
 #![allow(non_snake_case)]
 
 use crate::components::{ComponentInfo, shared};
 use maud::{Markup, html};
 use std::collections::BTreeMap;
 
+/// Registry entries identifying the renderers exported by this module.
 pub const COMPONENTS: &[ComponentInfo] = &[
     ComponentInfo {
         family: "unstyled",
@@ -23,17 +26,26 @@ pub const COMPONENTS: &[ComponentInfo] = &[
 ];
 
 #[derive(Clone, Debug, Eq, PartialEq)]
+/// Configuration for rendering label markup.
 pub struct LabelProps {
+    /// DOM identifier for the for element or controlled region.
     pub for_id: String,
+    /// Whether the form control requires a value for submission.
     pub required: bool,
+    /// Whether to display the optional-field indication.
     pub optional: bool,
+    /// Size token used to choose dimensions, spacing, or typography.
     pub size: &'static str,
+    /// Additional CSS classes merged into the rendered element's class list.
     pub class: String,
+    /// Additional named HTML attributes available to the renderer.
     pub attributes: BTreeMap<String, String>,
+    /// Accessible name supplied to assistive technology.
     pub aria_label: String,
 }
 
 impl Default for LabelProps {
+    /// Creates the initial property values with `required = false`, `optional = false`, `size = shared::SIZE_MD`.
     fn default() -> Self {
         Self {
             for_id: String::new(),
@@ -49,12 +61,14 @@ impl Default for LabelProps {
 
 impl LabelProps {
     #[must_use]
+    /// Sets `for_id` and returns the updated properties.
     pub fn with_for(mut self, for_id: impl Into<String>) -> Self {
         self.for_id = for_id.into();
         self
     }
 
     #[must_use]
+    /// Sets `required`, `optional` and returns the updated properties.
     pub const fn with_required(mut self, required: bool) -> Self {
         self.required = required;
         if required {
@@ -64,6 +78,7 @@ impl LabelProps {
     }
 
     #[must_use]
+    /// Sets `optional`, `required` and returns the updated properties.
     pub const fn with_optional(mut self, optional: bool) -> Self {
         self.optional = optional;
         if optional {
@@ -73,30 +88,35 @@ impl LabelProps {
     }
 
     #[must_use]
-    pub fn with_size(mut self, size: &'static str) -> Self {
+    /// Sets `size` and returns the updated properties. Size token used to choose dimensions, spacing, or typography.
+    pub const fn with_size(mut self, size: &'static str) -> Self {
         self.size = size;
         self
     }
 
     #[must_use]
+    /// Sets `class` and returns the updated properties. Additional CSS classes merged into the rendered element's class list.
     pub fn with_class(mut self, class: impl Into<String>) -> Self {
         self.class = class.into();
         self
     }
 
     #[must_use]
+    /// Adds or replaces one named attribute and returns the updated properties.
     pub fn with_attribute(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
         self.attributes.insert(name.into(), value.into());
         self
     }
 
     #[must_use]
+    /// Sets `aria_label` and returns the updated properties. Accessible name supplied to assistive technology.
     pub fn with_aria_label(mut self, aria_label: impl Into<String>) -> Self {
         self.aria_label = aria_label.into();
         self
     }
 
     #[must_use]
+    /// Computes size classes from `size`.
     pub fn size_classes(&self) -> &'static str {
         match self.size {
             shared::SIZE_SM => "text-xs",
@@ -106,6 +126,7 @@ impl LabelProps {
     }
 
     #[must_use]
+    /// Computes classes from `size_classes`, `class`.
     pub fn build_classes(&self) -> String {
         shared::build_classes(&[
             "font-medium leading-none peer-disabled:cursor-not-allowed peer-disabled:opacity-70",
@@ -115,6 +136,7 @@ impl LabelProps {
     }
 
     #[must_use]
+    /// Builds attributes from component configuration and supplied attribute values.
     pub fn build_attributes(&self) -> BTreeMap<String, String> {
         let mut attrs = self.attributes.clone();
         if !self.aria_label.is_empty() {
@@ -125,7 +147,9 @@ impl LabelProps {
 }
 
 #[must_use]
-pub fn Label(props: &LabelProps, children: Markup) -> Markup {
+/// Renders label markup.
+pub fn Label(props: &LabelProps, children: impl std::borrow::Borrow<Markup>) -> Markup {
+    let children = children.borrow();
     let attrs = props.build_attributes();
     html! {
         label
@@ -152,6 +176,7 @@ pub fn Label(props: &LabelProps, children: Markup) -> Markup {
 }
 
 #[must_use]
+/// Renders label with helper text markup.
 pub fn LabelWithHelperText(props: &LabelProps, helper_text: &str, children: Markup) -> Markup {
     html! {
         div class="space-y-1" {
@@ -166,13 +191,15 @@ pub fn LabelWithHelperText(props: &LabelProps, helper_text: &str, children: Mark
 }
 
 #[must_use]
+/// Renders form field markup.
 pub fn FormField(
     props: &LabelProps,
     helper_text: &str,
     error_message: &str,
     show_error: bool,
-    children: Markup,
+    children: impl std::borrow::Borrow<Markup>,
 ) -> Markup {
+    let children = children.borrow();
     html! {
         div class="space-y-2" {
             @if !helper_text.is_empty() {
@@ -193,9 +220,11 @@ pub fn FormField(
 }
 
 #[cfg(test)]
+/// Rendering and property contract checks for this module.
 mod tests {
     use super::*;
 
+    /// Supported sizes exercised by the rendering contract checks.
     const SIZES: &[(&str, &str)] = &[
         (shared::SIZE_SM, "text-xs"),
         (shared::SIZE_MD, "text-sm"),
@@ -204,6 +233,7 @@ mod tests {
     ];
 
     #[test]
+    /// Verifies default props match go defaults.
     fn default_props_match_go_defaults() {
         let props = LabelProps::default();
         assert_eq!(props.size, shared::SIZE_MD);
@@ -213,6 +243,7 @@ mod tests {
     }
 
     #[test]
+    /// Verifies required and optional builders are mutually exclusive.
     fn required_and_optional_builders_are_mutually_exclusive() {
         let required = LabelProps::default()
             .with_optional(true)
@@ -228,6 +259,7 @@ mod tests {
     }
 
     #[test]
+    /// Verifies helper classes and attributes cover sizes and aria.
     fn helper_classes_and_attributes_cover_sizes_and_aria() {
         for &(size, expected) in SIZES {
             let props = LabelProps::default()
@@ -245,6 +277,7 @@ mod tests {
     }
 
     #[test]
+    /// Verifies label renders for required optional and escaped children.
     fn label_renders_for_required_optional_and_escaped_children() {
         let required = Label(
             &LabelProps::default()
@@ -274,6 +307,7 @@ mod tests {
     }
 
     #[test]
+    /// Verifies label with helper text renders helper only when present.
     fn label_with_helper_text_renders_helper_only_when_present() {
         let with_helper =
             LabelWithHelperText(&LabelProps::default(), "Helpful", html! { "Label" }).into_string();
@@ -289,6 +323,7 @@ mod tests {
     }
 
     #[test]
+    /// Verifies form field renders helper error and repeated children combinations.
     fn form_field_renders_helper_error_and_repeated_children_combinations() {
         for helper_text in ["", "Help"] {
             for show_error in [false, true] {

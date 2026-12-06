@@ -4,15 +4,22 @@ use proc_macro2::{Span, TokenStream};
 use quote::{format_ident, quote};
 use syn::{Attribute, Data, DeriveInput, Expr, Field, Fields, Ident, LitStr};
 
+/// Explicit factory, parse-policy and wire-tag selections retained from derive attributes.
 #[derive(Default)]
 struct Options {
+    /// Name of the generated associated schema factory.
     factory: Option<Ident>,
+    /// Runtime parse-policy expression selected on the data declaration.
     policy: Option<Expr>,
+    /// Public error-context label supplied by the declaration.
     error_context: Option<LitStr>,
+    /// Wire-object property containing an enum variant's tag.
     tag_field: Option<LitStr>,
+    /// Wire-object property containing an enum variant's payload.
     content_field: Option<LitStr>,
 }
 
+/// Parse declaration-level JSON schema options, rejecting duplicate or unknown selections.
 fn options(input: &DeriveInput) -> syn::Result<Options> {
     let mut options = Options::default();
     for attribute in input
@@ -40,6 +47,7 @@ fn options(input: &DeriveInput) -> syn::Result<Options> {
     Ok(options)
 }
 
+/// Read a single named member option while rejecting duplicates and unrelated options.
 fn member_option<T: syn::parse::Parse>(attrs: &[Attribute], name: &str) -> syn::Result<Option<T>> {
     let mut value = None;
     for attribute in attrs
@@ -58,6 +66,7 @@ fn member_option<T: syn::parse::Parse>(attrs: &[Attribute], name: &str) -> syn::
     Ok(value)
 }
 
+/// Bind a field's explicit codec expression to a hygienic local evaluated once.
 fn codec(field: &Field, declarations: &mut Vec<TokenStream>) -> syn::Result<Ident> {
     let expression: Expr = member_option(&field.attrs, "codec")?
         .ok_or_else(|| syn::Error::new_spanned(field, "select the field codec"))?;
@@ -70,6 +79,7 @@ fn codec(field: &Field, declarations: &mut Vec<TokenStream>) -> syn::Result<Iden
     Ok(local)
 }
 
+/// Build named schema-field entries using each Rust field's selected codec.
 fn named_fields(
     fields: &syn::FieldsNamed,
     declarations: &mut Vec<TokenStream>,
@@ -88,7 +98,8 @@ fn named_fields(
         .collect()
 }
 
-pub(crate) fn expand(input: DeriveInput) -> syn::Result<TokenStream> {
+/// Generate an associated JSON schema factory for a named record or supported enum.
+pub fn expand(input: DeriveInput) -> syn::Result<TokenStream> {
     let path = crate::expand::effect_crate_path()?;
     let options = options(&input)?;
     let name = &input.ident;

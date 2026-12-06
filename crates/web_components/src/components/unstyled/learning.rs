@@ -1,9 +1,12 @@
+//! Learning markup, configuration, and rendering helpers.
+
 #![allow(non_snake_case)]
 
 use crate::components::ComponentInfo;
 use maud::{Markup, html};
 use std::collections::BTreeMap;
 
+/// Registry entries identifying the renderers exported by this module.
 pub const COMPONENTS: &[ComponentInfo] = &[
     ComponentInfo {
         family: "unstyled",
@@ -23,17 +26,26 @@ pub const COMPONENTS: &[ComponentInfo] = &[
 ];
 
 #[derive(Clone, Debug, Eq, PartialEq)]
+/// Configuration for rendering loading bar markup.
 pub struct LoadingBarProps {
+    /// Progress value used to compute the completed portion.
     pub progress: i32,
+    /// Visual variant token used to choose colors and emphasis.
     pub variant: String,
+    /// Size token used to choose dimensions, spacing, or typography.
     pub size: String,
+    /// Whether animation classes are applied to the rendered indicator.
     pub animated: bool,
+    /// Whether to display label.
     pub show_label: bool,
+    /// Additional CSS classes merged into the rendered element's class list.
     pub class: String,
+    /// Additional named HTML attributes available to the renderer.
     pub attrs: BTreeMap<String, String>,
 }
 
 impl Default for LoadingBarProps {
+    /// Creates the initial property values with `animated = true`, `show_label = false`.
     fn default() -> Self {
         Self {
             progress: -1,
@@ -49,42 +61,50 @@ impl Default for LoadingBarProps {
 
 impl LoadingBarProps {
     #[must_use]
+    /// Sets `progress` and returns the updated properties. Progress value used to compute the completed portion.
     pub const fn with_progress(mut self, value: i32) -> Self {
         self.progress = value;
         self
     }
     #[must_use]
+    /// Sets `variant` and returns the updated properties. Visual variant token used to choose colors and emphasis.
     pub fn with_variant(mut self, value: impl Into<String>) -> Self {
         self.variant = value.into();
         self
     }
     #[must_use]
+    /// Sets `size` and returns the updated properties. Size token used to choose dimensions, spacing, or typography.
     pub fn with_size(mut self, value: impl Into<String>) -> Self {
         self.size = value.into();
         self
     }
     #[must_use]
+    /// Sets `animated` and returns the updated properties. Whether animation classes are applied to the rendered indicator.
     pub const fn with_animated(mut self, value: bool) -> Self {
         self.animated = value;
         self
     }
     #[must_use]
+    /// Sets `show_label` and returns the updated properties.
     pub const fn with_show_label(mut self, value: bool) -> Self {
         self.show_label = value;
         self
     }
     #[must_use]
+    /// Sets `class` and returns the updated properties. Additional CSS classes merged into the rendered element's class list.
     pub fn with_class(mut self, value: impl Into<String>) -> Self {
         self.class = value.into();
         self
     }
     #[must_use]
+    /// Adds or replaces one named attribute and returns the updated properties.
     pub fn with_attr(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
         self.attrs.insert(name.into(), value.into());
         self
     }
 
     #[must_use]
+    /// Returns progress width for the current component configuration.
     pub fn get_progress_width(&self) -> String {
         if self.progress < 0 || self.progress > 100 {
             "100%".to_string()
@@ -94,17 +114,18 @@ impl LoadingBarProps {
     }
 
     #[must_use]
+    /// Computes size classes from `size`.
     pub fn get_size_classes(&self) -> &'static str {
         match self.size.as_str() {
             "xs" => "h-1",
             "sm" => "h-2",
-            "md" => "h-3",
             "lg" => "h-4",
             _ => "h-3",
         }
     }
 
     #[must_use]
+    /// Computes variant classes from `variant`.
     pub fn get_variant_classes(&self) -> &'static str {
         match self.variant.as_str() {
             "success" => "bg-success",
@@ -116,6 +137,7 @@ impl LoadingBarProps {
 }
 
 #[must_use]
+/// Computes build loading bar classes for the component's markup or client-side bindings.
 pub fn buildLoadingBarClasses(props: &LoadingBarProps) -> String {
     let mut classes = format!("loading-bar flex items-center {}", props.get_size_classes());
     if !props.class.is_empty() {
@@ -126,6 +148,7 @@ pub fn buildLoadingBarClasses(props: &LoadingBarProps) -> String {
 }
 
 #[must_use]
+/// Renders loading bar markup.
 pub fn LoadingBar(props: &LoadingBarProps) -> Markup {
     html! {
         div class=(buildLoadingBarClasses(props)) {
@@ -152,11 +175,13 @@ pub fn LoadingBar(props: &LoadingBarProps) -> Markup {
 }
 
 #[must_use]
+/// Renders simple loading bar markup.
 pub fn SimpleLoadingBar() -> Markup {
     LoadingBar(&LoadingBarProps::default())
 }
 
 #[must_use]
+/// Renders progress loading bar markup. Selects the `variant` visual variant.
 pub fn ProgressLoadingBar(progress: i32, variant: &str) -> Markup {
     LoadingBar(
         &LoadingBarProps::default()
@@ -168,10 +193,12 @@ pub fn ProgressLoadingBar(progress: i32, variant: &str) -> Markup {
 }
 
 #[cfg(test)]
+/// Rendering and property contract checks for this module.
 mod tests {
     use super::*;
 
     #[test]
+    /// Verifies helpers cover defaults width size variant classes and builders.
     fn helpers_cover_defaults_width_size_variant_classes_and_builders() {
         let props = LoadingBarProps::default();
         assert_eq!(props.progress, -1);
@@ -271,6 +298,7 @@ mod tests {
     }
 
     #[test]
+    /// Verifies loading bar renders indeterminate and determinate variants.
     fn loading_bar_renders_indeterminate_and_determinate_variants() {
         let indeterminate =
             LoadingBar(&LoadingBarProps::default().with_variant("warning")).into_string();
@@ -304,6 +332,7 @@ mod tests {
     }
 
     #[test]
+    /// Verifies convenience components render expected html.
     fn convenience_components_render_expected_html() {
         let simple = SimpleLoadingBar().into_string();
         assert!(simple.contains("animate-indeterminate"));

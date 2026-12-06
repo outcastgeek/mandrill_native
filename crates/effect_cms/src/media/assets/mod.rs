@@ -28,27 +28,32 @@
 use crate::commands::InputBytes;
 use std::sync::Arc;
 
+use crate::content::PreparedCmsContent;
 use effect::memory::MemoryError;
 use effect::{Effect, effect, effect_sync, effect_try_sync};
-use crate::content::PreparedCmsContent;
 
 use crate::attachments::{MediaAttachmentFormItem, MediaAttachmentStoreRecord, media_shortcode};
-
 
 use super::attachmentflow::{
     MediaAttachmentAssetLoader, MediaAttachmentItemBuilder, MediaAttachmentItemLoader,
     MediaAttachmentListOptions, MediaAttachmentReplaceOptions, MediaAttachmentRowBuilder,
-    MediaAttachmentRowLister, MediaAttachmentRowReplacer,
-    PreparedAttachmentReplaceOptions, PreparedAttachmentRowBuilder, PreparedAttachmentRowReplacer,
-    PreparedAttachmentRows, list_media_attachment_form_items, list_prepared_admitted,
+    MediaAttachmentRowLister, MediaAttachmentRowReplacer, PreparedAttachmentReplaceOptions,
+    PreparedAttachmentRowBuilder, PreparedAttachmentRowReplacer, PreparedAttachmentRows,
+    list_media_attachment_form_items, list_prepared_admitted,
     list_prepared_media_attachment_form_items, replace_media_attachments_from_request,
     replace_prepared_media_attachments_from_request, reserve_attachment_list,
 };
 
+/// The default media resource declaration.
 mod definition;
+/// Media asset form input parsing and defaults.
 mod form;
+/// Media asset records, preparation options and consumer store contracts.
 mod model;
+pub(crate) use model::checked_media_capture;
+/// Media asset normalization and form/record preparation.
 mod normalize;
+/// URL components needed by media classification and provider inference.
 mod url;
 
 pub use self::definition::{
@@ -56,19 +61,19 @@ pub use self::definition::{
     default_media_resource_filters, default_media_resource_form_definition,
     default_media_resource_list_definition, new_media_resource_definition,
 };
+pub(crate) use self::form::media_request_form;
 pub use self::form::{
     default_media_asset_form_input, media_asset_form_input_from_form,
-    media_asset_form_input_from_prepared_form, media_asset_form_input_from_prepared_request, media_asset_form_input_from_record,
-    media_asset_form_input_from_request,
+    media_asset_form_input_from_prepared_form, media_asset_form_input_from_prepared_request,
+    media_asset_form_input_from_record, media_asset_form_input_from_request,
 };
-pub(crate) use self::form::media_request_form;
 pub use self::model::{
     ContentMediaAttachmentStore, DEFAULT_MEDIA_LIBRARY_PAGE_SIZE, MEDIA_KIND_DOCUMENT,
     MEDIA_KIND_IMAGE, MEDIA_KIND_VIDEO, MEDIA_SORT_ALPHA, MEDIA_SORT_NEWEST, MEDIA_SORT_OLDEST,
-    MEDIA_SOURCE_KIND_EMBED, MEDIA_SOURCE_KIND_REMOTE, MEDIA_SOURCE_KIND_UPLOAD, MEDIA_STATUS_ARCHIVED,
-    MEDIA_STATUS_DRAFT, MEDIA_STATUS_READY, MediaAssetEditUrl, MediaAssetFormInput,
-    MediaAssetIdGenerator, MediaAssetListResult, MediaAssetNowUnix, MediaAssetRecord,
-    MediaAssetStore, MediaAssetURLResolver, MediaStoreAttachmentOptions,
+    MEDIA_SOURCE_KIND_EMBED, MEDIA_SOURCE_KIND_REMOTE, MEDIA_SOURCE_KIND_UPLOAD,
+    MEDIA_STATUS_ARCHIVED, MEDIA_STATUS_DRAFT, MEDIA_STATUS_READY, MediaAssetEditUrl,
+    MediaAssetFormInput, MediaAssetIdGenerator, MediaAssetListResult, MediaAssetNowUnix,
+    MediaAssetRecord, MediaAssetStore, MediaAssetURLResolver, MediaStoreAttachmentOptions,
     PreparedMediaAttachmentStoreRecord,
 };
 pub use self::normalize::{
@@ -90,11 +95,15 @@ pub fn media_shortcode_items_from_result(
     resolve: Option<&MediaAssetURLResolver>,
     edit_url: &(dyn Fn(&MediaAssetRecord) -> String + Send + Sync),
 ) -> Vec<MediaAttachmentFormItem> {
-    let Some(result) = result else { return Vec::new(); };
+    let Some(result) = result else {
+        return Vec::new();
+    };
     let mut items = Vec::with_capacity(result.items.len());
     for (index, asset) in result.items.iter().enumerate() {
         let id = asset.id.trim();
-        if id.is_empty() { continue; }
+        if id.is_empty() {
+            continue;
+        }
         let record = MediaAttachmentStoreRecord {
             id: id.to_owned().into(),
             media_asset_id: id.to_owned().into(),
@@ -102,7 +111,12 @@ pub fn media_shortcode_items_from_result(
             ..MediaAttachmentStoreRecord::default()
         };
         if let Some(item) = media_attachment_form_item_from_records(
-            index, asset, &record, &edit_url(asset), image_kind, resolve,
+            index,
+            asset,
+            &record,
+            &edit_url(asset),
+            image_kind,
+            resolve,
         ) {
             items.push(item);
         }
@@ -121,7 +135,7 @@ pub fn media_asset_primary_url(
 ) -> InputBytes {
     let cdn_url = asset.cdn_url.trim();
     if !cdn_url.is_empty() {
-        return cdn_url.to_owned();
+        return cdn_url;
     }
     resolve_media_asset_url(resolve, &asset.url)
 }
@@ -204,27 +218,27 @@ pub fn media_attachment_form_item_from_records(
         return None;
     }
     let mut item = MediaAttachmentFormItem {
-        key: attachment.id.trim().to_owned(),
+        key: attachment.id.trim(),
         position: i64::try_from(index).unwrap_or(i64::MAX),
         asset_id: asset.id.trim().to_owned().into(),
         kind: asset.kind.trim().to_owned(),
-        role: attachment.role.trim().to_owned(),
+        role: attachment.role.trim(),
         status: asset.status.trim().to_owned(),
         title: first_non_blank(&[
             asset.title.clone(),
             attachment.title_override.clone(),
             media_asset_display_name(asset),
         ]),
-        description: asset.description.trim().to_owned(),
-        provider: asset.provider.trim().to_owned(),
-        url: asset.url.trim().to_owned(),
-        thumbnail_url: asset.thumbnail_url.trim().to_owned(),
+        description: asset.description.trim(),
+        provider: asset.provider.trim(),
+        url: asset.url.trim(),
+        thumbnail_url: asset.thumbnail_url.trim(),
         resolved_url: media_asset_primary_url(asset, resolve),
         resolved_thumbnail: media_asset_thumbnail_url(asset, image_kind, resolve),
         alt: first_non_blank(&[attachment.alt_override.clone(), asset.alt.clone()]),
-        title_override: attachment.title_override.trim().to_owned(),
-        caption: attachment.caption.trim().to_owned(),
-        alt_override: attachment.alt_override.trim().to_owned(),
+        title_override: attachment.title_override.trim(),
+        caption: attachment.caption.trim(),
+        alt_override: attachment.alt_override.trim(),
         shortcode: media_shortcode(&asset.id, &attachment.role),
         edit_url: edit_url.trim().to_owned(),
     };
@@ -249,15 +263,24 @@ where
     E: Send + 'static,
     R: Send + Sync + 'static,
 {
-    if options.assets.is_none() || options.attachments.is_none() || options.owner_content_id.is_empty() {
+    if options.assets.is_none()
+        || options.attachments.is_none()
+        || options.owner_content_id.is_empty()
+    {
         return effect_sync! { body: Vec::new };
     }
-    list_media_attachment_form_items(store_list_options(options))
+    match store_list_options(options) {
+        Ok(options) => list_media_attachment_form_items(options),
+        Err(error) => effect::effect_die! {defect:effect::Defect::from(error),},
+    }
 }
 
 fn store_list_options<E, R>(
     options: &MediaStoreAttachmentOptions<E, R>,
-) -> MediaAttachmentListOptions<MediaAssetRecord, MediaAttachmentStoreRecord, E, R>
+) -> Result<
+    MediaAttachmentListOptions<MediaAssetRecord, MediaAttachmentStoreRecord, E, R>,
+    MemoryError,
+>
 where
     E: Send + 'static,
     R: Send + Sync + 'static,
@@ -271,15 +294,18 @@ where
     });
     let load_assets_by_id = options.assets.as_ref().map(|assets| {
         let assets = assets.clone();
-        Arc::new(move |ids| assets.get_by_ids(ids)) as MediaAttachmentAssetLoader<MediaAssetRecord, E, R>
+        Arc::new(move |ids| assets.get_by_ids(ids))
+            as MediaAttachmentAssetLoader<MediaAssetRecord, E, R>
     });
-    MediaAttachmentListOptions {
+    Ok(MediaAttachmentListOptions {
         owner_content_id: options.owner_content_id.clone(),
         list_rows,
-        row_record: Some(Arc::new(|row| (!row.media_asset_id.is_empty()).then_some(row))),
+        row_record: Some(Arc::new(|row| {
+            (!row.media_asset_id.is_empty()).then_some(row)
+        })),
         load_assets_by_id,
-        build_item: Some(store_media_attachment_item_builder(options)),
-    }
+        build_item: Some(store_media_attachment_item_builder(options)?),
+    })
 }
 
 /// List the owner's attachments with the grouped CMS workspace and existing stores.
@@ -292,8 +318,12 @@ where
     E: Send + 'static,
     R: Send + Sync + 'static,
 {
+    let options = match store_list_options(options) {
+        Ok(options) => options,
+        Err(error) => return effect::effect_fail! {error:on_memory(error),},
+    };
     list_prepared_media_attachment_form_items(
-        store_list_options(options),
+        options,
         memory.attachment_records.clone(),
         memory.attachment_items.clone(),
         memory.attachment_metadata,
@@ -317,46 +347,48 @@ where
     E: Send + 'static,
     R: Send + Sync + 'static,
 {
-    let (Some(_assets), Some(attachments)) =
-        (options.assets.clone(), options.attachments.clone())
+    let (Some(_assets), Some(attachments)) = (options.assets.clone(), options.attachments.clone())
     else {
-        return effect_sync! { body: || Vec::new() };
+        return effect_sync! { body: Vec::new };
     };
     let owner_type = options.owner_type.clone();
     let owner_content_id = options.owner_content_id.clone();
     let replace_rows: MediaAttachmentRowReplacer<MediaAttachmentStoreRecord, E, R> =
         Arc::new(move |rows| {
-            attachments.replace_by_owner(
-                owner_type.clone(),
-                owner_content_id.clone(),
-                rows,
-            )
+            attachments.replace_by_owner(owner_type.clone(), owner_content_id.clone(), rows)
         });
-    let build_row: MediaAttachmentRowBuilder<MediaAttachmentStoreRecord> =
-        Arc::new(|input| {
-            Some(MediaAttachmentStoreRecord {
-                id: InputBytes::default(),
-                media_asset_id: input.asset_id,
-                role: input.role,
-                title_override: input.title_override,
-                caption: input.caption,
-                alt_override: input.alt_override,
-            })
-        });
-    let list_options = options.clone();
-    let load_replaced_items: MediaAttachmentItemLoader<E, R> = Arc::new(move || {
-        list_media_attachment_form_items_from_store(&list_options)
+    let build_row: MediaAttachmentRowBuilder<MediaAttachmentStoreRecord> = Arc::new(|input| {
+        Some(MediaAttachmentStoreRecord {
+            id: InputBytes::default(),
+            media_asset_id: input.asset_id,
+            role: input.role,
+            title_override: input.title_override,
+            caption: input.caption,
+            alt_override: input.alt_override,
+        })
     });
-    replace_media_attachments_from_request(
-        MediaAttachmentReplaceOptions {
-            request: options.request.clone(),
-            form: options.form.clone(),
-            normalize_role: options.normalize_role.clone(),
-            build_row: Some(build_row),
-            replace_rows: Some(replace_rows),
-            load_replaced_items: Some(load_replaced_items),
+    let list_options = match options.try_clone() {
+        Ok(options) => options,
+        Err(error) => return effect::effect_die! {defect:effect::Defect::from(error),},
+    };
+    let load_replaced_items: MediaAttachmentItemLoader<E, R> =
+        Arc::new(move || list_media_attachment_form_items_from_store(&list_options));
+    replace_media_attachments_from_request(MediaAttachmentReplaceOptions {
+        request: match options
+            .request
+            .as_ref()
+            .map(effect_server::Request::try_clone)
+            .transpose()
+        {
+            Ok(request) => request,
+            Err(error) => return effect::effect_die! {defect:effect::Defect::from(error),},
         },
-    )
+        form: options.form.clone(),
+        normalize_role: options.normalize_role.clone(),
+        build_row: Some(build_row),
+        replace_rows: Some(replace_rows),
+        load_replaced_items: Some(load_replaced_items),
+    })
 }
 
 /// Reserve all local replacement and presentation storage before calling the existing stores.
@@ -369,27 +401,29 @@ where
     E: Send + 'static,
     R: Send + Sync + 'static,
 {
-    let (Some(_assets), Some(attachments)) = (options.assets.clone(), options.attachments.clone()) else {
+    let (Some(_assets), Some(attachments)) = (options.assets.clone(), options.attachments.clone())
+    else {
         return list_prepared_media_attachment_form_items_from_store(options, memory, on_memory);
     };
     let on_memory = Arc::new(on_memory);
     let kind = options.owner_type.clone();
     let owner = options.owner_content_id.clone();
-    let replace: PreparedAttachmentRowReplacer<MediaAttachmentStoreRecord, E, R> = Arc::new(move |rows| {
-        let rows = effect_sync! { once; body: move || rows, };
-        let attachments = attachments.clone();
-        let kind = kind.clone();
-        let owner = owner.clone();
-        effect! {
-            let rows = rows.clone();
+    let replace: PreparedAttachmentRowReplacer<MediaAttachmentStoreRecord, E, R> =
+        Arc::new(move |rows| {
+            let rows = effect_sync! { once; body: move || rows, };
             let attachments = attachments.clone();
             let kind = kind.clone();
             let owner = owner.clone();
-            let mut rows = rows?;
-            attachments.replace_by_owner(kind, owner, rows.take_consumer_rows())?;
-            drop(rows);
-        }
-    });
+            effect! {
+                let rows = rows.clone();
+                let attachments = attachments.clone();
+                let kind = kind.clone();
+                let owner = owner.clone();
+                let mut rows = rows?;
+                attachments.replace_by_owner(kind, owner, rows.take_consumer_rows())?;
+                drop(rows);
+            }
+        });
     let build: PreparedAttachmentRowBuilder<MediaAttachmentStoreRecord> = Arc::new(|row| {
         Some(MediaAttachmentStoreRecord {
             id: InputBytes::default(),
@@ -403,7 +437,15 @@ where
     let replace_error = on_memory.clone();
     let replace = replace_prepared_media_attachments_from_request(
         PreparedAttachmentReplaceOptions {
-            request: options.request.clone(),
+            request: match options
+                .request
+                .as_ref()
+                .map(effect_server::Request::try_clone)
+                .transpose()
+            {
+                Ok(request) => request,
+                Err(error) => return effect::effect_die! {defect:effect::Defect::from(error),},
+            },
             form: options.form.clone(),
             normalize_role: options.normalize_role.clone(),
             inputs: memory.attachments.clone(),
@@ -421,7 +463,10 @@ where
         body: move || reserve_attachment_list(&records, &items),
         on_error: move |error| list_error(error),
     };
-    let list = store_list_options(options);
+    let list = match store_list_options(options) {
+        Ok(options) => options,
+        Err(error) => return effect::effect_fail! {error:on_memory(error),},
+    };
     let metadata_bytes = memory.attachment_metadata;
     effect! {
         let admit = admit.clone();
@@ -442,28 +487,31 @@ fn resolve_media_asset_url(
 ) -> InputBytes {
     let raw = raw.trim();
     match resolve {
-        Some(resolve) => resolve(raw.as_bytes()).trim().to_owned(),
-        None => raw.to_owned(),
+        Some(resolve) => resolve(raw.as_bytes()).trim(),
+        None => raw,
     }
 }
 
 /// Build the store-backed presented-item builder for one option set.
 fn store_media_attachment_item_builder<E, R>(
     options: &MediaStoreAttachmentOptions<E, R>,
-) -> MediaAttachmentItemBuilder<MediaAssetRecord>
+) -> Result<MediaAttachmentItemBuilder<MediaAssetRecord>, MemoryError>
 where
     E: Send + 'static,
     R: Send + Sync + 'static,
 {
-    let request = options.request.clone();
+    let request = options
+        .request
+        .as_ref()
+        .map(effect_server::Request::try_clone)
+        .transpose()?;
     let edit_url = options.edit_url.clone();
     let image_kind = options.image_kind.clone();
     let resolve_url = options.resolve_url.clone();
-    Arc::new(move |index, asset, record| {
-        let edit = match edit_url.as_ref() {
-            Some(edit_url) => edit_url(request.as_ref(), &asset),
-            None => String::new(),
-        };
+    Ok(Arc::new(move |index, asset, record| {
+        let edit = edit_url
+            .as_ref()
+            .map_or_else(String::new, |edit_url| edit_url(request.as_ref(), &asset));
         media_attachment_form_item_from_records(
             index,
             &asset,
@@ -472,36 +520,67 @@ where
             &image_kind,
             resolve_url.as_ref(),
         )
-    })
+    }))
 }
 
-fn first_non_blank(values: &[InputBytes]) -> InputBytes { values.iter().map(InputBytes::trim).find(|v| !v.is_empty()).unwrap_or_default() }
+fn first_non_blank(values: &[InputBytes]) -> InputBytes {
+    values
+        .iter()
+        .map(InputBytes::trim)
+        .find(|v| !v.is_empty())
+        .unwrap_or_default()
+}
 
 /// Collect asset identities embedded in media shortcodes.
 #[must_use]
 pub fn media_shortcode_asset_ids(content: &str) -> std::collections::BTreeSet<String> {
-    static PATTERN: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(||
-        regex::Regex::new(r#"(?i)\[media[^\]]*\bid="([^"]+)"[^\]]*\]"#)
-            .expect("valid media shortcode pattern"));
-    PATTERN.captures_iter(content).filter_map(|capture| capture.get(1))
-        .map(|value| value.as_str().trim().to_owned()).filter(|value| !value.is_empty()).collect()
+    static PATTERN: std::sync::LazyLock<Result<regex::Regex, regex::Error>> =
+        std::sync::LazyLock::new(|| {
+            regex::Regex::new(r#"(?i)\[media[^\]]*\bid="([^"]+)"[^\]]*\]"#)
+        });
+    let Ok(pattern) = PATTERN.as_ref() else {
+        return std::collections::BTreeSet::new();
+    };
+    pattern
+        .captures_iter(content)
+        .filter_map(|capture| capture.get(1))
+        .map(|value| value.as_str().trim().to_owned())
+        .filter(|value| !value.is_empty())
+        .collect()
 }
 /// Render the full-width embedded media shortcode.
 #[must_use]
 pub fn embedded_media_shortcode(asset_id: &str) -> String {
     let asset_id = asset_id.trim();
-    if asset_id.is_empty() { String::new() } else { format!(r#"[media id="{asset_id}" size="full" align="none"]"#) }
+    if asset_id.is_empty() {
+        String::new()
+    } else {
+        format!(r#"[media id="{asset_id}" size="full" align="none"]"#)
+    }
 }
 
 /// Resolve the root query field of a valid media action URL.
 pub(crate) fn media_action_url_root_id(raw: &str) -> String {
-    let raw=raw.trim();
-    if url::parse(raw.as_bytes()).is_none(){return String::new();}
-    let query=raw.split('#').next().unwrap_or_default().split_once('?').map(|(_,query)|query).unwrap_or_default();
-    let values=effect_server::decode_url_encoded_pairs_partial(query.as_bytes());
-    values.values.get(b"root_id".as_slice()).and_then(|values|values.first())
-        .map(|value|crate::byte_text::encoding_text(crate::validation::trim_unicode_whitespace(value)))
+    let raw = raw.trim();
+    if url::parse(raw.as_bytes()).is_none() {
+        return String::new();
+    }
+    let query = raw
+        .split('#')
+        .next()
         .unwrap_or_default()
+        .split_once('?')
+        .map_or_default(|(_, query)| query);
+    let values = effect_server::decode_url_encoded_pairs_partial(query.as_bytes());
+    values
+        .values
+        .get(b"root_id".as_slice())
+        .and_then(|values| values.first())
+        .map_or_default(|value| {
+            crate::byte_text::encoding_text(crate::validation::trim_unicode_whitespace(value))
+        })
 }
 
-pub(crate) fn media_url_is_valid(raw:&str)->bool { url::parse(raw.as_bytes()).is_some() }
+pub(crate) fn media_url_is_valid(raw: &str) -> bool {
+    url::parse(raw.as_bytes()).is_some()
+}

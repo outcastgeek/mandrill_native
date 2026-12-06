@@ -36,7 +36,7 @@ pub fn machine(
                 "make_with_index" | "get_observed"
             // Inspection and shared acquisition select entries with the private
             // cancellation Context and propagate all producer Exit variants.
-            | "try_get_key" | "get_key"
+            | "try_get_key" | "get_key" | "lookup_effect"
             // Retirement and replacement settle owned generations, join cleanup
             // failures, and finish the interpreter Step. Their ordinary input and
             // uninterruptible composition are separately checked and use the DSL.
@@ -49,7 +49,7 @@ pub fn machine(
             "deferred::Deferred" => matches!(caller, "await_value" | "await_shared"),
             // These modes consume or share a child outcome and use the private finish
             // protocol, including interruption and observation ownership defects.
-            "fiber::Fiber" => matches!(caller, "join" | "owned_observation" | "shared_observation"),
+            "fiber::Fiber" => matches!(caller, "join" | "owned_observation" | "shared_observation" | "observation"),
             // Poll the interpreter cancellation mask before finishing a Step.
             "latch::Latch" => caller == "await_open",
             // Forward the source's full outcome under the caller's Context;
@@ -62,10 +62,10 @@ pub fn machine(
             // Close/transfer the native scope owner, settling abandonment and
             // forwarding protected full cleanup outcomes through Finish.
             "scope::Scope" => {
-                matches!(caller, "close" | "own_mapped" | "close_owned_with_transfer")
+                matches!(caller, "close" | "close_owned_with_transfer")
                     // Fiber admission registers native ownership before invoking
                     // R's provider, forwarding its private child Context/Finish.
-                    || caller == "fork" && caller_path == "fiber::<impl scope::Scope<E>>::fork"
+                    || caller == "fork_with_child" && caller_path == "fiber::<impl scope::Scope<E>>::fork_with_child"
                     || caller == "fork_unit_with_task_guard" && caller_path == "fiber::<impl scope::Scope<E>>::fork_unit_with_task_guard"
                     || caller == "fork_recording_admission" && caller_path == "fiber::<impl scope::Scope<E>>::fork_recording_admission"
             }
@@ -114,16 +114,13 @@ pub fn machine(
             // The reusable scoped body invokes its context-aware future under
             // the existing owner, preserving full Exit and caught-panic channels.
             "internal::scoped_body::ScopedBody" => caller == "from_body",
-            // The clock maps overflow/interruption to distinct Exit channels and
-            // records the native tick in the interpreter's private Context.
             "program::Effect" => {
                 // Native private leaf/continuation recipes forward full Exit via
                 // Finish, including consumed-owned-outcome and caught panic paths.
                 matches!(
                     caller,
                     "ready" | "future_exit" | "bind_exit" | "from_exit_once" | "provide_some_arc"
-                ) || caller == "sleep"
-                    && caller_path == "clock::<impl program::Effect<(), E, R>>::sleep"
+                )
                     // Keep the existing provider's cancellation/trace Context.
                     || caller == "wall_now" && caller_path == "duration::<impl program::Effect<duration::UtcMillis, E, R>>::wall_now"
                     // Publish late transport success to its resource owner and
@@ -151,6 +148,15 @@ pub fn inherent_transition(
         && caller == "provide_some"
         && target == Some(owner)
         && callee == "provide_some_arc")
+        || (owner == "resource::ResourceAdmission" && caller == "into_effect"
+            && callee_path == "program::Effect::new_in")
+        || (owner == "scope::Scope" && caller == "scoped"
+            && callee_path == "program::Effect::new_in")
+        || (owner == "program::Effect"
+            && matches!(caller, "with_span_with_storage" | "annotate_with_storage")
+            && callee_path == "program::Effect::new_in")
+        || (owner == "program::EffectConstruction" && caller == "retain_effect"
+            && callee_path == "program::Effect::try_sync_with_storage")
         || (owner == "eventlog::event_group::EventGroup"
         && caller == "from_event"
         && target == Some(owner)
@@ -159,6 +165,21 @@ pub fn inherent_transition(
         // one concrete Ready capture; no Effect erasure or observer clone occurs.
         || owner == "internal::runtime::prepared::graph::resource::ResourceValue"
             && caller == "access2"
+            && callee_path == "internal::runtime::prepared::graph::ready"
+        // Reserved recipe bridges need a fallible, environment-borrowing
+        // leaf. Composing service! with a separate failure leaf adds a bind
+        // and changes admission and cancellation checkpoints. The bind and
+        // scheduled edges themselves use the existing prepared lowerings.
+        || owner == "program::Effect"
+            && matches!(caller,
+                "prepared_graph_from_owner" | "bind_prepared_recipe" |
+                "installed_sync_leaf" | "reserved_sync_leaf")
+            && callee_path == "internal::runtime::prepared::graph::ready"
+        // The scoped retiring read acquires through &R and extracts the full
+        // Exit from its scope-owned view. Neither edge permits application
+        // callers to construct Ready nodes or collapse defects into E.
+        || owner == "program::Effect"
+            && matches!(caller, "prepared_read_recipe" | "prepared_read_extract")
             && callee_path == "internal::runtime::prepared::graph::ready"
         // Full-outcome adapters must retain defects, interruption and cleanup
         // channels. A success-only DSL bind cannot implement these transitions.
@@ -218,7 +239,8 @@ pub fn inherent_transition(
         // scope; entity_resource!'s async body would introduce another boundary.
         || owner == "cluster::entity_resource::EntityResourcePlan"
             && matches!((caller, callee_path),
-                ("from_effect" | "defer" | "map" | "flat_map" | "map_error", "cluster::entity_resource::EntityResourcePlan::new")
+                ("from_effect" | "defer" | "map" | "flat_map", "cluster::entity_resource::EntityResourcePlan::new")
+                | ("map_error", "cluster::entity_resource::EntityResourcePlan::from_stored")
                 | ("succeed_with", "cluster::entity_resource::EntityResourcePlan::from_effect"))
         || owner == "cluster::entity_resource::EntityResource"
             && caller == "plan"
@@ -240,7 +262,11 @@ pub fn inherent_transition(
         // Preserve native scheduling decisions and the existing recursive state
         // factory. schedule! delegates its Result transition to unfold instead.
         || owner == "schedule::Schedule" && target == Some(owner) && callee == "new"
-            && matches!(caller, "unfold_shared" | "up_to" | "jitter_validated" | "intersect")
+            && matches!(caller, "unfold_shared" | "up_to" | "jitter_validated" | "intersect" | "policy_in")
+        || owner == "schedule::Schedule" && target == Some(owner) && callee == "policy_in"
+            && matches!(caller, "new_with_storage" | "up_to_in" | "jitter_in" | "intersect_in")
+        || owner == "internal::workflow::Workflow" && caller == "execute"
+            && callee_path == "internal::workflow::complete_exit"
         // Select a keyed native permit and execute under the supplied Context.
         || owner == "partitioned_semaphore::PartitionedSemaphore" && caller == "acquire_candidate"
             && callee_path == "semaphore::Semaphore::acquire"
@@ -252,12 +278,6 @@ pub fn inherent_transition(
         // existing descriptions; it cannot be a general workflow! Effect bind.
         || owner == "workflow::durable::Durable" && callee_path == "workflow::durable::Durable::from_effect"
             && matches!(caller, "defer" | "succeed_with" | "succeed_once" | "map" | "flat_map" | "activity" | "signal" | "deadline" | "parallel" | "parallel_retry" | "race")
-        // Child cleanup owners preserve mapped finalizer errors and the current
-        // stream/service owner instead of installing a generic scoped body.
-        || matches!((owner, caller, callee_path),
-            ("cluster::entity_resource::EntityResourcePlan", "map_error", "scope::Scope::new")
-            | ("rpc::service_middleware::RpcServiceMiddleware", "apply", "scope::Scope::new")
-            | ("stream::composition::StreamContext", "append", "scope::Scope::new"))
         // Reuse the existing emitting context, retaining nested pull ownership.
         || owner == "stream::Stream" && caller == "flat_map"
             && callee_path == "stream::Stream::from_body"
@@ -295,23 +315,11 @@ pub fn inherent_transition(
         // and instrumentation boundary, even if its value and type are equal.
         || callee_path == "resource::Release::sync"
             && matches!((owner, caller),
-                ("pub_sub::PubSub" | "subscription_ref::SubscriptionRef" | "reactivity::invalidation::InvalidationRegistry", "subscribe_scoped")
-                | ("reactivity::atom::Atom", "observe")
-                | ("reactivity::query::ReactiveQuery", "stream"))
-        || owner == "semaphore::Semaphore" && caller == "acquire_scoped"
-            && callee_path == "resource::Release::try_sync"
-        // These transactional subscriptions preserve their native pull recipe
-        // and direct one-shot disposal leaf without a deferred Effect wrapper.
-        || matches!(owner, "transactional::tx_pub_sub::TxPubSub" | "transactional::tx_subscription_ref::TxSubscriptionRef")
-            && caller == "stream"
-            && matches!(callee_path, "stream::Stream::from_pull" | "resource::Release::sync")
+                ("subscription_ref::SubscriptionRef" | "reactivity::invalidation::InvalidationRegistry", "subscribe_scoped")
+                | ("reactivity::atom::Atom", "observe"))
         // Native cache gate ownership has a direct Drop-only cleanup leaf.
         || owner == "persistence::persisted_cache::PersistedCache"
             && matches!(caller, "get" | "invalidate") && callee_path == "resource::Release::sync"
-        // Preserve this native query's direct Effect factory. reactive_query!'s
-        // inline evaluator installs a one-shot body continuation instead.
-        || owner == "reactivity::atom_rpc::RpcQueryAtom" && caller == "new"
-            && callee_path == "reactivity::query::ReactiveQuery::new"
         // Close the cache index with its direct one-shot leaf after the owning
         // scope drains producers; do not add an Effect operation to cleanup.
         || matches!(owner, "weak_cache::WeakCache" | "request_resolver::RequestResolver") && caller == "make_configured"
@@ -338,18 +346,30 @@ pub fn transition(caller: &str, callee: &str) -> bool {
         // already described selector. This edge grants no ordinary Effect or
         // caller construction permission; pending target storage is preflighted.
         ("internal::runtime::prepared::graph::import::environment::import_with_environment", "internal::runtime::prepared::graph::bind")
+        // Each indexed traversal child is exactly one scoped native leaf.
+        | ("internal::runtime::prepared::graph::fork::traverse::item", "internal::runtime::prepared::graph::ready")
         | ("internal::workflow::bind", "internal::workflow::Bindable::bind_workflow")
+        | ("internal::workflow::bind_in", "internal::workflow::StoredBindable::bind_stored")
         | ("internal::workflow::bind_effect", "internal::workflow::bind_operation")
         | ("internal::workflow::defer_callback2", "internal::workflow::defer_callback1")
         | ("internal::workflow::success", "internal::workflow::Workflow::from_exit")
         | ("internal::workflow::defer", "internal::workflow::Workflow::new")
         | ("internal::workflow::bind_operation", "internal::workflow::Workflow::new")
+        | ("internal::workflow::bind_operation" | "internal::workflow::bind_operation_in", "internal::workflow::bind_in_run")
         | ("internal::workflow::reusable", "program::Effect::new")
+        | ("internal::workflow::reusable_in", "program::Effect::new_in")
+        // Typed release registration admits the concrete pending future and
+        // rejected-registration continuation before touching Scope's ordered list.
+        | ("scope::typed_release::register", "program::Effect::new_in")
+        | ("internal::macro_future::reusable_scoped_in", "program::Effect::scoped_future_with_storage")
+        // Funded native-control bridges retain the supplied construction and
+        // scope owners; neither edge creates an independent execution owner.
+        | ("internal::macro_future::async_workflow_with_storage", "internal::macro_future::reusable_macro_scoped_in")
+        | ("internal::macro_future::reusable_macro_scoped_in", "internal::macro_future::reusable_scoped_in")
         | ("internal::workflow::once", "program::Effect::new")
         | ("internal::workflow::defer_callback0", "program::Effect::defer")
         | ("internal::workflow::defer_callback1", "program::Effect::sync_once")
         | ("internal::workflow::defer_callback1", "program::Effect::flat_map")
-        | ("internal::macro_future::async_workflow", "internal::workflow::Workflow::new")
         // Run each already-registered release under its protected continuation,
         // combining every cleanup channel before returning to the interpreter.
         | ("internal::macro_future::release_work", "internal::workflow::Workflow::new")
@@ -364,8 +384,6 @@ pub fn transition(caller: &str, callee: &str) -> bool {
         | ("stream::drain_chunk", "internal::workflow::bind")
         // Evaluate a consumed Workflow using the supplied private context.
         | ("internal::macro_future::evaluate", "program::Effect::new")
-        // Own the native block's scope until full-outcome protected closure.
-        | ("internal::macro_future::async_workflow", "scope::Scope::new")
         // CPU/blocking macro leaves dispatch under the private context and join
         // worker settlement, cancellation and capture-destruction failures.
         | ("job::reusable", "program::Effect::new")
@@ -389,9 +407,6 @@ pub fn transition(caller: &str, callee: &str) -> bool {
         // Checked views for external Rust enums cannot redeclare Result/Option.
         | ("schema::variant_schema::json_result" | "schema::variant_schema::json_option",
             "schema::enum_builder::TaggedEnumBuilder::new" | "schema::enum_builder::TaggedEnumBuilder::variant" | "schema::enum_builder::TaggedEnumBuilder::finish")
-        // Native transport close retains every cleanup Exit, including retained
-        // failure/interruption, instead of narrowing completion to a Result.
-        | ("http::request" | "websocket::with_socket" | "websocket::with_socket_map_error", "resource::Release::from_exit_future")
     )
 }
 
@@ -401,6 +416,8 @@ pub fn binding_dispatch(owner: &str, callee: &str) -> bool {
     matches!(
         (owner, callee),
         ("program::Effect", "internal::workflow::bind_effect")
+            | ("program::Effect", "internal::workflow::bind_operation_in")
+            | ("internal::workflow::Workflow", "internal::workflow::bind_operation_in")
             | (
                 "internal::workflow::Workflow",
                 "internal::workflow::bind_operation"

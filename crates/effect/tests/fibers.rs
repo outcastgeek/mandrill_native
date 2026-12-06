@@ -22,19 +22,29 @@ mod suspension;
 mod tasks;
 use tasks::{Environment, Marker, Payload};
 
+/// Provisions a bounded scope and run frames for the fiber payload used by these tests.
+fn memory() -> tasks::scope_memory::ScopeMemory<Payload> {
+    tasks::scope_memory::ScopeMemory::prepare_parallel(8, 4).unwrap()
+}
+
 // A fixture deadline detects deadlocks; it is not Effect scheduling policy or
 // a production latency target. Signals/barriers determine execution order.
 const DEADLOCK_DEADLINE: Duration = Duration::from_secs(5);
 
 // Intentional harness failure; a deadlock must fail without inventing an Exit.
 
+/// Drives one effect with the supplied frames and times out if the child does not settle.
 fn run<A: Send + 'static, E: Send + 'static, R: Send + Sync + 'static>(
     program: Effect<A, E, R>,
     env: Arc<R>,
+    frames: effect::memory::RunFrames,
 ) -> Result<Exit<A, E>, String> {
     let (send, receive) = mpsc::channel();
     let owner = std::thread::spawn(move || {
-        assert!(send.send(block_on(program.run(env))).is_ok());
+        assert!(
+            send.send(block_on(program.run_with_frames(env, frames)))
+                .is_ok()
+        );
     });
     let outcome = receive
         .recv_timeout(DEADLOCK_DEADLINE)
@@ -44,13 +54,21 @@ fn run<A: Send + 'static, E: Send + 'static, R: Send + Sync + 'static>(
 }
 
 #[test]
-fn external_provider_transfers_and_shares_non_clone_non_sync_payloads() {
-    block_on(tasks::task_cases());
+/// Checks that a task provider can transfer an owned payload and expose shared views without requiring `Clone` or `Sync`.
+fn external_provider_transfers_and_shares_non_clone_non_sync_payloads()
+-> Result<(), Box<dyn std::error::Error>> {
+    block_on(tasks::task_cases())?;
+    Ok(())
 }
 
 #[test]
+/// Checks that shared observation preserves the original payload until it can be transferred and dropped once.
 fn shared_views_reuse_payload_then_allow_owned_transfer_and_exact_destruction() -> Result<(), String>
 {
+    let scope_memory = memory();
+    let scope_storage = scope_memory
+        .construction(|error| Payload(Cell::new(Marker::Capacity(error))))
+        .unwrap();
     struct Owned(Arc<std::sync::atomic::AtomicUsize>, Cell<Marker>);
     impl Drop for Owned {
         fn drop(&mut self) {
@@ -59,8 +77,8 @@ fn shared_views_reuse_payload_then_allow_owned_transfer_and_exact_destruction() 
     }
     let destroyed = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let witness = Arc::clone(&destroyed);
-    let env = Arc::new(Environment::default());
-    let program: Effect<Owned, Payload, Environment> = effect_scope! {
+    let env = Arc::new(Environment::try_default().map_err(|error| error.to_string())?);
+    let program: Effect<Owned, Payload, Environment> = effect_scope! { storage: &scope_storage, execution: &scope_memory.execution,
     body: move |scope| {
             let witness = Arc::clone(&witness);
             effect! {
@@ -95,7 +113,11 @@ fn shared_views_reuse_payload_then_allow_owned_transfer_and_exact_destruction() 
      }
         },
     };
-    let outcome = run(program, Arc::clone(&env))?;
+    let outcome = run(
+        program,
+        Arc::clone(&env),
+        scope_memory.frames.try_clone().unwrap(),
+    )?;
     assert!(matches!(outcome, Exit::Success(ref value) if value.1.get() == Marker::Value));
     assert_eq!(destroyed.load(std::sync::atomic::Ordering::SeqCst), 0);
     drop(outcome);
@@ -105,9 +127,14 @@ fn shared_views_reuse_payload_then_allow_owned_transfer_and_exact_destruction() 
 }
 
 #[test]
+/// Checks that releasing the shared handle makes the original result available to an owning join.
 fn shared_handle_release_restores_unique_owned_join() -> Result<(), String> {
-    let env = Arc::new(Environment::default());
-    let program: Effect<Payload, Payload, Environment> = effect_scope! {
+    let scope_memory = memory();
+    let scope_storage = scope_memory
+        .construction(|error| Payload(Cell::new(Marker::Capacity(error))))
+        .unwrap();
+    let env = Arc::new(Environment::try_default().map_err(|error| error.to_string())?);
+    let program: Effect<Payload, Payload, Environment> = effect_scope! { storage: &scope_storage, execution: &scope_memory.execution,
     body: |scope| {
             effect! {
      bind;
@@ -126,7 +153,11 @@ fn shared_handle_release_restores_unique_owned_join() -> Result<(), String> {
         },
     };
     assert_eq!(
-        run(program, Arc::clone(&env))?,
+        run(
+            program,
+            Arc::clone(&env),
+            scope_memory.frames.try_clone().unwrap()
+        )?,
         Exit::Success(Payload(Cell::new(Marker::Value)))
     );
     env.tasks.finish();
@@ -134,9 +165,14 @@ fn shared_handle_release_restores_unique_owned_join() -> Result<(), String> {
 }
 
 #[test]
+/// Checks that inspecting a value uses a different gate from reading completion status.
 fn shared_inspection_uses_separate_gate_from_completion_status() -> Result<(), String> {
-    let env = Arc::new(Environment::default());
-    let program: Effect<(), Payload, Environment> = effect_scope! {
+    let scope_memory = memory();
+    let scope_storage = scope_memory
+        .construction(|error| Payload(Cell::new(Marker::Capacity(error))))
+        .unwrap();
+    let env = Arc::new(Environment::try_default().map_err(|error| error.to_string())?);
+    let program: Effect<(), Payload, Environment> = effect_scope! { storage: &scope_storage, execution: &scope_memory.execution,
     body: |scope| {
             effect! {
      bind;
@@ -146,7 +182,7 @@ fn shared_inspection_uses_separate_gate_from_completion_status() -> Result<(), S
                     let witness = fiber.clone();
                     effect_map! { program: fiber.await_exit_shared(), map: move |view| {
                         assert_eq!(
-                            view.with(|_| witness.settled().now_or_never()),
+                            view.with(|_| witness.settled().now_or_never().and_then(Result::ok)),
                             Ok(Some(FiberStatus::Succeeded))
                         );
                     }, }
@@ -154,19 +190,31 @@ fn shared_inspection_uses_separate_gate_from_completion_status() -> Result<(), S
      }
         },
     };
-    assert_eq!(run(program, Arc::clone(&env))?, Exit::Success(()));
+    assert_eq!(
+        run(
+            program,
+            Arc::clone(&env),
+            scope_memory.frames.try_clone().unwrap()
+        )?,
+        Exit::Success(())
+    );
     env.tasks.finish();
     Ok(())
 }
 
 #[test]
+/// Checks that scoped children can advance synchronous work independently on separate workers.
 fn scoped_children_drive_synchronous_work_on_independent_workers() -> Result<(), String> {
+    let scope_memory = memory();
+    let scope_storage = scope_memory
+        .construction(|error| Payload(Cell::new(Marker::Capacity(error))))
+        .unwrap();
     // Two children are the two actual barrier participants: on a serial worker
     // they cannot both enter this callback, even with cooperative Future polls.
     const PARTICIPANTS: usize = 2;
     let barrier = Arc::new(Barrier::new(PARTICIPANTS));
-    let env = Arc::new(Environment::default());
-    let program: Effect<Vec<std::thread::ThreadId>, Payload, Environment> = effect_scope! {
+    let env = Arc::new(Environment::try_default().map_err(|error| error.to_string())?);
+    let program: Effect<Vec<std::thread::ThreadId>, Payload, Environment> = effect_scope! { storage: &scope_storage, execution: &scope_memory.execution,
     body: move |scope| {
                 let barrier = Arc::clone(&barrier);
                 let child: Effect<std::thread::ThreadId, Payload, Environment> =
@@ -196,7 +244,11 @@ fn scoped_children_drive_synchronous_work_on_independent_workers() -> Result<(),
      }
             },
     };
-    let outcome = run(program, Arc::clone(&env))?;
+    let outcome = run(
+        program,
+        Arc::clone(&env),
+        scope_memory.frames.try_clone().unwrap(),
+    )?;
     assert!(
         matches!(outcome, Exit::Success(ref workers) if workers.len() == PARTICIPANTS && workers.first() != workers.last())
     );
@@ -205,15 +257,20 @@ fn scoped_children_drive_synchronous_work_on_independent_workers() -> Result<(),
 }
 
 #[test]
+/// Checks that repeated interruption observations refer to the same terminal exit.
 fn repeated_interrupt_observations_share_the_same_interrupted_exit() -> Result<(), String> {
-    let entered = Cancellation::new();
+    let scope_memory = memory();
+    let scope_storage = scope_memory
+        .construction(|error| Payload(Cell::new(Marker::Capacity(error))))
+        .unwrap();
+    let entered = Cancellation::try_new().map_err(|error| error.to_string())?;
     let witness = entered.clone();
-    let env = Arc::new(Environment::default());
+    let env = Arc::new(Environment::try_default().map_err(|error| error.to_string())?);
     let child: Effect<(), Payload, Environment> = effect_future! { body: move |token| {
         let _ = witness.request();
         async move { token.cancelled().await }
     }, };
-    let program: Effect<(), Payload, Environment> = effect_scope! {
+    let program: Effect<(), Payload, Environment> = effect_scope! { storage: &scope_storage, execution: &scope_memory.execution,
     body: move |scope| {
             let child = child.clone();
             let entered = entered.clone();
@@ -240,18 +297,31 @@ fn repeated_interrupt_observations_share_the_same_interrupted_exit() -> Result<(
      }
         },
     };
-    assert_eq!(run(program, Arc::clone(&env))?, Exit::Success(()));
+    assert_eq!(
+        run(
+            program,
+            Arc::clone(&env),
+            scope_memory.frames.try_clone().unwrap()
+        )?,
+        Exit::Success(())
+    );
     env.tasks.finish();
     Ok(())
 }
 
 #[test]
-fn parent_cancellation_joins_protected_child_and_retains_unobserved_error() {
-    let entered = Cancellation::new();
-    let finish = Cancellation::new();
+/// Checks that parent cancellation waits for protected child work and retains a child failure nobody joined.
+fn parent_cancellation_joins_protected_child_and_retains_unobserved_error()
+-> Result<(), Box<dyn std::error::Error>> {
+    let scope_memory = memory();
+    let scope_storage = scope_memory
+        .construction(|error| Payload(Cell::new(Marker::Capacity(error))))
+        .unwrap();
+    let entered = Cancellation::try_new()?;
+    let finish = Cancellation::try_new()?;
     let witness = entered.clone();
     let gate = finish.clone();
-    let env = Arc::new(Environment::default());
+    let env = Arc::new(Environment::try_default()?);
     let child: Effect<(), Payload, Environment> = effect_uninterruptible! { program: effect_try_future! { body: move |_| {
         let _ = witness.request();
         let gate = gate.clone();
@@ -260,7 +330,7 @@ fn parent_cancellation_joins_protected_child_and_retains_unobserved_error() {
             Err::<(), _>(Payload(Cell::new(Marker::Error)))
         }
     }, on_error: |error| error, }, };
-    let program: Effect<(), Payload, Environment> = effect_scope! {
+    let program: Effect<(), Payload, Environment> = effect_scope! { storage: &scope_storage, execution: &scope_memory.execution,
     body: move |scope| {
             effect! {
      bind;
@@ -270,7 +340,7 @@ fn parent_cancellation_joins_protected_child_and_retains_unobserved_error() {
      }
         },
     };
-    let (mut driver, observer) = program.owned_run_cancellable(Arc::clone(&env));
+    let (mut driver, observer) = scope_memory.owned_cancellable(&program, Arc::clone(&env));
     drive::until(std::pin::Pin::new(&mut driver), || entered.is_requested());
     assert!(env.cancellation.request());
     suspension::suspended(std::pin::Pin::new(&mut driver));
@@ -285,6 +355,7 @@ fn parent_cancellation_joins_protected_child_and_retains_unobserved_error() {
         })
     );
     env.tasks.finish();
+    Ok(())
 }
 
 #[derive(Clone, Copy)]
@@ -310,24 +381,42 @@ impl HasTaskSpawner for Controlled {
 }
 
 #[test]
+/// Checks that rejecting a task submission reports its primary defect only once.
 fn provider_rejection_reports_primary_defect_without_duplicate_loss() -> Result<(), String> {
-    let program: Effect<(), Payload, Controlled> = effect_scope! {
+    let scope_memory = memory();
+    let scope_storage = scope_memory
+        .construction(|error| Payload(Cell::new(Marker::Capacity(error))))
+        .unwrap();
+    let program: Effect<(), Payload, Controlled> = effect_scope! { storage: &scope_storage, execution: &scope_memory.execution,
     body: |scope| effect_map! { program: scope.fork(effect_sync! { body: || (), }), map: |_| (), },
     };
     assert_eq!(
-        run(program, Arc::new(Controlled(ProviderBehavior::Reject)))?,
+        run(
+            program,
+            Arc::new(Controlled(ProviderBehavior::Reject)),
+            scope_memory.frames.try_clone().unwrap()
+        )?,
         Exit::Die(Defect::from(LibraryDefect::TaskSubmissionRejected))
     );
     Ok(())
 }
 
 #[test]
+/// Checks that a provider losing an accepted driver leaves a cleanup defect for the scope owner.
 fn accepted_driver_loss_remains_an_unobserved_cleanup_defect() -> Result<(), String> {
-    let program: Effect<(), Payload, Controlled> = effect_scope! {
+    let scope_memory = memory();
+    let scope_storage = scope_memory
+        .construction(|error| Payload(Cell::new(Marker::Capacity(error))))
+        .unwrap();
+    let program: Effect<(), Payload, Controlled> = effect_scope! { storage: &scope_storage, execution: &scope_memory.execution,
     body: |scope| effect_map! { program: scope.fork(effect_sync! { body: || (), }), map: |_| (), },
     };
     assert_eq!(
-        run(program, Arc::new(Controlled(ProviderBehavior::Lose)))?,
+        run(
+            program,
+            Arc::new(Controlled(ProviderBehavior::Lose)),
+            scope_memory.frames.try_clone().unwrap()
+        )?,
         Exit::FinalizationFailed(Finalization {
             primary: PrimaryOutcome::Succeeded,
             first: CleanupFailure::ReleaseDefect(Defect::from(LibraryDefect::ScheduledTaskDropped)),
@@ -338,8 +427,13 @@ fn accepted_driver_loss_remains_an_unobserved_cleanup_defect() -> Result<(), Str
 }
 
 #[test]
+/// Checks that observing a lost driver's defect consumes the scope's obligation to report it.
 fn observing_accepted_driver_loss_handles_it_once() -> Result<(), String> {
-    let program: Effect<(), Payload, Controlled> = effect_scope! {
+    let scope_memory = memory();
+    let scope_storage = scope_memory
+        .construction(|error| Payload(Cell::new(Marker::Capacity(error))))
+        .unwrap();
+    let program: Effect<(), Payload, Controlled> = effect_scope! { storage: &scope_storage, execution: &scope_memory.execution,
     body: |scope| {
             effect! {
      bind;
@@ -356,20 +450,29 @@ fn observing_accepted_driver_loss_handles_it_once() -> Result<(), String> {
         },
     };
     assert_eq!(
-        run(program, Arc::new(Controlled(ProviderBehavior::Lose)))?,
+        run(
+            program,
+            Arc::new(Controlled(ProviderBehavior::Lose)),
+            scope_memory.frames.try_clone().unwrap()
+        )?,
         Exit::Success(())
     );
     Ok(())
 }
 
 #[test]
+/// Checks that a closed scope rejects a fork before evaluating the child or looking up the provider.
 fn late_fork_rejects_before_child_callbacks_or_provider_access() -> Result<(), String> {
-    let env = Arc::new(Environment::default());
+    let scope_memory = memory();
+    let scope_storage = scope_memory
+        .construction(|error| Payload(Cell::new(Marker::Capacity(error))))
+        .unwrap();
+    let env = Arc::new(Environment::try_default().map_err(|error| error.to_string())?);
     let started = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let witness = Arc::clone(&started);
     let child: Effect<(), Payload, Environment> =
         effect_sync! { body: move || witness.store(true, std::sync::atomic::Ordering::SeqCst), };
-    let program = effect_scope! {
+    let program = effect_scope! { storage: &scope_storage, execution: &scope_memory.execution,
     body: move |scope| {
             let child = child.clone();
             effect_map! { program: effect! {
@@ -381,7 +484,11 @@ fn late_fork_rejects_before_child_callbacks_or_provider_access() -> Result<(), S
         },
     };
     assert_eq!(
-        run(program, Arc::clone(&env))?,
+        run(
+            program,
+            Arc::clone(&env),
+            scope_memory.frames.try_clone().unwrap()
+        )?,
         Exit::Die(Defect::from(LibraryDefect::ScopeRegistrationClosed))
     );
     assert!(!started.load(std::sync::atomic::Ordering::SeqCst));
@@ -390,11 +497,17 @@ fn late_fork_rejects_before_child_callbacks_or_provider_access() -> Result<(), S
 }
 
 #[test]
-fn interruption_waits_for_child_release_before_observation() {
-    let releasing = Cancellation::new();
-    let finish = Cancellation::new();
-    let entered = Cancellation::new();
-    let env = Arc::new(Environment::default());
+/// Checks that interruption is observable only after the child's release work completes.
+fn interruption_waits_for_child_release_before_observation()
+-> Result<(), Box<dyn std::error::Error>> {
+    let scope_memory = memory();
+    let scope_storage = scope_memory
+        .construction(|error| Payload(Cell::new(Marker::Capacity(error))))
+        .unwrap();
+    let releasing = Cancellation::try_new()?;
+    let finish = Cancellation::try_new()?;
+    let entered = Cancellation::try_new()?;
+    let env = Arc::new(Environment::try_default()?);
     let started = entered.clone();
     let witness = releasing.clone();
     let gate = finish.clone();
@@ -411,7 +524,7 @@ fn interruption_waits_for_child_release_before_observation() {
             }
         }, }; move |_| __dsl_cleanup.clone() },
     };
-    let program = effect_scope! {
+    let program = effect_scope! { storage: &scope_storage, execution: &scope_memory.execution,
     body: move |scope| {
             let entered = entered.clone();
             effect! {
@@ -431,20 +544,27 @@ fn interruption_waits_for_child_release_before_observation() {
      }
         },
     };
-    let (mut driver, observer) = program.owned_run(Arc::clone(&env));
+    let (mut driver, observer) = scope_memory.owned(&program, Arc::clone(&env));
     drive::until(std::pin::Pin::new(&mut driver), || releasing.is_requested());
     suspension::suspended(std::pin::Pin::new(&mut driver));
     assert!(finish.request());
     block_on(driver);
     assert_eq!(block_on(observer), Exit::Success(Exit::Interrupted));
     env.tasks.finish();
+    Ok(())
 }
 
 #[test]
-fn cancelled_external_waiter_leaves_protected_failure_for_the_scope_owner() {
-    let entered = Cancellation::new();
-    let finish_child = Cancellation::new();
-    let finish_body = Cancellation::new();
+/// Checks that a cancelled waiter does not consume a protected failure the scope still owns.
+fn cancelled_external_waiter_leaves_protected_failure_for_the_scope_owner()
+-> Result<(), Box<dyn std::error::Error>> {
+    let scope_memory = memory();
+    let scope_storage = scope_memory
+        .construction(|error| Payload(Cell::new(Marker::Capacity(error))))
+        .unwrap();
+    let entered = Cancellation::try_new()?;
+    let finish_child = Cancellation::try_new()?;
+    let finish_body = Cancellation::try_new()?;
     let slot = Arc::new(std::sync::Mutex::new(None));
     let published = Arc::clone(&slot);
     let witness = entered.clone();
@@ -458,8 +578,8 @@ fn cancelled_external_waiter_leaves_protected_failure_for_the_scope_owner() {
             Err::<(), _>(Payload(Cell::new(Marker::Error)))
         }
     }, on_error: |error| error, }, };
-    let env = Arc::new(Environment::default());
-    let program: Effect<(), Payload, Environment> = effect_scope! {
+    let env = Arc::new(Environment::try_default()?);
+    let program: Effect<(), Payload, Environment> = effect_scope! { storage: &scope_storage, execution: &scope_memory.execution,
     body: move |scope| {
             let published = Arc::clone(&published);
             let body_gate = body_gate.clone();
@@ -479,7 +599,7 @@ fn cancelled_external_waiter_leaves_protected_failure_for_the_scope_owner() {
      }
         },
     };
-    let (mut driver, observer) = program.owned_run(Arc::clone(&env));
+    let (mut driver, observer) = scope_memory.owned(&program, Arc::clone(&env));
     drive::until(std::pin::Pin::new(&mut driver), || {
         entered.is_requested()
             && slot
@@ -493,10 +613,9 @@ fn cancelled_external_waiter_leaves_protected_failure_for_the_scope_owner() {
         .take();
     assert!(fiber.is_some());
     if let Some(fiber) = fiber {
-        let cancellation = Arc::new(Cancellation::new());
-        let (mut waiter, waited) = fiber
-            .await_exit()
-            .owned_run_cancellable(Arc::clone(&cancellation));
+        let cancellation = Arc::new(Cancellation::try_new()?);
+        let (mut waiter, waited) =
+            scope_memory.owned_cancellable(&fiber.await_exit(), Arc::clone(&cancellation));
         suspension::suspended(std::pin::Pin::new(&mut waiter));
         assert!(cancellation.request());
         block_on(waiter);
@@ -514,11 +633,17 @@ fn cancelled_external_waiter_leaves_protected_failure_for_the_scope_owner() {
         })
     );
     env.tasks.finish();
+    Ok(())
 }
 
 #[test]
+/// Checks that provider lookup panic and pre-cancellation settle without starting user callbacks.
 fn provider_getter_panic_and_pre_cancel_are_owned_without_starting_user_work() -> Result<(), String>
 {
+    let scope_memory = memory();
+    let scope_storage = scope_memory
+        .construction(|error| Payload(Cell::new(Marker::Capacity(error))))
+        .unwrap();
     struct Panicking {
         cancellation: Cancellation,
         called: std::sync::atomic::AtomicBool,
@@ -537,7 +662,7 @@ fn provider_getter_panic_and_pre_cancel_are_owned_without_starting_user_work() -
     }
     let started = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let witness = Arc::clone(&started);
-    let program: Effect<(), Payload, Panicking> = effect_scope! {
+    let program: Effect<(), Payload, Panicking> = effect_scope! { storage: &scope_storage, execution: &scope_memory.execution,
     body: move |scope| {
             let witness = Arc::clone(&witness);
             effect_map! { program: scope
@@ -547,17 +672,20 @@ fn provider_getter_panic_and_pre_cancel_are_owned_without_starting_user_work() -
         },
     };
     let env = Arc::new(Panicking {
-        cancellation: Cancellation::new(),
+        cancellation: Cancellation::try_new().map_err(|error| error.to_string())?,
         called: std::sync::atomic::AtomicBool::new(false),
     });
     assert!(
-        matches!(run(program.clone(), Arc::clone(&env))?, Exit::Die(ref defect) if defect.kind() == DefectKind::CallbackPanic)
+        matches!(run(program.clone(), Arc::clone(&env), scope_memory.frames.try_clone().unwrap())?, Exit::Die(ref defect) if defect.kind() == DefectKind::CallbackPanic)
     );
     assert!(env.called.swap(false, std::sync::atomic::Ordering::SeqCst));
     assert!(!started.load(std::sync::atomic::Ordering::SeqCst));
     assert!(env.cancellation.request());
     assert_eq!(
-        block_on(program.run_cancellable(Arc::clone(&env))),
+        block_on(program.run_cancellable_with_frames(
+            Arc::clone(&env),
+            scope_memory.frames.try_clone().unwrap()
+        )),
         Exit::Interrupted
     );
     assert!(!env.called.load(std::sync::atomic::Ordering::SeqCst));
@@ -566,9 +694,14 @@ fn provider_getter_panic_and_pre_cancel_are_owned_without_starting_user_work() -
 }
 
 #[test]
+/// Checks that a panic in a shared inspection does not consume the stored result.
 fn shared_inspection_panic_leaves_data_available_to_later_inspections() -> Result<(), String> {
-    let env = Arc::new(Environment::default());
-    let program: Effect<(), Payload, Environment> = effect_scope! {
+    let scope_memory = memory();
+    let scope_storage = scope_memory
+        .construction(|error| Payload(Cell::new(Marker::Capacity(error))))
+        .unwrap();
+    let env = Arc::new(Environment::try_default().map_err(|error| error.to_string())?);
+    let program: Effect<(), Payload, Environment> = effect_scope! { storage: &scope_storage, execution: &scope_memory.execution,
     body: |scope| {
             effect! {
      bind;
@@ -583,7 +716,14 @@ fn shared_inspection_panic_leaves_data_available_to_later_inspections() -> Resul
      }
         },
     };
-    assert_eq!(run(program, Arc::clone(&env))?, Exit::Success(()));
+    assert_eq!(
+        run(
+            program,
+            Arc::clone(&env),
+            scope_memory.frames.try_clone().unwrap()
+        )?,
+        Exit::Success(())
+    );
     env.tasks.finish();
     Ok(())
 }

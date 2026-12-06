@@ -48,8 +48,8 @@ use std::fmt;
 use std::sync::Arc;
 
 use effect::{
-    Defect, Effect, effect, effect_die, effect_from_result, effect_map_error, effect_ref,
-    effect_sync, effect_try_sync,
+    Defect, Effect, Exit, effect, effect_die, effect_from_result, effect_map_error, effect_ref,
+    effect_sync,
 };
 use effect_server::Request;
 
@@ -77,13 +77,25 @@ pub type BeforeExecute<E> =
 #[derive(Clone, Debug)]
 pub enum MutationCause<E> {
     /// The validation workflow reported a refusal or stopped publication.
-    Validation(ActionValidationCause<E>),
+    Validation(
+        /// Reason reported by the validation workflow.
+        ActionValidationCause<E>,
+    ),
     /// The before callback reported a failure.
-    Before(E),
+    Before(
+        /// Original before-hook failure.
+        E,
+    ),
     /// An attempt reported a failure.
-    Attempt(E),
+    Attempt(
+        /// Original mutation-attempt failure.
+        E,
+    ),
     /// The command service or one of its supplied callbacks failed.
-    Command(CommandError<E>),
+    Command(
+        /// Command processing or callback failure.
+        CommandError<E>,
+    ),
 }
 
 impl<E> fmt::Display for MutationCause<E>
@@ -93,8 +105,7 @@ where
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Validation(cause) => fmt::Display::fmt(cause, formatter),
-            Self::Before(cause) => fmt::Display::fmt(cause, formatter),
-            Self::Attempt(cause) => fmt::Display::fmt(cause, formatter),
+            Self::Before(cause) | Self::Attempt(cause) => fmt::Display::fmt(cause, formatter),
             Self::Command(cause) => fmt::Display::fmt(cause, formatter),
         }
     }
@@ -107,8 +118,7 @@ where
     fn source(&self) -> Option<&(dyn Error + 'static)> {
         match self {
             Self::Validation(cause) => Some(cause),
-            Self::Before(cause) => Some(cause),
-            Self::Attempt(cause) => Some(cause),
+            Self::Before(cause) | Self::Attempt(cause) => Some(cause),
             Self::Command(cause) => Some(cause),
         }
     }
@@ -125,19 +135,19 @@ pub struct AppliedMutation {
 }
 
 impl AppliedMutation {
-    fn new(result: Option<MutationResult>, validation: ValidationResult) -> Self {
+    const fn new(result: Option<MutationResult>, validation: ValidationResult) -> Self {
         Self { result, validation }
     }
 
     /// The supplied executor's result, when one was observed.
     #[must_use]
-    pub fn result(&self) -> Option<&MutationResult> {
+    pub const fn result(&self) -> Option<&MutationResult> {
         self.result.as_ref()
     }
 
     /// The accepted validation result.
     #[must_use]
-    pub fn validation(&self) -> &ValidationResult {
+    pub const fn validation(&self) -> &ValidationResult {
         &self.validation
     }
 
@@ -179,7 +189,7 @@ where
 }
 
 impl<E> RejectedMutation<E> {
-    fn new(
+    const fn new(
         input: Option<CommandInputHandle>,
         result: Option<MutationResult>,
         validation: ValidationResult,
@@ -201,27 +211,25 @@ impl<E> RejectedMutation<E> {
 
     /// The result observed with the refusal, when one exists.
     #[must_use]
-    pub fn result(&self) -> Option<&MutationResult> {
+    pub const fn result(&self) -> Option<&MutationResult> {
         self.result.as_ref()
     }
 
     /// The invalid-form result.
     #[must_use]
-    pub fn validation(&self) -> &ValidationResult {
+    pub const fn validation(&self) -> &ValidationResult {
         &self.validation
     }
 
     /// The cause of the refusal.
     #[must_use]
-    pub fn cause(&self) -> &MutationCause<E> {
+    pub const fn cause(&self) -> &MutationCause<E> {
         &self.cause
     }
 
     /// Consume the rejection into its result, validation result and cause.
     #[must_use]
-    pub fn project(
-        self,
-    ) -> (Option<MutationResult>, ValidationResult, MutationCause<E>) {
+    pub fn project(self) -> (Option<MutationResult>, ValidationResult, MutationCause<E>) {
         (self.result, self.validation, self.cause)
     }
 
@@ -230,17 +238,14 @@ impl<E> RejectedMutation<E> {
     pub fn recover(self, options: RecoveryOptions<E>) -> (Option<MutationResult>, bool) {
         let mut validation = self.validation;
         if validation.message.trim().is_empty() {
-            validation.message = options.validation_fallback.clone();
+            validation.message = options.validation_fallback;
         }
         if let Some(callback) = options.on_validation_result.as_ref() {
             callback(&validation);
             return (None, true);
         }
         if let Some(callback) = options.on_validation_error.as_ref() {
-            let mut message = validation.message.trim().to_owned();
-            if message.is_empty() {
-                message = options.validation_fallback.trim().to_owned();
-            }
+            let message = validation.message.trim().to_owned();
             callback(&message);
         }
         (None, true)
@@ -256,7 +261,7 @@ pub struct FailedMutation<E> {
 }
 
 impl<E> FailedMutation<E> {
-    fn new(
+    const fn new(
         result: Option<MutationResult>,
         validation: ValidationResult,
         cause: MutationCause<E>,
@@ -270,33 +275,35 @@ impl<E> FailedMutation<E> {
 
     /// The result observed with the failure, when one exists.
     #[must_use]
-    pub fn result(&self) -> Option<&MutationResult> {
+    pub const fn result(&self) -> Option<&MutationResult> {
         self.result.as_ref()
     }
 
     /// The validation result observed at the failure.
     #[must_use]
-    pub fn validation(&self) -> &ValidationResult {
+    pub const fn validation(&self) -> &ValidationResult {
         &self.validation
     }
 
     /// The cause of the failure.
     #[must_use]
-    pub fn cause(&self) -> &MutationCause<E> {
+    pub const fn cause(&self) -> &MutationCause<E> {
         &self.cause
     }
 
     /// Consume the failure into its result, validation result and cause.
     #[must_use]
-    pub fn project(
-        self,
-    ) -> (Option<MutationResult>, ValidationResult, MutationCause<E>) {
+    pub fn project(self) -> (Option<MutationResult>, ValidationResult, MutationCause<E>) {
         (self.result, self.validation, self.cause)
     }
 
     /// Recover a failure through the command-error callback.
     #[must_use]
-    pub fn recover(self, options: RecoveryOptions<E>) -> (Option<MutationResult>, bool) {
+    pub fn recover(
+        self,
+        options: impl std::borrow::Borrow<RecoveryOptions<E>>,
+    ) -> (Option<MutationResult>, bool) {
+        let options: &RecoveryOptions<E> = std::borrow::Borrow::borrow(&options);
         if let Some(callback) = options.on_command_error.as_ref() {
             callback(&self.cause);
         }
@@ -308,15 +315,21 @@ impl<E> FailedMutation<E> {
 #[derive(Clone, Debug)]
 pub enum MutationFailure<E> {
     /// The validation result marks a refused action input.
-    Rejected(RejectedMutation<E>),
+    Rejected(
+        /// Validation report and context for the rejected input.
+        RejectedMutation<E>,
+    ),
     /// The validation result is valid, so the supplied step failed.
-    Failed(FailedMutation<E>),
+    Failed(
+        /// Failure details retained after successful validation.
+        FailedMutation<E>,
+    ),
 }
 
 impl<E> MutationFailure<E> {
     /// The validation result carried by the failure.
     #[must_use]
-    pub fn validation(&self) -> &ValidationResult {
+    pub const fn validation(&self) -> &ValidationResult {
         match self {
             Self::Rejected(rejected) => rejected.validation(),
             Self::Failed(failed) => failed.validation(),
@@ -325,7 +338,7 @@ impl<E> MutationFailure<E> {
 
     /// The cause carried by the failure.
     #[must_use]
-    pub fn cause(&self) -> &MutationCause<E> {
+    pub const fn cause(&self) -> &MutationCause<E> {
         match self {
             Self::Rejected(rejected) => rejected.cause(),
             Self::Failed(failed) => failed.cause(),
@@ -334,7 +347,7 @@ impl<E> MutationFailure<E> {
 
     /// The result observed with the failure, when one exists.
     #[must_use]
-    pub fn result(&self) -> Option<&MutationResult> {
+    pub const fn result(&self) -> Option<&MutationResult> {
         match self {
             Self::Rejected(rejected) => rejected.result(),
             Self::Failed(failed) => failed.result(),
@@ -352,21 +365,19 @@ impl<E> MutationFailure<E> {
 
     /// Whether the failure is a validation rejection.
     #[must_use]
-    pub fn is_rejected(&self) -> bool {
+    pub const fn is_rejected(&self) -> bool {
         matches!(self, Self::Rejected(_))
     }
 
     /// Whether the failure is a step failure with a valid validation result.
     #[must_use]
-    pub fn is_failed(&self) -> bool {
+    pub const fn is_failed(&self) -> bool {
         matches!(self, Self::Failed(_))
     }
 
     /// Consume the failure into its result, validation result and cause.
     #[must_use]
-    pub fn project(
-        self,
-    ) -> (Option<MutationResult>, ValidationResult, MutationCause<E>) {
+    pub fn project(self) -> (Option<MutationResult>, ValidationResult, MutationCause<E>) {
         match self {
             Self::Rejected(rejected) => rejected.project(),
             Self::Failed(failed) => failed.project(),
@@ -415,7 +426,7 @@ pub struct AttemptedMutation<E> {
 impl<E> AttemptedMutation<E> {
     /// Build the projection of one attempt.
     #[must_use]
-    pub fn new(
+    pub const fn new(
         result: Option<MutationResult>,
         validation: ValidationResult,
         cause: Option<MutationCause<E>>,
@@ -451,19 +462,19 @@ impl<E> AttemptedMutation<E> {
 
     /// The result observed by the attempt, when one exists.
     #[must_use]
-    pub fn result(&self) -> Option<&MutationResult> {
+    pub const fn result(&self) -> Option<&MutationResult> {
         self.result.as_ref()
     }
 
     /// The validation result observed by the attempt.
     #[must_use]
-    pub fn validation(&self) -> &ValidationResult {
+    pub const fn validation(&self) -> &ValidationResult {
         &self.validation
     }
 
     /// The cause observed by the attempt, when one exists.
     #[must_use]
-    pub fn cause(&self) -> Option<&MutationCause<E>> {
+    pub const fn cause(&self) -> Option<&MutationCause<E>> {
         self.cause.as_ref()
     }
 
@@ -471,7 +482,11 @@ impl<E> AttemptedMutation<E> {
     #[must_use]
     pub fn project(
         self,
-    ) -> (Option<MutationResult>, ValidationResult, Option<MutationCause<E>>) {
+    ) -> (
+        Option<MutationResult>,
+        ValidationResult,
+        Option<MutationCause<E>>,
+    ) {
         (self.result, self.validation, self.cause)
     }
 }
@@ -482,20 +497,23 @@ impl<E> AttemptedMutation<E> {
 /// runs. An observed step failure belongs in the returned projection; a classified
 /// failure may instead use the effect's error channel, and recovery handles either
 /// form without losing its result or validation result.
-pub type Attempt<E, R> = Arc<
-    dyn Fn() -> Effect<AttemptedMutation<E>, MutationFailure<E>, R> + Send + Sync + 'static,
->;
+pub type Attempt<E, R> =
+    Arc<dyn Fn() -> Effect<AttemptedMutation<E>, MutationFailure<E>, R> + Send + Sync + 'static>;
+
+type ValidationErrorObserver = Arc<dyn Fn(&str) + Send + Sync + 'static>;
+type ValidationResultObserver = Arc<dyn Fn(&ValidationResult) + Send + Sync + 'static>;
+type CommandErrorObserver<E> = Arc<dyn Fn(&MutationCause<E>) + Send + Sync + 'static>;
 
 /// Configures mutation-outcome recovery.
 pub struct RecoveryOptions<E> {
     /// Message used when a rejection has no message.
     pub validation_fallback: String,
     /// Receives the rejection message when no validation-result callback is set.
-    pub on_validation_error: Option<Arc<dyn Fn(&str) + Send + Sync + 'static>>,
+    pub on_validation_error: Option<ValidationErrorObserver>,
     /// Receives the rejection result; takes precedence over the message callback.
-    pub on_validation_result: Option<Arc<dyn Fn(&ValidationResult) + Send + Sync + 'static>>,
+    pub on_validation_result: Option<ValidationResultObserver>,
     /// Receives the cause of a failure whose validation result is valid.
-    pub on_command_error: Option<Arc<dyn Fn(&MutationCause<E>) + Send + Sync + 'static>>,
+    pub on_command_error: Option<CommandErrorObserver<E>>,
 }
 
 impl<E> Default for RecoveryOptions<E> {
@@ -522,11 +540,20 @@ impl<E> Clone for RecoveryOptions<E> {
 
 /// The exact request, command-input identity and accepted validation result carried
 /// by the private validated stage.
-#[derive(Clone)]
 struct ValidatedMutation {
     request: Request,
     input: CommandInputHandle,
     validation: ValidationResult,
+}
+
+impl ValidatedMutation {
+    fn try_clone(&self) -> Result<Self, effect::memory::MemoryError> {
+        Ok(Self {
+            request: self.request.try_clone()?,
+            input: self.input.clone(),
+            validation: self.validation.clone(),
+        })
+    }
 }
 
 /// The private ready stage; only the before step constructs it.
@@ -572,7 +599,7 @@ where
 }
 
 /// Redirect compatibility: an absent command service is observed only if reached.
-pub(crate) fn execute_with_optional_commands<E, R>(
+pub fn execute_with_optional_commands<E, R>(
     request: &Request,
     kind: &ResourceKind,
     action: &ResourceAction,
@@ -585,20 +612,27 @@ where
     R: Send + Sync + 'static,
 {
     let admission_identity = (kind, action);
-    let request = request.clone();
+    let request = match request.try_clone() {
+        Ok(request) => request,
+        Err(error) => return effect::effect_die! { defect: effect::Defect::from(error), },
+    };
     let kind = kind.clone();
     let action = action.clone();
     let validation = validation.clone();
     let commands = commands.cloned();
     let admission = commands.clone();
-    let admission_request = request.clone();
+    let admission_request = match request.try_clone() {
+        Ok(request) => request,
+        Err(error) => return effect::effect_die! { defect: effect::Defect::from(error), },
+    };
     let program = effect! {
-        let request = request.clone();
         let kind = kind.clone();
         let action = action.clone();
         let validation = validation.clone();
         let commands = commands.clone();
         let before = before.clone();
+        let request = match request.try_clone() { Ok(request) => request, Err(error) => effect::effect_die! { defect: effect::Defect::from(error), }? };
+        let staged_request = match request.try_clone() { Ok(request) => request, Err(error) => effect::effect_die! { defect: effect::Defect::from(error), }? };
         let validation_effect = match action.as_str() {
             RESOURCE_ACTION_CREATE => validation.validate_create(Some(&request), &kind),
             RESOURCE_ACTION_UPDATE => validation.validate_update(Some(&request), &kind),
@@ -615,9 +649,9 @@ where
                 )
             },
         }?;
-        let staged = effect_try_sync! {
-            once;
-            body: move || stage_validation(validation_attempt, request.clone()),
+        let staged = effect_sync! {
+            exit_once;
+            body: move || stage_validation(validation_attempt, staged_request),
         }?;
         if before.is_some()
             && let Some(preflight) = commands.as_ref().and_then(|commands| commands.preflight_input(&staged.input))
@@ -653,9 +687,19 @@ where
         AppliedMutation::new(Some(executed), ready.validated.validation)
     };
     if let Some(commands) = admission {
-        return commands.with_work(&admission_request, Some(admission_identity), program, |cause| {
-            classify_failure(None, None, ValidationResult::default(), MutationCause::Command(cause))
-        });
+        return commands.with_work(
+            &admission_request,
+            Some(admission_identity),
+            program,
+            |cause| {
+                classify_failure(
+                    None,
+                    None,
+                    ValidationResult::default(),
+                    MutationCause::Command(cause),
+                )
+            },
+        );
     }
     program
 }
@@ -679,7 +723,16 @@ where
         let attempt = attempt.clone();
         let options = options.clone();
         let attempted = effect! { either; program: attempt(), }?;
-        recover_mutation_outcome(attempted.and_then(classify_attempt), options)
+        match attempted {
+            Ok(attempted) => {
+                let (result, validation, cause) = attempted.project();
+                match cause {
+                    None => AppliedMutation::new(result, validation).recover(options),
+                    Some(cause) => classify_failure(None, result, validation, cause).recover(options),
+                }
+            }
+            Err(failure) => failure.recover(options),
+        }
     }
 }
 
@@ -697,14 +750,14 @@ pub(super) fn recover_mutation_outcome<E>(
 fn stage_validation<E>(
     attempt: Result<ActionValidationOutcome<E>, ActionValidationCause<E>>,
     request: Request,
-) -> Result<ValidatedMutation, MutationFailure<E>>
+) -> Exit<ValidatedMutation, MutationFailure<E>>
 where
     E: Error + Send + 'static,
 {
     let outcome = match attempt {
         Ok(outcome) => outcome,
         Err(error) => {
-            return Err(classify_failure(
+            return Exit::Fail(classify_failure(
                 None,
                 None,
                 ValidationResult::default(),
@@ -714,7 +767,7 @@ where
     };
     let (input, validation, cause) = outcome.into_projection();
     if let Some(cause) = cause {
-        return Err(classify_failure(
+        return Exit::Fail(classify_failure(
             input,
             None,
             validation,
@@ -722,7 +775,7 @@ where
         ));
     }
     let Some(input) = input else {
-        return Err(MutationFailure::Failed(FailedMutation::new(
+        return Exit::Fail(MutationFailure::Failed(FailedMutation::new(
             None,
             validation,
             MutationCause::Validation(ActionValidationCause::Contract(
@@ -732,7 +785,7 @@ where
             )),
         )));
     };
-    Ok(ValidatedMutation {
+    Exit::Success(ValidatedMutation {
         request,
         input,
         validation,
@@ -755,8 +808,8 @@ where
         };
     };
     effect! {
-        let validated = validated.clone();
         let before = before.clone();
+        let validated = match validated.try_clone() { Ok(validated) => validated, Err(error) => effect::effect_die! { defect: effect::Defect::from(error), }? };
         let before_input = validated.input.clone();
         let observation = effect_ref! {
             in_place;
@@ -788,16 +841,5 @@ fn classify_failure<E>(
         MutationFailure::Failed(FailedMutation::new(result, validation, cause))
     } else {
         MutationFailure::Rejected(RejectedMutation::new(input, result, validation, cause))
-    }
-}
-
-/// Classify an attempt projection by its cause and validation result.
-fn classify_attempt<E>(
-    attempted: AttemptedMutation<E>,
-) -> Result<AppliedMutation, MutationFailure<E>> {
-    let (result, validation, cause) = attempted.project();
-    match cause {
-        None => Ok(AppliedMutation::new(result, validation)),
-        Some(cause) => Err(classify_failure(None, result, validation, cause)),
     }
 }

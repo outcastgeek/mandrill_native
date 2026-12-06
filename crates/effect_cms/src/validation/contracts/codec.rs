@@ -43,7 +43,7 @@ pub(super) struct FieldSpec {
 }
 
 /// Declare a required field.
-pub(super) fn required(name: &'static str, codec: ContractCodec) -> FieldSpec {
+pub(super) const fn required(name: &'static str, codec: ContractCodec) -> FieldSpec {
     FieldSpec {
         name,
         codec,
@@ -52,7 +52,7 @@ pub(super) fn required(name: &'static str, codec: ContractCodec) -> FieldSpec {
 }
 
 /// Declare an optional field.
-pub(super) fn optional(name: &'static str, codec: ContractCodec) -> FieldSpec {
+pub(super) const fn optional(name: &'static str, codec: ContractCodec) -> FieldSpec {
     FieldSpec {
         name,
         codec,
@@ -61,7 +61,7 @@ pub(super) fn optional(name: &'static str, codec: ContractCodec) -> FieldSpec {
 }
 
 /// Declare an optional field whose absent value denotes explicit null.
-pub(super) fn default_null(name: &'static str, codec: ContractCodec) -> FieldSpec {
+pub(super) const fn default_null(name: &'static str, codec: ContractCodec) -> FieldSpec {
     FieldSpec {
         name,
         codec,
@@ -209,12 +209,9 @@ pub(super) fn nullable(codec: ContractCodec) -> ContractCodec {
     codec! {
         transform_pure;
         source: json_nullable(codec),
-        decode: |value| match value {
-            Some(value) => Ok(value),
-            None => Ok(JsonValue::Null),
-        },
+        decode: |value| Ok(value.unwrap_or(JsonValue::Null)),
         encode: |value| {
-            if let JsonValue::Null = value {
+            if matches!(value, JsonValue::Null) {
                 Ok(None)
             } else {
                 Ok(Some(value.clone()))
@@ -270,9 +267,13 @@ pub(super) fn declared_map(
     value: ContractCodec,
 ) -> Result<ContractCodec, SchemaIssue> {
     let mut declared = BTreeMap::new();
-    for key in keys {
+    let Some((last, preceding)) = keys.split_last() else {
+        return map(policy, declared, None);
+    };
+    for key in preceding {
         declared.insert((*key).to_owned(), value.clone());
     }
+    declared.insert((*last).to_owned(), value);
     map(policy, declared, None)
 }
 
@@ -358,7 +359,7 @@ fn required_presence(
     policy: ParsePolicy,
 ) -> Result<JsonValue, SchemaIssue> {
     let active = context.map_or(policy, |context| context.policy().parse);
-    let budget = context.map(|context| context.issue_budget());
+    let budget = context.map(effect::ParseContext::issue_budget);
     let JsonValue::Object(object) = value else {
         return Err(mismatch(ValueKind::Record, value));
     };

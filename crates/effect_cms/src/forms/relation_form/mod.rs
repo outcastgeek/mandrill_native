@@ -24,11 +24,19 @@ use std::sync::Arc;
 
 use maud::Markup;
 
-use crate::definitions::{ResourceFieldKey, ResourceRelationDescriptor, ResourceRelationDefinition};
-use crate::queries::{RelationLookupOutcome, RelationLookupRecord, RelationLookupResult, RelationQuery, RelationSelection};
+use crate::definitions::{
+    ResourceFieldKey, ResourceRelationDefinition, ResourceRelationDescriptor,
+};
+use crate::queries::{
+    RelationLookupOutcome, RelationLookupRecord, RelationLookupResult, RelationQuery,
+    RelationSelection,
+};
 
+/// Relation-form preparation and its owner-defined refusals.
 mod prepare;
+/// Maud rendering for the relation control.
 mod render;
+/// The relation request action.
 mod request;
 
 pub use self::prepare::{RelationFormError, prepare_relation_form};
@@ -100,7 +108,7 @@ pub struct RelationRejectedSelectionDraft {
 }
 
 /// One supplied row draft.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct RelationRowDraft {
     /// The rejected selection transport.
     pub rejected_selections: Vec<RelationRejectedSelectionDraft>,
@@ -116,22 +124,8 @@ pub struct RelationRowDraft {
     pub actions: Vec<RelationFormActionInput>,
 }
 
-impl Default for RelationRowDraft {
-    fn default() -> Self {
-        Self {
-            rejected_selections: Vec::new(),
-            key: String::new(),
-            selection: RelationSelection::default(),
-            operation: String::new(),
-            values: BTreeMap::new(),
-            actions: Vec::new(),
-        }
-    }
-}
-
 /// Renders one related row.
-pub type RelationRowRenderFunc =
-    Arc<dyn Fn(&RelationFormRow) -> Markup + Send + Sync + 'static>;
+pub type RelationRowRenderFunc = Arc<dyn Fn(&RelationFormRow) -> Markup + Send + Sync + 'static>;
 
 /// Encodes one canonical selection as its existing field transport.
 pub type RelationSelectionValueFunc<E> =
@@ -184,10 +178,12 @@ pub struct RelationFormInput<E> {
 /// A validated relation-form state.
 #[derive(Clone, Default)]
 pub struct RelationFormState {
+    /// Shared form payload retained after successful admission.
     pub(crate) value: Option<Arc<RelationFormValue>>,
 }
 
 impl std::fmt::Debug for RelationFormState {
+    /// Report whether the form state still belongs to a valid descriptor and lookup.
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter
             .debug_struct("RelationFormState")
@@ -197,45 +193,71 @@ impl std::fmt::Debug for RelationFormState {
 }
 
 /// The admitted relation-form payload.
-pub(crate) struct RelationFormValue {
+pub struct RelationFormValue {
+    /// Rejected selection data retained for editing and redisplay.
     pub(crate) rejected_selections: Vec<RelationRejectedSelectionDraft>,
+    /// Validated descriptor for the relation being edited.
     pub(crate) descriptor: ResourceRelationDescriptor,
+    /// Validated lookup containing available and selected relation records.
     pub(crate) lookup: RelationLookupResult,
+    /// DOM identifier of the relation form control.
     pub(crate) id: String,
+    /// Field name used to submit this relation control.
     pub(crate) name: String,
+    /// Labels and explanatory text for the relation control.
     pub(crate) labels: RelationFormLabels,
+    /// Selectable records after form admission.
     pub(crate) options: Vec<RelationFormOption>,
+    /// Validated rows for the related-record editor.
     pub(crate) rows: Vec<RelationFormRow>,
+    /// Issues to display against the relation control.
     pub(crate) issues: Vec<RelationFormIssue>,
+    /// Consumer-provided actions attached to the form surface.
     pub(crate) actions: Vec<RelationFormActionInput>,
+    /// Client attributes for the search input.
     pub(crate) search_attributes: BTreeMap<String, String>,
+    /// Client attributes for triggering the search action.
     pub(crate) search_action_attributes: BTreeMap<String, String>,
+    /// Client attributes for the previous-page action.
     pub(crate) previous_attributes: BTreeMap<String, String>,
+    /// Client attributes for the next-page action.
     pub(crate) next_attributes: BTreeMap<String, String>,
+    /// Whether the relation control exposes search.
     pub(crate) searchable: bool,
+    /// Address for the previous page of relation records.
     pub(crate) previous_href: String,
+    /// Address for the next page of relation records.
     pub(crate) next_href: String,
+    /// Display text for previous-page navigation.
     pub(crate) previous_label: String,
+    /// Display text for next-page navigation.
     pub(crate) next_label: String,
+    /// Optional consumer callback rendering a related row.
     pub(crate) render_row: Option<RelationRowRenderFunc>,
 }
 
 /// One selectable option.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
-pub(crate) struct RelationFormOption {
+pub struct RelationFormOption {
+    /// Stable record identity used to recognize this option.
     pub(crate) identity: String,
+    /// Value emitted when submitting the option.
     pub(crate) value: String,
+    /// Display text for the selectable record.
     pub(crate) label: String,
+    /// Whether the option belongs to the current selection.
     pub(crate) selected: bool,
 }
 
 /// One validated related row.
 #[derive(Clone, Default)]
 pub struct RelationFormRow {
+    /// Shared row payload present only after admission.
     pub(crate) value: Option<Arc<RelationFormRowValue>>,
 }
 
 impl std::fmt::Debug for RelationFormRow {
+    /// Report row validity and key without dumping related field values.
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter
             .debug_struct("RelationFormRow")
@@ -246,16 +268,26 @@ impl std::fmt::Debug for RelationFormRow {
 }
 
 /// The validated row payload.
-pub(crate) struct RelationFormRowValue {
+pub struct RelationFormRowValue {
+    /// Rejected selection data retained for redisplay in this row.
     pub(crate) rejected_selections: Vec<RelationRejectedSelectionDraft>,
+    /// Stable key recognizing the related row across edits.
     pub(crate) key: String,
+    /// DOM identifier for the row surface.
     pub(crate) id: String,
+    /// Display label for the related row.
     pub(crate) label: String,
+    /// Operation represented by the row editor.
     pub(crate) operation: String,
+    /// Canonical relation selection represented by this row.
     pub(crate) selection: RelationSelection,
+    /// Whether the selected record can currently be resolved.
     pub(crate) available: bool,
+    /// Current rendered field values keyed by resource field.
     pub(crate) values: BTreeMap<ResourceFieldKey, String>,
+    /// Consumer actions available on this row.
     pub(crate) actions: Vec<RelationFormActionInput>,
+    /// Issues attached to the individual related row.
     pub(crate) issues: Vec<RelationFormIssue>,
 }
 
@@ -263,9 +295,9 @@ impl RelationFormState {
     /// Whether the state was admitted from a matching lookup and form input.
     #[must_use]
     pub fn valid(&self) -> bool {
-        self.value.as_ref().is_some_and(|value| {
-            value.descriptor.is_valid() && value.lookup.is_valid()
-        })
+        self.value
+            .as_ref()
+            .is_some_and(|value| value.descriptor.is_valid() && value.lookup.is_valid())
     }
 
     /// The admitted descriptor.
@@ -313,6 +345,7 @@ impl RelationFormState {
         }
     }
 
+    /// Return selected lookup records for a valid form, or an empty list for invalid state.
     pub(crate) fn lookup_selected(&self) -> Vec<RelationLookupRecord> {
         match self.value.as_ref() {
             Some(value) if self.valid() => value.lookup.selected(),
@@ -324,20 +357,24 @@ impl RelationFormState {
 impl RelationFormRow {
     /// Whether the row was admitted.
     #[must_use]
-    pub fn valid(&self) -> bool {
+    pub const fn valid(&self) -> bool {
         self.value.is_some()
     }
 
     /// The stable row key.
     #[must_use]
     pub fn key(&self) -> String {
-        self.value.as_ref().map_or_else(String::new, |value| value.key.clone())
+        self.value
+            .as_ref()
+            .map_or_else(String::new, |value| value.key.clone())
     }
 
     /// The row element id.
     #[must_use]
     pub fn id(&self) -> String {
-        self.value.as_ref().map_or_else(String::new, |value| value.id.clone())
+        self.value
+            .as_ref()
+            .map_or_else(String::new, |value| value.id.clone())
     }
 
     /// The row label.
@@ -403,6 +440,7 @@ impl RelationFormRow {
     }
 }
 
+/// Copy rejected selections in their original order for a detached form observation.
 fn clone_rejected_selections(
     source: &[RelationRejectedSelectionDraft],
 ) -> Vec<RelationRejectedSelectionDraft> {
@@ -410,13 +448,14 @@ fn clone_rejected_selections(
 }
 
 /// The target of one related-row editor's canonical selections.
-pub(crate) fn relation_form_required(descriptor: &ResourceRelationDescriptor) -> bool {
+pub fn relation_form_required(descriptor: &ResourceRelationDescriptor) -> bool {
     let Some(definition) = descriptor.definition() else {
         return false;
     };
     relation_definition_required(&definition)
 }
 
+/// Require a positive minimum for to-many relations and a non-optional definition for to-one relations.
 fn relation_definition_required(definition: &ResourceRelationDefinition) -> bool {
     if definition.cardinality == "one_to_many" || definition.cardinality == "many_to_many" {
         return definition.editor.minimum.is_some_and(|minimum| minimum > 0);
@@ -424,7 +463,8 @@ fn relation_definition_required(definition: &ResourceRelationDefinition) -> bool
     !definition.optional
 }
 
-pub(crate) fn relation_form_description_ids(state: &RelationFormState) -> String {
+/// Lists the status, help and error element IDs present for the relation control.
+pub fn relation_form_description_ids(state: &RelationFormState) -> String {
     let Some(value) = state.value.as_ref() else {
         return String::new();
     };

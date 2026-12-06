@@ -1,3 +1,5 @@
+//! Query-description and Rust type metadata consumed by checked `SQLx` macro expansion.
+
 use crate::{Turso, TursoTypeInfo, TursoValue};
 
 use sqlx_core::{
@@ -42,43 +44,43 @@ impl TypeChecking for Turso {
 
         #[cfg(feature = "time")]
         {
-            if <sqlx_core::types::time::PrimitiveDateTime as Type<Turso>>::compatible(&info) {
+            if <sqlx_core::types::time::PrimitiveDateTime as Type<Self>>::compatible(&info) {
                 return FmtValue::debug::<sqlx_core::types::time::PrimitiveDateTime>(value);
             }
 
-            if <sqlx_core::types::time::Date as Type<Turso>>::compatible(&info) {
+            if <sqlx_core::types::time::Date as Type<Self>>::compatible(&info) {
                 return FmtValue::debug::<sqlx_core::types::time::Date>(value);
             }
         }
 
         #[cfg(feature = "chrono")]
         {
-            if <sqlx_core::types::chrono::NaiveDateTime as Type<Turso>>::compatible(&info) {
+            if <sqlx_core::types::chrono::NaiveDateTime as Type<Self>>::compatible(&info) {
                 return FmtValue::debug::<sqlx_core::types::chrono::NaiveDateTime>(value);
             }
 
-            if <sqlx_core::types::chrono::NaiveDate as Type<Turso>>::compatible(&info) {
+            if <sqlx_core::types::chrono::NaiveDate as Type<Self>>::compatible(&info) {
                 return FmtValue::debug::<sqlx_core::types::chrono::NaiveDate>(value);
             }
         }
 
-        if <bool as Type<Turso>>::compatible(&info) {
+        if <bool as Type<Self>>::compatible(&info) {
             return FmtValue::debug::<bool>(value);
         }
 
-        if <i64 as Type<Turso>>::compatible(&info) {
+        if <i64 as Type<Self>>::compatible(&info) {
             return FmtValue::debug::<i64>(value);
         }
 
-        if <f64 as Type<Turso>>::compatible(&info) {
+        if <f64 as Type<Self>>::compatible(&info) {
             return FmtValue::debug::<f64>(value);
         }
 
-        if <String as Type<Turso>>::compatible(&info) {
+        if <String as Type<Self>>::compatible(&info) {
             return FmtValue::debug::<String>(value);
         }
 
-        if <Vec<u8> as Type<Turso>>::compatible(&info) {
+        if <Vec<u8> as Type<Self>>::compatible(&info) {
             return FmtValue::debug::<Vec<u8>>(value);
         }
 
@@ -86,6 +88,7 @@ impl TypeChecking for Turso {
     }
 }
 
+/// Choose a Rust type path from Turso declared type metadata for checked query expansion.
 fn type_path_for_id(
     info: &TursoTypeInfo,
     preferred_crates: &PreferredCrates,
@@ -133,51 +136,23 @@ fn type_path_for_id(
     Err(TypeCheckingError::NoMappingFound)
 }
 
+/// Select the optional numeric crate type available under the enabled adapter features.
 fn numeric_type_path(
     preferred_crates: &PreferredCrates,
 ) -> Result<&'static str, TypeCheckingError> {
+    let decimal = cfg!(feature = "rust_decimal").then_some("::sqlx_turso::sqlx::types::Decimal");
+    let big_decimal =
+        cfg!(feature = "bigdecimal").then_some("::sqlx_turso::sqlx::types::BigDecimal");
     let path = match preferred_crates.numeric {
-        NumericCrate::RustDecimal => {
-            #[cfg(feature = "rust_decimal")]
-            {
-                Some("::sqlx_turso::sqlx::types::Decimal")
-            }
-            #[cfg(not(feature = "rust_decimal"))]
-            {
-                None
-            }
-        }
-        NumericCrate::BigDecimal => {
-            #[cfg(feature = "bigdecimal")]
-            {
-                Some("::sqlx_turso::sqlx::types::BigDecimal")
-            }
-            #[cfg(not(feature = "bigdecimal"))]
-            {
-                None
-            }
-        }
-        NumericCrate::Inferred => {
-            #[cfg(feature = "rust_decimal")]
-            {
-                Some("::sqlx_turso::sqlx::types::Decimal")
-            }
-
-            #[cfg(all(not(feature = "rust_decimal"), feature = "bigdecimal"))]
-            {
-                Some("::sqlx_turso::sqlx::types::BigDecimal")
-            }
-
-            #[cfg(not(any(feature = "rust_decimal", feature = "bigdecimal")))]
-            {
-                None
-            }
-        }
+        NumericCrate::RustDecimal => decimal,
+        NumericCrate::BigDecimal => big_decimal,
+        NumericCrate::Inferred => decimal.or(big_decimal),
     };
 
     path.ok_or(TypeCheckingError::NumericCrateFeatureNotEnabled)
 }
 
+/// Choose chrono or time paths for supported declared temporal types.
 fn datetime_type_path(
     info: &TursoTypeInfo,
     preferred_crates: &PreferredCrates,
@@ -206,17 +181,19 @@ fn datetime_type_path(
     }
 }
 
-fn chrono_type_path(_info: &TursoTypeInfo) -> Option<Result<&'static str, TypeCheckingError>> {
+/// Resolve a declared temporal type into its chrono Rust type path.
+fn chrono_type_path(info: &TursoTypeInfo) -> Option<Result<&'static str, TypeCheckingError>> {
+    let _ = info;
     #[cfg(feature = "chrono")]
     {
-        if <sqlx_core::types::chrono::NaiveDate as Type<Turso>>::type_info() == *_info
-            || _info.has_date_affinity()
+        if <sqlx_core::types::chrono::NaiveDate as Type<Turso>>::type_info() == *info
+            || info.has_date_affinity()
         {
             return Some(Ok("::sqlx_turso::sqlx::types::chrono::NaiveDate"));
         }
 
-        if <sqlx_core::types::chrono::NaiveDateTime as Type<Turso>>::type_info() == *_info
-            || _info.has_datetime_affinity()
+        if <sqlx_core::types::chrono::NaiveDateTime as Type<Turso>>::type_info() == *info
+            || info.has_datetime_affinity()
         {
             return Some(Ok("::sqlx_turso::sqlx::types::chrono::NaiveDateTime"));
         }
@@ -225,17 +202,19 @@ fn chrono_type_path(_info: &TursoTypeInfo) -> Option<Result<&'static str, TypeCh
     None
 }
 
-fn time_type_path(_info: &TursoTypeInfo) -> Option<Result<&'static str, TypeCheckingError>> {
+/// Resolve a declared temporal type into its time Rust type path.
+fn time_type_path(info: &TursoTypeInfo) -> Option<Result<&'static str, TypeCheckingError>> {
+    let _ = info;
     #[cfg(feature = "time")]
     {
-        if <sqlx_core::types::time::Date as Type<Turso>>::type_info() == *_info
-            || _info.has_date_affinity()
+        if <sqlx_core::types::time::Date as Type<Turso>>::type_info() == *info
+            || info.has_date_affinity()
         {
             return Some(Ok("::sqlx_turso::sqlx::types::time::Date"));
         }
 
-        if <sqlx_core::types::time::PrimitiveDateTime as Type<Turso>>::type_info() == *_info
-            || _info.has_datetime_affinity()
+        if <sqlx_core::types::time::PrimitiveDateTime as Type<Turso>>::type_info() == *info
+            || info.has_datetime_affinity()
         {
             return Some(Ok("::sqlx_turso::sqlx::types::time::PrimitiveDateTime"));
         }

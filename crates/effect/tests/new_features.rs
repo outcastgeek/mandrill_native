@@ -31,6 +31,7 @@ impl HasTransactionDomain for Environment {
     }
 }
 
+/// Drives the borrowed effect using the selected fixture environment.
 fn run<A: Send + 'static, E: Send + 'static>(
     effect: &Effect<A, E, Environment>,
     environment: Arc<Environment>,
@@ -39,6 +40,7 @@ fn run<A: Send + 'static, E: Send + 'static>(
 }
 
 #[test]
+/// Checks that traversal commits its steps together and leaves no partial update after failure.
 fn transaction_for_each_commits_all_steps_and_rolls_back_on_failure() -> Result<(), String> {
     let domain = Arc::new(TransactionDomain::new(NonZeroUsize::MIN));
     let environment = Arc::new(Environment(Arc::clone(&domain)));
@@ -90,6 +92,7 @@ fn transaction_for_each_commits_all_steps_and_rolls_back_on_failure() -> Result<
 }
 
 #[test]
+/// Checks that dropping earlier reference owners leaves the transactional cell alive.
 fn transaction_cell_lives_with_its_last_reference_owner() -> Result<(), String> {
     let capacity = NonZeroUsize::MIN;
     let domain = Arc::new(TransactionDomain::new(capacity));
@@ -162,6 +165,7 @@ impl Drop for ReentrantDrop {
 }
 
 #[test]
+/// Checks that commit releases replaced values only after exiting the domain gate.
 fn transaction_commit_drops_replaced_values_outside_domain_gate() -> Result<(), String> {
     const COMMIT_DEADLINE: Duration = Duration::from_secs(5);
     let domain = Arc::new(TransactionDomain::new(NonZeroUsize::MIN.saturating_add(1)));
@@ -204,6 +208,7 @@ fn transaction_commit_drops_replaced_values_outside_domain_gate() -> Result<(), 
 }
 
 #[test]
+/// Checks that the pattern constraint rejects invalid input in both codec directions.
 fn schema_pattern_rejects_bad_encoded_and_decoded_values() -> Result<(), String> {
     let codec = json_string_pattern(StringPattern::Prefix(Arc::from("evt-")), "event-id")
         .map_err(|error| format!("event pattern: {error:?}"))?;
@@ -242,6 +247,7 @@ fn schema_pattern_rejects_bad_encoded_and_decoded_values() -> Result<(), String>
 }
 
 #[test]
+/// Checks that a transaction macro loop accumulates all iterations in one journal.
 fn transaction_macro_for_loop_shares_one_journal() -> Result<(), String> {
     let domain = Arc::new(TransactionDomain::new(NonZeroUsize::MIN));
     let environment = Arc::new(Environment(Arc::clone(&domain)));
@@ -269,6 +275,7 @@ fn transaction_macro_for_loop_shares_one_journal() -> Result<(), String> {
 }
 
 #[test]
+/// Checks that the tagged enum round-trips a known value and rejects an unknown tag.
 fn tagged_enum_codec_round_trips_and_rejects_unknown_tag() -> Result<(), String> {
     enum Message {
         Number(i64),
@@ -305,6 +312,7 @@ fn tagged_enum_codec_round_trips_and_rejects_unknown_tag() -> Result<(), String>
 }
 
 #[test]
+/// Exercises the typed record codec produced by the schema macro.
 fn schema_macro_builds_typed_record_codec() -> Result<(), String> {
     struct Record {
         count: i64,
@@ -338,6 +346,7 @@ fn schema_macro_builds_typed_record_codec() -> Result<(), String> {
 }
 
 #[test]
+/// Exercises the tagged enum codec produced by the schema macro.
 fn schema_macro_builds_tagged_enum_codec() -> Result<(), String> {
     enum Message {
         Number(i64),
@@ -370,6 +379,7 @@ fn schema_macro_builds_tagged_enum_codec() -> Result<(), String> {
 }
 
 #[test]
+/// Checks that subscribers see committed transactional state and never a rolled-back change.
 fn transaction_commit_reaches_reactive_subscription_without_exposing_rollback() -> Result<(), String>
 {
     let domain = Arc::new(TransactionDomain::new(NonZeroUsize::MIN));
@@ -412,6 +422,7 @@ fn transaction_commit_reaches_reactive_subscription_without_exposing_rollback() 
 }
 
 #[test]
+/// Checks that a journal rejects stale writes and treats repeated stable event IDs idempotently.
 fn memory_journal_fences_stale_writes_and_deduplicates_stable_event_ids() -> Result<(), String> {
     struct Domain;
     impl KeyDomain for Domain {
@@ -459,6 +470,7 @@ fn memory_journal_fences_stale_writes_and_deduplicates_stable_event_ids() -> Res
 #[path = "support/drive.rs"]
 mod correction_drive;
 #[test]
+/// Checks that cancellation during permit or lock admission preserves interruption and leaves ownership consistent.
 fn cancelled_transactional_permit_and_lock_waits_preserve_interruption_and_ownership()
 -> Result<(), String> {
     use effect::transactional::{TxExecutionId, TxReentrantLock, TxSemaphore};
@@ -489,7 +501,7 @@ fn cancelled_transactional_permit_and_lock_waits_preserve_interruption_and_owner
         TxSemaphore::new(&domain, 0).map_err(|error| format!("semaphore: {error:?}"))?;
     let env = Arc::new(CancelEnv {
         domain: Arc::clone(&domain),
-        cancel: Cancellation::new(),
+        cancel: Cancellation::try_new().map_err(|error| error.to_string())?,
     });
     let entered = Arc::new(AtomicBool::new(false));
     let marker = Arc::clone(&entered);
@@ -532,7 +544,7 @@ fn cancelled_transactional_permit_and_lock_waits_preserve_interruption_and_owner
     let second = owner("second")?;
     let env = Arc::new(CancelEnv {
         domain,
-        cancel: Cancellation::new(),
+        cancel: Cancellation::try_new().map_err(|error| error.to_string())?,
     });
     assert!(matches!(
         block_on(

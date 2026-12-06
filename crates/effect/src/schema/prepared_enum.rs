@@ -6,32 +6,49 @@ use super::{
     ValueKind,
 };
 use std::{collections::BTreeSet, sync::Arc};
+/// Typed tagged-variant decoder preserving prepared value ownership.
 type Decode<T> = Arc<
     dyn Fn(&SharedPreparedJsonValue, Option<&ParseContext>) -> Result<T, SchemaIssue> + Send + Sync,
 >;
+/// Typed tagged-variant encoder returning an owned managed representation.
 type Encode<T> = Arc<
     dyn Fn(&T, Option<&ParseContext>) -> Option<Result<SharedPreparedJsonValue, SchemaIssue>>
         + Send
         + Sync,
 >;
+/// Independent tagged-variant validation witness over borrowed typed data.
 type Validate<T> = Arc<dyn Fn(&T, Option<&ParseContext>) -> Result<(), SchemaIssue> + Send + Sync>;
+/// Direct-writing witness for one selected tagged variant.
 type Write<T> = Arc<dyn Fn(&T, &mut JsonWriter) -> Result<(), SchemaIssue> + Send + Sync>;
+/// One checked tag and its typed payload codec, constructor, matcher, and writing witnesses.
 struct Variant<T> {
+    /// Exact encoded discriminator identifying this variant.
     tag: Arc<str>,
+    /// Encoded-side child schema metadata used by preparation, validation, and export.
     schema: SchemaAst,
+    /// Typed decoding callback mapping encoded input into the application value and schema issue channel.
     decode: Decode<T>,
+    /// Variant-selection predicate or retained branch indices matched by this operation.
     matches: Arc<dyn Fn(&T) -> bool + Send + Sync>,
+    /// Typed encoding callback mapping the application value into the selected encoded representation.
     encode: Encode<T>,
+    /// Independent validation witness retained for borrowed application values.
     validate: Option<Validate<T>>,
+    /// Selected direct/counting writer or genuine witness retained through this operation.
     writer: Option<Write<T>>,
 }
 /// Tagged managed JSON codec definition. Definition metadata uses startup native storage.
+///
 /// Encoded objects retain tag-then-content insertion order; ordinary serde maps
 /// can serialize these fields in key order.
 pub struct PreparedTaggedEnumBuilder<T> {
+    /// Exact encoded discriminator identifying this variant.
     tag: Arc<str>,
+    /// Typed variant payload codec or encoded payload descriptor retained with the enum tag.
     content: Arc<str>,
+    /// Checked variant definitions retained in declaration order.
     variants: Vec<Variant<T>>,
+    /// Set of declared variant tags used to reject duplicate definitions.
     tags: BTreeSet<Arc<str>>,
 }
 impl<T: Send + 'static> PreparedTaggedEnumBuilder<T> {
@@ -46,6 +63,8 @@ impl<T: Send + 'static> PreparedTaggedEnumBuilder<T> {
         }
     }
     /// Add one typed managed payload variant.
+    /// # Errors
+    /// Returns `InvalidDefinition` for an empty or duplicate variant tag.
     pub fn variant<P: Send + 'static>(
         mut self,
         tag: impl Into<Arc<str>>,
@@ -96,13 +115,8 @@ impl<T: Send + 'static> PreparedTaggedEnumBuilder<T> {
         });
         Ok(self)
     }
-    /// Finish with caller-selected output and validation backing.
-    pub fn finish(
-        self,
-        policy: ParsePolicy,
-        output: Arc<PreparedJsonParserPool>,
-        validation: Arc<PreparedJsonValidationPool>,
-    ) -> Result<PureCodec<T, SharedPreparedJsonValue>, SchemaIssue> {
+    /// Checks tags and payload metadata before constructing the enum's encoded representation schema.
+    fn prepare_ast(&self, policy: ParsePolicy) -> Result<SchemaAst, SchemaIssue> {
         if self.tag.is_empty()
             || self.content.is_empty()
             || self.tag == self.content
@@ -127,8 +141,19 @@ impl<T: Send + 'static> PreparedTaggedEnumBuilder<T> {
             )?;
             shapes.push(SchemaAst::object(vec![a, b], policy.unknown_fields)?);
         }
-        let ast = SchemaAst::new(SchemaShape::Union(shapes))
-            .annotate("discriminant", Arc::clone(&self.tag))?;
+        SchemaAst::new(SchemaShape::Union(shapes)).annotate("discriminant", Arc::clone(&self.tag))
+    }
+
+    /// Finish with caller-selected output and validation backing.
+    /// # Errors
+    /// Returns `InvalidDefinition` if the enum fields, variants or policy bounds cannot form this codec.
+    pub fn finish(
+        self,
+        policy: ParsePolicy,
+        output: Arc<PreparedJsonParserPool>,
+        validation: Arc<PreparedJsonValidationPool>,
+    ) -> Result<PureCodec<T, SharedPreparedJsonValue>, SchemaIssue> {
+        let ast = self.prepare_ast(policy)?;
         let variants = Arc::new(self.variants);
         let dec = Arc::clone(&variants);
         let valid = Arc::clone(&variants);
@@ -145,78 +170,15 @@ impl<T: Send + 'static> PreparedTaggedEnumBuilder<T> {
         let codec = PureCodec::with_context_ast(
             ast,
             move |input: &SharedPreparedJsonValue, context| {
-                let mut active = super::parse_context::policy(context, policy);
-                active.unknown_fields = policy.unknown_fields;
-                validation.check_parse_limits(input, &active.limits)?;
-                let root = input.view();
-                if !matches!(root.kind(), Some(PreparedJsonKind::Object)) {
-                    return Err(SchemaIssue::new(SchemaIssueKind::TypeMismatch {
-                        expected: ValueKind::Record,
-                        actual: super::json_codec::prepared_value_kind(input)?,
-                    }));
-                }
-                if active.unknown_fields == UnknownFields::Reject {
-                    let mut cursor = root.first_child();
-                    while let Some(item) = cursor {
-                        let key = item
-                            .property_name()
-                            .ok_or_else(|| SchemaIssue::new(SchemaIssueKind::InvalidDefinition))?;
-                        if key != dt.as_ref() && key != dc.as_ref() {
-                            return Err(super::prepared_unknown_field(
-                                context,
-                                decode_output.issue_memory(),
-                                key,
-                            ));
-                        }
-                        cursor = item.next_sibling();
-                    }
-                }
-                let tag_value = root.get(&dt).ok_or_else(|| {
-                    SchemaIssue::new(SchemaIssueKind::MissingField(Arc::clone(&dt)))
-                })?;
-                let tag =
-                    tag_value.as_str().ok_or_else(
-                        || match super::json_codec::prepared_view_kind(tag_value) {
-                            Ok(actual) => super::prepared_issue_at(
-                                context,
-                                SchemaIssue::new(SchemaIssueKind::TypeMismatch {
-                                    expected: ValueKind::String,
-                                    actual,
-                                }),
-                                IssueSegment::Field(Arc::clone(&dt)),
-                            ),
-                            Err(issue) => issue,
-                        },
-                    )?;
-                let variant = dec.iter().find(|v| v.tag.as_ref() == tag).ok_or_else(|| {
-                    super::prepared_issue_at(
-                        context,
-                        SchemaIssue::new(SchemaIssueKind::InvalidTag),
-                        IssueSegment::Field(Arc::clone(&dt)),
-                    )
-                })?;
-                let content = input
-                    .try_get(&dc)
-                    .map_err(|e| SchemaIssue::new(SchemaIssueKind::Memory(e)))?
-                    .ok_or_else(|| {
-                        SchemaIssue::new(SchemaIssueKind::MissingField(Arc::clone(&dc)))
-                    })?;
-                (variant.decode)(
-                    &content,
-                    super::parse_context::child(context, IssueSegment::Field(Arc::clone(&dc)))?
-                        .as_ref(),
+                decode_prepared_variant(
+                    input,
+                    context,
+                    policy,
+                    &validation,
+                    &decode_output,
+                    &dec,
+                    (&dt, &dc),
                 )
-                .map_err(|issue| {
-                    super::prepared_issue_at(
-                        context,
-                        super::prepared_issue_at(
-                            context,
-                            issue,
-                            IssueSegment::Field(Arc::clone(&dc)),
-                        ),
-                        IssueSegment::Variant(Arc::clone(&variant.tag)),
-                    )
-                })
             },
             move |value: &T, context| {
                 let active = super::parse_context::policy(context, policy);
@@ -260,54 +222,150 @@ impl<T: Send + 'static> PreparedTaggedEnumBuilder<T> {
         );
         let codec = if has_validator {
             codec.with_context_type_validator(move |value, context| {
-                let mut matched = valid.iter().filter(|v| (v.matches)(value));
-                let variant = matched
-                    .next()
-                    .ok_or_else(|| SchemaIssue::new(SchemaIssueKind::InvalidTag))?;
-                if matched.next().is_some() {
-                    return Err(SchemaIssue::new(SchemaIssueKind::InvalidDefinition));
-                }
-                let child = super::parse_context::descend(context)?;
-                variant
-                    .validate
-                    .as_ref()
-                    .ok_or_else(|| SchemaIssue::new(SchemaIssueKind::MissingValidator))?(
-                    value,
-                    child.as_ref(),
-                )
-                .map_err(|issue| {
-                    super::prepared_issue_at(
-                        context,
-                        issue,
-                        IssueSegment::Variant(Arc::clone(&variant.tag)),
-                    )
-                })
+                validate_prepared_variant(value, context, &valid)
             })
         } else {
             codec
         };
         Ok(if has_writer {
             codec.with_writer(move |value, writer| {
-                let mut matched = write.iter().filter(|v| (v.matches)(value));
-                let variant = matched
-                    .next()
-                    .ok_or_else(|| SchemaIssue::new(SchemaIssueKind::InvalidTag))?;
-                if matched.next().is_some() {
-                    return Err(SchemaIssue::new(SchemaIssueKind::InvalidDefinition));
-                }
-                let write = variant
-                    .writer
-                    .as_ref()
-                    .ok_or_else(|| SchemaIssue::new(SchemaIssueKind::InvalidDefinition))?;
-                writer.begin_object()?;
-                writer.property(&wt)?;
-                writer.string(&variant.tag)?;
-                writer.property(&wc)?;
-                write(value, writer)?;
-                writer.end_object()
+                write_prepared_variant(value, writer, &write, (&wt, &wc))
             })
         } else {
             codec
         })
     }
+}
+
+/// Selects the declared tag and decodes only its managed payload through the matching typed variant codec.
+fn decode_prepared_variant<T: Send + 'static>(
+    input: &SharedPreparedJsonValue,
+    context: Option<&ParseContext>,
+    policy: ParsePolicy,
+    validation: &PreparedJsonValidationPool,
+    decode_output: &PreparedJsonParserPool,
+    dec: &[Variant<T>],
+    fields: (&Arc<str>, &Arc<str>),
+) -> Result<T, SchemaIssue> {
+    let (dt, dc) = fields;
+    let mut active = super::parse_context::policy(context, policy);
+    active.unknown_fields = policy.unknown_fields;
+    validation.check_parse_limits(input, &active.limits)?;
+    let root = input.view();
+    if !matches!(root.kind(), Some(PreparedJsonKind::Object)) {
+        return Err(SchemaIssue::new(SchemaIssueKind::TypeMismatch {
+            expected: ValueKind::Record,
+            actual: super::json_codec::prepared_value_kind(input)?,
+        }));
+    }
+    if active.unknown_fields == UnknownFields::Reject {
+        let mut cursor = root.first_child();
+        while let Some(item) = cursor {
+            let key = item
+                .property_name()
+                .ok_or_else(|| SchemaIssue::new(SchemaIssueKind::InvalidDefinition))?;
+            if key != dt.as_ref() && key != dc.as_ref() {
+                return Err(super::prepared_unknown_field(
+                    context,
+                    decode_output.issue_memory(),
+                    key,
+                ));
+            }
+            cursor = item.next_sibling();
+        }
+    }
+    let tag_value = root
+        .get(dt)
+        .ok_or_else(|| SchemaIssue::new(SchemaIssueKind::MissingField(Arc::clone(dt))))?;
+    let tag = tag_value.as_str().ok_or_else(|| {
+        match super::json_codec::prepared_view_kind(tag_value) {
+            Ok(actual) => super::prepared_issue_at(
+                context,
+                SchemaIssue::new(SchemaIssueKind::TypeMismatch {
+                    expected: ValueKind::String,
+                    actual,
+                }),
+                IssueSegment::Field(Arc::clone(dt)),
+            ),
+            Err(issue) => issue,
+        }
+    })?;
+    let variant = dec.iter().find(|v| v.tag.as_ref() == tag).ok_or_else(|| {
+        super::prepared_issue_at(
+            context,
+            SchemaIssue::new(SchemaIssueKind::InvalidTag),
+            IssueSegment::Field(Arc::clone(dt)),
+        )
+    })?;
+    let payload = input
+        .try_get(dc)
+        .map_err(|e| SchemaIssue::new(SchemaIssueKind::Memory(e)))?
+        .ok_or_else(|| SchemaIssue::new(SchemaIssueKind::MissingField(Arc::clone(dc))))?;
+    (variant.decode)(
+        &payload,
+        super::parse_context::child(context, IssueSegment::Field(Arc::clone(dc)))?.as_ref(),
+    )
+    .map_err(|issue| {
+        super::prepared_issue_at(
+            context,
+            super::prepared_issue_at(context, issue, IssueSegment::Field(Arc::clone(dc))),
+            IssueSegment::Variant(Arc::clone(&variant.tag)),
+        )
+    })
+}
+
+/// Writes discriminator and selected payload through genuine direct variant witnesses.
+fn write_prepared_variant<T>(
+    value: &T,
+    writer: &mut JsonWriter,
+    variants: &[Variant<T>],
+    fields: (&Arc<str>, &Arc<str>),
+) -> Result<(), SchemaIssue> {
+    let (wt, wc) = fields;
+    let mut matched = variants.iter().filter(|v| (v.matches)(value));
+    let variant = matched
+        .next()
+        .ok_or_else(|| SchemaIssue::new(SchemaIssueKind::InvalidTag))?;
+    if matched.next().is_some() {
+        return Err(SchemaIssue::new(SchemaIssueKind::InvalidDefinition));
+    }
+    let write = variant
+        .writer
+        .as_ref()
+        .ok_or_else(|| SchemaIssue::new(SchemaIssueKind::InvalidDefinition))?;
+    writer.begin_object()?;
+    writer.property(wt)?;
+    writer.string(&variant.tag)?;
+    writer.property(wc)?;
+    write(value, writer)?;
+    writer.end_object()
+}
+
+/// Validates the selected typed variant with its independent borrowed witness.
+fn validate_prepared_variant<T>(
+    value: &T,
+    context: Option<&ParseContext>,
+    variants: &[Variant<T>],
+) -> Result<(), SchemaIssue> {
+    let mut matched = variants.iter().filter(|v| (v.matches)(value));
+    let variant = matched
+        .next()
+        .ok_or_else(|| SchemaIssue::new(SchemaIssueKind::InvalidTag))?;
+    if matched.next().is_some() {
+        return Err(SchemaIssue::new(SchemaIssueKind::InvalidDefinition));
+    }
+    let child = super::parse_context::descend(context)?;
+    variant
+        .validate
+        .as_ref()
+        .ok_or_else(|| SchemaIssue::new(SchemaIssueKind::MissingValidator))?(
+        value, child.as_ref()
+    )
+    .map_err(|issue| {
+        super::prepared_issue_at(
+            context,
+            issue,
+            IssueSegment::Variant(Arc::clone(&variant.tag)),
+        )
+    })
 }

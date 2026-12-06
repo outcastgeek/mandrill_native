@@ -12,15 +12,24 @@ use std::{
 };
 
 /// Prepared graph ownership or the selected host's native request reservation.
-pub(crate) enum TransportOrigin<E: Send + 'static, R: Send + Sync + 'static> {
+pub enum TransportOrigin<E: Send + 'static, R: Send + Sync + 'static> {
+    /// Graph result origin and optional native queue owner retained with data.
     Graph {
+        /// Leased origin that retains the reply and its terminal outcome.
         origin: LeasedRunResult<(), Reply<E, R>, E>,
+        /// Optional native queue owner retained with this origin.
         queue: Option<NativeOutput<E, R>>,
     },
-    Native(NativeOutput<E, R>),
+    /// Native request reservation retained with data.
+    Native(
+        /// Owner of the outstanding native response state.
+        NativeOutput<E, R>,
+    ),
 }
 
 impl<E: Send + 'static, R: Send + Sync + 'static> TransportOrigin<E, R> {
+    /// Retain the original execution or native reservation for a yielded data owner.
+    /// Graph ownership refusal propagates before polling the underlying body.
     fn try_retain(&self) -> Result<Self, MemoryError> {
         match self {
             Self::Graph { origin, queue } => Ok(Self::Graph {
@@ -33,28 +42,43 @@ impl<E: Send + 'static, R: Send + Sync + 'static> TransportOrigin<E, R> {
 }
 
 /// Original data is dropped before its prepared origin guard.
-pub(crate) struct RetainedData<E: Send + 'static, R: Send + Sync + 'static> {
+pub struct RetainedData<E: Send + 'static, R: Send + Sync + 'static> {
+    /// Native frame bytes, dropped before the origin guard.
     bytes: Bytes,
+    /// Independent ownership of the response origin while these bytes remain live.
     _origin: TransportOrigin<E, R>,
 }
 impl<E: Send + 'static, R: Send + Sync + 'static> Buf for RetainedData<E, R> {
+    /// Reports how many bytes remain in this frame.
     fn remaining(&self) -> usize {
         self.bytes.remaining()
     }
+    /// Borrows the unconsumed contiguous bytes of this frame.
     fn chunk(&self) -> &[u8] {
         self.bytes.chunk()
     }
+    /// Consumes bytes from the frame without releasing its origin.
     fn advance(&mut self, count: usize) {
         self.bytes.advance(count);
     }
 }
 
 #[derive(Debug)]
-pub(crate) enum PreparedBodyError {
-    Body(axum::Error),
-    Retain(MemoryError),
+/// Underlying body failure or refusal to retain the prepared response origin.
+pub enum PreparedBodyError {
+    /// Original error from the underlying native body.
+    Body(
+        /// Native error from polling the response body.
+        axum::Error,
+    ),
+    /// Prepared origin could not be retained for a data frame.
+    Retain(
+        /// Error from retaining prepared body state.
+        MemoryError,
+    ),
 }
 impl fmt::Display for PreparedBodyError {
+    /// Formats the failure with its transport operation.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Body(error) => write!(f, "response body: {error}"),
@@ -63,6 +87,7 @@ impl fmt::Display for PreparedBodyError {
     }
 }
 impl std::error::Error for PreparedBodyError {
+    /// Returns the originating body or retention error.
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Body(error) => Some(error),
@@ -72,15 +97,19 @@ impl std::error::Error for PreparedBodyError {
 }
 
 /// Outer data adapter. A yielded data buffer independently retains the origin.
-pub(crate) struct PreparedTransportBody<E: Send + 'static, R: Send + Sync + 'static> {
+pub struct PreparedTransportBody<E: Send + 'static, R: Send + Sync + 'static> {
+    /// Uncollected native response body polled by the transport.
     body: Body,
+    /// Origin from which individual data frames acquire ownership.
     origin: TransportOrigin<E, R>,
+    /// Whether an origin-retention failure has ended frame production.
     failed: bool,
 }
 // Body is Unpin and the origin is an indirect lease, not a pinned payload.
 impl<E: Send + 'static, R: Send + Sync + 'static> Unpin for PreparedTransportBody<E, R> {}
 impl<E: Send + 'static, R: Send + Sync + 'static> PreparedTransportBody<E, R> {
-    pub(crate) fn new(body: Body, origin: TransportOrigin<E, R>) -> Self {
+    /// Wrap an existing body and its origin without polling or collecting data.
+    pub(crate) const fn new(body: Body, origin: TransportOrigin<E, R>) -> Self {
         Self {
             body,
             origin,
@@ -89,8 +118,11 @@ impl<E: Send + 'static, R: Send + Sync + 'static> PreparedTransportBody<E, R> {
     }
 }
 impl<E: Send + 'static, R: Send + Sync + 'static> HttpBody for PreparedTransportBody<E, R> {
+    /// Data frame carrying its own origin guard.
     type Data = RetainedData<E, R>;
+    /// Underlying body error or refusal to retain a data origin.
     type Error = PreparedBodyError;
+    /// Acquires origin ownership before polling for the next frame.
     fn poll_frame(
         self: Pin<&mut Self>,
         cx: &mut Context<'_>,
@@ -127,36 +159,58 @@ impl<E: Send + 'static, R: Send + Sync + 'static> HttpBody for PreparedTransport
             }
         }
     }
+    /// Reports whether retention failed or the underlying body ended.
     fn is_end_stream(&self) -> bool {
         self.failed || self.body.is_end_stream()
     }
+    /// Returns the underlying body's byte size estimate.
     fn size_hint(&self) -> SizeHint {
         self.body.size_hint()
     }
 }
 
 /// Outermost response body, selected only after native response transforms.
-pub(crate) enum TransportBody<E: Send + 'static, R: Send + Sync + 'static> {
-    Ordinary(Body),
-    Prepared(PreparedTransportBody<E, R>),
+pub enum TransportBody<E: Send + 'static, R: Send + Sync + 'static> {
+    /// Ordinary native body or bytes without prepared origin retention.
+    Ordinary(
+        /// Owned native response body.
+        Body,
+    ),
+    /// Body or bytes retaining their selected prepared origin.
+    Prepared(
+        /// Prepared transport body retaining its selected origin.
+        PreparedTransportBody<E, R>,
+    ),
 }
-pub(crate) enum TransportData<E: Send + 'static, R: Send + Sync + 'static> {
-    Ordinary(Bytes),
-    Prepared(RetainedData<E, R>),
+/// Native bytes or bytes retaining their independent prepared execution origin.
+pub enum TransportData<E: Send + 'static, R: Send + Sync + 'static> {
+    /// Ordinary native body or bytes without prepared origin retention.
+    Ordinary(
+        /// Owned native frame bytes.
+        Bytes,
+    ),
+    /// Body or bytes retaining their selected prepared origin.
+    Prepared(
+        /// Frame bytes retaining their prepared transport owner.
+        RetainedData<E, R>,
+    ),
 }
 impl<E: Send + 'static, R: Send + Sync + 'static> Buf for TransportData<E, R> {
+    /// Returns the unread byte count for the selected data variant.
     fn remaining(&self) -> usize {
         match self {
             Self::Ordinary(data) => data.remaining(),
             Self::Prepared(data) => data.remaining(),
         }
     }
+    /// Borrows the next contiguous bytes of the selected data variant.
     fn chunk(&self) -> &[u8] {
         match self {
             Self::Ordinary(data) => data.chunk(),
             Self::Prepared(data) => data.chunk(),
         }
     }
+    /// Advances the cursor of the selected data variant.
     fn advance(&mut self, count: usize) {
         match self {
             Self::Ordinary(data) => data.advance(count),
@@ -166,8 +220,11 @@ impl<E: Send + 'static, R: Send + Sync + 'static> Buf for TransportData<E, R> {
 }
 impl<E: Send + 'static, R: Send + Sync + 'static> Unpin for TransportBody<E, R> {}
 impl<E: Send + 'static, R: Send + Sync + 'static> HttpBody for TransportBody<E, R> {
+    /// Native frame bytes with optional prepared-origin ownership.
     type Data = TransportData<E, R>;
+    /// Errors from native bodies and prepared origin retention.
     type Error = PreparedBodyError;
+    /// Polls the selected body and preserves any prepared ownership through frame conversion.
     fn poll_frame(
         self: Pin<&mut Self>,
         cx: &mut Context<'_>,
@@ -185,12 +242,14 @@ impl<E: Send + 'static, R: Send + Sync + 'static> HttpBody for TransportBody<E, 
             }),
         }
     }
+    /// Reports stream completion for the selected body.
     fn is_end_stream(&self) -> bool {
         match self {
             Self::Ordinary(body) => body.is_end_stream(),
             Self::Prepared(body) => body.is_end_stream(),
         }
     }
+    /// Returns the byte size estimate for the selected body.
     fn size_hint(&self) -> SizeHint {
         match self {
             Self::Ordinary(body) => body.size_hint(),

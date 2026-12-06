@@ -1,3 +1,5 @@
+//! Neomorphic heading markup built on the unstyled component contracts.
+
 #![allow(non_snake_case)]
 #![allow(clippy::needless_pass_by_value)]
 
@@ -8,6 +10,7 @@ use maud::Markup;
 
 pub use base::{H1, H2, H3, H4, H5, H6, HeadingProps, PageTitle, SectionTitle, SubsectionTitle};
 
+/// Registry entries identifying the renderers exported by this module.
 pub const COMPONENTS: &[ComponentInfo] = &[
     ComponentInfo {
         family: "neomorphism",
@@ -72,6 +75,7 @@ pub const COMPONENTS: &[ComponentInfo] = &[
 ];
 
 #[must_use]
+/// Clones the base properties and merges component classes with the caller's classes.
 fn addNeomorphClasses(props: &HeadingProps) -> HeadingProps {
     let mut props = props.clone();
     let neomorph_class = if props.gradient {
@@ -84,12 +88,14 @@ fn addNeomorphClasses(props: &HeadingProps) -> HeadingProps {
 }
 
 #[must_use]
+/// Renders `Heading` using the base markup with this family's styling applied.
 pub fn Heading(props: &HeadingProps, children: Markup) -> Markup {
     let neo_props = addNeomorphClasses(props);
     base::Heading(&neo_props, children)
 }
 
 #[must_use]
+/// Renders `Heading` using the base markup with this family's styling applied.
 pub fn NeomorphicHeroTitle(gradient: bool, children: Markup) -> Markup {
     base::Heading(
         &HeadingProps::default()
@@ -104,6 +110,7 @@ pub fn NeomorphicHeroTitle(gradient: bool, children: Markup) -> Markup {
 }
 
 #[must_use]
+/// Renders `Heading` using the base markup with this family's styling applied.
 pub fn NeomorphicCardTitle(level: i32, size: &'static str, children: Markup) -> Markup {
     base::Heading(
         &HeadingProps::default()
@@ -116,9 +123,11 @@ pub fn NeomorphicCardTitle(level: i32, size: &'static str, children: Markup) -> 
 }
 
 #[cfg(test)]
+/// Rendering and property contract checks for this module.
 mod tests {
     use super::*;
     use maud::html;
+    /// Asserts no placeholder markers in rendered HTML, reporting the output on failure.
     fn assert_no_placeholder_markers(html: &str) {
         assert!(
             !html.contains("data-family="),
@@ -135,6 +144,7 @@ mod tests {
     }
 
     #[test]
+    /// Verifies registry matches neomorphism source components.
     fn registry_matches_neomorphism_source_components() {
         assert_eq!(COMPONENTS.len(), 12);
         assert!(COMPONENTS.iter().all(|component| component.family == "neomorphism" && component.module == "heading"));
@@ -177,6 +187,7 @@ mod tests {
     }
 
     #[test]
+    /// Verifies neomorphism only components render html without generated stub markers.
     fn neomorphism_only_components_render_html_without_generated_stub_markers() {
         let html = NeomorphicHeroTitle(true, html! { "Hero" }).into_string();
         assert_no_placeholder_markers(&html);
@@ -191,6 +202,7 @@ mod tests {
     }
 
     #[test]
+    /// Verifies heading helper adds shadow only for gradients.
     fn heading_helper_adds_shadow_only_for_gradients() {
         let plain = addNeomorphClasses(&HeadingProps::default().with_class("custom"));
         assert_eq!(plain.class, "custom");

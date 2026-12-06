@@ -23,6 +23,9 @@ impl EventGroupId {
     ///
     /// # Returns
     /// Type: `Result<Self, EventIdentityError>`.
+    ///
+    /// # Errors
+    /// Returns `EventIdentityError::Empty` when the supplied stable identity is empty.
     pub fn new(value: impl Into<Arc<str>>) -> Result<Self, EventIdentityError> {
         let value = value.into();
         if value.trim().is_empty() {
@@ -53,6 +56,9 @@ impl EventTag {
     ///
     /// # Returns
     /// Type: `Result<Self, EventIdentityError>`.
+    ///
+    /// # Errors
+    /// Returns `EventIdentityError::Empty` when the supplied stable identity is empty.
     pub fn new(value: impl Into<Arc<str>>) -> Result<Self, EventIdentityError> {
         let value = value.into();
         if value.trim().is_empty() {
@@ -74,7 +80,7 @@ impl EventTag {
 macro_rules! event_key {
     ($name:ident) => {
         #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-        /// Stable EventLog identity encoded as validated, namespaced bytes.
+        /// Stable `EventLog` identity encoded as validated, namespaced bytes.
         pub struct $name(Arc<[u8]>);
         impl $name {
             #[must_use]

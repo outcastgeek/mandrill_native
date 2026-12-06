@@ -175,7 +175,7 @@ pub struct SEOPropsOptions {
 ///
 /// The reusable base is supplied separately to [`collection_seo_props_in_place`];
 /// this value carries only the collection's facts.
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct CollectionSEOPropsInput {
     /// The collection title.
     pub title: String,
@@ -195,7 +195,7 @@ pub struct CollectionSEOPropsInput {
 ///
 /// The reusable base is supplied separately to [`structured_seo_props_in_place`];
 /// this value carries only the page's facts.
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct StructuredSEOPropsInput {
     /// The page title.
     pub title: String,
@@ -261,10 +261,10 @@ pub struct ResourceSEOPropsOptions<Rendering> {
 /// collections are moved from the input into the props, so they are detached from the
 /// input value.
 #[must_use]
-pub fn structured_seo_props_in_place<'a>(
-    props: &'a mut SEOProps,
+pub fn structured_seo_props_in_place(
+    props: &mut SEOProps,
     input: StructuredSEOPropsInput,
-) -> &'a mut SEOProps {
+) -> &mut SEOProps {
     props.title = input.title;
     props.description = input.description;
     props.url = input.url;
@@ -297,10 +297,10 @@ pub fn structured_seo_props(input: StructuredSEOPropsInput) -> SEOProps {
 /// the hreflang collection is moved from the input into the props, and every base field
 /// the input does not describe keeps its current value.
 #[must_use]
-pub fn collection_seo_props_in_place<'a>(
-    props: &'a mut SEOProps,
+pub fn collection_seo_props_in_place(
+    props: &mut SEOProps,
     input: CollectionSEOPropsInput,
-) -> &'a mut SEOProps {
+) -> &mut SEOProps {
     let jsonld_blocks = collection_list_json_ld_blocks(
         &input.title,
         &input.description,
@@ -392,7 +392,11 @@ fn resource_filtered_seo_filter_text(
             continue;
         }
         let label = labels.get(key).map_or("", |label| label.trim());
-        let value_text = values.iter().map(|value| crate::byte_text::encoding_text(value.as_bytes())).collect::<Vec<_>>().join(", ");
+        let value_text = values
+            .iter()
+            .map(|value| crate::byte_text::encoding_text(value.as_bytes()))
+            .collect::<Vec<_>>()
+            .join(", ");
         if label.is_empty() {
             parts.push(value_text);
         } else {
@@ -403,8 +407,8 @@ fn resource_filtered_seo_filter_text(
 }
 
 /// Format the two supplied strings through the shared percent-format boundary.
-fn format_filtered_pattern(pattern:&str,base:&str,filter_text:&str)->String {
-    crate::text_format::format_strings(pattern,&[base,filter_text])
+fn format_filtered_pattern(pattern: &str, base: &str, filter_text: &str) -> String {
+    crate::text_format::format_strings(pattern, &[base, filter_text])
 }
 
 /// Build the filtered-list canonical URL.
@@ -451,11 +455,7 @@ pub fn resource_filtered_hreflangs(
             continue;
         }
         let path_lang = if lang == "x-default" { "en" } else { lang };
-        let path = format!(
-            "/{}{}",
-            path_lang.trim_matches('/'),
-            path_without_lang
-        );
+        let path = format!("/{}{}", path_lang.trim_matches('/'), path_without_lang);
         hreflangs.push(Hreflang {
             lang: lang.to_owned(),
             url: format!("{base_url}{}", resource_url_with_query(&path, &values)),
@@ -478,11 +478,11 @@ pub fn resource_filtered_query_values(
     let mut values = QueryValues::new();
     let search = query.search.trim();
     if !search.is_empty() {
-        values.insert(SEARCH_QUERY_PARAM.into(), vec![search.to_owned()]);
+        values.insert(SEARCH_QUERY_PARAM.into(), vec![search]);
     }
     let sort = query.sort.trim();
     if !sort.is_empty() {
-        values.insert(SORT_QUERY_PARAM.into(), vec![sort.to_owned()]);
+        values.insert(SORT_QUERY_PARAM.into(), vec![sort]);
     }
     for definition in filter_definitions {
         let param = filter_query_param(definition);
@@ -490,13 +490,13 @@ pub fn resource_filtered_query_values(
             RESOURCE_FILTER_SEARCH => {
                 let search = query.search.trim();
                 if !search.is_empty() {
-                    values.insert(param.into(), vec![search.to_owned()]);
+                    values.insert(param.into(), vec![search]);
                 }
             }
             RESOURCE_FILTER_SORT => {
                 let sort = query.sort.trim();
                 if !sort.is_empty() {
-                    values.insert(param.into(), vec![sort.to_owned()]);
+                    values.insert(param.into(), vec![sort]);
                 }
             }
             _ => {
@@ -517,7 +517,7 @@ pub fn resource_filtered_query_values(
                 let value = query.filter_value(&definition.key);
                 let value = value.trim();
                 if !value.is_empty() {
-                    values.insert(param.into(), vec![value.to_owned()]);
+                    values.insert(param.into(), vec![value]);
                 }
             }
         }
@@ -553,15 +553,19 @@ pub fn seo_props_from_view_model(
         props.site_name = site_name(request);
     }
     if !vm.indexable {
-        props.robots = "noindex,follow".to_owned();
+        "noindex,follow".clone_into(&mut props.robots);
     }
-    if !vm.canonical_route.is_empty() {
-        if let Some(build) = options.canonical_url_for_path.as_ref() {
-            props.url = build(request, &vm.canonical_route);
-        }
+    if !vm.canonical_route.is_empty()
+        && let Some(build) = options.canonical_url_for_path.as_ref()
+    {
+        props.url = build(request, &vm.canonical_route);
     }
     props
 }
+
+type SeoPageQuery<'a, Query> = dyn Fn(&Request, &ResourceKind) -> Query + 'a;
+type SeoPageRenderer<'a, Query, Page, RenderError> =
+    dyn Fn(&Request, &ResourceKind, Query) -> Result<Option<Page>, RenderError> + 'a;
 
 /// Project a page value into SEO props through the supplied query/render/view
 /// callbacks.
@@ -575,8 +579,8 @@ pub fn resource_seo_props<Query, Page, RenderError>(
     request: &Request,
     kind: &ResourceKind,
     options: &SEOPropsOptions,
-    query: Option<&dyn Fn(&Request, &ResourceKind) -> Query>,
-    render: Option<&dyn Fn(&Request, &ResourceKind, Query) -> Result<Option<Page>, RenderError>>,
+    query: Option<&SeoPageQuery<'_, Query>>,
+    render: Option<&SeoPageRenderer<'_, Query, Page, RenderError>>,
     view: &dyn Fn(&Page) -> Option<SEOVM>,
 ) -> SEOProps {
     let (Some(query), Some(render)) = (query, render) else {
@@ -594,17 +598,47 @@ pub fn resource_seo_props<Query, Page, RenderError>(
 
 /// Direct transport facts supplied by the native host as a request extension.
 /// URI schemes and forwarded headers do not identify a direct TLS connection.
-#[derive(Clone,Copy,Debug,Default,Eq,PartialEq)]
-pub struct SEORequestOrigin { pub direct_tls:bool }
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct SEORequestOrigin {
+    /// Whether the native host received the request over a direct TLS connection.
+    pub direct_tls: bool,
+}
 
 /// Direct TLS takes precedence; an insecure connection may use the forwarded protocol.
-fn request_base_url(request:Option<&Request>)->String {
-    let Some(request)=request else{return String::new()};
-    let host=request.uri().authority().filter(|a|!a.as_str().is_empty()).map(|a|a.as_str().to_owned())
-        .unwrap_or_else(||request.headers().get(HOST).map(|h|crate::byte_text::encoding_text(h.as_bytes())).unwrap_or_default());
-    let direct_tls=request.with_extensions(|extensions|extensions.get::<SEORequestOrigin>().is_some_and(|origin|origin.direct_tls));
-    let scheme=if direct_tls {"https"} else {
-        match request.headers().get("x-forwarded-proto").and_then(|h|h.to_str().ok()).map(str::trim){Some("https")=>"https",_=>"http"}
+fn request_base_url(request: Option<&Request>) -> String {
+    let Some(request) = request else {
+        return String::new();
+    };
+    let host = request
+        .uri()
+        .authority()
+        .filter(|a| !a.as_str().is_empty())
+        .map_or_else(
+            || {
+                request
+                    .headers()
+                    .get(HOST)
+                    .map_or_default(|h| crate::byte_text::encoding_text(h.as_bytes()))
+            },
+            |a| a.as_str().to_owned(),
+        );
+    let direct_tls = request.with_extensions(|extensions| {
+        extensions
+            .get::<SEORequestOrigin>()
+            .is_some_and(|origin| origin.direct_tls)
+    });
+    let scheme = if direct_tls {
+        "https"
+    } else {
+        match request
+            .headers()
+            .get("x-forwarded-proto")
+            .and_then(|h| h.to_str().ok())
+            .map(str::trim)
+        {
+            Some("https") => "https",
+            _ => "http",
+        }
     };
     format!("{scheme}://{host}")
 }

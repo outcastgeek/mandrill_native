@@ -7,6 +7,7 @@ use super::{
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
+/// Internal checked-builder sealing or versioned wire-tag definitions for this schema module.
 mod sealed {
     /// Seals record-field lists to checked builder states.
     pub trait Sealed {}
@@ -15,7 +16,7 @@ mod sealed {
 }
 
 /// A typed list of fields. Construction is sealed; consumers extend it only
-/// through RecordBuilder::field/optional, which bind codecs to real getters.
+/// through `RecordBuilder::field/optional`, which bind codecs to real getters.
 pub trait RecordFields<T>: sealed::Sealed + Send + Sync + 'static {
     /// Typed values accumulated by the record builder.
     type Values: Send + 'static;
@@ -31,6 +32,9 @@ pub trait RecordFields<T>: sealed::Sealed + Send + Sync + 'static {
         context: Option<&super::ParseContext>,
     ) -> Option<Self::Values>;
     /// Borrow fields from T and append their encoded values, forwarding context and omission rules; schema failures retain field paths.
+    ///
+    /// # Errors
+    /// Returns a field encoding, omission/default validation, or active context issue.
     fn encode(
         &self,
         value: &T,
@@ -38,15 +42,24 @@ pub trait RecordFields<T>: sealed::Sealed + Send + Sync + 'static {
         context: Option<&super::ParseContext>,
     ) -> Result<(), SchemaIssue>;
     /// Append checked field metadata used to prepare the record AST.
+    ///
+    /// # Errors
+    /// Returns a field metadata/default validation or schema construction issue.
     fn properties(&self, output: &mut Vec<SchemaProperty>) -> Result<(), SchemaIssue>;
     /// Whether all fields have independent borrowed validators; encoder fallback does not qualify.
     fn validator_available(&self) -> bool;
     /// Validate borrowed fields using independent witnesses and the active context without constructing encoded values.
+    ///
+    /// # Errors
+    /// Returns a missing-validator, field validation, or active context issue.
     fn validate(&self, value: &T, context: Option<&super::ParseContext>)
     -> Result<(), SchemaIssue>;
     /// Whether all fields supply genuine direct JSON writer witnesses.
     fn writer_available(&self) -> bool;
     /// Append non-omitted properties to the caller's open object using child writer witnesses; leave the surrounding container open.
+    ///
+    /// # Errors
+    /// Returns a missing-writer, field writing, output limit, or active context issue.
     fn write(&self, value: &T, writer: &mut super::JsonWriter) -> Result<(), SchemaIssue>;
 }
 
@@ -92,16 +105,20 @@ impl<T> RecordFields<T> for RecordNil {
     fn validator_available(&self) -> bool {
         true
     }
+    /// Checks borrowed typed values through independent validators without synthesizing encoded output.
     fn validate(&self, _: &T, _: Option<&super::ParseContext>) -> Result<(), SchemaIssue> {
         Ok(())
     }
+    /// Reports whether all required child fields provide genuine direct JSON writer witnesses.
     fn writer_available(&self) -> bool {
         true
     }
+    /// Writes the typed value through genuine direct witnesses using the caller's existing writer ownership.
     fn write(&self, _: &T, _: &mut super::JsonWriter) -> Result<(), SchemaIssue> {
         Ok(())
     }
 
+    /// Appends checked encoded field metadata and independently validated defaults in declaration order.
     fn properties(&self, _: &mut Vec<SchemaProperty>) -> Result<(), SchemaIssue> {
         Ok(())
     }
@@ -131,12 +148,19 @@ type Omit<F> = Arc<dyn Fn(&F) -> bool + Send + Sync>;
 /// - `F`: Callback or field-definition type.
 /// - `Rest`: Remaining typed record fields.
 pub struct RecordField<T, F, Rest> {
+    /// Encoded field/property name used for selection, omission, and diagnostic paths.
     name: Arc<str>,
+    /// Retained typed child codec invoked after local admission and shape checks.
     codec: PureCodec<F, JsonValue>,
+    /// Borrowed accessor bound to the actual typed field, preserving the parent value's lifetime.
     getter: Getter<T, F>,
+    /// Selected missing-field behavior, including optional/default construction.
     missing: Option<Missing<F>>,
+    /// Caller predicate selecting fields to omit from encoded output.
     omit: Option<Omit<F>>,
+    /// Optional independently validated encoded default retained in schema metadata.
     pure_default: Option<Arc<JsonValue>>,
+    /// Remaining typed record-field list, preserving declaration order.
     rest: Rest,
 }
 
@@ -148,6 +172,7 @@ impl<T: 'static, F: Send + 'static, Rest: RecordFields<T>> RecordFields<T>
     fn validator_available(&self) -> bool {
         self.codec.has_type_validator() && self.rest.validator_available()
     }
+    /// Checks borrowed typed values through independent validators without synthesizing encoded output.
     fn validate(
         &self,
         value: &T,
@@ -182,32 +207,42 @@ impl<T: 'static, F: Send + 'static, Rest: RecordFields<T>> RecordFields<T>
         issues: &mut Vec<SchemaIssue>,
         context: Option<&super::ParseContext>,
     ) -> Option<Self::Values> {
-        let field = match object.get(self.name.as_ref()) {
-            Some(encoded) => super::parse_context::child(
-                context,
-                super::IssueSegment::Field(Arc::clone(&self.name)),
+        let field = object
+            .get(self.name.as_ref())
+            .map_or_else(
+                || {
+                    self.missing.as_ref().map_or_else(
+                        || {
+                            Err(SchemaIssue::new(SchemaIssueKind::MissingField(Arc::clone(
+                                &self.name,
+                            ))))
+                        },
+                        |factory| {
+                            let value = factory();
+                            if self.pure_default.is_some() {
+                                super::parse_context::child(
+                                    context,
+                                    super::IssueSegment::Field(Arc::clone(&self.name)),
+                                )
+                                .and_then(|child| {
+                                    self.codec.validate_in_ref(&value, child.as_ref())
+                                })
+                                .map(|()| value)
+                            } else {
+                                Ok(value)
+                            }
+                        },
+                    )
+                },
+                |encoded| {
+                    super::parse_context::child(
+                        context,
+                        super::IssueSegment::Field(Arc::clone(&self.name)),
+                    )
+                    .and_then(|child| self.codec.decode_in_ref(encoded, child.as_ref()))
+                },
             )
-            .and_then(|child| self.codec.decode_in_ref(encoded, child.as_ref())),
-            None => match &self.missing {
-                Some(factory) => {
-                    let value = factory();
-                    if self.pure_default.is_some() {
-                        super::parse_context::child(
-                            context,
-                            super::IssueSegment::Field(Arc::clone(&self.name)),
-                        )
-                        .and_then(|child| self.codec.validate_in_ref(&value, child.as_ref()))
-                        .map(|()| value)
-                    } else {
-                        Ok(value)
-                    }
-                }
-                None => Err(SchemaIssue::new(SchemaIssueKind::MissingField(Arc::clone(
-                    &self.name,
-                )))),
-            },
-        }
-        .map_err(|issue| issue.at(super::IssueSegment::Field(Arc::clone(&self.name))));
+            .map_err(|issue| issue.at(super::IssueSegment::Field(Arc::clone(&self.name))));
         let field = match field {
             Ok(value) => Some(value),
             Err(issue) => {
@@ -273,6 +308,7 @@ impl<T: 'static, F: Send + 'static, Rest: RecordFields<T>> RecordFields<T>
     fn writer_available(&self) -> bool {
         self.codec.has_writer() && self.rest.writer_available()
     }
+    /// Writes the typed value through genuine direct witnesses using the caller's existing writer ownership.
     fn write(&self, value: &T, writer: &mut super::JsonWriter) -> Result<(), SchemaIssue> {
         let field = (self.getter)(value);
         if !self.omit.as_ref().is_some_and(|omit| omit(field)) {
@@ -284,6 +320,7 @@ impl<T: 'static, F: Send + 'static, Rest: RecordFields<T>> RecordFields<T>
         self.rest.write(value, writer)
     }
 
+    /// Appends checked encoded field metadata and independently validated defaults in declaration order.
     fn properties(&self, output: &mut Vec<SchemaProperty>) -> Result<(), SchemaIssue> {
         output.push(SchemaProperty::new(
             Arc::clone(&self.name),
@@ -295,14 +332,16 @@ impl<T: 'static, F: Send + 'static, Rest: RecordFields<T>> RecordFields<T>
     }
 }
 
-/// Each added field changes Fields::Values. Finish requires a constructor for
+/// Each added field changes `Fields::Values`. Finish requires a constructor for
 /// exactly those values, so an incomplete definition cannot become a codec.
 ///
 /// # Type parameters
 /// - `T`: Value or item type.
 /// - `Fields`: Typed list of record fields.
 pub struct RecordBuilder<T, Fields = RecordNil> {
+    /// Retained object fields or typed field definitions in the selected representation order.
     fields: Fields,
+    /// Checked typed field list used to construct and validate the application record.
     record: std::marker::PhantomData<fn() -> T>,
 }
 
@@ -455,6 +494,9 @@ impl<T: Send + 'static, Fields: RecordFields<T>> RecordBuilder<T, Fields> {
     /// policy and receive one field path; resource exhaustion stops further callbacks.
     /// Defaults need independent validators. Typed validation and direct writing exist
     /// only when every field has the corresponding genuine witness.
+    ///
+    /// # Errors
+    /// Returns a field metadata/default issue, invalid record definition, or schema preparation limit issue.
     pub fn finish(
         self,
         policy: ParsePolicy,

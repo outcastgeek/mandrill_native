@@ -43,9 +43,12 @@
 //! This owner produces no HTML: the mutation-result redirect reuses the routing and
 //! access redirect responses.
 
+/// The W7 resource mutation progression.
 mod execution;
+/// Relation mutation (workflow W21).
 mod relation;
 pub use relation::*;
+/// The resource mutation redirect workflow.
 mod redirect;
 
 pub use self::execution::{
@@ -54,7 +57,7 @@ pub use self::execution::{
     execute_resource_mutation_with_before, execute_resource_mutation_with_recovery,
 };
 pub use self::redirect::{
-    MutationRedirectOutcome, ResourceMutationRedirectOptions, handle_resource_mutation_redirect,
+    ResourceMutationRedirect, ResourceMutationRedirectOptions, handle_resource_mutation_redirect,
 };
 
 pub(crate) use execution::execute_with_optional_commands;

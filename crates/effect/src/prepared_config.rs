@@ -10,6 +10,8 @@ pub trait PreparedConfigStore: Send + Sync + 'static {
     /// Provider-specific lookup failure.
     type Error: Send + 'static;
     /// Retain the complete prepared value for this path, if present.
+    /// # Errors
+    /// Returns the selected store's lookup or retained-value ownership error.
     fn try_get(&self, path: &ConfigPath) -> Result<Option<SharedPreparedJsonValue>, Self::Error>;
 }
 /// Select a prepared configuration store through the original environment.
@@ -69,6 +71,7 @@ impl Entry {
                 })
     }
 }
+type ConfigStateSlot = SharedSlot<'static, Mutex<State>>;
 /// A fixed-entry source that retains each complete prepared document owner.
 #[derive(crate::EffectEnvironment)]
 #[effect_environment(
@@ -76,10 +79,12 @@ impl Entry {
     prepared_config_store(provider = Self, get = self),
 )]
 pub struct PreparedMemoryConfigSource {
-    state: Option<SharedSlot<'static, Mutex<State>>>,
+    state: std::mem::DropGuard<ConfigStateSlot, fn(ConfigStateSlot)>,
 }
 impl PreparedMemoryConfigCapacity {
     /// Count actual region payload; no native Arc headers or allocator overhead are included.
+    /// # Errors
+    /// Returns layout or arithmetic overflow errors for unrepresentable entry, segment or key capacities.
     pub fn demand(self) -> Result<PreparedMemoryConfigDemand, MemoryError> {
         let entries = std::alloc::Layout::array::<Entry>(self.entries)
             .map_err(|_| MemoryError::InvalidLayout)?;
@@ -101,6 +106,8 @@ impl PreparedMemoryConfigCapacity {
 }
 impl PreparedMemoryConfigSource {
     /// Prepare fixed entries and their actual region-backed key buffers.
+    /// # Errors
+    /// Returns invalid demand or actual regional entry, key-buffer or state-pool preparation errors.
     pub fn prepare(
         memory: &PreparedMemory<'static>,
         region: RegionId,
@@ -124,23 +131,24 @@ impl PreparedMemoryConfigSource {
             Ok(Mutex::new(State { entries }))
         })?;
         Ok(Self {
-            state: Some(slots.checkout()?.share()),
+            state: guard_config_state(slots.checkout()?.share()),
         })
     }
-    #[allow(clippy::expect_used)] // Live source handles retain this state until Drop.
-    fn state(&self) -> &SharedSlot<'static, Mutex<State>> {
-        self.state
-            .as_ref()
-            .expect("live prepared configuration source")
+    fn state(&self) -> &ConfigStateSlot {
+        &self.state
     }
     /// Retain another physical owner of the same store.
+    /// # Errors
+    /// Returns actual state ownership admission refusal; the original source remains unchanged.
     pub fn try_clone(&self) -> Result<Self, MemoryError> {
         Ok(Self {
-            state: Some(self.state().try_clone()?),
+            state: guard_config_state(self.state().try_clone()?),
         })
     }
     /// Insert or replace a value; refusal returns the original value unchanged.
     #[allow(clippy::result_large_err)]
+    /// # Errors
+    /// Returns physical entry/key/segment capacity or arithmetic refusal together with the original value, before mutation.
     pub fn try_set(
         &self,
         path: &ConfigPath,
@@ -188,13 +196,12 @@ impl PreparedMemoryConfigSource {
                 value,
             ));
         }
-        let required = match path
+        let Some(required) = path
             .segments()
             .iter()
             .try_fold(0usize, |n, segment| n.checked_add(segment.len()))
-        {
-            Some(n) => n,
-            None => return Err((MemoryError::ArithmeticOverflow, value)),
+        else {
+            return Err((MemoryError::ArithmeticOverflow, value));
         };
         if required > entry.key.capacity().get() {
             return Err((
@@ -266,26 +273,27 @@ impl PreparedConfigStore for PreparedMemoryConfigSource {
             .map(Option::flatten)
     }
 }
-impl Drop for PreparedMemoryConfigSource {
-    fn drop(&mut self) {
-        if let Some(state) = self.state.take()
-            && let Some(mut state) = state.into_last()
-        {
-            loop {
-                let value = {
-                    let state = state
-                        .get_mut()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    state
-                        .entries
-                        .as_mut_slice()
-                        .iter_mut()
-                        .find_map(|entry| entry.value.take())
-                };
-                match value {
-                    Some(value) => drop(value),
-                    None => break,
-                }
+fn guard_config_state(
+    state: ConfigStateSlot,
+) -> std::mem::DropGuard<ConfigStateSlot, fn(ConfigStateSlot)> {
+    std::mem::DropGuard::new(state, retire_config_state as fn(ConfigStateSlot))
+}
+fn retire_config_state(state: ConfigStateSlot) {
+    if let Some(mut state) = state.into_last() {
+        loop {
+            let value = {
+                let state = state
+                    .get_mut()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                state
+                    .entries
+                    .as_mut_slice()
+                    .iter_mut()
+                    .find_map(|entry| entry.value.take())
+            };
+            match value {
+                Some(value) => drop(value),
+                None => break,
             }
         }
     }
@@ -323,6 +331,8 @@ impl<A: Send + 'static> PreparedConfig<A> {
     }
     /// Look up through the original environment, validate the managed representation, and decode.
     #[allow(clippy::result_large_err)] // ConfigError retains prepared schema ownership; boxing would allocate.
+    /// # Errors
+    /// Returns source lookup, missing-configuration or schema/context validation errors, retaining the selected path.
     pub fn try_load<R: HasPreparedConfigStore>(
         &self,
         environment: &R,

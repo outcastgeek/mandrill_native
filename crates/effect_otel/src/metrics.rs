@@ -1,10 +1,11 @@
 //! Bounded native instrument identities and exact portable metric adaptation.
 
+/// Prepared native span records and checked metadata redaction backing.
 mod prepared;
 
 pub use prepared::PreparedOtelMetricCapacity;
 
-use effect::memory::{PreparedMemory, RegionId};
+use effect::memory::{PreparedMemory, RegionAllocator, RegionId, RegionalOwner};
 use effect::{
     GaugeValue, MetricDescriptor, MetricLabels, MetricRecorder, MetricSample, MetricValue,
 };
@@ -31,7 +32,7 @@ pub enum OtelMetricError {
     /// Exact native representation is unavailable for this integer/duration.
     PrecisionLoss,
     /// A native instrument or policy callback panicked.
-    Native(effect::Defect),
+    Native(#[doc = "Original typed cause retained for this failure."] effect::Defect),
 }
 impl std::fmt::Display for OtelMetricError {
     /// Errors report structure without label or application payload values.
@@ -78,7 +79,7 @@ pub enum LatencyUnit {
 }
 impl LatencyUnit {
     /// UCUM spellings are protocol identities, not operational policy defaults.
-    fn unit(self) -> &'static str {
+    const fn unit(self) -> &'static str {
         match self {
             Self::Nanoseconds => "ns",
             Self::Microseconds => "us",
@@ -107,7 +108,7 @@ impl LatencyUnit {
 pub struct MetricDefinition {
     /// Native instrument numeric/kind identity.
     pub kind: NativeInstrumentKind,
-    /// Native unit; empty means explicitly dimensionless under the OTel API.
+    /// Native unit; empty means explicitly dimensionless under the `OTel` API.
     pub unit: Arc<str>,
     /// Required exact scaling when mapping a core latency descriptor.
     pub latency_unit: Option<LatencyUnit>,
@@ -135,6 +136,10 @@ pub struct MetricPolicy {
 impl MetricPolicy {
     /// Supply explicit limits, exact numeric/unit mapping and label redaction.
     #[must_use]
+    ///
+    /// # Errors
+    /// Returns provider-admission refusal or a native error if SDK meter
+    /// construction panics.
     pub fn new(
         descriptors: NonZeroUsize,
         series_per_descriptor: NonZeroUsize,
@@ -157,23 +162,23 @@ impl MetricPolicy {
 #[derive(Clone)]
 pub enum NativeInstrument {
     /// Exact unsigned monotonic observations.
-    CounterU64(Counter<u64>),
+    CounterU64(#[doc = "Native metric instrument retained after descriptor and series admission."] Counter<u64>),
     /// Native floating point monotonic observations.
-    CounterF64(Counter<f64>),
+    CounterF64(#[doc = "Native metric instrument retained after descriptor and series admission."] Counter<f64>),
     /// Native signed deltas.
-    UpDownI64(UpDownCounter<i64>),
+    UpDownI64(#[doc = "Native metric instrument retained after descriptor and series admission."] UpDownCounter<i64>),
     /// Native floating point deltas.
-    UpDownF64(UpDownCounter<f64>),
+    UpDownF64(#[doc = "Native metric instrument retained after descriptor and series admission."] UpDownCounter<f64>),
     /// Native exact signed gauge.
-    GaugeI64(Gauge<i64>),
+    GaugeI64(#[doc = "Native metric instrument retained after descriptor and series admission."] Gauge<i64>),
     /// Native exact unsigned gauge.
-    GaugeU64(Gauge<u64>),
+    GaugeU64(#[doc = "Native metric instrument retained after descriptor and series admission."] Gauge<u64>),
     /// Native floating point gauge.
-    GaugeF64(Gauge<f64>),
+    GaugeF64(#[doc = "Native metric instrument retained after descriptor and series admission."] Gauge<f64>),
     /// Native exact unsigned histogram.
-    HistogramU64(Histogram<u64>),
+    HistogramU64(#[doc = "Native metric instrument retained after descriptor and series admission."] Histogram<u64>),
     /// Native floating point histogram.
-    HistogramF64(Histogram<f64>),
+    HistogramF64(#[doc = "Native metric instrument retained after descriptor and series admission."] Histogram<f64>),
 }
 
 /// A single stable descriptor registration, including its bounded series set.
@@ -188,13 +193,28 @@ struct Entry {
     series: BTreeSet<MetricLabels>,
 }
 
+/// Region-allocated ownership of the prepared metric descriptor and series registry.
+type PreparedRegistryOwner = RegionalOwner<prepared::Registry, RegionAllocator<'static>>;
+
+/// Selected ordinary or prepared metric identity and series admission registry.
 enum Registry {
-    Ordinary(Mutex<BTreeMap<String, Entry>>),
-    Prepared(prepared::Registry),
+    /// Use the ordinary shared ownership or admission route.
+    Ordinary(#[doc = "Shared owner retaining the selected native resource or ordered failure records."] Arc<Mutex<BTreeMap<String, Entry>>>),
+    /// Use explicitly provisioned fixed storage and admission.
+    Prepared(#[doc = "Regional owner retaining prepared metric descriptor and series storage."] PreparedRegistryOwner),
+}
+
+impl Registry {
+    /// Retain another handle to the same backing, propagating refusal before publishing an alias.
+    fn try_clone(&self) -> Result<Self, effect::memory::MemoryError> {
+        Ok(match self {
+            Self::Ordinary(entries) => Self::Ordinary(Arc::clone(entries)),
+            Self::Prepared(entries) => Self::Prepared(entries.try_clone()?),
+        })
+    }
 }
 
 /// Core recorder adaptation using the official SDK meter and immutable policies.
-#[derive(Clone)]
 pub struct OtelMetricRecorder {
     /// Meter selected by the application's SDK provider and instrumentation scope.
     meter: Meter,
@@ -203,11 +223,30 @@ pub struct OtelMetricRecorder {
     /// No library-selected cardinality, numeric conversion or units.
     policy: MetricPolicy,
     /// One registry serializes name compatibility and series admission together.
-    entries: Arc<Registry>,
+    entries: Registry,
 }
 impl OtelMetricRecorder {
+    /// Retain the same registry and lifecycle before cloning native SDK handles.
+    ///
+    /// # Errors
+    /// Returns the actual memory refusal if registry or provider ownership
+    /// cannot be retained.
+    pub fn try_clone(&self) -> Result<Self, effect::memory::MemoryError> {
+        let entries = self.entries.try_clone()?;
+        let providers = self.providers.try_clone()?;
+        Ok(Self {
+            meter: self.meter.clone(),
+            providers,
+            policy: self.policy.clone(),
+            entries,
+        })
+    }
     /// Select a native meter scope without constructing a provider/exporter/runtime.
     /// Retained admission prevents a silent measurement after owned close starts.
+    ///
+    /// # Errors
+    /// Returns provider-admission refusal or a native error if SDK meter
+    /// construction panics.
     pub fn new(
         providers: crate::BorrowedProviders,
         scope: opentelemetry::InstrumentationScope,
@@ -217,12 +256,16 @@ impl OtelMetricRecorder {
             providers,
             scope,
             policy,
-            Registry::Ordinary(Mutex::new(BTreeMap::new())),
+            Registry::Ordinary(Arc::new(Mutex::new(BTreeMap::new()))),
         )
     }
 
     /// Prepare instrument identities and label series before calling the SDK meter.
     /// Native SDK instrumentation and redactor-owned inputs retain their own allocation policy.
+    ///
+    /// # Errors
+    /// Returns capacity refusal for regional registry storage or provider
+    /// admission, or a native error if SDK meter construction panics.
     pub fn new_prepared(
         providers: crate::BorrowedProviders,
         scope: opentelemetry::InstrumentationScope,
@@ -233,9 +276,13 @@ impl OtelMetricRecorder {
     ) -> Result<Self, OtelMetricError> {
         let entries = prepared::Registry::prepare(memory, region, &policy, capacity)
             .map_err(prepared::capacity_error)?;
+        let allocator = memory.allocator(region).map_err(prepared::capacity_error)?;
+        let entries = PreparedRegistryOwner::try_new_in(entries, allocator)
+            .map_err(prepared::capacity_error)?;
         Self::with_registry(providers, scope, policy, Registry::Prepared(entries))
     }
 
+    /// Construct the metric adapter using the already selected registry and native meter.
     fn with_registry(
         providers: crate::BorrowedProviders,
         scope: opentelemetry::InstrumentationScope,
@@ -252,7 +299,7 @@ impl OtelMetricRecorder {
             meter,
             providers,
             policy,
-            entries: Arc::new(entries),
+            entries,
         })
     }
 
@@ -261,6 +308,10 @@ impl OtelMetricRecorder {
     /// observations own their label admission policy; portable `record` enforces
     /// this recorder's bounds. Observable instruments can be configured through
     /// `Otel::use_providers` with a separate instrumentation scope owned by the host.
+    ///
+    /// # Errors
+    /// Returns errors for closed provider admission, invalid or conflicting
+    /// definitions, exhausted descriptor capacity, or a native SDK panic.
     pub fn native(
         &self,
         name: &str,
@@ -274,6 +325,10 @@ impl OtelMetricRecorder {
     /// Use a registered native instrument while owned shutdown awaits this callback.
     /// This is the checked interoperation path for deltas/distributions beyond
     /// the portable kinds; numeric values and SDK measurement APIs remain native.
+    ///
+    /// # Errors
+    /// Returns instrument-validation, compatibility, admission, or capacity
+    /// errors, the callback's error, or a native error if SDK work or the callback panics.
     pub fn use_native<A>(
         &self,
         name: &str,
@@ -288,13 +343,14 @@ impl OtelMetricRecorder {
         .map_err(|panic| OtelMetricError::Native(effect::Defect::from_panic(panic)))?
     }
 
+    /// Create a native metric instrument only after validating and admitting its descriptor identity.
     fn admit_native(
         &self,
         name: &str,
         definition: MetricDefinition,
     ) -> Result<NativeInstrument, OtelMetricError> {
         validate_metric_definition(name, &definition)?;
-        match self.entries.as_ref() {
+        match &self.entries {
             Registry::Ordinary(entries) => {
                 self.admit_ordinary(entries, name, None, definition, None)
             }
@@ -306,6 +362,7 @@ impl OtelMetricRecorder {
         }
     }
 
+    /// Admit a metric definition and its label series into the ordinary registry.
     fn admit_ordinary(
         &self,
         entries: &Mutex<BTreeMap<String, Entry>>,
@@ -340,6 +397,7 @@ impl OtelMetricRecorder {
             admit_series(&mut entry, labels, self.policy.series_per_descriptor)?;
         }
         entries.insert(name.to_owned(), entry);
+        drop(entries);
         Ok(instrument)
     }
 
@@ -378,6 +436,7 @@ impl OtelMetricRecorder {
     }
 }
 
+/// Validate the metric name, kind, unit, and permitted labels before native instrument construction.
 fn validate_metric_definition(
     name: &str,
     definition: &MetricDefinition,
@@ -421,7 +480,7 @@ impl MetricRecorder for OtelMetricRecorder {
     fn record(&self, sample: &MetricSample) -> Result<(), Self::Error> {
         let _permit = self.providers.admit().map_err(admission_error)?;
         catch_unwind(AssertUnwindSafe(|| {
-            let draft = match self.entries.as_ref() {
+            let draft = match &self.entries {
                 Registry::Ordinary(_) => None,
                 Registry::Prepared(entries) => Some(entries.draft()?),
             };
@@ -430,7 +489,7 @@ impl MetricRecorder for OtelMetricRecorder {
             let measurement = exact(sample.value(), &definition)?;
             let name = sample.descriptor().name().as_str();
             validate_metric_definition(name, &definition)?;
-            match self.entries.as_ref() {
+            match &self.entries {
                 Registry::Prepared(entries) => {
                     let mut draft = draft.ok_or(OtelMetricError::CapacityReached)?;
                     draft.stage(&labels)?;
@@ -465,6 +524,7 @@ impl MetricRecorder for OtelMetricRecorder {
     }
 }
 
+/// Record a metric observation using its admitted native instrument and label attributes.
 fn measure(
     native: NativeInstrument,
     measurement: Measurement,
@@ -472,19 +532,19 @@ fn measure(
 ) -> Result<(), OtelMetricError> {
     match (native, measurement) {
         (NativeInstrument::CounterU64(native), Measurement::U64(value)) => {
-            native.add(value, attributes)
+            native.add(value, attributes);
         }
         (NativeInstrument::GaugeI64(native), Measurement::I64(value)) => {
-            native.record(value, attributes)
+            native.record(value, attributes);
         }
         (NativeInstrument::GaugeU64(native), Measurement::U64(value)) => {
-            native.record(value, attributes)
+            native.record(value, attributes);
         }
         (NativeInstrument::GaugeF64(native), Measurement::F64(value)) => {
-            native.record(value, attributes)
+            native.record(value, attributes);
         }
         (NativeInstrument::HistogramU64(native), Measurement::U64(value)) => {
-            native.record(value, attributes)
+            native.record(value, attributes);
         }
         _ => return Err(OtelMetricError::WrongKind),
     }
@@ -494,11 +554,11 @@ fn measure(
 /// Numeric observations after checked conversion; no application payload is held.
 enum Measurement {
     /// Exact unsigned native quantity.
-    U64(u64),
+    U64(#[doc = "Numeric observation or computed output preserved in its native representation."] u64),
     /// Exact signed native quantity.
-    I64(i64),
+    I64(#[doc = "Numeric observation or computed output preserved in its native representation."] i64),
     /// Original finite floating point value.
-    F64(f64),
+    F64(#[doc = "Numeric observation or computed output preserved in its native representation."] f64),
 }
 /// Convert core kinds without an `i128`/duration-to-f64 precision shortcut.
 fn exact(
@@ -547,7 +607,8 @@ fn admit_series(
 fn admission_error(error: crate::NativeError) -> OtelMetricError {
     match error {
         crate::NativeError::ProviderClosed => OtelMetricError::ProviderClosed,
-        other @ (crate::NativeError::NoActiveSpan
+        other @ (crate::NativeError::Memory(_)
+        | crate::NativeError::NoActiveSpan
         | crate::NativeError::Parent(_)
         | crate::NativeError::Native(_)) => OtelMetricError::Native(other.into_defect()),
     }

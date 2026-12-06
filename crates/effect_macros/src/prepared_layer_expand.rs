@@ -5,17 +5,14 @@ use crate::prepared_program_expand::{effect_callback, program, program_field};
 use crate::prepared_resource_expand::{native_release, release};
 use proc_macro2::TokenStream;
 use quote::quote;
-pub(crate) fn layer_program(
-    name: &str,
-    input: Input,
-    path: &TokenStream,
-) -> syn::Result<TokenStream> {
+/// Lower layer construction or provision callbacks into prepared graph descriptions.
+pub fn layer_program(name: &str, input: Input, path: &TokenStream) -> syn::Result<TokenStream> {
     let mode = input.mode(&["scoped", "merge", "provide", "try_build"], "default")?;
     let mut fields = input.fields;
     let graph = quote!(#path::__private::prepared_graph);
     let layers = quote!(#graph::layer);
     if name == "effect_with_layer" {
-        let layer = fields.transform("layer", |expr, _| program(expr, path))?;
+        let layer = fields.transform("layer", |expr, _| program(&expr, path))?;
         let source_name = match (fields.contains("program"), fields.contains("body")) {
             (true, false) => "program",
             (false, true) => "body",
@@ -27,7 +24,7 @@ pub(crate) fn layer_program(
             }
         };
         let source = fields.transform(source_name, |expr, inline| {
-            program_field(expr, inline, path)
+            program_field(&expr, inline, path)
         })?;
         return fields.finish_inferred(quote!(L,D),&[("layer",quote!(L)),(source_name,quote!(D))],quote!(#layers::WithLayer<L,D>),quote!(L: #layers::LayerDescription,L::Output: Sync,D: #graph::Description<Env=L::Output,Error=L::Error>),quote!(#layers::with_layer(#layer,#source)));
     }
@@ -64,19 +61,19 @@ pub(crate) fn layer_program(
     match mode.as_str() {
         "scoped" => {
             let acquire =
-                fields.transform("acquire", |expr, inline| program_field(expr, inline, path))?;
+                fields.transform("acquire", |expr, inline| program_field(&expr, inline, path))?;
             let release = release(&mut fields, path)?;
             fields.finish_inferred(quote!(A,F,C),&[("acquire",quote!(A)),("release",quote!(F))],quote!(#layers::Scoped<A,F,C>),quote!(A: #graph::Description,A::Value: Sync,C: #graph::Description<Value=(),Error=A::Error,Env=A::Env>,F: for<'a> FnOnce(A::Value,#path::PrimaryOutcomeRef<'a,A::Error>)->C + Send + 'static),quote!(#layers::scoped(#acquire,#release)))
         }
         "merge" => {
-            let left = fields.transform("left", |expr, _| program(expr, path))?;
-            let right = fields.transform("right", |expr, _| program(expr, path))?;
+            let left = fields.transform("left", |expr, _| program(&expr, path))?;
+            let right = fields.transform("right", |expr, _| program(&expr, path))?;
             let combine = fields.role("combine", 2, BodyCategory::Native)?;
             fields.finish_inferred(quote!(L,R,F,Q),&[("left",quote!(L)),("right",quote!(R)),("combine",quote!(F))],quote!(#layers::Merge<L,R,F,Q>),quote!(L: #layers::LayerDescription,R: #layers::LayerDescription<Input=L::Input,Error=L::Error>,F: FnOnce(L::Output,R::Output)->Q + Send + 'static,Q: Send + 'static),quote!(#layers::merge(#left,#right,#combine)))
         }
         "provide" => {
-            let left = fields.transform("left", |expr, _| program(expr, path))?;
-            let right = fields.transform("right", |expr, _| program(expr, path))?;
+            let left = fields.transform("left", |expr, _| program(&expr, path))?;
+            let right = fields.transform("right", |expr, _| program(&expr, path))?;
             fields.finish_inferred(quote!(L,R),&[("left",quote!(L)),("right",quote!(R))],quote!(#layers::Provide<L,R>),quote!(L: #layers::LayerDescription,L::Output: Sync,R: #layers::LayerDescription<Input=L::Output,Error=L::Error>),quote!(#layers::provide(#left,#right)))
         }
         "default" => {

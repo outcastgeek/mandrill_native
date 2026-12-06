@@ -1,3 +1,5 @@
+//! Checkmarklist markup, configuration, and rendering helpers.
+
 #![allow(non_snake_case)]
 
 use crate::components::unstyled::checkmarkitem::{CheckmarkItem, CheckmarkItemProps};
@@ -5,6 +7,7 @@ use crate::components::{ComponentInfo, shared};
 use maud::{Markup, html};
 use std::collections::BTreeMap;
 
+/// Registry entries identifying the renderers exported by this module.
 pub const COMPONENTS: &[ComponentInfo] = &[
     ComponentInfo {
         family: "unstyled",
@@ -19,16 +22,24 @@ pub const COMPONENTS: &[ComponentInfo] = &[
 ];
 
 #[derive(Clone, Debug, Eq, PartialEq)]
+/// Configuration for rendering checkmark list markup.
 pub struct CheckmarkListProps {
+    /// Ordered items rendered by this component.
     pub items: Vec<CheckmarkItemProps>,
+    /// Spacing used when rendering this component.
     pub spacing: &'static str,
+    /// Icon style used when rendering this component.
     pub icon_style: &'static str,
+    /// Icon color used when rendering this component.
     pub icon_color: String,
+    /// Additional CSS classes merged into the rendered element's class list.
     pub class: String,
+    /// Additional named HTML attributes available to the renderer.
     pub attributes: BTreeMap<String, String>,
 }
 
 impl Default for CheckmarkListProps {
+    /// Creates the initial property values used by this component.
     fn default() -> Self {
         Self {
             items: Vec::new(),
@@ -43,42 +54,49 @@ impl Default for CheckmarkListProps {
 
 impl CheckmarkListProps {
     #[must_use]
+    /// Sets `items` and returns the updated properties.
     pub fn with_items(mut self, items: Vec<CheckmarkItemProps>) -> Self {
         self.items = items;
         self
     }
 
     #[must_use]
+    /// Sets `spacing` and returns the updated properties.
     pub const fn with_spacing(mut self, spacing: &'static str) -> Self {
         self.spacing = spacing;
         self
     }
 
     #[must_use]
+    /// Sets `icon_style` and returns the updated properties.
     pub const fn with_icon_style(mut self, icon_style: &'static str) -> Self {
         self.icon_style = icon_style;
         self
     }
 
     #[must_use]
+    /// Sets `icon_color` and returns the updated properties.
     pub fn with_icon_color(mut self, icon_color: impl Into<String>) -> Self {
         self.icon_color = icon_color.into();
         self
     }
 
     #[must_use]
+    /// Sets `class` and returns the updated properties. Additional CSS classes merged into the rendered element's class list.
     pub fn with_class(mut self, class: impl Into<String>) -> Self {
         self.class = class.into();
         self
     }
 
     #[must_use]
+    /// Adds or replaces one named attribute and returns the updated properties.
     pub fn with_attribute(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
         self.attributes.insert(name.into(), value.into());
         self
     }
 
     #[must_use]
+    /// Computes classes from `spacing`, `class`.
     pub fn build_classes(&self) -> String {
         let spacing_class = match self.spacing {
             "tight" => "space-y-2",
@@ -90,12 +108,14 @@ impl CheckmarkListProps {
     }
 
     #[must_use]
+    /// Builds attributes from component configuration and supplied attribute values.
     pub fn build_attributes(&self) -> BTreeMap<String, String> {
         self.attributes.clone()
     }
 }
 
 #[must_use]
+/// Renders checkmark list markup.
 pub fn CheckmarkList(props: &CheckmarkListProps) -> Markup {
     let attrs = props.build_attributes();
     html! {
@@ -118,15 +138,18 @@ pub fn CheckmarkList(props: &CheckmarkListProps) -> Markup {
 }
 
 #[must_use]
+/// Renders simple checkmark list markup.
 pub fn SimpleCheckmarkList(items: Vec<CheckmarkItemProps>) -> Markup {
     CheckmarkList(&CheckmarkListProps::default().with_items(items))
 }
 
 #[cfg(test)]
+/// Rendering and property contract checks for this module.
 mod tests {
     use super::*;
 
     #[test]
+    /// Verifies defaults match go defaults.
     fn defaults_match_go_defaults() {
         let props = CheckmarkListProps::default();
         assert_eq!(props.spacing, "normal");
@@ -135,6 +158,7 @@ mod tests {
     }
 
     #[test]
+    /// Verifies helpers cover spacing class attrs and builders.
     fn helpers_cover_spacing_class_attrs_and_builders() {
         for (spacing, expected) in [
             ("tight", "space-y-2"),
@@ -165,6 +189,7 @@ mod tests {
     }
 
     #[test]
+    /// Verifies checkmark list renders items default overrides and simple variant.
     fn checkmark_list_renders_items_default_overrides_and_simple_variant() {
         let items = vec![
             CheckmarkItemProps::default().with_text("Uses own color"),

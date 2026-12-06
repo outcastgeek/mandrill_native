@@ -1,4 +1,4 @@
-use mandrill_effect::Effect;
+use effect::Effect;
 use std::sync::Arc;
 
 fn main() {

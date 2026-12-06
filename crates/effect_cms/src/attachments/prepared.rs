@@ -26,39 +26,59 @@ pub struct PreparedAttachmentCapacity {
     pub bytes: NonZeroUsize,
 }
 
+/// Prepared attachment metadata ranges and stable sort keys.
 struct Row {
+    /// Parsed attachment sort position with ordinal fallback.
     position: i64,
+    /// Original column index breaking ties between equal positions.
     ordinal: usize,
+    /// Range containing the trimmed asset identity.
     asset_id: Range<usize>,
+    /// Range containing the normalized and trimmed role.
     role: Range<usize>,
+    /// Range containing the trimmed optional title override.
     title_override: Range<usize>,
+    /// Range containing the trimmed optional caption.
     caption: Range<usize>,
+    /// Range containing the trimmed optional alternative-text override.
     alt_override: Range<usize>,
 }
 
 /// Startup-backed attachment row records and byte snapshots.
 pub struct PreparedAttachmentPool {
+    /// Startup-prepared pool of attachment row descriptor tables.
     rows: SlotPool<'static, FixedVector<'static, Row>>,
+    /// Startup-prepared pool of attachment metadata byte buffers.
     bytes: SlotPool<'static, Buffer<'static>>,
 }
 
 /// One ordered snapshot, retaining both physical pools through all borrowed rows.
 pub struct PreparedAttachmentInputs {
+    /// Retained row descriptor lease ordered by position and original index.
     rows: SlotLease<'static, FixedVector<'static, Row>>,
+    /// Retained metadata buffer referenced by every borrowed row.
     bytes: BufferLease<'static>,
 }
 
 /// Borrowed attachment metadata from an admitted snapshot.
 pub struct PreparedAttachmentInput<'a> {
+    /// Trimmed identity of the attached media asset.
     pub asset_id: &'a [u8],
+    /// Normalized and trimmed attachment role.
     pub role: &'a [u8],
+    /// Trimmed optional title override retained for this attachment.
     pub title_override: &'a [u8],
+    /// Trimmed caption retained for this attachment.
     pub caption: &'a [u8],
+    /// Trimmed optional alternative-text override retained for this attachment.
     pub alt_override: &'a [u8],
 }
 
 impl PreparedAttachmentPool {
     /// Region payload bytes, excluding region alignment and allocation headers.
+    ///
+    /// # Errors
+    /// Returns a memory error if a row layout or combined snapshot payload size overflows.
     pub fn storage_bytes(capacity: PreparedAttachmentCapacity) -> Result<Bytes, MemoryError> {
         let snapshots = capacity.snapshots.get();
         let rows =
@@ -70,6 +90,9 @@ impl PreparedAttachmentPool {
     }
 
     /// Provision physical row and metadata backing before requests begin.
+    ///
+    /// # Errors
+    /// Returns a memory error if the selected region cannot provide the snapshot rows, metadata buffers or retained allocator owners.
     pub fn prepare(
         memory: &PreparedMemory<'static>,
         region: RegionId,
@@ -92,6 +115,9 @@ impl PreparedAttachmentPool {
     /// Read the same primary/legacy columns as the owned collector, preserving
     /// duplicates, signed position fallback and original order at equal positions.
     /// A selected normalizer is invoked once for each raw row, including blanks.
+    ///
+    /// # Errors
+    /// Returns a memory error if snapshot slots are unavailable or rows and normalized metadata exceed the selected capacity.
     pub fn collect(
         &self,
         form: Option<&ByteFormData>,
@@ -144,6 +170,7 @@ impl PreparedAttachmentPool {
     }
 }
 
+/// Check retained raw metadata demand before callbacks, including roles only when no normalizer is supplied.
 fn check_raw_bytes(
     columns: &AttachmentColumns<'_>,
     count: usize,
@@ -196,16 +223,19 @@ impl PreparedAttachmentInputs {
     }
 }
 
+/// Borrow a column cell with Unicode whitespace trimmed, returning empty bytes when missing.
 fn trimmed(values: &[Vec<u8>], ordinal: usize) -> &[u8] {
     trim_unicode_whitespace(slice_string_value(values, ordinal))
 }
 
+/// Append metadata bytes and return their range, preserving typed destination refusal.
 fn append(bytes: &mut Buffer<'static>, value: &[u8]) -> Result<Range<usize>, MemoryError> {
     let start = bytes.len();
     bytes.extend_from_slice(value)?;
     Ok(start..bytes.len())
 }
 
+/// Borrow a recorded metadata range, yielding empty bytes if its bounds are invalid.
 fn segment<'a>(bytes: &'a [u8], range: &Range<usize>) -> &'a [u8] {
     // Construction records only bytes already written into this immutable snapshot.
     bytes.get(range.clone()).unwrap_or_default()

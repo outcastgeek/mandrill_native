@@ -97,7 +97,14 @@ assert_eq!(row.try_get::<i64, _>("value")?, 42);
 ## Features
 
 The default feature set enables SQLx macros, migrations, `Any`, offline metadata, Tokio, sync,
-FTS, mimalloc, and all implemented SQLx value integrations.
+FTS, and all implemented SQLx value integrations. Allocator selection belongs to
+the final binary: `mimalloc` is opt-in. This changes the previous default, which
+selected Turso's mimalloc allocator for the entire process. Enable `mimalloc`
+explicitly to restore that behavior. Both `mimalloc` and `turso-default` select an
+upstream global allocator on non-wasm, non-Miri builds and cannot be combined
+with another `#[global_allocator]` in the same binary. With both disabled,
+ordinary Rust allocations and Turso's default allocation backend follow the
+binary's allocator. OS mappings and native private heaps are separate domains.
 
 - SQLx integrations: `any`, `macros`, `migrate`, `offline`, and `runtime-tokio`
 - Values: `bigdecimal`, `bit-vec`, `bstr`, `chrono`, `ipnet`, `ipnetwork`, `json`,

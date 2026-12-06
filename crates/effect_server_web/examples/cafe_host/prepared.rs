@@ -4,24 +4,33 @@ use effect::memory::{Buffer, Bytes, FramePool, MemoryError, PreparedMemory, Regi
 use effect::{PreparedCleanupConfig, PreparedCleanupPool, PreparedSemaphore};
 use effect_server::native::http::StatusCode;
 use effect_server::{
-    BodyStatus, PreparedEndpointBytePools, PreparedHostCapacity,
-    PreparedHttp1Limits, PreparedHttpLimits, PreparedHttpTimeouts, PreparedRequestControlCapacity,
-    PreparedRequestStorageCapacity, PreparedRequestStoragePool, PreparedServer, Server, ServerError,
-    StaticOverloadReply, server,
+    BodyStatus, PreparedEndpointBytePools, PreparedHostCapacity, PreparedHttp1Limits,
+    PreparedHttpLimits, PreparedHttpTimeouts, PreparedRequestControlCapacity,
+    PreparedRequestStorageCapacity, PreparedRequestStoragePool, PreparedServer, Server,
+    ServerError, StaticOverloadReply, server,
 };
 use std::num::NonZeroUsize;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 pub(super) struct HostStorage {
+    /// Selected concurrent prepared host capacities.
     host: PreparedHostCapacity,
+    /// Selected request-control, watch and inner-run capacities.
     controls: PreparedRequestControlCapacity,
+    /// Selected request-base and metadata-snapshot capacities.
     request: PreparedRequestStorageCapacity,
+    /// Selected cleanup callback capacity.
     cleanup: usize,
+    /// Selected retained cleanup outcome capacity.
     retained_cleanup: usize,
+    /// Selected simultaneous finite output destinations.
     outputs: usize,
+    /// Selected per-buffer byte ceiling.
     bytes: Bytes,
+    /// Optional request-queue active and waiting admission bounds.
     queue: Option<(NonZeroUsize, NonZeroUsize)>,
+    /// Explicit request-queue waiting duration.
     window: Duration,
 }
 
@@ -176,13 +185,18 @@ pub(super) fn prepare_cafe_host(
 
 /// Prepared endpoint inputs and the remaining one-shot host arena.
 pub(crate) struct CafeHostStorage {
+    /// Host preparation handle retaining the selected startup memory.
     pub(crate) preparation: HostPreparation,
+    /// Shared prepared encoded, decoded and output request byte pools.
     pub(crate) pools: Arc<PreparedEndpointBytePools>,
+    /// Static early capacity-refusal response selected for this example.
     pub(crate) overload: StaticOverloadReply,
 }
 
 pub(crate) struct HostPreparation {
+    /// Startup memory consumed once by the host preparation callback.
     memory: Mutex<Option<PreparedMemory<'static>>>,
+    /// Checked host storage description retained until preparation.
     storage: HostStorage,
 }
 

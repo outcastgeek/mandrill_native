@@ -44,6 +44,7 @@ impl UserStore for SqlxIdentityStore {
     async fn create_user(&self, new_user: NewUser) -> Result<IdentityUser, StoreError> {
         /// Borrowed/moved native invocation, separate from any reusable Effect recipe.
         struct Operation {
+            /// Invocation security-record lane retained until this native SQL operation settles.
             security: super::schema::SecurityScope,
             /// Native method input retained by borrow or moved exactly once.
             new_user: NewUser,
@@ -134,6 +135,7 @@ impl UserStore for SqlxIdentityStore {
     async fn update_user(&self, update: UserUpdate) -> Result<IdentityUser, StoreError> {
         /// Borrowed/moved native invocation, separate from any reusable Effect recipe.
         struct Operation {
+            /// Invocation security-record lane retained until this native SQL operation settles.
             security: super::schema::SecurityScope,
             /// Native method input retained by borrow or moved exactly once.
             update: UserUpdate,
@@ -178,6 +180,7 @@ impl UserStore for SqlxIdentityStore {
     async fn delete_user(&self, id: &UserId) -> Result<(), StoreError> {
         /// Borrowed/moved native invocation, separate from any reusable Effect recipe.
         struct Operation<'input> {
+            /// Invocation security-record lane retained until this native SQL operation settles.
             security: super::schema::SecurityScope,
             /// Native method input retained by borrow or moved exactly once.
             id: &'input UserId,
@@ -217,6 +220,7 @@ impl UserStore for SqlxIdentityStore {
     async fn find_user_by_id(&self, id: &UserId) -> Result<Option<IdentityUser>, StoreError> {
         /// Borrowed/moved native invocation, separate from any reusable Effect recipe.
         struct Operation<'input> {
+            /// Invocation security-record lane retained until this native SQL operation settles.
             security: super::schema::SecurityScope,
             /// Native method input retained by borrow or moved exactly once.
             id: &'input UserId,
@@ -249,6 +253,7 @@ impl UserStore for SqlxIdentityStore {
     ) -> Result<Option<IdentityUser>, StoreError> {
         /// Borrowed/moved native invocation, separate from any reusable Effect recipe.
         struct Operation<'input> {
+            /// Invocation security-record lane retained until this native SQL operation settles.
             security: super::schema::SecurityScope,
             /// Native method input retained by borrow or moved exactly once.
             normalized_name: &'input NormalizedUserName,
@@ -262,7 +267,9 @@ impl UserStore for SqlxIdentityStore {
             where
                 Self: 'lease,
             {
-                let Self { normalized_name, .. } = self;
+                let Self {
+                    normalized_name, ..
+                } = self;
                 let connection = StoreConnection::new(native, self.security);
                 let diagnostics = connection.diagnostics();
                 let result: Result<Option<IdentityUser>, StoreError> = async move {
@@ -291,6 +298,7 @@ impl UserStore for SqlxIdentityStore {
     ) -> Result<Option<IdentityUser>, StoreError> {
         /// Borrowed/moved native invocation, separate from any reusable Effect recipe.
         struct Operation<'input> {
+            /// Invocation security-record lane retained until this native SQL operation settles.
             security: super::schema::SecurityScope,
             /// Native method input retained by borrow or moved exactly once.
             normalized_email: &'input NormalizedEmailAddress,
@@ -304,7 +312,9 @@ impl UserStore for SqlxIdentityStore {
             where
                 Self: 'lease,
             {
-                let Self { normalized_email, .. } = self;
+                let Self {
+                    normalized_email, ..
+                } = self;
                 let connection = StoreConnection::new(native, self.security);
                 let diagnostics = connection.diagnostics();
                 let result: Result<Option<IdentityUser>, StoreError> = async move {
@@ -336,6 +346,7 @@ impl QueryableUserStore for SqlxIdentityStore {
     ) -> Result<UserPage, StoreError> {
         /// Borrowed/moved native invocation, separate from any reusable Effect recipe.
         struct Operation {
+            /// Invocation security-record lane retained until this native SQL operation settles.
             security: super::schema::SecurityScope,
             /// Native method input retained by borrow or moved exactly once.
             after: Option<UserId>,
@@ -392,6 +403,7 @@ impl UserEmailStore for SqlxIdentityStore {
     async fn get_email(&self, id: &UserId) -> Result<Option<EmailAddress>, StoreError> {
         /// Borrowed/moved native invocation, separate from any reusable Effect recipe.
         struct Operation<'input> {
+            /// Invocation security-record lane retained until this native SQL operation settles.
             security: super::schema::SecurityScope,
             /// Native method input retained by borrow or moved exactly once.
             id: &'input UserId,
@@ -439,6 +451,7 @@ impl UserEmailStore for SqlxIdentityStore {
     ) -> Result<Option<NormalizedEmailAddress>, StoreError> {
         /// Borrowed/moved native invocation, separate from any reusable Effect recipe.
         struct Operation<'input> {
+            /// Invocation security-record lane retained until this native SQL operation settles.
             security: super::schema::SecurityScope,
             /// Native method input retained by borrow or moved exactly once.
             id: &'input UserId,
@@ -477,6 +490,7 @@ impl UserEmailStore for SqlxIdentityStore {
     ) -> Result<Option<IdentityUser>, StoreError> {
         /// Borrowed/moved native invocation, separate from any reusable Effect recipe.
         struct Operation<'input> {
+            /// Invocation security-record lane retained until this native SQL operation settles.
             security: super::schema::SecurityScope,
             /// Native method input retained by borrow or moved exactly once.
             normalized_email: &'input NormalizedEmailAddress,
@@ -490,7 +504,9 @@ impl UserEmailStore for SqlxIdentityStore {
             where
                 Self: 'lease,
             {
-                let Self { normalized_email, .. } = self;
+                let Self {
+                    normalized_email, ..
+                } = self;
                 let connection = StoreConnection::new(native, self.security);
                 let diagnostics = connection.diagnostics();
                 let result: Result<Option<IdentityUser>, StoreError> = async move {
@@ -528,6 +544,7 @@ impl UserEmailStore for SqlxIdentityStore {
     async fn get_email_confirmed(&self, id: &UserId) -> Result<bool, StoreError> {
         /// Borrowed/moved native invocation, separate from any reusable Effect recipe.
         struct Operation<'input> {
+            /// Invocation security-record lane retained until this native SQL operation settles.
             security: super::schema::SecurityScope,
             /// Native method input retained by borrow or moved exactly once.
             id: &'input UserId,
@@ -577,6 +594,7 @@ impl UserPhoneNumberStore for SqlxIdentityStore {
     async fn get_phone_number(&self, id: &UserId) -> Result<Option<PhoneNumber>, StoreError> {
         /// Borrowed/moved native invocation, separate from any reusable Effect recipe.
         struct Operation<'input> {
+            /// Invocation security-record lane retained until this native SQL operation settles.
             security: super::schema::SecurityScope,
             /// Native method input retained by borrow or moved exactly once.
             id: &'input UserId,
@@ -621,6 +639,7 @@ impl UserPhoneNumberStore for SqlxIdentityStore {
     async fn get_phone_number_confirmed(&self, id: &UserId) -> Result<bool, StoreError> {
         /// Borrowed/moved native invocation, separate from any reusable Effect recipe.
         struct Operation<'input> {
+            /// Invocation security-record lane retained until this native SQL operation settles.
             security: super::schema::SecurityScope,
             /// Native method input retained by borrow or moved exactly once.
             id: &'input UserId,
@@ -674,6 +693,7 @@ impl UserRoleStore for SqlxIdentityStore {
     ) -> Result<(), StoreError> {
         /// Borrowed/moved native invocation, separate from any reusable Effect recipe.
         struct Operation<'input> {
+            /// Invocation security-record lane retained until this native SQL operation settles.
             security: super::schema::SecurityScope,
             /// Native method input retained by borrow or moved exactly once.
             id: &'input UserId,
@@ -741,6 +761,7 @@ impl UserRoleStore for SqlxIdentityStore {
     ) -> Result<(), StoreError> {
         /// Borrowed/moved native invocation, separate from any reusable Effect recipe.
         struct Operation<'input> {
+            /// Invocation security-record lane retained until this native SQL operation settles.
             security: super::schema::SecurityScope,
             /// Native method input retained by borrow or moved exactly once.
             id: &'input UserId,
@@ -803,6 +824,7 @@ impl UserRoleStore for SqlxIdentityStore {
     async fn get_user_roles(&self, id: &UserId) -> Result<Vec<NormalizedUserName>, StoreError> {
         /// Borrowed/moved native invocation, separate from any reusable Effect recipe.
         struct Operation<'input> {
+            /// Invocation security-record lane retained until this native SQL operation settles.
             security: super::schema::SecurityScope,
             /// Native method input retained by borrow or moved exactly once.
             id: &'input UserId,
@@ -868,6 +890,7 @@ impl UserRoleStore for SqlxIdentityStore {
     ) -> Result<bool, StoreError> {
         /// Borrowed/moved native invocation, separate from any reusable Effect recipe.
         struct Operation<'input> {
+            /// Invocation security-record lane retained until this native SQL operation settles.
             security: super::schema::SecurityScope,
             /// Native method input retained by borrow or moved exactly once.
             id: &'input UserId,
@@ -936,6 +959,7 @@ impl UserRoleStore for SqlxIdentityStore {
     ) -> Result<identity_rs::identity::store::UserPage, StoreError> {
         /// Borrowed/moved native invocation, separate from any reusable Effect recipe.
         struct Operation<'input> {
+            /// Invocation security-record lane retained until this native SQL operation settles.
             security: super::schema::SecurityScope,
             /// Native method input retained by borrow or moved exactly once.
             normalized_role_name: &'input NormalizedUserName,
@@ -997,6 +1021,7 @@ impl UserClaimStore for SqlxIdentityStore {
     async fn get_user_claims(&self, id: &UserId) -> Result<Vec<IdentityClaim>, StoreError> {
         /// Borrowed/moved native invocation, separate from any reusable Effect recipe.
         struct Operation<'input> {
+            /// Invocation security-record lane retained until this native SQL operation settles.
             security: super::schema::SecurityScope,
             /// Native method input retained by borrow or moved exactly once.
             id: &'input UserId,
@@ -1049,6 +1074,7 @@ impl UserClaimStore for SqlxIdentityStore {
     ) -> Result<(), StoreError> {
         /// Borrowed/moved native invocation, separate from any reusable Effect recipe.
         struct Operation<'input> {
+            /// Invocation security-record lane retained until this native SQL operation settles.
             security: super::schema::SecurityScope,
             /// Native method input retained by borrow or moved exactly once.
             id: &'input UserId,
@@ -1119,6 +1145,7 @@ impl UserClaimStore for SqlxIdentityStore {
     ) -> Result<(), StoreError> {
         /// Borrowed/moved native invocation, separate from any reusable Effect recipe.
         struct Operation<'input> {
+            /// Invocation security-record lane retained until this native SQL operation settles.
             security: super::schema::SecurityScope,
             /// Native method input retained by borrow or moved exactly once.
             id: &'input UserId,
@@ -1192,6 +1219,7 @@ impl UserClaimStore for SqlxIdentityStore {
     ) -> Result<(), StoreError> {
         /// Borrowed/moved native invocation, separate from any reusable Effect recipe.
         struct Operation<'input> {
+            /// Invocation security-record lane retained until this native SQL operation settles.
             security: super::schema::SecurityScope,
             /// Native method input retained by borrow or moved exactly once.
             id: &'input UserId,
@@ -1255,6 +1283,7 @@ impl UserClaimStore for SqlxIdentityStore {
     ) -> Result<identity_rs::identity::store::UserPage, StoreError> {
         /// Borrowed/moved native invocation, separate from any reusable Effect recipe.
         struct Operation<'input> {
+            /// Invocation security-record lane retained until this native SQL operation settles.
             security: super::schema::SecurityScope,
             /// Native method input retained by borrow or moved exactly once.
             claim: &'input IdentityClaim,
@@ -1316,6 +1345,7 @@ impl UserLoginStore for SqlxIdentityStore {
     async fn add_user_login(&self, id: &UserId, login: UserLoginInfo) -> Result<(), StoreError> {
         /// Borrowed/moved native invocation, separate from any reusable Effect recipe.
         struct Operation<'input> {
+            /// Invocation security-record lane retained until this native SQL operation settles.
             security: super::schema::SecurityScope,
             /// Native method input retained by borrow or moved exactly once.
             id: &'input UserId,
@@ -1379,6 +1409,7 @@ impl UserLoginStore for SqlxIdentityStore {
     ) -> Result<(), StoreError> {
         /// Borrowed/moved native invocation, separate from any reusable Effect recipe.
         struct Operation<'input> {
+            /// Invocation security-record lane retained until this native SQL operation settles.
             security: super::schema::SecurityScope,
             /// Native method input retained by borrow or moved exactly once.
             id: &'input UserId,
@@ -1448,6 +1479,7 @@ impl UserLoginStore for SqlxIdentityStore {
     async fn get_user_logins(&self, id: &UserId) -> Result<Vec<UserLoginInfo>, StoreError> {
         /// Borrowed/moved native invocation, separate from any reusable Effect recipe.
         struct Operation<'input> {
+            /// Invocation security-record lane retained until this native SQL operation settles.
             security: super::schema::SecurityScope,
             /// Native method input retained by borrow or moved exactly once.
             id: &'input UserId,
@@ -1500,6 +1532,7 @@ impl UserLoginStore for SqlxIdentityStore {
     ) -> Result<Option<IdentityUser>, StoreError> {
         /// Borrowed/moved native invocation, separate from any reusable Effect recipe.
         struct Operation<'input> {
+            /// Invocation security-record lane retained until this native SQL operation settles.
             security: super::schema::SecurityScope,
             /// Native method input retained by borrow or moved exactly once.
             login_provider: &'input LoginProvider,
@@ -1564,6 +1597,7 @@ impl UserAuthenticationTokenStore for SqlxIdentityStore {
     ) -> Result<Option<AuthTokenValue>, StoreError> {
         /// Borrowed/moved native invocation, separate from any reusable Effect recipe.
         struct Operation<'input> {
+            /// Invocation security-record lane retained until this native SQL operation settles.
             security: super::schema::SecurityScope,
             /// Native method input retained by borrow or moved exactly once.
             id: &'input UserId,
@@ -1642,6 +1676,7 @@ impl UserAuthenticationTokenStore for SqlxIdentityStore {
     ) -> Result<(), StoreError> {
         /// Borrowed/moved native invocation, separate from any reusable Effect recipe.
         struct Operation<'input> {
+            /// Invocation security-record lane retained until this native SQL operation settles.
             security: super::schema::SecurityScope,
             /// Native method input retained by borrow or moved exactly once.
             id: &'input UserId,
@@ -1728,6 +1763,7 @@ impl UserAuthenticationTokenStore for SqlxIdentityStore {
     ) -> Result<bool, StoreError> {
         /// Borrowed/moved native invocation, separate from any reusable Effect recipe.
         struct Operation<'input> {
+            /// Invocation security-record lane retained until this native SQL operation settles.
             security: super::schema::SecurityScope,
             /// Native method input retained by borrow or moved exactly once.
             id: &'input UserId,
@@ -1810,6 +1846,7 @@ impl UserAuthenticationTokenStore for SqlxIdentityStore {
     ) -> Result<(), StoreError> {
         /// Borrowed/moved native invocation, separate from any reusable Effect recipe.
         struct Operation<'input> {
+            /// Invocation security-record lane retained until this native SQL operation settles.
             security: super::schema::SecurityScope,
             /// Native method input retained by borrow or moved exactly once.
             id: &'input UserId,
@@ -1877,6 +1914,7 @@ impl UserPasskeyStore for SqlxIdentityStore {
     ) -> Result<(), StoreError> {
         /// Borrowed/moved native invocation, separate from any reusable Effect recipe.
         struct Operation<'input> {
+            /// Invocation security-record lane retained until this native SQL operation settles.
             security: super::schema::SecurityScope,
             /// Native method input retained by borrow or moved exactly once.
             id: &'input UserId,
@@ -1977,6 +2015,7 @@ impl UserPasskeyStore for SqlxIdentityStore {
     ) -> Result<bool, StoreError> {
         /// Borrowed/moved native invocation, separate from any reusable Effect recipe.
         struct Operation<'input> {
+            /// Invocation security-record lane retained until this native SQL operation settles.
             security: super::schema::SecurityScope,
             /// Native method input retained by borrow or moved exactly once.
             id: &'input UserId,
@@ -2043,6 +2082,7 @@ impl UserPasskeyStore for SqlxIdentityStore {
     ) -> Result<Option<UserPasskeyInfo>, StoreError> {
         /// Borrowed/moved native invocation, separate from any reusable Effect recipe.
         struct Operation<'input> {
+            /// Invocation security-record lane retained until this native SQL operation settles.
             security: super::schema::SecurityScope,
             /// Native method input retained by borrow or moved exactly once.
             id: &'input UserId,
@@ -2058,7 +2098,9 @@ impl UserPasskeyStore for SqlxIdentityStore {
             where
                 Self: 'lease,
             {
-                let Self { id, credential_id, .. } = self;
+                let Self {
+                    id, credential_id, ..
+                } = self;
                 let connection = StoreConnection::new(native, self.security);
                 let diagnostics = connection.diagnostics();
                 let result: Result<Option<UserPasskeyInfo>, StoreError> = async move {
@@ -2092,6 +2134,7 @@ impl UserPasskeyStore for SqlxIdentityStore {
     async fn get_passkeys(&self, id: &UserId) -> Result<Vec<UserPasskeyInfo>, StoreError> {
         /// Borrowed/moved native invocation, separate from any reusable Effect recipe.
         struct Operation<'input> {
+            /// Invocation security-record lane retained until this native SQL operation settles.
             security: super::schema::SecurityScope,
             /// Native method input retained by borrow or moved exactly once.
             id: &'input UserId,
@@ -2143,6 +2186,7 @@ impl UserPasskeyStore for SqlxIdentityStore {
     ) -> Result<Option<IdentityUser>, StoreError> {
         /// Borrowed/moved native invocation, separate from any reusable Effect recipe.
         struct Operation<'input> {
+            /// Invocation security-record lane retained until this native SQL operation settles.
             security: super::schema::SecurityScope,
             /// Native method input retained by borrow or moved exactly once.
             credential_id: &'input PasskeyCredentialId,
@@ -2191,6 +2235,7 @@ impl UserPasskeyStore for SqlxIdentityStore {
     ) -> Result<(), StoreError> {
         /// Borrowed/moved native invocation, separate from any reusable Effect recipe.
         struct Operation<'input> {
+            /// Invocation security-record lane retained until this native SQL operation settles.
             security: super::schema::SecurityScope,
             /// Native method input retained by borrow or moved exactly once.
             id: &'input UserId,
@@ -2206,7 +2251,9 @@ impl UserPasskeyStore for SqlxIdentityStore {
             where
                 Self: 'lease,
             {
-                let Self { id, credential_id, .. } = self;
+                let Self {
+                    id, credential_id, ..
+                } = self;
                 let connection = StoreConnection::new(native, self.security);
                 let diagnostics = connection.diagnostics();
                 let result: Result<(), StoreError> = async move {
@@ -2245,6 +2292,7 @@ impl PasskeyChallengeStore for SqlxIdentityStore {
     ) -> Result<(), StoreError> {
         /// Borrowed/moved native invocation, separate from any reusable Effect recipe.
         struct Operation {
+            /// Invocation security-record lane retained until this native SQL operation settles.
             security: super::schema::SecurityScope,
             /// Native method input retained by borrow or moved exactly once.
             challenge_state: PasskeyChallengeState,
@@ -2345,6 +2393,7 @@ impl PasskeyChallengeStore for SqlxIdentityStore {
     ) -> Result<Option<PasskeyChallengeState>, StoreError> {
         /// Borrowed/moved native invocation, separate from any reusable Effect recipe.
         struct Operation<'input> {
+            /// Invocation security-record lane retained until this native SQL operation settles.
             security: super::schema::SecurityScope,
             /// Native method input retained by borrow or moved exactly once.
             challenge: &'input PasskeyChallenge,
@@ -2432,6 +2481,7 @@ impl PasskeyChallengeStore for SqlxIdentityStore {
     ) -> Result<(), StoreError> {
         /// Borrowed/moved native invocation, separate from any reusable Effect recipe.
         struct Operation {
+            /// Invocation security-record lane retained until this native SQL operation settles.
             security: super::schema::SecurityScope,
             /// Native method input retained by borrow or moved exactly once.
             now: OffsetDateTime,
@@ -2479,6 +2529,7 @@ impl UserLockoutStore for SqlxIdentityStore {
     ) -> Result<Option<OffsetDateTime>, StoreError> {
         /// Borrowed/moved native invocation, separate from any reusable Effect recipe.
         struct Operation<'input> {
+            /// Invocation security-record lane retained until this native SQL operation settles.
             security: super::schema::SecurityScope,
             /// Native method input retained by borrow or moved exactly once.
             id: &'input UserId,
@@ -2523,6 +2574,7 @@ impl UserLockoutStore for SqlxIdentityStore {
     async fn increment_access_failed_count(&self, id: &UserId) -> Result<u32, StoreError> {
         /// Borrowed/moved native invocation, separate from any reusable Effect recipe.
         struct Operation<'input> {
+            /// Invocation security-record lane retained until this native SQL operation settles.
             security: super::schema::SecurityScope,
             /// Native method input retained by borrow or moved exactly once.
             id: &'input UserId,
@@ -2575,6 +2627,7 @@ impl UserLockoutStore for SqlxIdentityStore {
     async fn get_access_failed_count(&self, id: &UserId) -> Result<u32, StoreError> {
         /// Borrowed/moved native invocation, separate from any reusable Effect recipe.
         struct Operation<'input> {
+            /// Invocation security-record lane retained until this native SQL operation settles.
             security: super::schema::SecurityScope,
             /// Native method input retained by borrow or moved exactly once.
             id: &'input UserId,
@@ -2610,6 +2663,7 @@ impl UserLockoutStore for SqlxIdentityStore {
     async fn get_lockout_enabled(&self, id: &UserId) -> Result<bool, StoreError> {
         /// Borrowed/moved native invocation, separate from any reusable Effect recipe.
         struct Operation<'input> {
+            /// Invocation security-record lane retained until this native SQL operation settles.
             security: super::schema::SecurityScope,
             /// Native method input retained by borrow or moved exactly once.
             id: &'input UserId,
@@ -2656,6 +2710,7 @@ impl UserTwoFactorStore for SqlxIdentityStore {
     async fn get_two_factor_enabled(&self, id: &UserId) -> Result<bool, StoreError> {
         /// Borrowed/moved native invocation, separate from any reusable Effect recipe.
         struct Operation<'input> {
+            /// Invocation security-record lane retained until this native SQL operation settles.
             security: super::schema::SecurityScope,
             /// Native method input retained by borrow or moved exactly once.
             id: &'input UserId,
@@ -2726,6 +2781,7 @@ impl UserAuthenticatorKeyStore for SqlxIdentityStore {
     ) -> Result<(), StoreError> {
         /// Borrowed/moved native invocation, separate from any reusable Effect recipe.
         struct Operation<'input> {
+            /// Invocation security-record lane retained until this native SQL operation settles.
             security: super::schema::SecurityScope,
             /// Native method input retained by borrow or moved exactly once.
             id: &'input UserId,
@@ -2776,6 +2832,7 @@ impl UserAuthenticatorKeyStore for SqlxIdentityStore {
     async fn reset_authenticator_key(&self, id: &UserId) -> Result<(), StoreError> {
         /// Borrowed/moved native invocation, separate from any reusable Effect recipe.
         struct Operation<'input> {
+            /// Invocation security-record lane retained until this native SQL operation settles.
             security: super::schema::SecurityScope,
             /// Native method input retained by borrow or moved exactly once.
             id: &'input UserId,
@@ -2825,6 +2882,7 @@ impl UserTwoFactorRecoveryCodeStore for SqlxIdentityStore {
     ) -> Result<(), StoreError> {
         /// Borrowed/moved native invocation, separate from any reusable Effect recipe.
         struct Operation<'input> {
+            /// Invocation security-record lane retained until this native SQL operation settles.
             security: super::schema::SecurityScope,
             /// Native method input retained by borrow or moved exactly once.
             id: &'input UserId,
@@ -2906,6 +2964,7 @@ impl UserTwoFactorRecoveryCodeStore for SqlxIdentityStore {
     ) -> Result<bool, StoreError> {
         /// Borrowed/moved native invocation, separate from any reusable Effect recipe.
         struct Operation<'input> {
+            /// Invocation security-record lane retained until this native SQL operation settles.
             security: super::schema::SecurityScope,
             /// Native method input retained by borrow or moved exactly once.
             id: &'input UserId,
@@ -2921,7 +2980,9 @@ impl UserTwoFactorRecoveryCodeStore for SqlxIdentityStore {
             where
                 Self: 'lease,
             {
-                let Self { id, recovery_code, .. } = self;
+                let Self {
+                    id, recovery_code, ..
+                } = self;
                 let connection = StoreConnection::new(native, self.security);
                 let diagnostics = connection.diagnostics();
                 let result: Result<bool, StoreError> = async move {
@@ -2997,6 +3058,7 @@ impl UserTwoFactorRecoveryCodeStore for SqlxIdentityStore {
     async fn count_recovery_codes(&self, id: &UserId) -> Result<usize, StoreError> {
         /// Borrowed/moved native invocation, separate from any reusable Effect recipe.
         struct Operation<'input> {
+            /// Invocation security-record lane retained until this native SQL operation settles.
             security: super::schema::SecurityScope,
             /// Native method input retained by borrow or moved exactly once.
             id: &'input UserId,
@@ -3052,6 +3114,7 @@ impl RoleStore for SqlxIdentityStore {
     async fn create_role(&self, new_role: NewRole) -> Result<IdentityRole, StoreError> {
         /// Borrowed/moved native invocation, separate from any reusable Effect recipe.
         struct Operation {
+            /// Invocation security-record lane retained until this native SQL operation settles.
             security: super::schema::SecurityScope,
             /// Native method input retained by borrow or moved exactly once.
             new_role: NewRole,
@@ -3110,6 +3173,7 @@ impl RoleStore for SqlxIdentityStore {
     async fn update_role(&self, update: RoleUpdate) -> Result<IdentityRole, StoreError> {
         /// Borrowed/moved native invocation, separate from any reusable Effect recipe.
         struct Operation {
+            /// Invocation security-record lane retained until this native SQL operation settles.
             security: super::schema::SecurityScope,
             /// Native method input retained by borrow or moved exactly once.
             update: RoleUpdate,
@@ -3152,6 +3216,7 @@ impl RoleStore for SqlxIdentityStore {
     async fn delete_role(&self, id: &RoleId) -> Result<(), StoreError> {
         /// Borrowed/moved native invocation, separate from any reusable Effect recipe.
         struct Operation<'input> {
+            /// Invocation security-record lane retained until this native SQL operation settles.
             security: super::schema::SecurityScope,
             /// Native method input retained by borrow or moved exactly once.
             id: &'input RoleId,
@@ -3191,6 +3256,7 @@ impl RoleStore for SqlxIdentityStore {
     async fn find_role_by_id(&self, id: &RoleId) -> Result<Option<IdentityRole>, StoreError> {
         /// Borrowed/moved native invocation, separate from any reusable Effect recipe.
         struct Operation<'input> {
+            /// Invocation security-record lane retained until this native SQL operation settles.
             security: super::schema::SecurityScope,
             /// Native method input retained by borrow or moved exactly once.
             id: &'input RoleId,
@@ -3223,6 +3289,7 @@ impl RoleStore for SqlxIdentityStore {
     ) -> Result<Option<IdentityRole>, StoreError> {
         /// Borrowed/moved native invocation, separate from any reusable Effect recipe.
         struct Operation<'input> {
+            /// Invocation security-record lane retained until this native SQL operation settles.
             security: super::schema::SecurityScope,
             /// Native method input retained by borrow or moved exactly once.
             normalized_name: &'input NormalizedUserName,
@@ -3236,7 +3303,9 @@ impl RoleStore for SqlxIdentityStore {
             where
                 Self: 'lease,
             {
-                let Self { normalized_name, .. } = self;
+                let Self {
+                    normalized_name, ..
+                } = self;
                 let connection = StoreConnection::new(native, self.security);
                 let diagnostics = connection.diagnostics();
                 let result: Result<Option<IdentityRole>, StoreError> = async move {
@@ -3268,6 +3337,7 @@ impl QueryableRoleStore for SqlxIdentityStore {
     ) -> Result<RolePage, StoreError> {
         /// Borrowed/moved native invocation, separate from any reusable Effect recipe.
         struct Operation {
+            /// Invocation security-record lane retained until this native SQL operation settles.
             security: super::schema::SecurityScope,
             /// Native method input retained by borrow or moved exactly once.
             after: Option<RoleId>,
@@ -3324,6 +3394,7 @@ impl RoleClaimStore for SqlxIdentityStore {
     async fn get_role_claims(&self, id: &RoleId) -> Result<Vec<IdentityClaim>, StoreError> {
         /// Borrowed/moved native invocation, separate from any reusable Effect recipe.
         struct Operation<'input> {
+            /// Invocation security-record lane retained until this native SQL operation settles.
             security: super::schema::SecurityScope,
             /// Native method input retained by borrow or moved exactly once.
             id: &'input RoleId,
@@ -3372,6 +3443,7 @@ impl RoleClaimStore for SqlxIdentityStore {
     async fn add_role_claim(&self, id: &RoleId, claim: IdentityClaim) -> Result<(), StoreError> {
         /// Borrowed/moved native invocation, separate from any reusable Effect recipe.
         struct Operation<'input> {
+            /// Invocation security-record lane retained until this native SQL operation settles.
             security: super::schema::SecurityScope,
             /// Native method input retained by borrow or moved exactly once.
             id: &'input RoleId,
@@ -3432,6 +3504,7 @@ impl RoleClaimStore for SqlxIdentityStore {
     ) -> Result<(), StoreError> {
         /// Borrowed/moved native invocation, separate from any reusable Effect recipe.
         struct Operation<'input> {
+            /// Invocation security-record lane retained until this native SQL operation settles.
             security: super::schema::SecurityScope,
             /// Native method input retained by borrow or moved exactly once.
             id: &'input RoleId,
@@ -3488,6 +3561,7 @@ impl identity_rs::identity::protection::storage::EncryptedPersonalDataStore for 
     ) -> Result<identity_rs::identity::protection::storage::ProtectedUserRecord, StoreError> {
         /// Borrowed/moved native invocation, separate from any reusable Effect recipe.
         struct Operation {
+            /// Invocation security-record lane retained until this native SQL operation settles.
             security: super::schema::SecurityScope,
             /// Native method input retained by borrow or moved exactly once.
             record: identity_rs::identity::protection::storage::ProtectedUserRecord,
@@ -3541,6 +3615,7 @@ impl identity_rs::identity::protection::storage::EncryptedPersonalDataStore for 
     ) -> Result<identity_rs::identity::protection::storage::ProtectedUserRecord, StoreError> {
         /// Borrowed/moved native invocation, separate from any reusable Effect recipe.
         struct Operation<'input> {
+            /// Invocation security-record lane retained until this native SQL operation settles.
             security: super::schema::SecurityScope,
             /// Native method input retained by borrow or moved exactly once.
             record: identity_rs::identity::protection::storage::ProtectedUserRecord,
@@ -3559,7 +3634,9 @@ impl identity_rs::identity::protection::storage::EncryptedPersonalDataStore for 
             where
                 Self: 'lease,
             {
-                let Self { record, expected, .. } = self;
+                let Self {
+                    record, expected, ..
+                } = self;
                 let connection = StoreConnection::new(native, self.security);
                 let diagnostics = connection.diagnostics();
                 let result: Result<identity_rs::identity::protection::storage::ProtectedUserRecord, StoreError> = async move {
@@ -3616,6 +3693,7 @@ impl identity_rs::identity::protection::storage::EncryptedPersonalDataStore for 
     {
         /// Borrowed/moved native invocation, separate from any reusable Effect recipe.
         struct Operation<'input> {
+            /// Invocation security-record lane retained until this native SQL operation settles.
             security: super::schema::SecurityScope,
             /// Native method input retained by borrow or moved exactly once.
             id: &'input UserId,
@@ -3657,6 +3735,7 @@ impl identity_rs::identity::protection::storage::EncryptedPersonalDataStore for 
     {
         /// Borrowed/moved native invocation, separate from any reusable Effect recipe.
         struct Operation<'input> {
+            /// Invocation security-record lane retained until this native SQL operation settles.
             security: super::schema::SecurityScope,
             /// Native method input retained by borrow or moved exactly once.
             indexes: &'input [identity_rs::identity::protection::storage::ProtectedLookupKey],
@@ -3725,6 +3804,7 @@ impl BrowserContextStore for SqlxIdentityStore {
     ) -> Result<(), StoreError> {
         /// Borrowed/moved native invocation, separate from any reusable Effect recipe.
         struct Operation {
+            /// Invocation security-record lane retained until this native SQL operation settles.
             security: super::schema::SecurityScope,
             /// Native method input retained by borrow or moved exactly once.
             context: BrowserContext,
@@ -3819,6 +3899,7 @@ impl BrowserContextStore for SqlxIdentityStore {
     ) -> Result<Option<BrowserContext>, StoreError> {
         /// Borrowed/moved native invocation, separate from any reusable Effect recipe.
         struct Operation {
+            /// Invocation security-record lane retained until this native SQL operation settles.
             security: super::schema::SecurityScope,
             /// Native method input retained by borrow or moved exactly once.
             id: uuid::Uuid,
@@ -3875,6 +3956,7 @@ impl BrowserContextStore for SqlxIdentityStore {
     ) -> Result<bool, StoreError> {
         /// Borrowed/moved native invocation, separate from any reusable Effect recipe.
         struct Operation<'input> {
+            /// Invocation security-record lane retained until this native SQL operation settles.
             security: super::schema::SecurityScope,
             /// Native method input retained by borrow or moved exactly once.
             id: uuid::Uuid,
@@ -3945,6 +4027,7 @@ impl BrowserContextStore for SqlxIdentityStore {
     async fn remove_browser_context(&self, id: uuid::Uuid) -> Result<(), StoreError> {
         /// Borrowed/moved native invocation, separate from any reusable Effect recipe.
         struct Operation {
+            /// Invocation security-record lane retained until this native SQL operation settles.
             security: super::schema::SecurityScope,
             /// Native method input retained by borrow or moved exactly once.
             id: uuid::Uuid,
@@ -3986,6 +4069,7 @@ impl BrowserContextStore for SqlxIdentityStore {
     ) -> Result<usize, StoreError> {
         /// Borrowed/moved native invocation, separate from any reusable Effect recipe.
         struct Operation {
+            /// Invocation security-record lane retained until this native SQL operation settles.
             security: super::schema::SecurityScope,
             /// Native method input retained by borrow or moved exactly once.
             now: OffsetDateTime,
@@ -4575,6 +4659,7 @@ impl SqlxIdentityStore {
     {
         /// Scoped mutation captures the account identity by borrow and consumes its callback.
         struct Contact<'input, F> {
+            /// Invocation security-record lane retained until this native SQL operation settles.
             security: super::schema::SecurityScope,
             /// Stable user reference valid until this operation settles.
             id: &'input UserId,

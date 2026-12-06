@@ -1,5 +1,5 @@
 //! Directional schema callback blocks without fabricated witnesses or representation conversion.
-//! Pure inputs borrow, effectful inputs own; contextual directions forward ParseContext.
+//! Pure inputs borrow, effectful inputs own; contextual directions forward `ParseContext`.
 
 use crate::callback_expand::Input;
 use crate::domain_expand::BodyCategory;
@@ -8,7 +8,7 @@ use quote::quote;
 use syn::parse_quote;
 
 /// Lower pure/effectful/transform/recursive/lazy modes through the genuine codec constructors.
-pub(crate) fn codec(input: Input) -> syn::Result<TokenStream> {
+pub fn codec(input: Input) -> syn::Result<TokenStream> {
     let mode = input.mode(
         &[
             "pure",
@@ -220,10 +220,10 @@ fn finish_codec(
     }
 }
 
-/// Parse text with a ConfiguredCodec, preserving its decode environment and
+/// Parse text with a `ConfiguredCodec`, preserving its decode environment and
 /// schema/JSON depth, pattern and cumulative issue budgets. Optional mapping
-/// changes SchemaIssue only; encoding remains a separate directional operation.
-pub(crate) fn parse(input: Input) -> syn::Result<TokenStream> {
+/// changes `SchemaIssue` only; encoding remains a separate directional operation.
+pub fn parse(input: Input) -> syn::Result<TokenStream> {
     let mode = input.mode(&["prepared", "schema"], "default")?;
     let mut fields = input.fields;
     if mode == "schema" {

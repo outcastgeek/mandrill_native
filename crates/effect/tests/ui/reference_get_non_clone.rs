@@ -1,4 +1,4 @@
-use mandrill_effect::{AtomicRef, Effect};
+use effect::{AtomicRef, Effect};
 use std::cell::Cell;
 
 struct Data(Cell<usize>);

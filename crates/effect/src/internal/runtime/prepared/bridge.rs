@@ -7,23 +7,34 @@ use crate::memory::{
 };
 use std::alloc::Layout;
 
+/// Retained view keeping the corresponding backing alive.
 pub(super) struct View<'a> {
+    /// Domain retaining the actual prepared context used by this bridge.
     pub domain: &'a Domain,
+    /// Identity of the retained context within the bridge domain.
     pub id: Id,
 }
+/// Retained bridge to the selected remote context.
 pub(super) struct Remote {
+    /// Ownership handle keeping the referenced backing alive.
     owner: RuntimeFrame,
+    /// View retaining the backing while exposing shared access.
     view: for<'a> fn(&'a RuntimeFrame) -> View<'a>,
+    /// Callback attaching ownership to the selected output.
     attach: fn(&mut RuntimeFrame, Id),
+    /// Callback used to retire the owned payload.
     retire: fn(&mut RuntimeFrame),
 }
 impl Remote {
+    /// Borrow or retain the selected access view.
     pub(super) fn view(&self) -> View<'_> {
         (self.view)(&self.owner)
     }
+    /// Attach ownership to the retained record.
     pub(super) fn attach(&mut self, id: Id) {
         (self.attach)(&mut self.owner, id);
     }
+    /// Retire the retained state after its work is settled.
     pub(super) fn retire(&mut self) {
         (self.retire)(&mut self.owner);
     }
@@ -33,26 +44,35 @@ impl Remote {
 // last reference, and its RuntimeFrame exclusively owns capture destruction.
 unsafe impl Sync for Remote {}
 
+/// Retained bridge data for dispatching into the selected context.
 pub(super) struct Dispatch {
+    /// Ownership handle keeping the referenced backing alive.
     owner: RuntimeFrame,
+    /// Control or callback used to invoke the selected operation.
     invoke: fn(RuntimeFrame),
 }
 impl Dispatch {
+    /// Record the event and wake the associated observer.
     pub(super) fn fire(self) {
         (self.invoke)(self.owner);
     }
 }
+/// Owns the notification callback until it can wake the observer.
 struct Notify<A: Send + 'static, E: Send + 'static> {
+    /// Whether this owner must perform cleanup on drop.
     armed: bool,
+    /// Root record that owns this invocation and its runtime state.
     root: SharedSlot<'static, Root<A, E>>,
 }
 impl<A: Send + 'static, E: Send + 'static> Drop for Notify<A, E> {
+    /// Retire any resources or registrations still held by this owner.
     fn drop(&mut self) {
         if self.armed {
             self.root.contexts.notify();
         }
     }
 }
+/// Consume a queued bridge notification and deliver it to the target context.
 fn fire<A: Send + 'static, E: Send + 'static>(owner: RuntimeFrame) {
     // SAFETY: this function pointer is installed only alongside the exact Notify
     // reservation below. The unique, never-pinned capture has no live projection.
@@ -63,12 +83,17 @@ fn fire<A: Send + 'static, E: Send + 'static>(owner: RuntimeFrame) {
     // remains inside its cell until callback/destructor and unlink complete.
     drop(owner);
 }
+/// Controls kept alive until terminal settlement completes.
 struct Settlement<A: Send + 'static, E: Send + 'static> {
+    /// Identity of the context or listener retained by this state.
     id: Option<Id>,
+    /// Whether this owner must perform cleanup on drop.
     armed: bool,
+    /// Root record that owns this invocation and its runtime state.
     root: SharedSlot<'static, Root<A, E>>,
 }
 impl<A: Send + 'static, E: Send + 'static> Drop for Settlement<A, E> {
+    /// Retire any resources or registrations still held by this owner.
     fn drop(&mut self) {
         if self.armed
             && let Some(id) = self.id
@@ -77,21 +102,27 @@ impl<A: Send + 'static, E: Send + 'static> Drop for Settlement<A, E> {
         }
     }
 }
+/// Backing retained while capturing the selected execution context.
 struct Capture<TA: Send + 'static, TE: Send + 'static, SA: Send + 'static, SE: Send + 'static> {
+    /// Cancellation listener retained until notification or removal.
     listener: Option<ListenerId>,
     // Source data/context destruction precedes terminal target-node ownership.
+    /// Source operation or backing from which this transition derives.
     source: PreparedRunContext<SA, SE>,
+    /// Ownership retained until terminal settlement.
     settlement: Settlement<TA, TE>,
 }
 impl<TA: Send + 'static, TE: Send + 'static, SA: Send + 'static, SE: Send + 'static> Drop
     for Capture<TA, TE, SA, SE>
 {
+    /// Retire any resources or registrations still held by this owner.
     fn drop(&mut self) {
         if let Some(listener) = self.listener.take() {
             self.source.root.contexts.unlink(listener);
         }
     }
 }
+/// Borrow the exact target or source view from a live typed bridge capture.
 fn view<TA: Send + 'static, TE: Send + 'static, SA: Send + 'static, SE: Send + 'static>(
     owner: &RuntimeFrame,
 ) -> View<'_> {
@@ -103,6 +134,7 @@ fn view<TA: Send + 'static, TE: Send + 'static, SA: Send + 'static, SE: Send + '
         id: capture.source.id,
     }
 }
+/// Initialize the bridge's retained target identity before publication.
 fn attach<TA: Send + 'static, TE: Send + 'static, SA: Send + 'static, SE: Send + 'static>(
     owner: &mut RuntimeFrame,
     id: Id,
@@ -114,6 +146,7 @@ fn attach<TA: Send + 'static, TE: Send + 'static, SA: Send + 'static, SE: Send +
             .id = Some(id);
     }
 }
+/// Retire the exact typed bridge capture after its exposed views end.
 fn retire<TA: Send + 'static, TE: Send + 'static, SA: Send + 'static, SE: Send + 'static>(
     owner: &mut RuntimeFrame,
 ) {
@@ -128,10 +161,13 @@ fn retire<TA: Send + 'static, TE: Send + 'static, SA: Send + 'static, SE: Send +
 /// Separate physical source/notification lanes: a completed notification cannot
 /// let another source link bypass the declared bridge-owner quota.
 pub(super) struct Storage {
+    /// Sources retained for subsequent observation.
     sources: FramePool<'static>,
+    /// Notifications retained for delivery outside the metadata gate.
     notifications: FramePool<'static>,
 }
 impl Storage {
+    /// Access or size the payload associated with this owner.
     pub(super) fn payload<A: Send + 'static, E: Send + 'static>(
         count: usize,
     ) -> Result<Bytes, MemoryError> {
@@ -139,6 +175,7 @@ impl Storage {
             FramePool::storage_bytes(count, Layout::new::<Notify<A, E>>())?,
         )
     }
+    /// Prepare the backing needed by this operation before it starts.
     pub(super) fn prepare<A: Send + 'static, E: Send + 'static>(
         memory: &PreparedMemory<'static>,
         region: RegionId,
@@ -149,10 +186,12 @@ impl Storage {
             notifications: memory.frames(region, count, Layout::new::<Notify<A, E>>())?,
         })
     }
+    /// Check whether either prepared bridge pool still has active records.
     pub(super) fn in_use(&self) -> bool {
         self.sources.active() != 0 || self.notifications.active() != 0
     }
 }
+/// Admit the source and notification backing for a bridge between retained roots.
 pub(super) fn prepare<
     TA: Send + 'static,
     TE: Send + 'static,

@@ -19,32 +19,55 @@ pub struct PreparedObjectOperationCapacity {
 }
 impl PreparedObjectOperationCapacity {
     /// Exact region slot and state-record storage; owned child pools are separate.
+    ///
+    /// # Errors
+    /// Returns a memory error if the operation-slot storage layout cannot be represented.
     pub fn demand<A: Send + 'static, Encoded: Send + 'static, W: Send + 'static>(
         self,
     ) -> Result<Bytes, MemoryError> {
         SlotPool::<Mutex<Option<RunState<A, Encoded, W>>>>::storage_bytes(self.operations)
     }
 }
+/// Owned composite invocation state retained across suspended child codec callbacks.
 struct RunState<A: Send + 'static, Encoded: Send + 'static, W: Send + 'static> {
+    /// Retained object fields or typed field definitions in the selected representation order.
     fields: Option<PreparedJsonArray<PreparedObjectEntry<Encoded>>>,
+    /// Encoded field/property name used for selection, omission, and diagnostic paths.
     name: Option<PreparedJsonString>,
+    /// Ordered child values or immutable path segments retained by this owner.
     values: Option<PreparedJsonArray<PreparedObjectEntry<A>>>,
+    /// Admitted representation output owner retaining physical placement capacity through encoding.
     assembly: Option<W>,
+    /// Selected direct/counting writer or genuine witness retained through this operation.
     writer: Option<JsonWriter>,
+    /// Admitted issue builder or classification authority retained for this composite operation.
     errors: Option<PreparedJsonArrayBuilder<SchemaIssue>>,
+    /// Invocation context retained across suspended child codec work.
     context: Option<ParseContext>,
+    /// Caller-selected logical limits, field behavior, and error-accumulation policy.
     policy: ParsePolicy,
+    /// Shared/local issue accounting reused by every child in this composite operation.
     budget: Budget,
+    /// Issue-budget usage recorded before this composite operation begins.
     initial: usize,
+    /// Issue-budget usage recorded before the current child callback.
     before: usize,
+    /// Zero-based child position or retained node identity within the current traversal.
     index: usize,
+    /// Number of children or bytes already charged to this container operation.
     count: usize,
+    /// Terminal issue that prevents further child dispatch after resource or fail-fast termination.
     stop: Option<SchemaIssue>,
+    /// Selected diagnostic backing or pre-admitted issue collection retained for this invocation.
     issues: Arc<PreparedIssueMemory>,
+    /// Selected prepared representation and issue-counting scratch, admitted independently of output backing.
     validation: Arc<PreparedJsonValidationPool>,
 }
+/// Mutex-protected optional run state taken for callback work and restored afterwards.
 type StateCell<A, Encoded, W> = Mutex<Option<RunState<A, Encoded, W>>>;
+/// Exclusive physical composite operation slot before sharing its initialized state.
 type StateSlot<A, Encoded, W> = SlotLease<'static, StateCell<A, Encoded, W>>;
+/// Counted composite operation slot retained through child continuation suspension.
 type SharedStateSlot<A, Encoded, W> = SharedSlot<'static, StateCell<A, Encoded, W>>;
 /// Region-backed operation controls for owned generic object directions.
 pub struct PreparedObjectOperationPool<
@@ -52,12 +75,16 @@ pub struct PreparedObjectOperationPool<
     Encoded: Send + 'static,
     W: Send + 'static,
 > {
+    /// Provisioned operation records checked out before child callbacks begin.
     slots: SlotPool<'static, Mutex<Option<RunState<A, Encoded, W>>>>,
 }
 impl<A: Send + 'static, Encoded: Send + 'static, W: Send + 'static>
     PreparedObjectOperationPool<A, Encoded, W>
 {
     /// Prepare all operation records before descriptions are run.
+    ///
+    /// # Errors
+    /// Returns a memory error if the selected region cannot prepare every object operation slot.
     pub fn prepare(
         memory: &PreparedMemory<'static>,
         region: RegionId,
@@ -68,9 +95,11 @@ impl<A: Send + 'static, Encoded: Send + 'static, W: Send + 'static>
             slots: memory.slots(region, capacity.operations, |_| Ok(Mutex::new(None)))?,
         })
     }
+    /// Checks out physical operation or builder ownership before invoking child codecs or constructors.
     fn reserve(&self) -> Result<StateSlot<A, Encoded, W>, MemoryError> {
         self.slots.checkout()
     }
+    /// Installs initialized state/output into its already-admitted backing and transfers retained ownership to the returned handle.
     fn publish(
         slot: StateSlot<A, Encoded, W>,
         value: RunState<A, Encoded, W>,
@@ -87,14 +116,18 @@ impl<A: Send + 'static, Encoded: Send + 'static, W: Send + 'static>
         }
     }
 }
+/// Counted run-state generation whose last owner retires partial values and physical operation storage.
 struct RunHandle<A: Send + 'static, Encoded: Send + 'static, W: Send + 'static> {
+    /// Retained operation-state generation that cannot be reused while a continuation owns it.
     slot: Option<SharedStateSlot<A, Encoded, W>>,
 }
 impl<A: Send + 'static, Encoded: Send + 'static, W: Send + 'static> RunHandle<A, Encoded, W> {
+    /// Fallibly retains the same operation-state generation without duplicating child payloads.
     fn try_clone(&self) -> Result<Self, MemoryError> {
         let slot = self.slot.as_ref().ok_or(MemoryError::Closed)?.try_clone()?;
         Ok(Self { slot: Some(slot) })
     }
+    /// Borrows or temporarily takes guarded operation state for synchronous work, retaining the same backing owner.
     fn with<T>(
         &self,
         f: impl FnOnce(&mut RunState<A, Encoded, W>) -> Result<T, SchemaIssue>,
@@ -117,6 +150,7 @@ impl<A: Send + 'static, Encoded: Send + 'static, W: Send + 'static> RunHandle<A,
     }
 }
 impl<A: Send + 'static, Encoded: Send + 'static, W: Send + 'static> RunHandle<A, Encoded, W> {
+    /// Prepends the current child field/index/alternative location using selected issue backing, preserving physical cause.
     fn prefix(&self, issue: SchemaIssue) -> SchemaIssue {
         let mut original = Some(issue);
         let decorated = self.with(|state| {
@@ -164,11 +198,13 @@ impl<A: Send + 'static, Encoded: Send + 'static, W: Send + 'static> Drop
         }
     }
 }
+/// Composite run-state seeds retaining admitted issue builders, context, and accounting.
 type Seeds<A, Encoded, W> = (
     RunHandle<A, Encoded, W>,
     RunHandle<A, Encoded, W>,
     RunHandle<A, Encoded, W>,
 );
+/// Pre-retains the distinct state handles needed by execution, completion, and abandonment before child dispatch.
 fn seeds<A: Send + 'static, Encoded: Send + 'static, W: Send + 'static>(
     owner: RunHandle<A, Encoded, W>,
 ) -> Result<Seeds<A, Encoded, W>, SchemaIssue> {
@@ -180,11 +216,13 @@ fn seeds<A: Send + 'static, Encoded: Send + 'static, W: Send + 'static>(
         .map_err(super::prepared_alternatives::memory)?;
     Ok((owner, guard, body))
 }
-fn invalid() -> SchemaIssue {
+/// Constructs the existing invalid-definition issue for an inconsistent schema or consumed internal state.
+const fn invalid() -> SchemaIssue {
     SchemaIssue::new(super::SchemaIssueKind::InvalidDefinition)
 }
 
 impl<A: Send + 'static, Encoded: Send + 'static, W: Send + 'static> RunState<A, Encoded, W> {
+    /// Descends the invocation context with the selected field/index path before invoking a child codec.
     fn child_context(&self) -> Result<Option<ParseContext>, SchemaIssue> {
         let Some(context) = self.context.as_ref() else {
             return Ok(None);
@@ -197,9 +235,11 @@ impl<A: Send + 'static, Encoded: Send + 'static, W: Send + 'static> RunState<A, 
             .map(Some)
     }
 
-    fn more(&self) -> bool {
+    /// Reports whether an unprocessed child remains and no terminal issue has stopped this run.
+    const fn more(&self) -> bool {
         self.stop.is_none() && self.index < self.count
     }
+    /// Checks issue availability and records the current child index and issue-budget baseline before child dispatch.
     fn begin_child(&mut self) -> Result<usize, SchemaIssue> {
         if self.policy.errors != super::SchemaErrorMode::First {
             self.budget.available()?;
@@ -207,6 +247,7 @@ impl<A: Send + 'static, Encoded: Send + 'static, W: Send + 'static> RunState<A, 
         self.before = self.budget.used();
         Ok(self.index)
     }
+    /// Stops on fail-fast or resource failure; otherwise charges and retains the child issue in admitted storage.
     fn record_failure(&mut self, issue: SchemaIssue) -> Result<(), SchemaIssue> {
         if self.policy.errors == super::SchemaErrorMode::First
             || super::prepared_alternatives::root_resource(&issue)
@@ -228,6 +269,7 @@ impl<A: Send + 'static, Encoded: Send + 'static, W: Send + 'static> RunState<A, 
         self.index += 1;
         Ok(())
     }
+    /// Returns the terminal failure or combines admitted child issues after all permitted children complete.
     fn finish_errors(&mut self) -> Result<(), SchemaIssue> {
         if let Some(issue) = self.stop.take() {
             return Err(issue);
@@ -279,17 +321,29 @@ pub struct PreparedObjectCodec<
 > where
     R: PreparedObjectRepresentation<Encoded>,
 {
+    /// Retained typed child codec invoked after local admission and shape checks.
     codec: Arc<C>,
+    /// Actual representation adapter supplying owned cursors and admitted output backing.
     representation: Arc<R>,
+    /// Explicitly selected input/output arrays, operation records, and diagnostic owners for this composition.
     resources: PreparedObjectCodecResources<A, Encoded, R::WriteAdmission>,
+    /// Caller-selected logical limits, field behavior, and error-accumulation policy.
     policy: ParsePolicy,
+    /// Whether every required child supplies an independent validation witness.
     has_validator: bool,
+    /// Whether independent borrowed validation is available for application defaults.
     has_default_validator: bool,
+    /// Whether all required children supply genuine direct-writing witnesses.
     has_writer: bool,
+    /// Encoded representation metadata retained with the codec; it is not an unchecked constructor for the application type.
     ast: super::SchemaAst,
+    /// Explicit conversion of schema issues into the application error channel.
     map: F,
+    /// Explicit classifier recovering schema issues from application errors while preserving unrelated failures.
     classify: G,
+    /// Compile-time encoded-representation witness retained by the generic codec description.
     encoded: std::marker::PhantomData<fn() -> Encoded>,
+    /// Compile-time decode/encode environment witness; no environment is constructed here.
     environments: std::marker::PhantomData<fn() -> (D, E)>,
 }
 impl<C, R, A, Encoded, D, E> PreparedObjectCodec<C, R, A, Encoded, D, E>
@@ -301,7 +355,7 @@ where
     R: PreparedObjectRepresentation<Encoded>,
     C: super::PreparedCodec<A, Encoded, D, E, Error = SchemaIssue>,
 {
-    /// Select actual representation owners and the SchemaIssue family.
+    /// Select actual representation owners and the `SchemaIssue` family.
     pub fn new(
         codec: Arc<C>,
         representation: Arc<R>,
@@ -359,6 +413,7 @@ where
             environments: std::marker::PhantomData,
         }
     }
+    /// Reserves input/result, run-state, and issue ownership before any child decoder is invoked.
     fn admit_decode(
         &self,
         slot: StateSlot<A, Encoded, R::WriteAdmission>,
@@ -449,6 +504,7 @@ where
             },
         ))
     }
+    /// Reserves output/validation/write ownership before splitting values or invoking child encoders.
     fn admit_values(
         &self,
         slot: StateSlot<A, Encoded, R::WriteAdmission>,
@@ -515,11 +571,16 @@ where
     }
 }
 #[derive(Clone, Copy)]
+/// Selected decode, encode, validation, or direct-writing operation for the same typed codec.
 enum Direction {
+    /// Encodes the owned application value into the selected admitted representation.
     Encode,
+    /// Checks borrowed typed values using independent child validation witnesses.
     Validate,
+    /// Writes typed values directly into the caller-selected writer through genuine child witnesses.
     Write,
 }
+/// Selects the checked object parse policy used by both representation admission and child processing.
 fn object_policy<Encoded: 'static>(
     context: Option<&ParseContext>,
     fallback: ParsePolicy,
@@ -548,22 +609,29 @@ where
     G: Fn(X) -> Result<SchemaIssue, X> + Send + Sync + 'static,
     C: super::PreparedCodec<A, Encoded, D, E, Error = X>,
 {
+    /// Declared application failure channel selected for this prepared codec.
     type Error = X;
+    /// Borrows the encoded-side schema metadata retained with this typed codec.
     fn ast(&self) -> &super::SchemaAst {
         &self.ast
     }
+    /// Applies the explicit schema-to-application error mapper without converting unrelated application failures.
     fn map_schema_issue(&self, issue: SchemaIssue) -> X {
         (self.map)(issue)
     }
+    /// Reports whether this composition has genuine independent borrowed validation for its required children.
     fn has_validator(&self) -> bool {
         self.has_validator
     }
+    /// Reports whether defaults can be checked with independent borrowed validation rather than encoding fallback.
     fn has_default_validator(&self) -> bool {
         self.has_default_validator
     }
+    /// Reports whether this composition has genuine direct JSON-writing witnesses for its required children.
     fn has_writer(&self) -> bool {
         self.has_writer
     }
+    /// Checks a borrowed default using the selected independent witness and active invocation context.
     fn validate_default_ref(
         &self,
         values: &PreparedObjectValue<A>,
@@ -624,6 +692,7 @@ where
         }
         Ok(())
     }
+    /// Decodes selected child input into typed values while preserving invocation context and located schema failures.
     fn decode(
         self: Arc<Self>,
         input: Encoded,
@@ -675,6 +744,7 @@ where
             result
         }, }
     }
+    /// Encodes typed values into the selected owned representation while respecting omission and child failure paths.
     fn encode(
         self: Arc<Self>,
         values: PreparedObjectValue<A>,
@@ -723,6 +793,7 @@ where
             result
         }, }
     }
+    /// Checks borrowed typed values through independent validators without synthesizing encoded output.
     fn validate(
         self: Arc<Self>,
         values: PreparedObjectValue<A>,
@@ -774,6 +845,7 @@ where
             result
         }, }
     }
+    /// Writes the typed value through genuine direct witnesses using the caller's existing writer ownership.
     fn write(
         self: Arc<Self>,
         values: PreparedObjectValue<A>,
@@ -797,7 +869,7 @@ where
                         let (owner,mapper,value,writer,capture)=effect_try_sync! { once; body: move || {
                             (|| -> Result<_,SchemaIssue> {
                                 let owner=child_handle.map_err(super::prepared_alternatives::memory)?;
-                                owner.with(|s| { let _index=s.index; Ok(()) })?; let capture=false;
+                                owner.with(|_| Ok(()))?; let capture=false;
                                 let mapper=owner.try_clone().map_err(super::prepared_alternatives::memory)?;
                                 let (value,writer)=owner.with(|s| { let (name,value)=s.values.as_mut().ok_or_else(invalid)?.remove_first().ok_or_else(invalid)?.into_parts();  let mut writer=s.writer.take().ok_or_else(invalid)?; writer.property(name.as_str())?; s.name=Some(name); Ok((value,writer)) })?;
                                 Ok((owner,mapper,value,writer,capture))

@@ -1,9 +1,12 @@
+//! Svg markup, configuration, and rendering helpers.
+
 #![allow(non_snake_case)]
 
 use crate::components::{ComponentInfo, shared};
 use maud::{Markup, html};
 use std::collections::BTreeMap;
 
+/// Registry entries identifying the renderers exported by this module.
 pub const COMPONENTS: &[ComponentInfo] = &[
     ComponentInfo {
         family: "unstyled",
@@ -17,32 +20,53 @@ pub const COMPONENTS: &[ComponentInfo] = &[
     },
 ];
 
+/// Empty loading token leaving image loading behavior to the browser.
 pub const LOADING_AUTO: &str = "";
+/// Token selecting loading lazy (`lazy`).
 pub const LOADING_LAZY: &str = "lazy";
+/// Token selecting loading eager (`eager`).
 pub const LOADING_EAGER: &str = "eager";
 
+/// Token selecting decoding auto (`auto`).
 pub const DECODING_AUTO: &str = "auto";
+/// Token selecting decoding async (`async`).
 pub const DECODING_ASYNC: &str = "async";
+/// Token selecting decoding sync (`sync`).
 pub const DECODING_SYNC: &str = "sync";
 
 #[derive(Clone, Debug, Eq, PartialEq)]
+/// Configuration for rendering svg markup.
 pub struct SVGProps {
+    /// Source URL for the rendered media element.
     pub src: String,
+    /// Alternative text describing the rendered image.
     pub alt: String,
+    /// Title used when rendering this component.
     pub title: String,
+    /// Whether the graphic is decorative for accessibility purposes.
     pub decorative: bool,
+    /// CSS width used to size the rendered element.
     pub width: String,
+    /// CSS height used to size the rendered element.
     pub height: String,
+    /// Whether to render the component's loading state.
     pub loading: &'static str,
+    /// Decoding used when rendering this component.
     pub decoding: &'static str,
+    /// Fetch priority used when rendering this component.
     pub fetch_priority: String,
+    /// Additional CSS classes for the container element.
     pub container_class: String,
+    /// Additional CSS classes merged into the rendered element's class list.
     pub class: String,
+    /// Named HTML attributes supplied for the container element.
     pub container_attributes: BTreeMap<String, String>,
+    /// Additional named HTML attributes available to the renderer.
     pub attributes: BTreeMap<String, String>,
 }
 
 impl Default for SVGProps {
+    /// Creates the initial property values with `decorative = false`.
     fn default() -> Self {
         Self {
             src: String::new(),
@@ -64,30 +88,35 @@ impl Default for SVGProps {
 
 impl SVGProps {
     #[must_use]
+    /// Sets `src` and returns the updated properties. Source URL for the rendered media element.
     pub fn with_src(mut self, src: impl Into<String>) -> Self {
         self.src = src.into();
         self
     }
 
     #[must_use]
+    /// Sets `alt` and returns the updated properties. Alternative text describing the rendered image.
     pub fn with_alt(mut self, alt: impl Into<String>) -> Self {
         self.alt = alt.into();
         self
     }
 
     #[must_use]
+    /// Sets `title` and returns the updated properties.
     pub fn with_title(mut self, title: impl Into<String>) -> Self {
         self.title = title.into();
         self
     }
 
     #[must_use]
+    /// Sets `decorative` and returns the updated properties. Whether the graphic is decorative for accessibility purposes.
     pub const fn with_decorative(mut self, decorative: bool) -> Self {
         self.decorative = decorative;
         self
     }
 
     #[must_use]
+    /// Sets `width`, `height` and returns the updated properties.
     pub fn with_dimensions(mut self, width: impl Into<String>, height: impl Into<String>) -> Self {
         self.width = width.into();
         self.height = height.into();
@@ -95,36 +124,42 @@ impl SVGProps {
     }
 
     #[must_use]
+    /// Sets `loading` and returns the updated properties. Whether to render the component's loading state.
     pub const fn with_loading(mut self, loading: &'static str) -> Self {
         self.loading = loading;
         self
     }
 
     #[must_use]
+    /// Sets `decoding` and returns the updated properties.
     pub const fn with_decoding(mut self, decoding: &'static str) -> Self {
         self.decoding = decoding;
         self
     }
 
     #[must_use]
+    /// Sets `fetch_priority` and returns the updated properties.
     pub fn with_fetch_priority(mut self, fetch_priority: impl Into<String>) -> Self {
         self.fetch_priority = fetch_priority.into();
         self
     }
 
     #[must_use]
+    /// Sets `container_class` and returns the updated properties.
     pub fn with_container_class(mut self, class: impl Into<String>) -> Self {
         self.container_class = class.into();
         self
     }
 
     #[must_use]
+    /// Sets `class` and returns the updated properties. Additional CSS classes merged into the rendered element's class list.
     pub fn with_class(mut self, class: impl Into<String>) -> Self {
         self.class = class.into();
         self
     }
 
     #[must_use]
+    /// Adds or replaces one named attribute and returns the updated properties.
     pub fn with_container_attribute(
         mut self,
         name: impl Into<String>,
@@ -135,22 +170,26 @@ impl SVGProps {
     }
 
     #[must_use]
+    /// Adds or replaces one named attribute and returns the updated properties.
     pub fn with_attribute(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
         self.attributes.insert(name.into(), value.into());
         self
     }
 
     #[must_use]
+    /// Reports whether the current configuration enables rendering.
     pub fn should_render(&self) -> bool {
         !self.src.trim().is_empty()
     }
 
     #[must_use]
+    /// Returns src for the current component configuration.
     pub fn resolved_src(&self) -> String {
         self.src.trim().to_string()
     }
 
     #[must_use]
+    /// Returns alt for the current component configuration.
     pub fn resolved_alt(&self) -> String {
         if self.decorative {
             String::new()
@@ -162,7 +201,8 @@ impl SVGProps {
     }
 
     #[must_use]
-    pub fn resolved_loading(&self) -> &'static str {
+    /// Returns loading for the current component configuration.
+    pub const fn resolved_loading(&self) -> &'static str {
         if self.loading.is_empty() {
             LOADING_LAZY
         } else {
@@ -171,7 +211,8 @@ impl SVGProps {
     }
 
     #[must_use]
-    pub fn resolved_decoding(&self) -> &'static str {
+    /// Returns decoding for the current component configuration.
+    pub const fn resolved_decoding(&self) -> &'static str {
         if self.decoding.is_empty() {
             DECODING_ASYNC
         } else {
@@ -180,6 +221,7 @@ impl SVGProps {
     }
 
     #[must_use]
+    /// Computes container classes from `container_class`.
     pub fn build_container_classes(&self) -> String {
         shared::build_classes(&[
             "inline-flex shrink-0 items-center justify-center overflow-hidden",
@@ -188,11 +230,13 @@ impl SVGProps {
     }
 
     #[must_use]
+    /// Computes image classes from `class`.
     pub fn build_image_classes(&self) -> String {
         shared::build_classes(&["block shrink-0 object-contain", self.class.as_str()])
     }
 
     #[must_use]
+    /// Builds container attributes from component configuration and supplied attribute values.
     pub fn build_container_attributes(&self) -> BTreeMap<String, String> {
         let mut attrs = self.container_attributes.clone();
         if self.decorative {
@@ -202,6 +246,7 @@ impl SVGProps {
     }
 
     #[must_use]
+    /// Builds image attributes from component configuration and supplied attribute values.
     pub fn build_image_attributes(&self) -> BTreeMap<String, String> {
         let mut attrs = self.attributes.clone();
         attrs.insert("src".to_string(), self.resolved_src());
@@ -233,21 +278,25 @@ impl SVGProps {
 }
 
 #[must_use]
+/// Renders default svgprops markup.
 pub fn DefaultSVGProps(src: impl Into<String>) -> SVGProps {
     SVGProps::default().with_src(src)
 }
 
 #[must_use]
+/// Renders decorative svgprops markup.
 pub fn DecorativeSVGProps(src: impl Into<String>) -> SVGProps {
     DefaultSVGProps(src).with_decorative(true)
 }
 
 #[must_use]
+/// Computes attr for the component's markup or client-side bindings.
 fn attr<'a>(attrs: &'a BTreeMap<String, String>, name: &str) -> Option<&'a str> {
     shared::attr_value(attrs, name)
 }
 
 #[must_use]
+/// Renders svg markup.
 pub fn SVG(props: &SVGProps) -> Markup {
     if !props.should_render() {
         return html! {};
@@ -281,19 +330,23 @@ pub fn SVG(props: &SVGProps) -> Markup {
 }
 
 #[must_use]
+/// Renders svgwidget markup.
 pub fn SVGWidget(props: &SVGProps) -> Markup {
     SVG(props)
 }
 
 #[cfg(test)]
+/// Rendering and property contract checks for this module.
 mod tests {
     use super::*;
 
+    /// Asserts contains in rendered HTML, reporting the output on failure.
     fn assert_contains(html: &str, expected: &str) {
         assert!(html.contains(expected), "missing `{expected}` in `{html}`");
     }
 
     #[test]
+    /// Verifies svg helpers cover defaults decorative accessible and attributes.
     fn svg_helpers_cover_defaults_decorative_accessible_and_attributes() {
         let decorative = DecorativeSVGProps(" /static/img/app.svg ");
         assert!(decorative.should_render());
@@ -371,6 +424,7 @@ mod tests {
     }
 
     #[test]
+    /// Verifies svg renders decorative accessible alias and empty variations.
     fn svg_renders_decorative_accessible_alias_and_empty_variations() {
         let decorative = SVG(&DecorativeSVGProps("/static/img/app.svg")).into_string();
         assert_contains(&decorative, "<span");

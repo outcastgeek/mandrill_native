@@ -7,7 +7,7 @@
 
 use crate::commands::InputBytes;
 use std::collections::BTreeMap;
-use std::sync::{Arc,atomic::AtomicI64};
+use std::sync::{Arc, atomic::AtomicI64};
 
 use effect::{AtomicRef, Effect};
 use effect_server::Request;
@@ -48,8 +48,7 @@ pub const MEDIA_SORT_OLDEST: &str = "oldest";
 pub const MEDIA_SORT_ALPHA: &str = "alpha";
 
 /// Resolves a stored media URL.
-pub type MediaAssetURLResolver =
-    Arc<dyn Fn(&[u8]) -> InputBytes + Send + Sync + 'static>;
+pub type MediaAssetURLResolver = Arc<dyn Fn(&[u8]) -> InputBytes + Send + Sync + 'static>;
 
 /// Resolves an asset record's edit URL.
 pub type MediaAssetEditUrl =
@@ -140,7 +139,10 @@ where
     fn get_by_id(&self, id: InputBytes) -> Effect<Option<MediaAssetRecord>, E, R>;
 
     /// Resolve assets by identity; absent identities are omitted.
-    fn get_by_ids(&self, ids: Vec<InputBytes>) -> Effect<BTreeMap<InputBytes, MediaAssetRecord>, E, R>;
+    fn get_by_ids(
+        &self,
+        ids: Vec<InputBytes>,
+    ) -> Effect<BTreeMap<InputBytes, MediaAssetRecord>, E, R>;
 
     /// List assets for one query, or no result.
     fn list(&self, query: MediaQuery) -> Effect<Option<MediaAssetListResult>, E, R>;
@@ -233,14 +235,21 @@ where
     }
 }
 
-impl<E, R> Clone for MediaStoreAttachmentOptions<E, R>
+impl<E, R> MediaStoreAttachmentOptions<E, R>
 where
     E: Send + 'static,
     R: Send + Sync + 'static,
 {
-    fn clone(&self) -> Self {
-        Self {
-            request: self.request.clone(),
+    ///
+    /// # Errors
+    /// Returns a memory error if the optional request owner cannot be retained. The original options remain unchanged.
+    pub fn try_clone(&self) -> Result<Self, effect::memory::MemoryError> {
+        Ok(Self {
+            request: self
+                .request
+                .as_ref()
+                .map(effect_server::Request::try_clone)
+                .transpose()?,
             form: self.form.clone(),
             assets: self.assets.clone(),
             attachments: self.attachments.clone(),
@@ -250,7 +259,7 @@ where
             edit_url: self.edit_url.clone(),
             image_kind: self.image_kind.clone(),
             resolve_url: self.resolve_url.clone(),
-        }
+        })
     }
 }
 
@@ -268,4 +277,19 @@ pub struct PreparedMediaAttachmentStoreRecord {
     pub created_at: i64,
     /// Last update time in Unix seconds.
     pub updated_at: i64,
+}
+
+/// Convert an obligatory checked media capture through its existing Effect exit.
+pub fn checked_media_capture<A, E, R>(
+    capture: Result<A, effect::memory::MemoryError>,
+) -> Effect<A, E, R>
+where
+    A: Send + 'static,
+    E: Send + 'static,
+    R: Send + Sync + 'static,
+{
+    match capture {
+        Ok(value) => effect::effect_sync! {once;body:move || value,},
+        Err(error) => effect::effect_die! {defect:effect::Defect::from(error),},
+    }
 }

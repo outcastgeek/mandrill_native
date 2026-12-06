@@ -30,6 +30,7 @@ impl HasTransactionDomain for Environment {
     }
 }
 
+/// Advances the seeded xorshift generator used to select transactions.
 fn next(state: &mut u64) -> u64 {
     *state ^= *state << 13;
     *state ^= *state >> 7;
@@ -37,6 +38,7 @@ fn next(state: &mut u64) -> u64 {
     *state
 }
 
+/// Looks up an unsigned transaction campaign setting by its configuration path.
 fn configured_number(config: &JsonValue, path: &[&str]) -> Result<u64, String> {
     path.iter()
         .try_fold(config, |value, key| {
@@ -48,6 +50,7 @@ fn configured_number(config: &JsonValue, path: &[&str]) -> Result<u64, String> {
         .ok_or_else(|| format!("campaign integer: {path:?}"))
 }
 
+/// Drives the transaction with the selected fixture environment and transaction policy.
 fn run<A: Send + 'static>(
     operation: Transaction<A, &'static str>,
     environment: &Arc<Environment>,
@@ -56,6 +59,7 @@ fn run<A: Send + 'static>(
     block_on(operation.atomically(policy).run(Arc::clone(environment)))
 }
 
+/// Reads both balances in one transaction so the observation uses one journal.
 fn snapshot(left: &TxRef<i64>, right: &TxRef<i64>) -> Transaction<(i64, i64), &'static str> {
     let right = right.clone();
     {
@@ -72,6 +76,7 @@ fn snapshot(left: &TxRef<i64>, right: &TxRef<i64>) -> Transaction<(i64, i64), &'
     }
 }
 
+/// Debits the source and credits the destination within a single transaction.
 fn transfer(
     source: &TxRef<i64>,
     destination: &TxRef<i64>,
@@ -96,6 +101,7 @@ fn transfer(
     }
 }
 
+/// Coordinates the initial guard read and clears the target only when the guard is positive.
 fn clear_if_guard_positive(
     guard: &TxRef<i64>,
     target: &TxRef<i64>,
@@ -132,6 +138,7 @@ fn clear_if_guard_positive(
 }
 
 #[test]
+/// Verify overlapping transaction attempts with disjoint writes admit a valid serial ordering.
 fn overlapping_disjoint_writes_match_a_serial_order() -> Result<(), Box<dyn std::error::Error>> {
     let configured = std::env::var_os("EFFECT_CAMPAIGN_CONFIG")
         .map(std::path::PathBuf::from)
@@ -292,6 +299,7 @@ fn overlapping_disjoint_writes_match_a_serial_order() -> Result<(), Box<dyn std:
 }
 
 #[test]
+/// Verify configured transaction histories match an independent state model.
 fn configured_transaction_histories_match_independent_state_model()
 -> Result<(), Box<dyn std::error::Error>> {
     let configured = std::env::var_os("EFFECT_CAMPAIGN_CONFIG")

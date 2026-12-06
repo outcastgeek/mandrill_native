@@ -45,10 +45,15 @@
 use effect::Effect;
 use effect_server::Request;
 
+/// The access guard flow.
 mod flow;
+/// The management access policy.
 mod policy;
+/// The access principal and the role rule.
 mod principal;
+/// Access responses.
 mod responses;
+/// Selected admission for the management access workflow.
 mod work;
 
 pub use self::flow::{

@@ -250,12 +250,16 @@ configured general connection-idle limit.
 `PreparedNativeBytesPool` provisions a caller-selected count and size of native
 `BytesMut` backings, separately from its region-backed index. Its demand reports
 region bytes, requested native backing and startup control counts; the pool also
-reports actual native capacities. Standard Arc and Bytes shared-control headers,
-allocator overhead and rounding are not included. Startup Vec reservation is
-fallible; upstream shared-control promotion and the caller's startup Arc are
-infallible native allocations. Install body channels, then select a caller-owned
-pool with `PreparedServer::with_native_bytes_pool` to use it for prepared blocking
-JSON fragments and SSE encoding. Exhaustion returns an immediate typed memory
+reports actual native capacities. Pool metadata and checked pool aliases retain
+one regional State slot; the pool creates no startup System Arc controls or
+payloads. Its private buffer cells use only the atomic `try_lock` path of
+`futures_util::lock::Mutex`; they never register async waiters or initialize a
+native waiter mutex. Nonempty native backings each have a separately allocated
+Bytes shared control, promoted during startup. Those native control headers, allocator overhead
+and rounding are not included in requested backing bytes. Startup Vec reservation
+is fallible; upstream Bytes shared-control promotion remains infallible. Install
+body channels, then transfer a caller-owned pool with
+`PreparedServer::with_native_bytes_pool` to use it for prepared blocking JSON fragments and SSE encoding. Exhaustion returns an immediate typed memory
 refusal; there is no last-alias notification or wait. Existing owned `Bytes`
 writes remain moves, and caller-owned SSE strings keep their original backing.
 
@@ -265,9 +269,10 @@ Prepared body JSON codecs also require an explicitly selected
 capacities own the writer state; its supplied frame pool must accommodate
 `PreparedServer::<E, R>::json_writer_sink_layout()`. The selected path reserves
 that writer and concrete sink frame before constructing the blocking sink or
-taking the value. Missing selection and exhausted backing return typed memory
-failures. The ordinary body path retains its existing writer behavior. The
-caller accounts for writer-pool and frame-pool demand separately.
+taking the value. Missing native byte or JSON writer storage returns
+`MemoryError::MissingRuntimeStorage` before codec invocation; exhausted backing
+returns its typed memory refusal. The ordinary body path retains its existing
+writer behavior. The caller accounts for writer-pool and frame-pool demand separately.
 
 `PreparedServer::with_response_limits` optionally selects maximum header field
 occurrences and logical name/value bytes, visible bytes per DATA frame, and

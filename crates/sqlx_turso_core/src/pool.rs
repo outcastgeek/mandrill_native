@@ -1,16 +1,19 @@
+//! `SQLx` pool aliases and Turso executor bounds, with connection lifecycle integration contracts.
+
 use sqlx_core::{executor::Executor, pool::Pool};
 
-/// SQLx-compatible pool options for Turso connections
+/// `SQLx`-compatible pool options for Turso connections
 pub type TursoPoolOptions = sqlx_core::pool::PoolOptions<crate::Turso>;
 
-/// SQLx-compatible pool handle for Turso connections
+/// `SQLx`-compatible pool handle for Turso connections
 pub type TursoPool = Pool<crate::Turso>;
 
-/// Executor facade for Turso SQLx operations
+/// Executor facade for Turso `SQLx` operations
 pub trait TursoExecutor<'c>: Executor<'c, Database = crate::Turso> {}
 impl<'c, T> TursoExecutor<'c> for T where T: Executor<'c, Database = crate::Turso> {}
 
 #[cfg(test)]
+/// Connection acquisition/release, lifecycle hooks, shutdown, and native state sharing contracts.
 mod tests {
     use std::{
         sync::{
@@ -25,6 +28,7 @@ mod tests {
     use crate::{TursoConnectOptions, TursoEncryptionOptions, TursoPoolOptions};
 
     #[tokio::test]
+    /// Verify file-backed pool acquisitions return capacity when connection owners retire.
     async fn pool_acquires_and_releases_file_connections() -> sqlx_core::Result<()> {
         let path = temp_database_path("pool-file");
         remove_database_sidecars(&path);
@@ -62,6 +66,7 @@ mod tests {
     }
 
     #[tokio::test]
+    /// Verify pooled connections built from shared memory options observe the same database.
     async fn pool_shares_in_memory_state() -> sqlx_core::Result<()> {
         let pool = TursoPoolOptions::new()
             .max_connections(2)
@@ -91,6 +96,7 @@ mod tests {
     }
 
     #[tokio::test]
+    /// Verify a returned pooled connection settles deferred rollback before serving another borrower.
     async fn dropped_transaction_rolls_back_before_pool_reuse() -> sqlx_core::Result<()> {
         let pool = TursoPoolOptions::new()
             .max_connections(1)
@@ -124,6 +130,7 @@ mod tests {
     }
 
     #[tokio::test]
+    /// Verify separate pool acquisitions can read the shared database concurrently.
     async fn pool_supports_concurrent_readers() -> sqlx_core::Result<()> {
         let path = temp_database_path("pool-readers");
         remove_database_sidecars(&path);
@@ -171,6 +178,7 @@ mod tests {
     }
 
     #[tokio::test]
+    /// Verify connect/acquire/release hooks run under both eager and lazy initialization.
     async fn eager_and_lazy_pools_run_all_lifecycle_hooks() -> sqlx_core::Result<()> {
         let after_connects = Arc::new(AtomicUsize::new(0));
         let before_acquires = Arc::new(AtomicUsize::new(0));
@@ -251,6 +259,7 @@ mod tests {
     }
 
     #[tokio::test]
+    /// Verify shutdown releases blocked acquisition waiters with pool-closed errors.
     async fn closing_pool_wakes_waiting_acquires() -> sqlx_core::Result<()> {
         let pool = TursoPoolOptions::new()
             .max_connections(1)
@@ -279,6 +288,7 @@ mod tests {
     }
 
     #[tokio::test]
+    /// Verify explicit detach/leak follow SQLx ownership and capacity accounting.
     async fn detached_and_leaked_connections_follow_sqlx_pool_capacity_rules()
     -> sqlx_core::Result<()> {
         let pool = TursoPoolOptions::new()
@@ -313,6 +323,7 @@ mod tests {
     }
 
     #[tokio::test]
+    /// Verify native transfer consumes the detached owner so the pool cannot recycle that handle.
     async fn detached_connection_transfers_to_native_without_pool_reuse() -> sqlx_core::Result<()> {
         let pool = TursoPoolOptions::new()
             .max_connections(1)
@@ -349,6 +360,7 @@ mod tests {
     }
 
     #[tokio::test]
+    /// Verify competing native writes surface the database contention error through pooled SQLx execution.
     async fn pool_surfaces_native_write_contention() -> sqlx_core::Result<()> {
         let path = temp_database_path("pool-contention");
         remove_database_sidecars(&path);
@@ -397,6 +409,7 @@ mod tests {
     }
 
     #[tokio::test]
+    /// Verify pool-created connections share usable encrypted database configuration.
     async fn pool_supports_encrypted_files() -> sqlx_core::Result<()> {
         let path = temp_database_path("pool-encrypted");
         remove_database_sidecars(&path);
@@ -434,6 +447,7 @@ mod tests {
     }
 
     #[tokio::test]
+    /// Verify explicit MVCC configuration is applied to connections created by the pool.
     async fn pool_supports_mvcc_connections() -> sqlx_core::Result<()> {
         let pool = TursoPoolOptions::new()
             .max_connections(2)
@@ -451,6 +465,7 @@ mod tests {
     }
 
     #[tokio::test]
+    /// Verify pool initialization retains and connects the supplied native database rather than creating another.
     async fn pool_uses_preconfigured_native_database() -> sqlx_core::Result<()> {
         let database = turso::Builder::new_local(":memory:")
             .experimental_generated_columns(true)
@@ -493,6 +508,7 @@ mod tests {
         Ok(())
     }
 
+    /// Acquire through the pool and return the fixture table's native row count.
     async fn count_rows(pool: crate::TursoPool) -> sqlx_core::Result<i64> {
         let mut connection = pool.acquire().await?;
         let row = (&mut *connection)
@@ -501,10 +517,12 @@ mod tests {
         row.try_get::<i64, _>("count")
     }
 
+    /// Create a process-scoped filename for file-backed pool integration fixtures.
     fn temp_database_path(name: &str) -> std::path::PathBuf {
         std::env::temp_dir().join(format!("{name}-{}.db", std::process::id()))
     }
 
+    /// Remove the pool fixture's file and known native sidecars after owner retirement.
     fn remove_database_sidecars(path: &std::path::Path) {
         let path = path.to_string_lossy();
         for suffix in ["", "-wal", "-shm", "-wal-tshm"] {

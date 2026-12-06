@@ -1,9 +1,12 @@
+//! Checkbox markup, configuration, and rendering helpers.
+
 #![allow(non_snake_case)]
 
 use crate::components::{ComponentInfo, shared};
 use maud::{Markup, html};
 use std::collections::BTreeMap;
 
+/// Registry entries identifying the renderers exported by this module.
 pub const COMPONENTS: &[ComponentInfo] = &[
     ComponentInfo {
         family: "unstyled",
@@ -27,129 +30,184 @@ pub const COMPONENTS: &[ComponentInfo] = &[
     },
 ];
 
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct CheckboxProps {
-    pub name: String,
-    pub id: String,
-    pub value: String,
-    pub checked: bool,
-    pub indeterminate: bool,
-    pub disabled: bool,
-    pub required: bool,
-    pub size: &'static str,
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+/// Validation styling, error-message visibility, and accessible invalid state for a checkbox.
+pub struct CheckboxValidation {
+    /// Whether to apply error styling and associate the checkbox with its error-message ID.
     pub error: bool,
-    pub error_message: String,
+    /// Whether to render a nonempty error message when `error` is true; enabled by default.
     pub show_error: bool,
-    pub class: String,
-    pub attributes: BTreeMap<String, String>,
-    pub aria_label: String,
-    pub aria_described_by: String,
+    /// Whether assistive technology should treat the field value as invalid.
     pub aria_invalid: bool,
 }
 
-impl Default for CheckboxProps {
+impl Default for CheckboxValidation {
+    /// Creates the initial property values with `error = false`, `show_error = true`, `aria_invalid = false`.
     fn default() -> Self {
         Self {
+            error: false,
+            show_error: true,
+            aria_invalid: false,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+/// Initial native checked state and optional mixed-state presentation for a checkbox.
+pub struct CheckboxSelection {
+    /// Initial checked state for the rendered control.
+    pub checked: bool,
+    /// Whether to emit mixed-state accessibility and the indeterminate-state marker.
+    pub indeterminate: bool,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+/// Configuration for rendering checkbox markup.
+pub struct CheckboxProps {
+    /// Checked and mixed-state settings forwarded to the checkbox input.
+    pub selection: CheckboxSelection,
+    /// Error styling, error visibility, and invalid-state accessibility settings.
+    pub validation: CheckboxValidation,
+    /// Name used to identify this value in forms or component state.
+    pub name: String,
+    /// DOM identifier used to associate this element with labels and controls.
+    pub id: String,
+    /// Value submitted for this named checkbox when it is checked.
+    pub value: String,
+    /// Whether the control is rendered in its disabled state.
+    pub disabled: bool,
+    /// Whether the form control requires a value for submission.
+    pub required: bool,
+    /// Size token used to choose dimensions, spacing, or typography.
+    pub size: &'static str,
+    /// Validation message displayed for an invalid value.
+    pub error_message: String,
+    /// Additional CSS classes merged into the rendered element's class list.
+    pub class: String,
+    /// Additional named HTML attributes available to the renderer.
+    pub attributes: BTreeMap<String, String>,
+    /// Accessible name supplied to assistive technology.
+    pub aria_label: String,
+    /// IDs of elements that provide an accessible description.
+    pub aria_described_by: String,
+}
+
+impl Default for CheckboxProps {
+    /// Creates the initial property values with `disabled = false`, `required = false`, `size = shared::SIZE_MD`.
+    fn default() -> Self {
+        Self {
+            selection: CheckboxSelection::default(),
+            validation: CheckboxValidation::default(),
             name: String::new(),
             id: String::new(),
             value: String::new(),
-            checked: false,
-            indeterminate: false,
             disabled: false,
             required: false,
             size: shared::SIZE_MD,
-            error: false,
             error_message: String::new(),
-            show_error: true,
             class: String::new(),
             attributes: BTreeMap::new(),
             aria_label: String::new(),
             aria_described_by: String::new(),
-            aria_invalid: false,
         }
     }
 }
 
 impl CheckboxProps {
     #[must_use]
+    /// Sets `name` and returns the updated properties. Name used to identify this value in forms or component state.
     pub fn with_name(mut self, value: impl Into<String>) -> Self {
         self.name = value.into();
         self
     }
     #[must_use]
+    /// Sets `id` and returns the updated properties. DOM identifier used to associate this element with labels and controls.
     pub fn with_id(mut self, value: impl Into<String>) -> Self {
         self.id = value.into();
         self
     }
     #[must_use]
+    /// Sets `value` and returns the updated properties. Current value used to render the component.
     pub fn with_value(mut self, value: impl Into<String>) -> Self {
         self.value = value.into();
         self
     }
     #[must_use]
+    /// Sets the initial native checked state and returns the updated properties.
     pub const fn with_checked(mut self, checked: bool) -> Self {
-        self.checked = checked;
+        self.selection.checked = checked;
         self
     }
     #[must_use]
+    /// Sets the mixed-state marker and accessibility state, independently of the checked value.
     pub const fn with_indeterminate(mut self, indeterminate: bool) -> Self {
-        self.indeterminate = indeterminate;
+        self.selection.indeterminate = indeterminate;
         self
     }
     #[must_use]
+    /// Sets `disabled` and returns the updated properties. Whether the control is rendered in its disabled state.
     pub const fn with_disabled(mut self, disabled: bool) -> Self {
         self.disabled = disabled;
         self
     }
     #[must_use]
+    /// Sets `required` and returns the updated properties. Whether the form control requires a value for submission.
     pub const fn with_required(mut self, required: bool) -> Self {
         self.required = required;
         self
     }
     #[must_use]
+    /// Sets `size` and returns the updated properties. Size token used to choose dimensions, spacing, or typography.
     pub const fn with_size(mut self, size: &'static str) -> Self {
         self.size = size;
         self
     }
     #[must_use]
+    /// Sets `error_message` and returns the updated properties. Validation message displayed for an invalid value.
     pub fn with_error(mut self, error: bool, message: impl Into<String>) -> Self {
-        self.error = error;
+        self.validation.error = error;
         self.error_message = message.into();
-        self.aria_invalid = error;
+        self.validation.aria_invalid = error;
         self
     }
     #[must_use]
+    /// Sets `validation.show_error` and returns the updated properties.
     pub const fn with_show_error(mut self, show: bool) -> Self {
-        self.show_error = show;
+        self.validation.show_error = show;
         self
     }
     #[must_use]
+    /// Sets `class` and returns the updated properties. Additional CSS classes merged into the rendered element's class list.
     pub fn with_class(mut self, value: impl Into<String>) -> Self {
         self.class = value.into();
         self
     }
     #[must_use]
+    /// Adds or replaces one named attribute and returns the updated properties.
     pub fn with_attribute(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
         self.attributes.insert(name.into(), value.into());
         self
     }
     #[must_use]
+    /// Sets `aria_label` and returns the updated properties. Accessible name supplied to assistive technology.
     pub fn with_aria_label(mut self, value: impl Into<String>) -> Self {
         self.aria_label = value.into();
         self
     }
     #[must_use]
+    /// Sets `aria_described_by` and returns the updated properties. IDs of elements that provide an accessible description.
     pub fn with_aria_described_by(mut self, value: impl Into<String>) -> Self {
         self.aria_described_by = value.into();
         self
     }
 
     #[must_use]
+    /// Computes classes from `get_size_classes`, `validation`, `class`.
     pub fn build_classes(&self) -> String {
         shared::build_classes(&[
             "rounded border-2 border-border text-primary focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 disabled:cursor-not-allowed disabled:opacity-50 transition-all duration-150 cursor-pointer",
             self.get_size_classes(),
-            if self.error {
+            if self.validation.error {
                 "border-destructive focus-visible:ring-destructive"
             } else {
                 ""
@@ -159,6 +217,7 @@ impl CheckboxProps {
     }
 
     #[must_use]
+    /// Computes size classes from `size`.
     pub fn get_size_classes(&self) -> &'static str {
         match self.size {
             shared::SIZE_SM => "h-4 w-4",
@@ -168,6 +227,7 @@ impl CheckboxProps {
     }
 
     #[must_use]
+    /// Builds attributes from component configuration and supplied attribute values.
     pub fn build_attributes(&self) -> BTreeMap<String, String> {
         let mut attrs = self.attributes.clone();
         if !self.aria_label.is_empty() {
@@ -179,16 +239,17 @@ impl CheckboxProps {
                 self.aria_described_by.clone(),
             );
         }
-        if self.aria_invalid {
+        if self.validation.aria_invalid {
             attrs.insert("aria-invalid".to_string(), "true".to_string());
         }
-        if self.indeterminate {
+        if self.selection.indeterminate {
             attrs.insert("aria-checked".to_string(), "mixed".to_string());
         }
         attrs
     }
 
     #[must_use]
+    /// Returns the checkbox ID followed by `-error`, or an empty string when no ID was supplied.
     pub fn get_error_id(&self) -> String {
         if self.id.is_empty() {
             String::new()
@@ -199,6 +260,7 @@ impl CheckboxProps {
 }
 
 #[must_use]
+/// Renders a native checkbox with checked, required, and disabled attributes. Mixed state emits `aria-checked="mixed"` and `data-indeterminate`; enabled error messages appear after the input.
 pub fn Checkbox(props: &CheckboxProps) -> Markup {
     let attrs = props.build_attributes();
     html! {
@@ -208,11 +270,11 @@ pub fn Checkbox(props: &CheckboxProps) -> Markup {
             id=[shared::optional_attr(&props.id)]
             value=[shared::optional_attr(&props.value)]
             class=(props.build_classes())
-            checked[props.checked]
+            checked[props.selection.checked]
             disabled[props.disabled]
             required[props.required]
-            data-indeterminate=[if props.indeterminate { Some("true") } else { None }]
-            aria-describedby=[if props.error && !props.get_error_id().is_empty() { Some(props.get_error_id()) } else { shared::attr_value(&attrs, "aria-describedby").map(str::to_string) }]
+            data-indeterminate=[if props.selection.indeterminate { Some("true") } else { None }]
+            aria-describedby=[if props.validation.error && !props.get_error_id().is_empty() { Some(props.get_error_id()) } else { shared::attr_value(&attrs, "aria-describedby").map(str::to_string) }]
             aria-label=[shared::attr_value(&attrs, "aria-label")]
             aria-invalid=[shared::attr_value(&attrs, "aria-invalid")]
             aria-checked=[shared::attr_value(&attrs, "aria-checked")]
@@ -220,7 +282,7 @@ pub fn Checkbox(props: &CheckboxProps) -> Markup {
             data-bind=[shared::attr_value(&attrs, "data-bind")]
             data-attr:disabled=[shared::attr_value(&attrs, "data-attr:disabled")]
         {}
-        @if props.error && props.show_error && !props.error_message.is_empty() {
+        @if props.validation.error && props.validation.show_error && !props.error_message.is_empty() {
             p id=(props.get_error_id()) class="mt-1 text-sm text-destructive" role="alert" {
                 (&props.error_message)
             }
@@ -229,6 +291,7 @@ pub fn Checkbox(props: &CheckboxProps) -> Markup {
 }
 
 #[must_use]
+/// Renders the checkbox alongside a label and optional helper text, preserving the supplied validation state.
 pub fn CheckboxWithLabel(
     props: &CheckboxProps,
     label: impl Into<String>,
@@ -253,7 +316,7 @@ pub fn CheckboxWithLabel(
                         }
                     }
                 }
-                @if !helper_text.is_empty() && !props.error {
+                @if !helper_text.is_empty() && !props.validation.error {
                     p class="text-sm text-muted-foreground mt-1" { (&helper_text) }
                 }
             }
@@ -262,14 +325,16 @@ pub fn CheckboxWithLabel(
 }
 
 #[must_use]
+/// Groups checkbox markup in a fieldset with a legend and optional helper text.
 pub fn CheckboxGroup(
     legend: impl Into<String>,
     helper_text: impl Into<String>,
     required: bool,
     has_error: bool,
     error_message: impl Into<String>,
-    children: Markup,
+    children: impl std::borrow::Borrow<Markup>,
 ) -> Markup {
+    let children = children.borrow();
     let legend = legend.into();
     let helper_text = helper_text.into();
     let error_message = error_message.into();
@@ -297,6 +362,7 @@ pub fn CheckboxGroup(
 }
 
 #[must_use]
+/// Renders a checkbox beside title and description content inside a bordered card.
 pub fn CheckboxCard(
     props: &CheckboxProps,
     title: impl Into<String>,
@@ -332,14 +398,16 @@ pub fn CheckboxCard(
 }
 
 #[cfg(test)]
+/// Rendering and property contract checks for this module.
 mod tests {
     use super::*;
 
     #[test]
+    /// Verifies defaults helpers and attributes match go behavior.
     fn defaults_helpers_and_attributes_match_go_behavior() {
         let props = CheckboxProps::default();
         assert_eq!(props.size, shared::SIZE_MD);
-        assert!(props.show_error);
+        assert!(props.validation.show_error);
         assert_eq!(props.get_size_classes(), "h-5 w-5");
         assert_eq!(
             CheckboxProps::default()
@@ -353,7 +421,12 @@ mod tests {
                 .get_size_classes(),
             "h-6 w-6"
         );
-        assert!(!CheckboxProps::default().with_show_error(false).show_error);
+        assert!(
+            !CheckboxProps::default()
+                .with_show_error(false)
+                .validation
+                .show_error
+        );
         assert_eq!(CheckboxProps::default().get_error_id(), "");
 
         let props = CheckboxProps::default()
@@ -387,6 +460,7 @@ mod tests {
     }
 
     #[test]
+    /// Verifies checkbox renders all boolean aria error and datastar bind variations.
     fn checkbox_renders_all_boolean_aria_error_and_datastar_bind_variations() {
         let html = Checkbox(
             &CheckboxProps::default()
@@ -418,6 +492,7 @@ mod tests {
     }
 
     #[test]
+    /// Verifies checkbox label group and card render expected html.
     fn checkbox_label_group_and_card_render_expected_html() {
         let props = CheckboxProps::default().with_id("a").with_required(true);
         let labeled = CheckboxWithLabel(&props, "<Label>", "Help").into_string();

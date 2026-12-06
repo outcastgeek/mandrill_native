@@ -74,18 +74,27 @@
 //! declarations and the mechanics, while this module is the owner's deliberate public
 //! surface.
 
+/// Content asset (CDN) URL resolution.
 mod assets;
+/// Content formats, persisted storage columns and contract bodies (W17).
 mod format;
+/// Link shortcode catalog, resolvers and localized row selection (W18).
 mod links;
+/// Prepared workspaces shared by the CMS content and media consumers.
 mod memory;
+/// Localized contract payload mapping (W17).
 mod payload;
+/// Callout and call-to-action shortcode presentation (W18).
 mod presentation;
+/// The content sanitation policy and its sanitizer.
 mod sanitize;
+/// The shortcode vocabulary this owner consumes.
 mod shortcode;
+/// Content text, tag, slug and JSON helpers.
 mod text;
 
-pub use self::sanitize::{HtmlSanitizeLimits, PreparedHtmlSanitizer};
 pub use self::memory::{PreparedCmsContent, PreparedCmsContentCapacity};
+pub use self::sanitize::{HtmlSanitizeLimits, PreparedHtmlSanitizer};
 
 pub use self::assets::{
     CONTENT_ASSET_BASE_URL_ENV_KEY, ContentAssetConfig, absolute_content_asset_url,

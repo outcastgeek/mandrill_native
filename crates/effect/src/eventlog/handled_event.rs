@@ -29,7 +29,7 @@ impl<P: Send + 'static, A: Send + 'static, E: Send + 'static> EventDefinitionVie
     /// Original domain error.
     type Error = E;
     /// The low-level descriptor is its own definition view.
-    fn definition(&self) -> &EventDefinition<P, A, E> {
+    fn definition(&self) -> &Self {
         self
     }
 }
@@ -56,7 +56,7 @@ impl<P: Send + 'static, A: Send + 'static, E: Send + 'static> AggregateEvent<P, 
     }
     /// Borrow the underlying typed identity and codec definition.
     #[must_use]
-    pub fn definition(&self) -> &EventDefinition<P, A, E> {
+    pub const fn definition(&self) -> &EventDefinition<P, A, E> {
         &self.definition
     }
 }
@@ -93,7 +93,7 @@ pub struct EventHandlerContext {
 type Handler<P, A, D, H, R> =
     dyn Fn(EventHandlerContext, Arc<P>) -> Effect<Result<A, D>, H, R> + Send + Sync;
 /// Executable event description joining the codec definition, one aggregate selector, commit
-/// policy and typed Effect handler. It delegates to EventLog rather than installing a journal.
+/// policy and typed Effect handler. It delegates to `EventLog` rather than installing a journal.
 pub struct HandledEvent<
     P: Send + Sync + 'static,
     A: Send + 'static,
@@ -105,7 +105,7 @@ pub struct HandledEvent<
     event: AggregateEvent<P, A, D>,
     /// Existing explicit commit/idempotency rule.
     commit: EventCommitPolicy,
-    /// Application behavior executed only at the EventLog boundary.
+    /// Application behavior executed only at the `EventLog` boundary.
     handler: Arc<Handler<P, A, D, H, R>>,
 }
 impl<
@@ -154,11 +154,11 @@ impl<
     }
     /// Borrow the descriptor for typed grouping/decoding without erasing access to this handler.
     #[must_use]
-    pub fn definition(&self) -> &EventDefinition<P, A, D> {
+    pub const fn definition(&self) -> &EventDefinition<P, A, D> {
         self.event.definition()
     }
-    /// Construct the EventLog execution Effect from explicit metadata and the registered selector.
-    /// Expected domain outcomes remain EventRunOutcome; handler/journal errors remain EventRunError.
+    /// Construct the `EventLog` execution Effect from explicit metadata and the registered selector.
+    /// Expected domain outcomes remain `EventRunOutcome`; handler/journal errors remain `EventRunError`.
     pub fn execute(
         &self,
         journal: EventJournalId,

@@ -48,7 +48,7 @@ pub struct PresentationShortcodeCatalog;
 
 /// Build the presentation shortcode catalog.
 #[must_use]
-pub fn new_presentation_shortcode_catalog() -> PresentationShortcodeCatalog {
+pub const fn new_presentation_shortcode_catalog() -> PresentationShortcodeCatalog {
     PresentationShortcodeCatalog
 }
 

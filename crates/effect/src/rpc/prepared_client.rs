@@ -15,35 +15,64 @@ use std::future::Future;
 use std::pin::pin;
 use std::sync::Arc;
 
-/// The three payload roles of one prepared unary operation. Writers and JSON
-/// views already own their configured storage. A callback that retains decoded
-/// bytes must retain an actual backing view, or use its own admitted storage.
+/// The three payload roles of one prepared unary operation.
+///
+/// Writers and JSON views already own their configured storage. A callback that
+/// retains decoded bytes must retain an actual backing view, or use its own
+/// admitted storage.
 pub trait PreparedRpcPayloadCodec: Send + Sync + 'static {
+    /// Domain input encoded as the request payload.
     type Request: Send + Sync + 'static;
+    /// Decoded success result returned by the operation.
     type Success: Send + 'static;
+    /// Decoded domain failure returned by the operation.
     type DomainError: Send + 'static;
 
+    ///
+    /// # Errors
+    /// Returns request encoding or prepared writer refusal from the selected codec.
     fn write_request(&self, value: &Self::Request, to: &mut JsonWriter) -> Result<(), SchemaIssue>;
+    ///
+    /// # Errors
+    /// Returns request decoding or schema validation failure from the selected codec.
     fn read_request(&self, from: PreparedJsonValue<'_>) -> Result<Self::Request, SchemaIssue>;
+    ///
+    /// # Errors
+    /// Returns success encoding or prepared writer refusal from the selected codec.
     fn write_success(&self, value: &Self::Success, to: &mut JsonWriter) -> Result<(), SchemaIssue>;
+    ///
+    /// # Errors
+    /// Returns success decoding or schema validation failure from the selected codec.
     fn read_success(&self, from: PreparedJsonValue<'_>) -> Result<Self::Success, SchemaIssue>;
+    ///
+    /// # Errors
+    /// Returns domain-error decoding or schema validation failure from the selected codec.
     fn write_error(
         &self,
         value: &Self::DomainError,
         to: &mut JsonWriter,
     ) -> Result<(), SchemaIssue>;
+    ///
+    /// # Errors
+    /// Returns the selected domain-error encoder's schema failure; the default rejects unsupported error encoding.
     fn read_error(&self, from: PreparedJsonValue<'_>) -> Result<Self::DomainError, SchemaIssue>;
 }
 
 /// An operation's stable wire identity and its selected prepared payload codecs.
 pub struct PreparedRpcOperation<C: PreparedRpcPayloadCodec> {
+    /// Stable operation identity, version, and unary kind.
     pub(super) spec: RpcOperationSpec,
+    /// Payload parsing and validation limits selected for this operation.
     pub(super) limits: ParseLimits,
+    /// Codec implementing the request, success, and domain-error payload roles.
     pub(super) codec: C,
 }
 
 impl<C: PreparedRpcPayloadCodec> PreparedRpcOperation<C> {
     /// Construct the selected unary operation at setup.
+    ///
+    /// # Errors
+    /// Returns `MemoryError::UnsupportedRunContract` unless the operation is unary.
     pub fn new(spec: RpcOperationSpec, limits: ParseLimits, codec: C) -> Result<Self, MemoryError> {
         if spec.kind != RpcOperationKind::Unary {
             return Err(MemoryError::UnsupportedRunContract);
@@ -56,33 +85,43 @@ impl<C: PreparedRpcPayloadCodec> PreparedRpcOperation<C> {
     }
 
     #[must_use]
-    pub fn spec(&self) -> &RpcOperationSpec {
+    /// Borrow the stable wire specification selected for this operation.
+    pub const fn spec(&self) -> &RpcOperationSpec {
         &self.spec
     }
 
     #[must_use]
+    /// Read the operation payload limits used during wire admission.
     pub const fn limits(&self) -> ParseLimits {
         self.limits
     }
 
     #[must_use]
+    /// Borrow the selected typed payload codec.
     pub const fn codec(&self) -> &C {
         &self.codec
     }
 }
 
 /// A unary transport which can preadmit its native demand before encoding.
+///
 /// The reservation must own any provider capacity needed for one exchange.
 /// Hold the actual exchange owner until transport work settles, including if
 /// cancellation hands outstanding native work to a separate owner. A success
 /// returns the same exchange with its response bytes initialized.
 pub trait PreparedRpcChannel: Send + Sync {
+    /// Transport-owned capacity admitted before request encoding.
     type Reservation: Send;
+    /// Provider failure produced while exchanging the admitted frames.
     type Error: Send + 'static;
 
+    ///
+    /// # Errors
+    /// Returns the selected transport reservation's actual memory refusal before dispatch.
     fn try_reserve(&self, exchange: &PreparedRpcExchange)
     -> Result<Self::Reservation, MemoryError>;
 
+    /// Dispatch an admitted exchange and return the same owner with response bytes initialized.
     fn exchange(
         &self,
         reservation: Self::Reservation,
@@ -97,12 +136,16 @@ pub enum PreparedRpcClientError<E, B> {
     Memory(MemoryError),
     /// The response arrived but could not be decoded into the selected storage.
     ResponseMemory {
+        /// Correlation identity of the response that could not be decoded.
         call: RpcCallId,
+        /// Physical decoding admission failure after the response arrived.
         error: MemoryError,
     },
+    /// Envelope, schema, domain, or provider failure from the unary call.
     Call(RpcClientError<E, B>),
 }
 
+/// Client error specialized to the selected payload codec and channel.
 type ClientError<C, T> = PreparedRpcClientError<
     <C as PreparedRpcPayloadCodec>::DomainError,
     <T as PreparedRpcChannel>::Error,
@@ -116,16 +159,18 @@ pub struct PreparedRpcClient<C: PreparedRpcPayloadCodec> {
     memory: PreparedRpcMemory,
 }
 
+/// Admitted request exchange, response decoder, and transport reservation.
 struct EncodedCall<R> {
     exchange: PreparedRpcExchange,
     decoder: PreparedRpcDecoder,
     provider: R,
 }
 
-pub(crate) fn check_frame_storage(
-    capacity: Bytes,
-    policy: RpcEnvelopePolicy,
-) -> Result<(), MemoryError> {
+/// Check that selected storage can hold the envelope payload limit and frame header.
+///
+/// # Errors
+/// Returns arithmetic overflow or insufficient frame capacity before encoding begins.
+pub fn check_frame_storage(capacity: Bytes, policy: RpcEnvelopePolicy) -> Result<(), MemoryError> {
     let payload = policy.frame.maximum_payload.min(policy.json.bytes);
     let requested = Bytes::new(payload.get()).checked_add(Bytes::new(FRAME_HEADER_LENGTH))?;
     if requested > capacity {
@@ -139,6 +184,7 @@ pub(crate) fn check_frame_storage(
 
 impl<C: PreparedRpcPayloadCodec> PreparedRpcClient<C> {
     #[must_use]
+    /// Assemble a client from the typed operation and its prepared wire and exchange pools.
     pub const fn new(
         operation: Arc<PreparedRpcOperation<C>>,
         policy: RpcEnvelopePolicy,
@@ -155,6 +201,9 @@ impl<C: PreparedRpcPayloadCodec> PreparedRpcClient<C> {
 
     /// Admit pending control, both byte buffers, both wire workspaces, and the
     /// provider reservation before invoking the request codec or dispatching.
+    ///
+    /// # Errors
+    /// Returns admission, schema, frame, transport, correlation, response-memory, or expected domain failure without replacing their error categories.
     pub async fn call<T: PreparedRpcChannel>(
         &self,
         channel: &T,

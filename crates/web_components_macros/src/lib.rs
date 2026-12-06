@@ -9,6 +9,7 @@ use syn::parse::{ParseStream, Parser};
 use syn::{Expr, Pat, Token};
 
 /// Render a Maud template with `..(attributes)` in an opening tag.
+///
 /// Each spread evaluates once and emits escaped name/value pairs in iteration order.
 /// Stock Maud expands the template, so the calling crate needs a `maud` dependency.
 #[proc_macro]
@@ -18,6 +19,7 @@ pub fn html(input: TokenStream) -> TokenStream {
         .into()
 }
 
+/// Resolve the facade dependency name and rewrite spread placeholders before invoking Maud.
 fn expand(input: Tokens) -> syn::Result<Tokens> {
     let name = match crate_name("web_components") {
         Ok(FoundCrate::Itself) => "web_components".to_owned(),
@@ -67,12 +69,16 @@ fn candidate(input: Tokens) -> bool {
     false
 }
 
+/// State for recursively rewriting attribute spreads while leaving Rust expressions opaque.
 struct SpreadSyntax<'a> {
+    /// Hygienic identifier for the attribute storage shared by the rewritten template.
     slots: &'a Ident,
+    /// Whether a spread was rewritten and the rendered markup needs slot substitution.
     changed: bool,
 }
 
 impl SpreadSyntax<'_> {
+    /// Rewrite each markup element until the current template body is exhausted.
     fn markup(&mut self, input: ParseStream<'_>) -> syn::Result<Tokens> {
         let mut output = Tokens::new();
         while !input.is_empty() {
@@ -81,6 +87,7 @@ impl SpreadSyntax<'_> {
         Ok(output)
     }
 
+    /// Dispatch a markup token to tag, control-form, nested-body or opaque-token handling.
     fn element(&mut self, input: ParseStream<'_>, output: &mut Tokens) -> syn::Result<()> {
         if input.peek(Token![@]) {
             return self.control(input, output);
@@ -172,6 +179,7 @@ impl SpreadSyntax<'_> {
         self.body(input, output, false)
     }
 
+    /// Copy a Rust condition without consuming the following Maud body brace.
     fn condition(input: ParseStream<'_>, output: &mut Tokens) -> syn::Result<()> {
         input
             .call(Expr::parse_without_eager_brace)?
@@ -179,6 +187,7 @@ impl SpreadSyntax<'_> {
         Ok(())
     }
 
+    /// Rewrite a braced markup body or match-arm list while preserving its source span.
     fn body(
         &mut self,
         input: ParseStream<'_>,
@@ -203,6 +212,7 @@ impl SpreadSyntax<'_> {
         Ok(())
     }
 
+    /// Copy Rust patterns and guards, rewriting only each arm's markup expression.
     fn arms(&mut self, input: ParseStream<'_>) -> syn::Result<Tokens> {
         let mut output = Tokens::new();
         while !input.is_empty() {
@@ -223,11 +233,13 @@ impl SpreadSyntax<'_> {
     }
 }
 
+/// Probe for `..` followed by parentheses without advancing the input cursor.
 fn spread_ahead(input: ParseStream<'_>) -> bool {
     let probe = input.fork();
     probe.parse::<Token![..]>().is_ok() && probe.peek(syn::token::Paren)
 }
 
+/// Move one token tree unchanged from the parser into the emitted template.
 fn copy(input: ParseStream<'_>, output: &mut Tokens) -> syn::Result<()> {
     output.extend([input.parse::<TokenTree>()?]);
     Ok(())

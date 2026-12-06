@@ -43,9 +43,9 @@ pub enum ActivationOutcome {
         recoverable_claims: usize,
     },
     /// An activation lease is already held by a current owner. Contains `ActivationLease`.
-    AlreadyActive(ActivationLease),
+    AlreadyActive(/** Lease already fencing an active owner. */ ActivationLease),
     /// The requested work is already in progress. Contains `ActivationLease`.
-    Busy(ActivationLease),
+    Busy(/** Current lease preventing another acquisition. */ ActivationLease),
 }
 
 /// The store decision after attempting to release an activation.

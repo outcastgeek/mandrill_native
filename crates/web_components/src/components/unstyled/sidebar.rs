@@ -1,9 +1,12 @@
+//! Sidebar markup, configuration, and rendering helpers.
+
 #![allow(non_snake_case)]
 
 use crate::components::{ComponentInfo, shared};
 use maud::{Markup, html};
 use std::collections::BTreeMap;
 
+/// Registry entries identifying the renderers exported by this module.
 pub const COMPONENTS: &[ComponentInfo] = &[
     ComponentInfo {
         family: "unstyled",
@@ -38,81 +41,105 @@ pub const COMPONENTS: &[ComponentInfo] = &[
 ];
 
 #[derive(Clone, Debug, Default)]
+/// Configuration for rendering sidebar item markup.
 pub struct SidebarItemProps {
+    /// Navigation destination emitted on the rendered link.
     pub href: String,
+    /// Visible label displayed alongside the component's value or control.
     pub label: String,
+    /// Icon used when rendering this component.
     pub icon: String,
+    /// Optional icon content; `None` leaves this content or override unset.
     pub icon_content: Option<Markup>,
+    /// Whether this item is active.
     pub is_active: bool,
+    /// Whether this item is expanded.
     pub is_expanded: bool,
+    /// Badge used when rendering this component.
     pub badge: String,
+    /// Optional badge content; `None` leaves this content or override unset.
     pub badge_content: Option<Markup>,
-    pub children: Vec<SidebarItemProps>,
+    /// Nested markup inserted into the component's content area.
+    pub children: Vec<Self>,
+    /// Additional CSS classes merged into the rendered element's class list.
     pub class: String,
+    /// Additional named HTML attributes available to the renderer.
     pub attributes: BTreeMap<String, String>,
 }
 
 impl SidebarItemProps {
     #[must_use]
+    /// Sets `href` and returns the updated properties. Navigation destination emitted on the rendered link.
     pub fn with_href(mut self, value: impl Into<String>) -> Self {
         self.href = value.into();
         self
     }
     #[must_use]
+    /// Sets `label` and returns the updated properties. Visible label displayed alongside the component's value or control.
     pub fn with_label(mut self, value: impl Into<String>) -> Self {
         self.label = value.into();
         self
     }
     #[must_use]
+    /// Sets `icon`, `icon_content` and returns the updated properties.
     pub fn with_icon(mut self, value: impl Into<String>) -> Self {
         self.icon = value.into();
         self.icon_content = None;
         self
     }
     #[must_use]
+    /// Sets `icon_content` and returns the updated properties.
     pub fn with_icon_content(mut self, value: Markup) -> Self {
         self.icon_content = Some(value);
         self.icon.clear();
         self
     }
     #[must_use]
+    /// Sets `is_active` and returns the updated properties.
     pub const fn with_active(mut self, value: bool) -> Self {
         self.is_active = value;
         self
     }
     #[must_use]
+    /// Sets `is_expanded` and returns the updated properties.
     pub const fn with_expanded(mut self, value: bool) -> Self {
         self.is_expanded = value;
         self
     }
     #[must_use]
+    /// Sets `badge`, `badge_content` and returns the updated properties.
     pub fn with_badge(mut self, value: impl Into<String>) -> Self {
         self.badge = value.into();
         self.badge_content = None;
         self
     }
     #[must_use]
+    /// Sets `badge_content` and returns the updated properties.
     pub fn with_badge_content(mut self, value: Markup) -> Self {
         self.badge_content = Some(value);
         self.badge.clear();
         self
     }
     #[must_use]
-    pub fn with_children(mut self, value: Vec<SidebarItemProps>) -> Self {
+    /// Sets `children` and returns the updated properties. Nested markup inserted into the component's content area.
+    pub fn with_children(mut self, value: Vec<Self>) -> Self {
         self.children = value;
         self
     }
     #[must_use]
+    /// Sets `class` and returns the updated properties. Additional CSS classes merged into the rendered element's class list.
     pub fn with_class(mut self, value: impl Into<String>) -> Self {
         self.class = value.into();
         self
     }
     #[must_use]
+    /// Adds or replaces one named attribute and returns the updated properties.
     pub fn with_attribute(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
         self.attributes.insert(name.into(), value.into());
         self
     }
     #[must_use]
+    /// Computes classes from `is_active`, `class`.
     pub fn build_classes(&self) -> String {
         let mut base = "relative flex items-center gap-3 rounded-lg px-3 py-2 text-sm font-medium transition-[background-color,color] duration-150 whitespace-nowrap".to_string();
         if self.is_active {
@@ -123,29 +150,42 @@ impl SidebarItemProps {
         shared::build_classes(&[base.as_str(), self.class.as_str()])
     }
     #[must_use]
+    /// Builds attributes from component configuration and supplied attribute values.
     pub fn build_attributes(&self) -> BTreeMap<String, String> {
         self.attributes.clone()
     }
     #[must_use]
-    pub fn has_children(&self) -> bool {
+    /// Reports whether the component has children for the current configuration.
+    pub const fn has_children(&self) -> bool {
         !self.children.is_empty()
     }
 }
 
 #[derive(Clone, Debug)]
+/// Configuration for rendering sidebar markup.
 pub struct SidebarProps {
+    /// Ordered items rendered by this component.
     pub items: Vec<SidebarItemProps>,
+    /// Header used when rendering this component.
     pub header: String,
+    /// Footer used when rendering this component.
     pub footer: String,
+    /// Whether this item is collapsed.
     pub is_collapsed: bool,
+    /// CSS width used to size the rendered element.
     pub width: String,
+    /// Collapsed width used when rendering this component.
     pub collapsed_width: String,
+    /// Client-side state signal referenced by generated expressions.
     pub signal: String,
+    /// Additional CSS classes merged into the rendered element's class list.
     pub class: String,
+    /// Additional named HTML attributes available to the renderer.
     pub attributes: BTreeMap<String, String>,
 }
 
 impl Default for SidebarProps {
+    /// Creates the initial property values with `is_collapsed = false`.
     fn default() -> Self {
         Self {
             items: Vec::new(),
@@ -163,51 +203,61 @@ impl Default for SidebarProps {
 
 impl SidebarProps {
     #[must_use]
+    /// Sets `items` and returns the updated properties.
     pub fn with_items(mut self, value: Vec<SidebarItemProps>) -> Self {
         self.items = value;
         self
     }
     #[must_use]
+    /// Sets `header` and returns the updated properties.
     pub fn with_header(mut self, value: impl Into<String>) -> Self {
         self.header = value.into();
         self
     }
     #[must_use]
+    /// Sets `footer` and returns the updated properties.
     pub fn with_footer(mut self, value: impl Into<String>) -> Self {
         self.footer = value.into();
         self
     }
     #[must_use]
+    /// Sets `is_collapsed` and returns the updated properties.
     pub const fn with_collapsed(mut self, value: bool) -> Self {
         self.is_collapsed = value;
         self
     }
     #[must_use]
+    /// Sets `width` and returns the updated properties.
     pub fn with_width(mut self, value: impl Into<String>) -> Self {
         self.width = value.into();
         self
     }
     #[must_use]
+    /// Sets `collapsed_width` and returns the updated properties.
     pub fn with_collapsed_width(mut self, value: impl Into<String>) -> Self {
         self.collapsed_width = value.into();
         self
     }
     #[must_use]
+    /// Sets `signal` and returns the updated properties. Client-side state signal referenced by generated expressions.
     pub fn with_signal(mut self, value: impl Into<String>) -> Self {
         self.signal = value.into();
         self
     }
     #[must_use]
+    /// Sets `class` and returns the updated properties. Additional CSS classes merged into the rendered element's class list.
     pub fn with_class(mut self, value: impl Into<String>) -> Self {
         self.class = value.into();
         self
     }
     #[must_use]
+    /// Adds or replaces one named attribute and returns the updated properties.
     pub fn with_attribute(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
         self.attributes.insert(name.into(), value.into());
         self
     }
     #[must_use]
+    /// Computes classes from `collapsed_width`, `is_collapsed`, `width`, `class`.
     pub fn build_classes(&self) -> String {
         let mut base = "flex flex-col border-r border-sidebar-border bg-sidebar text-sidebar-foreground h-screen overflow-hidden shrink-0 transition-[width] duration-300 ease-[cubic-bezier(0.16,1,0.3,1)] motion-reduce:transition-none".to_string();
         let collapsed_width = if self.collapsed_width.is_empty() {
@@ -215,17 +265,17 @@ impl SidebarProps {
         } else {
             self.collapsed_width.as_str()
         };
+        base.push(' ');
         if self.is_collapsed {
-            base.push(' ');
             base.push_str(collapsed_width);
             base.push_str(" sidebar-collapsed");
         } else {
-            base.push(' ');
             base.push_str(&self.width);
         }
         shared::build_classes(&[base.as_str(), self.class.as_str()])
     }
     #[must_use]
+    /// Builds attributes from component configuration and supplied attribute values.
     pub fn build_attributes(&self) -> BTreeMap<String, String> {
         let mut attrs = self.attributes.clone();
         if !self.signal.is_empty() {
@@ -236,15 +286,18 @@ impl SidebarProps {
 }
 
 #[must_use]
-pub fn boolStr(value: bool) -> &'static str {
+/// Computes bool str for the component's markup or client-side bindings.
+pub const fn boolStr(value: bool) -> &'static str {
     if value { "true" } else { "false" }
 }
 
 #[must_use]
-pub fn expandedRotate(expanded: bool) -> &'static str {
+/// Computes expanded rotate for the component's markup or client-side bindings.
+pub const fn expandedRotate(expanded: bool) -> &'static str {
     if expanded { "rotate-90" } else { "" }
 }
 
+/// Computes item icon for the component's markup or client-side bindings.
 fn item_icon(props: &SidebarItemProps) -> Markup {
     html! {
         @if let Some(icon) = &props.icon_content {
@@ -256,6 +309,7 @@ fn item_icon(props: &SidebarItemProps) -> Markup {
 }
 
 #[must_use]
+/// Renders sidebar item markup.
 pub fn SidebarItem(props: &SidebarItemProps) -> Markup {
     let attrs = props.build_attributes();
     if props.has_children() {
@@ -319,7 +373,9 @@ pub fn SidebarItem(props: &SidebarItemProps) -> Markup {
 }
 
 #[must_use]
-pub fn Sidebar(props: &SidebarProps, children: Markup) -> Markup {
+/// Renders sidebar markup.
+pub fn Sidebar(props: &SidebarProps, children: impl std::borrow::Borrow<Markup>) -> Markup {
+    let children: &Markup = children.borrow();
     let attrs = props.build_attributes();
     html! {
         aside
@@ -350,6 +406,7 @@ pub fn Sidebar(props: &SidebarProps, children: Markup) -> Markup {
 }
 
 #[must_use]
+/// Renders simple sidebar markup.
 pub fn SimpleSidebar(header: &str, items: Vec<SidebarItemProps>, class: &str) -> Markup {
     Sidebar(
         &SidebarProps::default()
@@ -361,6 +418,7 @@ pub fn SimpleSidebar(header: &str, items: Vec<SidebarItemProps>, class: &str) ->
 }
 
 #[must_use]
+/// Renders simple sidebar item markup.
 pub fn SimpleSidebarItem(icon: &str, label: &str, href: &str, is_active: bool) -> Markup {
     SidebarItem(
         &SidebarItemProps::default()
@@ -372,6 +430,7 @@ pub fn SimpleSidebarItem(icon: &str, label: &str, href: &str, is_active: bool) -
 }
 
 #[must_use]
+/// Renders sidebar group header markup.
 pub fn SidebarGroupHeader(label: &str) -> Markup {
     html! {
         div class="sidebar-section-title px-2 py-1.5 text-[10px] font-semibold uppercase tracking-wider text-sidebar-foreground/50" {
@@ -381,6 +440,7 @@ pub fn SidebarGroupHeader(label: &str) -> Markup {
 }
 
 #[must_use]
+/// Renders sidebar collapse toggle markup. Emits client-side event bindings for its controls.
 pub fn SidebarCollapseToggle(aria_label: &str) -> Markup {
     html! {
         button
@@ -397,10 +457,12 @@ pub fn SidebarCollapseToggle(aria_label: &str) -> Markup {
 }
 
 #[cfg(test)]
+/// Rendering and property contract checks for this module.
 mod tests {
     use super::*;
 
     #[test]
+    /// Verifies helpers cover item sidebar classes attrs and small helpers.
     fn helpers_cover_item_sidebar_classes_attrs_and_small_helpers() {
         assert_eq!(boolStr(true), "true");
         assert_eq!(boolStr(false), "false");
@@ -471,6 +533,7 @@ mod tests {
     }
 
     #[test]
+    /// Verifies sidebar item renders leaf active badge icon and escaping.
     fn sidebar_item_renders_leaf_active_badge_icon_and_escaping() {
         let rendered = SidebarItem(
             &SidebarItemProps::default()
@@ -505,6 +568,7 @@ mod tests {
     }
 
     #[test]
+    /// Verifies sidebar item renders nested items only when expanded.
     fn sidebar_item_renders_nested_items_only_when_expanded() {
         let collapsed = SidebarItem(
             &SidebarItemProps::default()
@@ -540,6 +604,7 @@ mod tests {
     }
 
     #[test]
+    /// Verifies sidebar and convenience components render expected html.
     fn sidebar_and_convenience_components_render_expected_html() {
         let rendered = Sidebar(
             &SidebarProps::default()

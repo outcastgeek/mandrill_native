@@ -120,6 +120,9 @@ pub struct PreparedShortcodeRenderer {
 }
 impl PreparedShortcodeRenderer {
     /// Size the regional output storage. The resolver's native Markup is a separate owner.
+    ///
+    /// # Errors
+    /// Returns a memory error if output slot or combined byte demand overflows.
     pub fn storage_bytes(
         calls: NonZeroUsize,
         limits: ShortcodeRenderLimits,
@@ -129,6 +132,9 @@ impl PreparedShortcodeRenderer {
     }
 
     /// Provision all output slots before running any resolver.
+    ///
+    /// # Errors
+    /// Returns a memory error if the selected region cannot prepare every shortcode output buffer.
     pub fn prepare(
         memory: &PreparedMemory<'static>,
         region: RegionId,
@@ -244,7 +250,7 @@ fn check_shortcode(
     check_limit(bytes, limits.input_bytes)
 }
 
-fn check_limit(observed: usize, limit: NonZeroUsize) -> Result<(), MemoryError> {
+const fn check_limit(observed: usize, limit: NonZeroUsize) -> Result<(), MemoryError> {
     if observed > limit.get() {
         return Err(MemoryError::ValueTooLarge {
             requested: Bytes::new(observed),

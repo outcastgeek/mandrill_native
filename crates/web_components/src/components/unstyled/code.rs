@@ -1,9 +1,12 @@
+//! Code markup, configuration, and rendering helpers.
+
 #![allow(non_snake_case)]
 
 use crate::components::{ComponentInfo, shared};
 use maud::{Markup, html};
 use std::collections::BTreeMap;
 
+/// Registry entries identifying the renderers exported by this module.
 pub const COMPONENTS: &[ComponentInfo] = &[
     ComponentInfo {
         family: "unstyled",
@@ -33,20 +36,32 @@ pub const COMPONENTS: &[ComponentInfo] = &[
 ];
 
 #[derive(Clone, Debug, Eq, PartialEq)]
+/// Configuration for rendering code markup.
 pub struct CodeProps {
+    /// Whether to enable inline for this component.
     pub inline: bool,
+    /// Language used when rendering this component.
     pub language: String,
+    /// Whether to display copy.
     pub show_copy: bool,
+    /// Whether to display lines.
     pub show_lines: bool,
+    /// Start line used when rendering this component.
     pub start_line: i32,
+    /// Highlight lines used when rendering this component.
     pub highlight_lines: String,
+    /// File name used when rendering this component.
     pub file_name: String,
+    /// Additional CSS classes merged into the rendered element's class list.
     pub class: String,
+    /// Additional named HTML attributes available to the renderer.
     pub attributes: BTreeMap<String, String>,
+    /// Size token used to choose dimensions, spacing, or typography.
     pub size: &'static str,
 }
 
 impl Default for CodeProps {
+    /// Creates the initial property values with `inline = true`, `show_copy = false`, `show_lines = false`, `start_line = 1`, `size = shared::SIZE_SM`.
     fn default() -> Self {
         Self {
             inline: true,
@@ -65,66 +80,77 @@ impl Default for CodeProps {
 
 impl CodeProps {
     #[must_use]
+    /// Sets `inline` and returns the updated properties.
     pub const fn with_inline(mut self, inline: bool) -> Self {
         self.inline = inline;
         self
     }
 
     #[must_use]
+    /// Sets `language` and returns the updated properties.
     pub fn with_language(mut self, language: impl Into<String>) -> Self {
         self.language = language.into();
         self
     }
 
     #[must_use]
+    /// Sets `show_copy` and returns the updated properties.
     pub const fn with_show_copy(mut self, show_copy: bool) -> Self {
         self.show_copy = show_copy;
         self
     }
 
     #[must_use]
+    /// Sets `show_lines` and returns the updated properties.
     pub const fn with_show_lines(mut self, show_lines: bool) -> Self {
         self.show_lines = show_lines;
         self
     }
 
     #[must_use]
+    /// Sets `start_line` and returns the updated properties.
     pub const fn with_start_line(mut self, start_line: i32) -> Self {
         self.start_line = start_line;
         self
     }
 
     #[must_use]
+    /// Sets `highlight_lines` and returns the updated properties.
     pub fn with_highlight_lines(mut self, lines: impl Into<String>) -> Self {
         self.highlight_lines = lines.into();
         self
     }
 
     #[must_use]
+    /// Sets `file_name` and returns the updated properties.
     pub fn with_file_name(mut self, file_name: impl Into<String>) -> Self {
         self.file_name = file_name.into();
         self
     }
 
     #[must_use]
+    /// Sets `class` and returns the updated properties. Additional CSS classes merged into the rendered element's class list.
     pub fn with_class(mut self, class: impl Into<String>) -> Self {
         self.class = class.into();
         self
     }
 
     #[must_use]
+    /// Sets `size` and returns the updated properties. Size token used to choose dimensions, spacing, or typography.
     pub const fn with_size(mut self, size: &'static str) -> Self {
         self.size = size;
         self
     }
 
     #[must_use]
+    /// Adds or replaces one named attribute and returns the updated properties.
     pub fn with_attribute(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
         self.attributes.insert(name.into(), value.into());
         self
     }
 
     #[must_use]
+    /// Computes classes from `inline`, `build_inline_classes`, `build_block_classes`.
     pub fn build_classes(&self) -> String {
         if self.inline {
             self.build_inline_classes()
@@ -134,10 +160,10 @@ impl CodeProps {
     }
 
     #[must_use]
+    /// Computes inline classes from `size`, `class`.
     pub fn build_inline_classes(&self) -> String {
         let size_class = match self.size {
             shared::SIZE_XS => "text-xs",
-            shared::SIZE_SM => "text-sm",
             shared::SIZE_MD => "text-base",
             shared::SIZE_LG => "text-lg",
             _ => "text-sm",
@@ -151,6 +177,7 @@ impl CodeProps {
     }
 
     #[must_use]
+    /// Computes block classes from `class`.
     pub fn build_block_classes(&self) -> String {
         shared::build_classes(&[
             "font-mono text-sm bg-muted rounded-lg overflow-x-auto",
@@ -159,7 +186,8 @@ impl CodeProps {
     }
 
     #[must_use]
-    pub fn build_pre_classes(&self) -> &'static str {
+    /// Computes pre classes from `show_lines`.
+    pub const fn build_pre_classes(&self) -> &'static str {
         if self.show_lines {
             "overflow-x-auto p-4 line-numbers"
         } else {
@@ -168,6 +196,7 @@ impl CodeProps {
     }
 
     #[must_use]
+    /// Builds attributes from component configuration and supplied attribute values.
     pub fn build_attributes(&self) -> BTreeMap<String, String> {
         let mut attrs = self.attributes.clone();
 
@@ -190,6 +219,7 @@ impl CodeProps {
     }
 
     #[must_use]
+    /// Computes language class from `language`.
     pub fn get_language_class(&self) -> String {
         if self.language.is_empty() {
             String::new()
@@ -199,6 +229,7 @@ impl CodeProps {
     }
 }
 
+/// Computes copy button for the component's markup or client-side bindings.
 fn copy_button(class: &'static str) -> Markup {
     html! {
         button
@@ -214,7 +245,9 @@ fn copy_button(class: &'static str) -> Markup {
 }
 
 #[must_use]
-pub fn Code(props: &CodeProps, children: Markup) -> Markup {
+/// Renders code markup.
+pub fn Code(props: &CodeProps, children: impl std::borrow::Borrow<Markup>) -> Markup {
+    let children = children.borrow();
     let attrs = props.build_attributes();
     if props.inline {
         html! {
@@ -264,6 +297,7 @@ pub fn Code(props: &CodeProps, children: Markup) -> Markup {
 }
 
 #[must_use]
+/// Renders inline code markup.
 pub fn InlineCode(
     language: impl Into<String>,
     class: impl Into<String>,
@@ -279,6 +313,7 @@ pub fn InlineCode(
 }
 
 #[must_use]
+/// Renders code block markup.
 pub fn CodeBlock(
     language: impl Into<String>,
     show_copy: bool,
@@ -298,6 +333,7 @@ pub fn CodeBlock(
 }
 
 #[must_use]
+/// Renders code block with file name markup.
 pub fn CodeBlockWithFileName(
     language: impl Into<String>,
     file_name: impl Into<String>,
@@ -315,15 +351,18 @@ pub fn CodeBlockWithFileName(
 }
 
 #[must_use]
+/// Renders code snippet markup.
 pub fn CodeSnippet(language: impl Into<String>, children: Markup) -> Markup {
     CodeBlock(language, true, false, "", children)
 }
 
 #[cfg(test)]
+/// Rendering and property contract checks for this module.
 mod tests {
     use super::*;
 
     #[test]
+    /// Verifies default props match go defaults.
     fn default_props_match_go_defaults() {
         let props = CodeProps::default();
         assert!(props.inline);
@@ -334,6 +373,7 @@ mod tests {
     }
 
     #[test]
+    /// Verifies helper methods cover inline block classes attributes and language.
     fn helper_methods_cover_inline_block_classes_attributes_and_language() {
         for (size, expected) in [
             (shared::SIZE_XS, "text-xs"),
@@ -384,6 +424,7 @@ mod tests {
     }
 
     #[test]
+    /// Verifies inline code renders actual html and escapes children and attrs.
     fn inline_code_renders_actual_html_and_escapes_children_and_attrs() {
         let html = Code(
             &CodeProps::default()
@@ -403,6 +444,7 @@ mod tests {
     }
 
     #[test]
+    /// Verifies block code renders copy button file header lines and data attributes.
     fn block_code_renders_copy_button_file_header_lines_and_data_attributes() {
         let html = Code(
             &CodeProps::default()
@@ -431,6 +473,7 @@ mod tests {
     }
 
     #[test]
+    /// Verifies block code without file uses absolute copy button and convenience wrappers work.
     fn block_code_without_file_uses_absolute_copy_button_and_convenience_wrappers_work() {
         let html = CodeBlock("rs", true, false, "custom", html! { "let x = 1;" }).into_string();
         assert!(html.contains("absolute top-2 right-2"));

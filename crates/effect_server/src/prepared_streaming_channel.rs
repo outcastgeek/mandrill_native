@@ -55,6 +55,11 @@ pub struct PreparedBodyChannelDemand {
 }
 impl PreparedBodyChannelCapacity {
     /// Derive selected-region storage and separately supplied control authorities.
+    ///
+    /// # Errors
+    ///
+    /// Returns layout, arithmetic or selected body-policy validation failures
+    /// when channel backing and control demand cannot be represented.
     pub fn demand(
         self,
         policy: crate::BodyPolicy,
@@ -62,111 +67,241 @@ impl PreparedBodyChannelCapacity {
         BodyChannelPool::demand(policy, self)
     }
 }
+/// Queue payload pairing one native frame with its pull acknowledgment.
 struct Delivery {
+    /// Native HTTP body frame owned until the receiver pulls or discards it.
     frame: Frame<Bytes>,
+    /// One-shot sender signaled only when the native consumer pulls this frame.
     accepted: PreparedSender<()>,
 }
-struct State {
-    first: bool,
-    open: bool,
-    active: usize,
-    desired: Option<QueueShutdown>,
+/// Tracks completed shutdown stages and exclusive ownership of current shutdown work.
+struct ShutdownProgress {
+    /// Whether a close worker has claimed the next queue shutdown step.
     executing: bool,
+    /// Whether draining has completed.
     drain_done: bool,
+    /// Whether discarding has completed.
     discard_done: bool,
-    receiver_failure_in_flight: bool,
-    receiver_live: bool,
+}
+/// Tracks native receiver ownership and temporary withdrawal of its recorded failure.
+struct ReceiverStatus {
+    /// Whether receiver retirement owns the failure outside the state lock.
+    failure_in_flight: bool,
+    /// Whether the native receiver still retains the channel.
+    live: bool,
+}
+/// State shared by writers, receiver, and the close driver.
+struct State {
+    /// Whether the queue is still at its initial startup state.
+    first: bool,
+    /// Whether new frame writes can be admitted.
+    open: bool,
+    /// Number of admitted writes whose native future or permit has not retired.
+    active: usize,
+    /// Requested queue transition, with discard taking precedence over drain.
+    desired: Option<QueueShutdown>,
+    /// Progress of queue shutdown.
+    shutdown: ShutdownProgress,
+    /// Status of receiver ownership and terminal failure publication.
+    receiver: ReceiverStatus,
+    /// One ordered failure slot for each of drain, discard, and native consumption.
     failures: [Option<(u8, BodyChannelFailure)>; 3],
+    /// Next failure sequence used to restore observation order across phases.
     next_failure: u8,
 }
-struct BlockingWake { thread: SharedSlot<'static, Mutex<Option<std::thread::Thread>>> }
-impl std::task::Wake for BlockingWake {
-    fn wake(self: Arc<Self>) { self.wake_by_ref(); }
-    fn wake_by_ref(self: &Arc<Self>) { let thread = self.thread.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone(); if let Some(thread) = thread { thread.unpark(); } }
+/// Preallocated wake handle used while a blocking codec is polling a frame write.
+struct BlockingWake {
+    /// Current waiting thread, retained only while a blocking sink has bound it.
+    thread: SharedSlot<'static, Mutex<Option<std::thread::Thread>>>,
 }
+impl std::task::Wake for BlockingWake {
+    /// Notify the bound thread when the waker is consumed.
+    fn wake(self: Arc<Self>) {
+        self.wake_by_ref();
+    }
+    /// Unpark the bound thread without holding the thread-binding lock.
+    fn wake_by_ref(self: &Arc<Self>) {
+        let thread = self
+            .thread
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        if let Some(thread) = thread {
+            thread.unpark();
+        }
+    }
+}
+/// Fixed registry of reusable blocking wake handles.
 type BlockingRegistry = Mutex<FixedVector<'static, Arc<BlockingWake>>>;
+/// Physical channel storage that survives individual writer and receiver lifetimes.
 struct Record {
+    /// Queue owner temporarily taken by admission or shutdown.
     queue: Mutex<Option<PreparedQueue<Delivery>>>,
+    /// Pool of one-shot frame acceptance channels.
     acks: PreparedOneshotPool<()>,
+    /// Registry used to admit blocking waiters.
     blocking_wakes: BlockingRegistry,
+    /// One-shot channels for typed failure from blocking codecs.
     blocking_failures: PreparedOneshotPool<RawBlockingFailure>,
+    /// Preadmitted capacity for recording native poll and retirement panics.
     panics: PreparedPanicPool,
+    /// Configuration used to reserve queue cleanup aggregation capacity.
     cleanup: PreparedCleanupConfig<QueueError>,
+    /// Lock serializing admission, shutdown progress, and failure publication.
     state: Mutex<State>,
 }
+/// Counted channel handle retaining the startup record and its settlement latch.
 struct Control {
+    /// Optional prepared byte backing used by blocking sinks.
+    bytes_pool: Option<crate::PreparedNativeBytesPool>,
+    /// Latch opened after writers, shutdown, and the native receiver retire.
     settlement: PreparedLatch,
+    /// Checked-out physical slot containing the channel record.
     record: SharedSlot<'static, Record>,
 }
+/// Shared registry of available controls with vacant entries during reservation.
 type Registry = Mutex<FixedVector<'static, Option<Arc<Control>>>>;
 /// Startup-owned registry; no channel handle owns this registry.
-pub(crate) struct BodyChannelPool {
+pub struct BodyChannelPool {
+    /// Physical registry used during channel admission and failure collection.
     registry: SharedSlot<'static, Registry>,
-    bytes_pool: Option<Arc<crate::PreparedNativeBytesPool>>,
+    /// Optional prepared backing for native data frames.
+    bytes_pool: Option<crate::PreparedNativeBytesPool>,
+    /// Optional writer pool used to provide prepared JSON output.
     json_writers: Option<Arc<effect::PreparedJsonWriterPool>>,
 }
 /// A reserved native receiver plus a writer sharing a startup control.
-pub(crate) struct BodyChannelVacancy {
+pub struct BodyChannelVacancy {
+    /// Native receiver reserved before body execution.
     receiver: NativeReceiver,
+    /// Writer sharing the same admitted channel.
     writer: Writer,
+    /// Retirement observer admitted with the receiver and writer.
     settlement: SettlementWait,
 }
 /// One preadmitted channel-retirement observer; its record outlives the waiter.
-pub(crate) struct SettlementWait {
+pub struct SettlementWait {
+    /// Reserved waiter for the channel's settlement latch.
     wait: PreparedLatchWait,
+    /// Control retained until the settlement observer retires.
     _control: Arc<Control>,
 }
 impl Future for SettlementWait {
+    /// Completion of channel retirement.
     type Output = ();
+    /// Poll the preadmitted settlement wait.
     fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
         Pin::new(&mut self.wait).poll(cx)
     }
 }
 /// Cloneable writer access; admitted writes have separate physical guards.
-pub(crate) struct Writer {
+pub struct Writer {
+    /// Shared physical channel control retained through writes and shutdown.
     control: Arc<Control>,
-    bytes_pool: Option<Arc<crate::PreparedNativeBytesPool>>,
+    /// Optional prepared JSON writer pool supplied at startup.
     json_writers: Option<Arc<effect::PreparedJsonWriterPool>>,
 }
 /// Native consumer owns its receiver before any body program starts.
-pub(crate) struct NativeReceiver {
-    receiver: Option<PreparedQueueReceiver<Delivery>>,
-    first: Option<PreparedPanicReservation>,
-    second: Option<PreparedPanicReservation>,
-    third: Option<PreparedPanicReservation>,
-    cleanup: Option<effect::CleanupFailures<QueueError>>,
+pub struct NativeReceiver {
+    /// Native receiver and diagnostic reservations still owned by this consumer.
+    live: Option<ReceiverLive>,
+    /// Channel retained through pulls and receiver retirement.
     control: Arc<Control>,
+    /// Whether the native consumer has reported an end or terminal failure.
     ended: bool,
+}
+/// Native queue receiver and diagnostics reserved before any body pulls.
+struct ReceiverLive {
+    /// Native queue receive authority.
+    receiver: PreparedQueueReceiver<Delivery>,
+    /// Reservation for capturing a panic while polling the queue.
+    first: PreparedPanicReservation,
+    /// Reservation for capturing a panic while dropping the receiver.
+    second: PreparedPanicReservation,
+    /// Reservation for capturing a panic while dropping a partially pulled frame.
+    third: PreparedPanicReservation,
+    /// Capacity for aggregating failures during receiver retirement.
+    cleanup: effect::CleanupFailures<QueueError>,
 }
 /// Raw queue failures are moved out for the host's typed aggregation.
 #[derive(Clone, Copy)]
-pub(crate) enum FailurePhase { Drain, Discard, Native }
-pub(crate) enum BodyChannelFailure {
-    Queue(Exit<(), QueueError>),
-    Memory(MemoryError),
+pub enum FailurePhase {
+    /// Failure while draining accepted queued frames.
+    Drain,
+    /// Failure while discarding remaining frames.
+    Discard,
+    /// Failure from the native consumption path.
+    Native,
+}
+/// Raw channel failures retaining both backing refusal and ordered queue cleanup outcomes.
+pub enum BodyChannelFailure {
+    /// Full queue outcome retaining cleanup, interruption and defect channels.
+    Queue(
+        /// Terminal outcome of the queue operation.
+        Exit<(), QueueError>,
+    ),
+    /// Prepared channel operation could not acquire backing.
+    Memory(
+        /// Admission error from prepared channel backing.
+        MemoryError,
+    ),
+    /// Backing refusal accompanied by the queue shutdown outcome.
     MemoryWithCleanup {
+        /// Backing refusal that initiated channel cleanup.
         primary: MemoryError,
+        /// Outcome of shutting down the queue after the refusal.
         cleanup: Exit<(), QueueError>,
     },
 }
 /// Result of an individual preadmitted frame write.
-pub(crate) enum RawBlockingFailure { Memory(MemoryError), Disconnected, Queue(Exit<(), QueueError>) }
-pub(crate) struct BlockingSink {
+pub enum RawBlockingFailure {
+    /// Prepared resources for the blocking write were unavailable.
+    Memory(
+        /// Admission error for the blocking frame write.
+        MemoryError,
+    ),
+    /// Native receiver disconnected before accepting the write.
+    Disconnected,
+    /// Queue write or shutdown completed with this full outcome.
+    Queue(
+        /// Terminal outcome of the blocking queue operation.
+        Exit<(), QueueError>,
+    ),
+}
+/// Blocking codec writer retaining its prepared wake and one-shot failure publication.
+pub struct BlockingSink {
+    /// Shared writer used for the blocking sink's admitted frame writes.
     writer: Writer,
+    /// Preallocated wake slot used to park until native progress is possible.
     wake: Arc<BlockingWake>,
+    /// One-shot sender for the first typed blocking write failure.
     failure: Option<PreparedSender<RawBlockingFailure>>,
 }
-pub(crate) enum WriteStatus {
+/// Acceptance outcome of one preadmitted asynchronous frame write.
+pub enum WriteStatus {
+    /// The native consumer accepted the frame.
     Accepted,
+    /// The native consumer disconnected before acceptance.
     Disconnected,
-    QueueFailed(Exit<(), QueueError>),
+    /// The queue operation completed with this full failure outcome.
+    QueueFailed(
+        /// Terminal outcome of the asynchronous queue write.
+        Exit<(), QueueError>,
+    ),
 }
 /// Output of the native receiver; acknowledgement occurs only on Item.
-pub(crate) enum Pull {
-    Item(Frame<Bytes>),
+pub enum Pull {
+    /// One frame whose producer may now receive acceptance acknowledgment.
+    Item(
+        /// Native frame awaiting acceptance acknowledgment.
+        Frame<Bytes>,
+    ),
+    /// The native receiver reached the end of the channel.
     End,
+    /// The receiver recorded a failure for typed host aggregation.
     Failed,
 }
+/// Calculate the byte size of a fixed array, rejecting an invalid layout.
 fn array<T>(count: usize) -> Result<MemoryBytes, MemoryError> {
     Ok(MemoryBytes::new(
         std::alloc::Layout::array::<T>(count)
@@ -175,6 +310,7 @@ fn array<T>(count: usize) -> Result<MemoryBytes, MemoryError> {
     ))
 }
 impl BodyChannelPool {
+    /// Calculate checked startup demand for queues, acknowledgments, wakes, and retirement.
     pub(crate) fn demand(
         policy: crate::BodyPolicy,
         capacity: PreparedBodyChannelCapacity,
@@ -187,14 +323,21 @@ impl BodyChannelPool {
                 takers: 1,
             },
         )?;
-        let blocking = SlotPool::<Mutex<Option<std::thread::Thread>>>::storage_bytes(capacity.blocking_sinks_per_channel)?
-            .checked_add(array::<Arc<BlockingWake>>(capacity.blocking_sinks_per_channel)?)?
-            .checked_add(PreparedOneshotPool::<RawBlockingFailure>::storage_bytes(capacity.blocking_sinks_per_channel)?)?;
+        let blocking = SlotPool::<Mutex<Option<std::thread::Thread>>>::storage_bytes(
+            capacity.blocking_sinks_per_channel,
+        )?
+        .checked_add(array::<Arc<BlockingWake>>(
+            capacity.blocking_sinks_per_channel,
+        )?)?
+        .checked_add(PreparedOneshotPool::<RawBlockingFailure>::storage_bytes(
+            capacity.blocking_sinks_per_channel,
+        )?)?;
         let per_channel = q
             .region_bytes
             .checked_add(PreparedOneshotPool::<()>::storage_bytes(
                 capacity.writers_per_channel,
-            )?)?.checked_add(blocking)?;
+            )?)?
+            .checked_add(blocking)?;
         let region_bytes = SlotPool::<Record>::storage_bytes(capacity.channels)?
             .checked_add(SlotPool::<Registry>::storage_bytes(1)?)?
             .checked_add(array::<Option<Arc<Control>>>(capacity.channels)?)?
@@ -203,15 +346,22 @@ impl BodyChannelPool {
                     .checked_add(PreparedLatch::storage_bytes(1)?)?
                     .checked_mul(capacity.channels)?,
             )?;
-        let wake_count = capacity.channels.checked_mul(capacity.blocking_sinks_per_channel).ok_or(MemoryError::ArithmeticOverflow)?;
-        let system = MemoryBytes::new(std::mem::size_of::<BlockingWake>()).checked_mul(wake_count)?.checked_add(MemoryBytes::new(std::mem::size_of::<Control>())
-            .checked_mul(capacity.channels)?)?
+        let wake_count = capacity
+            .channels
+            .checked_mul(capacity.blocking_sinks_per_channel)
+            .ok_or(MemoryError::ArithmeticOverflow)?;
+        let system = MemoryBytes::new(std::mem::size_of::<BlockingWake>())
+            .checked_mul(wake_count)?
+            .checked_add(
+                MemoryBytes::new(std::mem::size_of::<Control>()).checked_mul(capacity.channels)?,
+            )?
             .checked_add(MemoryBytes::new(std::mem::size_of::<Self>()))?;
         Ok(PreparedBodyChannelDemand {
             region_bytes,
             startup_system_arc_controls: capacity
                 .channels
-                .checked_add(wake_count).and_then(|count| count.checked_add(1))
+                .checked_add(wake_count)
+                .and_then(|count| count.checked_add(1))
                 .ok_or(MemoryError::ArithmeticOverflow)?,
             startup_system_arc_payload_bytes: system,
             shutdown_cleanup_buffers_per_channel: q.shutdown_cleanup_buffers,
@@ -227,6 +377,7 @@ impl BodyChannelPool {
             application_cleanup_buffers_per_blocking_sink: 2,
         })
     }
+    /// Prepare fixed channel slots and their physical queue resources in the selected region.
     pub(crate) fn prepare(
         memory: &PreparedMemory<'static>,
         region: RegionId,
@@ -250,12 +401,22 @@ impl BodyChannelPool {
                 panics,
             )?;
             let acks = PreparedOneshotPool::prepare(memory, region, capacity.writers_per_channel)?;
-            let wake_slots = memory.slots(region, capacity.blocking_sinks_per_channel, |_| Ok(Mutex::new(None)))?;
-            let mut wakes = FixedVector::prepare(memory.allocator(region)?, capacity.blocking_sinks_per_channel)?;
+            let wake_slots = memory.slots(region, capacity.blocking_sinks_per_channel, |_| {
+                Ok(Mutex::new(None))
+            })?;
+            let mut wakes = FixedVector::prepare(
+                memory.allocator(region)?,
+                capacity.blocking_sinks_per_channel,
+            )?;
             for _ in 0..capacity.blocking_sinks_per_channel {
-                wakes.push(Arc::new(BlockingWake { thread: wake_slots.checkout()?.share() })).map_err(|_| MemoryError::NoSlot)?;
+                wakes
+                    .push(Arc::new(BlockingWake {
+                        thread: wake_slots.checkout()?.share(),
+                    }))
+                    .map_err(|_| MemoryError::NoSlot)?;
             }
-            let blocking_failures = PreparedOneshotPool::prepare(memory, region, capacity.blocking_sinks_per_channel)?;
+            let blocking_failures =
+                PreparedOneshotPool::prepare(memory, region, capacity.blocking_sinks_per_channel)?;
             Ok(Record {
                 queue: Mutex::new(Some(queue)),
                 acks,
@@ -268,11 +429,15 @@ impl BodyChannelPool {
                     open: false,
                     active: 0,
                     desired: None,
-                    executing: false,
-                    drain_done: false,
-                    discard_done: false,
-                    receiver_failure_in_flight: false,
-                    receiver_live: false,
+                    shutdown: ShutdownProgress {
+                        executing: false,
+                        drain_done: false,
+                        discard_done: false,
+                    },
+                    receiver: ReceiverStatus {
+                        failure_in_flight: false,
+                        live: false,
+                    },
                     failures: [None, None, None],
                     next_failure: 0,
                 }),
@@ -282,6 +447,7 @@ impl BodyChannelPool {
         for _ in 0..capacity.channels {
             controls
                 .push(Some(Arc::new(Control {
+                    bytes_pool: None,
                     settlement: PreparedLatch::prepare(memory, region, 1)?,
                     record: slots.checkout()?.share(),
                 })))
@@ -298,30 +464,43 @@ impl BodyChannelPool {
         })
     }
 }
+/// Restores an admitted control to its original registry position on early return.
 struct RegistryClaim<'a> {
+    /// Registry containing the reserved vacancy.
     registry: &'a Registry,
+    /// Position to which the control is returned.
     index: usize,
+    /// Control still held by this claim until explicit transfer.
     control: Option<Arc<Control>>,
 }
 impl Drop for RegistryClaim<'_> {
     #[allow(clippy::expect_used)]
+    /// Restore the control when admission has not consumed this claim.
     fn drop(&mut self) {
         if let Some(control) = self.control.take() {
-            let mut registry = self.registry.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut registry = self
+                .registry
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             let entry = registry
                 .as_mut_slice()
                 .get_mut(self.index)
                 .expect("reserved channel index");
             debug_assert!(entry.is_none());
             *entry = Some(control);
+            drop(registry);
         }
     }
 }
+/// Puts the temporarily borrowed queue owner back into its channel record.
 struct QueueRestore<'a> {
+    /// Channel record awaiting its queue owner.
     record: &'a Record,
+    /// Queue held outside its record during admission.
     queue: Option<PreparedQueue<Delivery>>,
 }
 impl Drop for QueueRestore<'_> {
+    /// Return the queue to the vacant record slot before leaving admission.
     fn drop(&mut self) {
         if let Some(queue) = self.queue.take() {
             let mut gate = self
@@ -334,12 +513,17 @@ impl Drop for QueueRestore<'_> {
         }
     }
 }
+/// Discards a reopened queue if channel admission does not complete.
 struct ReopenRollback<'a> {
+    /// Record that receives any failure from rollback.
     record: &'a Record,
+    /// Queue whose reopen operation is still provisional.
     queue: &'a mut PreparedQueue<Delivery>,
+    /// Whether dropping the guard must perform rollback.
     armed: bool,
 }
 impl Drop for ReopenRollback<'_> {
+    /// Discard an unsuccessfully reopened queue and retain any cleanup failure.
     fn drop(&mut self) {
         if self.armed {
             let outcome = self.queue.shutdown_now(QueueShutdown::Discard);
@@ -354,21 +538,27 @@ impl Drop for ReopenRollback<'_> {
             match outcome {
                 Ok(Exit::Success(())) => {}
                 Ok(outcome) => {
-                    record_failure_record(self.record, 1, BodyChannelFailure::Queue(outcome))
+                    record_failure_record(
+                        self.record,
+                        FailurePhase::Discard,
+                        BodyChannelFailure::Queue(outcome),
+                    );
                 }
                 Err(error) => {
-                    record_failure_record(self.record, 1, BodyChannelFailure::Memory(error))
+                    record_failure_record(
+                        self.record,
+                        FailurePhase::Discard,
+                        BodyChannelFailure::Memory(error),
+                    );
                 }
             }
         }
     }
 }
 impl BodyChannelPool {
-    /// Reserve a unique record, reopen its actual queue if needed, and admit
-    /// the persistent native receiver before publishing either endpoint.
-    #[allow(clippy::expect_used)]
-    pub(crate) fn reserve(&self) -> Result<BodyChannelVacancy, MemoryError> {
-        let (index, control) = {
+    /// Reserve an unshared control only after its previous channel has retired.
+    fn reserve_control(&self) -> Result<(usize, Arc<Control>), MemoryError> {
+        {
             let mut registry = crate::try_admission_lock(&self.registry)?;
             let mut chosen = None;
             for (index, entry) in registry.as_mut_slice().iter_mut().enumerate() {
@@ -383,8 +573,8 @@ impl BodyChannelPool {
                     let ready = state.failures.iter().all(Option::is_none)
                         && !state.open
                         && state.active == 0
-                        && !state.executing
-                        && !state.receiver_live;
+                        && !state.shutdown.executing
+                        && !state.receiver.live;
                     drop(state);
                     if ready {
                         chosen = entry.take().map(|control| (index, control));
@@ -392,15 +582,32 @@ impl BodyChannelPool {
                     }
                 }
             }
-            chosen.ok_or(MemoryError::NoSlot)?
-        };
+            drop(registry);
+            chosen
+        }
+        .ok_or(MemoryError::NoSlot)
+    }
+    /// Reserve a unique record, reopen its actual queue if needed, and admit
+    /// the persistent native receiver before publishing either endpoint.
+    pub(crate) fn reserve(&self) -> Result<BodyChannelVacancy, MemoryError> {
+        let (index, control) = self.reserve_control()?;
         let mut claim = RegistryClaim {
             registry: &self.registry,
             index,
             control: Some(control),
         };
-        let unique =
-            Arc::get_mut(claim.control.as_mut().expect("claimed channel")).expect("unique channel");
+        let control = claim
+            .control
+            .as_mut()
+            .ok_or(MemoryError::ConstructionUnbound)?;
+        let unique = Arc::get_mut(control).ok_or(MemoryError::Busy)?;
+        if unique.bytes_pool.is_none() {
+            unique.bytes_pool = self
+                .bytes_pool
+                .as_ref()
+                .map(crate::PreparedNativeBytesPool::try_clone)
+                .transpose()?;
+        }
         unique.settlement.reset()?;
         let settlement = unique.settlement.wait()?;
         let record = &unique.record;
@@ -423,7 +630,10 @@ impl BodyChannelPool {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .first;
-        let queue_ref = queue.queue.as_mut().expect("held channel queue");
+        let queue_ref = queue
+            .queue
+            .as_mut()
+            .ok_or(MemoryError::ConstructionUnbound)?;
         if !first {
             queue_ref.rearm_quiescent()?;
         }
@@ -442,27 +652,27 @@ impl BodyChannelPool {
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             state.first = false;
             state.open = true;
-            state.receiver_live = true;
+            state.receiver.live = true;
             state.desired = None;
-            state.drain_done = false;
-            state.discard_done = false;
+            state.shutdown.drain_done = false;
+            state.shutdown.discard_done = false;
             state.next_failure = 0;
         }
         drop(queue);
-        let control = claim.control.as_ref().expect("claimed channel");
         let vacancy = BodyChannelVacancy {
             receiver: NativeReceiver {
-                receiver: Some(receiver),
-                first: Some(first_diagnostic),
-                second: Some(second_diagnostic),
-                third: Some(third_diagnostic),
-                cleanup: Some(cleanup),
+                live: Some(ReceiverLive {
+                    receiver,
+                    first: first_diagnostic,
+                    second: second_diagnostic,
+                    third: third_diagnostic,
+                    cleanup,
+                }),
                 control: Arc::clone(control),
                 ended: false,
             },
             writer: Writer {
                 control: Arc::clone(control),
-                bytes_pool: self.bytes_pool.clone(),
                 json_writers: self.json_writers.clone(),
             },
             settlement: SettlementWait {
@@ -491,7 +701,7 @@ impl BodyChannelPool {
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner);
                     settled(&state)
-                        && !state.receiver_failure_in_flight
+                        && !state.receiver.failure_in_flight
                         && state.failures.iter().any(Option::is_some)
                 })
                 .map(Arc::clone)
@@ -500,42 +710,88 @@ impl BodyChannelPool {
     }
 }
 impl BodyChannelPool {
-    pub(crate) fn install_json_writers(&mut self, pool: Arc<effect::PreparedJsonWriterPool>) -> Result<(), MemoryError> {
-        if self.json_writers.is_some() { return Err(MemoryError::Busy); }
+    /// Install the startup JSON writer pool once.
+    pub(crate) fn install_json_writers(
+        &mut self,
+        pool: Arc<effect::PreparedJsonWriterPool>,
+    ) -> Result<(), MemoryError> {
+        if self.json_writers.is_some() {
+            return Err(MemoryError::Busy);
+        }
         self.json_writers = Some(pool);
         Ok(())
     }
-    pub(crate) fn install_bytes_pool(&mut self, pool: Arc<crate::PreparedNativeBytesPool>) -> Result<(), MemoryError> {
-        if self.bytes_pool.is_some() { return Err(MemoryError::Busy); }
+    /// Install the startup native byte pool once.
+    pub(crate) fn install_bytes_pool(
+        &mut self,
+        pool: crate::PreparedNativeBytesPool,
+    ) -> Result<(), MemoryError> {
+        if self.bytes_pool.is_some() {
+            return Err(MemoryError::Busy);
+        }
         self.bytes_pool = Some(pool);
         Ok(())
     }
 }
 impl BodyChannelVacancy {
+    /// Transfer the preadmitted reader, writer, and retirement observer to the caller.
     pub(crate) fn split(self) -> (NativeReceiver, Writer, SettlementWait) {
         (self.receiver, self.writer, self.settlement)
     }
 }
 impl Clone for Writer {
+    /// Retain the same channel and optional writer backing.
     fn clone(&self) -> Self {
         Self {
             control: Arc::clone(&self.control),
-            bytes_pool: self.bytes_pool.clone(),
             json_writers: self.json_writers.clone(),
         }
     }
 }
 
 impl Writer {
-    pub(crate) fn json_writers(&self) -> Option<&Arc<effect::PreparedJsonWriterPool>> { self.json_writers.as_ref() }
-    pub(crate) fn bytes_pool(&self) -> Option<&Arc<crate::PreparedNativeBytesPool>> { self.bytes_pool.as_ref() }
-    pub(crate) fn blocking_sink(&self) -> Result<(BlockingSink, PreparedReceiver<RawBlockingFailure>), MemoryError> {
+    /// Borrow the optional startup backing for JSON writers.
+    pub(crate) const fn json_writers(&self) -> Option<&Arc<effect::PreparedJsonWriterPool>> {
+        self.json_writers.as_ref()
+    }
+    /// Borrow the prepared byte pool used by this channel.
+    pub(crate) fn bytes_pool(&self) -> Option<&crate::PreparedNativeBytesPool> {
+        self.control.bytes_pool.as_ref()
+    }
+    /// Admit a blocking wake slot and one-shot failure channel before returning the sink.
+    pub(crate) fn blocking_sink(
+        &self,
+    ) -> Result<(BlockingSink, PreparedReceiver<RawBlockingFailure>), MemoryError> {
+        self.bytes_pool()
+            .ok_or(MemoryError::MissingRuntimeStorage)?;
         let wake = {
-            let mut wakes = self.control.record.blocking_wakes.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-            wakes.as_mut_slice().iter_mut().find_map(|wake| if Arc::get_mut(wake).is_some() { Some(Arc::clone(wake)) } else { None }).ok_or(MemoryError::NoSlot)?
+            let mut wakes = self
+                .control
+                .record
+                .blocking_wakes
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            wakes
+                .as_mut_slice()
+                .iter_mut()
+                .find_map(|wake| {
+                    if Arc::get_mut(wake).is_some() {
+                        Some(Arc::clone(wake))
+                    } else {
+                        None
+                    }
+                })
+                .ok_or(MemoryError::NoSlot)?
         };
         let (failure, receiver) = self.control.record.blocking_failures.try_channel()?;
-        Ok((BlockingSink { writer: self.clone(), wake, failure: Some(failure) }, receiver))
+        Ok((
+            BlockingSink {
+                writer: self.clone(),
+                wake,
+                failure: Some(failure),
+            },
+            receiver,
+        ))
     }
     /// Reserve acknowledgement and queue backing before constructing a frame.
     pub(crate) fn begin(&self) -> Result<WritePermit, MemoryError> {
@@ -595,10 +851,25 @@ impl Writer {
     }
 }
 impl BlockingSink {
+    /// Copy bytes into prepared backing and wait for the native client's pull acknowledgment.
     pub(crate) fn write_chunk(&mut self, bytes: &[u8]) -> Result<(), ()> {
-        if self.failure.is_none() { return Err(()); }
-        let permit = match self.writer.begin() { Ok(permit) => permit, Err(MemoryError::Closed) => return self.fail(RawBlockingFailure::Disconnected), Err(error) => return self.fail(RawBlockingFailure::Memory(error)) };
-        let bytes = match &self.writer.bytes_pool { Some(pool) => match pool.try_copy(bytes) { Ok(bytes) => bytes, Err(error) => return self.fail(RawBlockingFailure::Memory(error)) }, None => Bytes::copy_from_slice(bytes) };
+        if self.failure.is_none() {
+            return Err(());
+        }
+        let permit = match self.writer.begin() {
+            Ok(permit) => permit,
+            Err(MemoryError::Closed) => return self.fail(RawBlockingFailure::Disconnected),
+            Err(error) => return self.fail(RawBlockingFailure::Memory(error)),
+        };
+        let bytes = match self
+            .writer
+            .bytes_pool()
+            .ok_or(MemoryError::MissingRuntimeStorage)
+            .and_then(|pool| pool.try_copy(bytes))
+        {
+            Ok(bytes) => bytes,
+            Err(error) => return self.fail(RawBlockingFailure::Memory(error)),
+        };
         let frame = Frame::data(bytes);
         let future = permit.send(frame);
         let result = self.wait(future);
@@ -608,36 +879,71 @@ impl BlockingSink {
             WriteStatus::QueueFailed(exit) => self.fail(RawBlockingFailure::Queue(exit)),
         }
     }
+    /// Publish the first typed blocking failure and report the write as failed.
     fn fail(&mut self, failure: RawBlockingFailure) -> Result<(), ()> {
-        if let Some(sender) = self.failure.take() { let _ = sender.send(failure); }
+        if let Some(sender) = self.failure.take() {
+            let _ = sender.send(failure);
+        }
         Err(())
     }
+    /// Poll a frame write while binding wake notifications to the calling thread.
     fn wait<F: Future<Output = WriteStatus>>(&self, future: F) -> WriteStatus {
-        struct Binding<'a>(&'a BlockingWake);
-        impl Drop for Binding<'_> { fn drop(&mut self) { let old = self.0.thread.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take(); drop(old); } }
-        *self.wake.thread.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(std::thread::current());
+        /// Clears the current thread binding when the blocking wait ends.
+        struct Binding<'a>(
+            /// Wake handle whose temporary thread binding is cleared on drop.
+            &'a BlockingWake,
+        );
+        impl Drop for Binding<'_> {
+            /// Remove the bound thread and drop its handle outside the lock.
+            fn drop(&mut self) {
+                let old = self
+                    .0
+                    .thread
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .take();
+                drop(old);
+            }
+        }
+        *self
+            .wake
+            .thread
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(std::thread::current());
         let binding = Binding(&self.wake);
         let outcome = {
             let waker = std::task::Waker::from(Arc::clone(&self.wake));
             let mut context = Context::from_waker(&waker);
             let mut future = std::pin::pin!(future);
-            loop { match future.as_mut().poll(&mut context) { Poll::Ready(value) => break value, Poll::Pending => std::thread::park() } }
+            loop {
+                match future.as_mut().poll(&mut context) {
+                    Poll::Ready(value) => break value,
+                    Poll::Pending => std::thread::park(),
+                }
+            }
         };
         drop(binding);
         outcome
     }
 }
 /// Field order retires both physical offer and ack endpoints before the write count.
-pub(crate) struct WritePermit {
+pub struct WritePermit {
+    /// Prepared queue offer reserved before constructing a frame.
     reservation: PreparedQueueOfferReservation<Delivery>,
+    /// Sender used by the native reader to acknowledge this frame.
     accepted: PreparedSender<()>,
+    /// Receiver awaited by the writer after a successful queue offer.
     wait: PreparedReceiver<()>,
+    /// Counts the write through offer and acknowledgment retirement.
     guard: WriteGuard,
 }
+/// Counts one admitted write until both its offer and acknowledgment resources retire.
 struct WriteGuard {
+    /// Channel control whose active-write count this guard holds.
     control: Arc<Control>,
 }
 impl Drop for WriteGuard {
+    /// Retire the write and continue any shutdown enabled by the new count.
     fn drop(&mut self) {
         {
             let mut state = self
@@ -654,12 +960,16 @@ impl Drop for WriteGuard {
     }
 }
 /// The pinned future is destroyed before the active write guard retires.
-pub(crate) struct WriteFuture<F> {
+pub struct WriteFuture<F> {
+    /// Pinned offer and acknowledgment future, dropped before the write guard.
     future: Option<F>,
+    /// Active-write owner transferred from the reservation.
     guard: Option<WriteGuard>,
 }
 impl<F: Future<Output = WriteStatus>> Future for WriteFuture<F> {
+    /// Native acceptance or typed failure of the admitted frame write.
     type Output = WriteStatus;
+    /// Poll the write, then retire its future before releasing its guard.
     fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         // SAFETY: future is structurally pinned; set(None) drops it in place.
         let mut future = unsafe { self.as_mut().map_unchecked_mut(|this| &mut this.future) };
@@ -708,27 +1018,48 @@ impl WritePermit {
         }
     }
 }
+/// Result recorded inside the native pull's panic boundary.
 enum Polled {
+    /// A frame was pulled and its acknowledgment was sent.
     Item,
+    /// The prepared queue shut down without delivering another frame.
     End,
-    Queue(Exit<(), QueueError>),
-    Memory(MemoryError),
+    /// Polling the queue produced a terminal outcome.
+    Queue(
+        /// Queue outcome retaining its full terminal and cleanup details.
+        Exit<(), QueueError>,
+    ),
+    /// Native polling could not retain or admit prepared backing.
+    Memory(
+        /// Capacity or ownership error from native pulling.
+        MemoryError,
+    ),
 }
 impl NativeReceiver {
+    /// Record missing receiver binding and request discard without acknowledging a frame.
+    fn unbound_poll(&mut self) -> Poll<Pull> {
+        // Nothing was pulled or acknowledged. Keep receiver-retirement and
+        // cleanup authorities in this owner for the existing Drop path.
+        self.ended = true;
+        record_failure(
+            &self.control,
+            FailurePhase::Native,
+            BodyChannelFailure::Memory(MemoryError::ConstructionUnbound),
+        );
+        request_close(&self.control, QueueShutdown::Discard);
+        Poll::Ready(Pull::Failed)
+    }
     /// Poll under a preadmitted panic boundary; acknowledgement occurs only on pull.
-    #[allow(clippy::expect_used)]
     pub(crate) fn poll_pull(&mut self, cx: &mut Context<'_>) -> Poll<Pull> {
         if self.ended {
             return Poll::Ready(Pull::End);
         }
-        let diagnostic = self
-            .first
-            .take()
-            .expect("preadmitted native poll diagnostic");
+        let Some(mut live) = self.live.take() else {
+            return self.unbound_poll();
+        };
         let mut frame = None;
         let polled = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let receiver = self.receiver.as_mut().expect("live native receiver");
-            match receiver.poll_take(cx) {
+            match live.receiver.poll_take(cx) {
                 Poll::Pending => Poll::Pending,
                 Poll::Ready(Ok(Exit::Success(item))) => {
                     let Delivery {
@@ -750,78 +1081,103 @@ impl NativeReceiver {
         }));
         match polled {
             Ok(Poll::Pending) => {
-                self.first = Some(diagnostic);
+                self.live = Some(live);
                 Poll::Pending
             }
             Ok(Poll::Ready(Polled::Item)) => {
-                self.first = Some(diagnostic);
-                Poll::Ready(Pull::Item(frame.take().expect("pulled frame")))
+                self.live = Some(live);
+                let Some(frame) = frame.take() else {
+                    return self.unbound_poll();
+                };
+                Poll::Ready(Pull::Item(frame))
             }
             Ok(Poll::Ready(Polled::End)) => {
-                self.first = Some(diagnostic);
+                self.live = Some(live);
                 self.ended = true;
                 Poll::Ready(Pull::End)
             }
             Ok(Poll::Ready(Polled::Queue(outcome))) => {
-                self.first = Some(diagnostic);
+                self.live = Some(live);
                 self.ended = true;
-                record_failure(&self.control, 2, BodyChannelFailure::Queue(outcome));
+                record_failure(
+                    &self.control,
+                    FailurePhase::Native,
+                    BodyChannelFailure::Queue(outcome),
+                );
                 Poll::Ready(Pull::Failed)
             }
             Ok(Poll::Ready(Polled::Memory(error))) => {
-                self.first = Some(diagnostic);
+                self.live = Some(live);
                 self.ended = true;
-                record_failure(&self.control, 2, BodyChannelFailure::Memory(error));
-                Poll::Ready(Pull::Failed)
-            }
-            Err(payload) => {
-                self.ended = true;
-                let cleanup = self.cleanup.take().expect("preadmitted receiver cleanup");
-                let receiver_retirement = self
-                    .second
-                    .take()
-                    .expect("preadmitted receiver retirement diagnostic");
-                let receiver = self.receiver.take();
-                let receiver_panic =
-                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(receiver))).err();
-                let frame_retirement = self
-                    .third
-                    .take()
-                    .expect("preadmitted frame retirement diagnostic");
-                let frame_panic =
-                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(frame))).err();
-                let mut outcome = PreparedCleanupAccumulator::from_reserved(
-                    Exit::Die(diagnostic.capture(payload)),
-                    cleanup,
-                );
-                if let Some(payload) = receiver_panic {
-                    outcome.append_cleanup(Exit::Die(receiver_retirement.capture(payload)));
-                }
-                if let Some(payload) = frame_panic {
-                    outcome.append_cleanup(Exit::Die(frame_retirement.capture(payload)));
-                }
                 record_failure(
                     &self.control,
-                    2,
-                    BodyChannelFailure::Queue(outcome.finish()),
+                    FailurePhase::Native,
+                    BodyChannelFailure::Memory(error),
                 );
-                request_close(&self.control, QueueShutdown::Discard);
                 Poll::Ready(Pull::Failed)
             }
+            Err(payload) => self.finish_panicked_poll(live, frame, payload),
         }
+    }
+    /// Capture a pull panic and append failures from retiring the receiver and pulled frame.
+    fn finish_panicked_poll(
+        &mut self,
+        live: ReceiverLive,
+        frame: Option<Frame<Bytes>>,
+        payload: Box<dyn std::any::Any + Send>,
+    ) -> Poll<Pull> {
+        self.ended = true;
+        let ReceiverLive {
+            receiver,
+            first: diagnostic,
+            second: receiver_retirement,
+            third: frame_retirement,
+            cleanup,
+        } = live;
+        let receiver_panic =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(receiver))).err();
+        let frame_panic =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(frame))).err();
+        let mut outcome = PreparedCleanupAccumulator::from_reserved(
+            Exit::Die(diagnostic.capture(payload)),
+            cleanup,
+        );
+        if let Some(payload) = receiver_panic {
+            outcome.append_cleanup(Exit::Die(receiver_retirement.capture(payload)));
+        }
+        if let Some(payload) = frame_panic {
+            outcome.append_cleanup(Exit::Die(frame_retirement.capture(payload)));
+        }
+        record_failure(
+            &self.control,
+            FailurePhase::Native,
+            BodyChannelFailure::Queue(outcome.finish()),
+        );
+        request_close(&self.control, QueueShutdown::Discard);
+        Poll::Ready(Pull::Failed)
     }
 }
 impl Drop for NativeReceiver {
-    #[allow(clippy::expect_used)] // A live receiver retains its preadmitted retirement authorities.
+    /// Retire the receiver and its diagnostics before signaling channel settlement.
     fn drop(&mut self) {
-        struct Disconnect<'a>(&'a Arc<Control>);
+        /// Requests discard after the receiver's native queue authority has retired.
+        struct Disconnect<'a>(
+            /// Retained channel used to request discard after receiver cleanup.
+            &'a Arc<Control>,
+        );
         impl Drop for Disconnect<'_> {
+            /// Close writer admission and request discard on receiver departure.
             fn drop(&mut self) {
                 request_close(self.0, QueueShutdown::Discard);
             }
         }
-        struct Retired<'a>(&'a Control);
+        /// Marks native receiver retirement after discard has been requested.
+        struct Retired<'a>(
+            /// Channel whose receiver retirement is signaled on drop.
+            &'a Control,
+        );
         impl Drop for Retired<'_> {
+            /// Clear the live receiver flag and notify settlement if it is now possible.
             fn drop(&mut self) {
                 let mut state = self
                     .0
@@ -829,23 +1185,31 @@ impl Drop for NativeReceiver {
                     .state
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
-                state.receiver_live = false;
+                state.receiver.live = false;
                 drop(state);
                 notify_settled(self.0);
             }
         }
+        // Keep unused reservations through close and retirement notifications, as
+        // the original receiver fields were retained until this destructor returned.
+        let cleanup;
+        let _retained_diagnostics;
         let retired = Retired(&self.control);
         let close = Disconnect(&self.control);
-        if let Some(receiver) = self.receiver.take() {
+        if let Some(live) = self.live.take() {
+            let ReceiverLive {
+                receiver,
+                first,
+                second: diagnostic,
+                third,
+                cleanup: live_cleanup,
+            } = live;
+            cleanup = live_cleanup;
+            _retained_diagnostics = (first, third);
             let mut failure = ReceiverFailureGuard::new(&self.control);
-            let diagnostic = self
-                .second
-                .take()
-                .expect("preadmitted receiver retirement diagnostic");
             if let Err(payload) =
                 std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(receiver)))
             {
-                let cleanup = self.cleanup.take().expect("preadmitted receiver cleanup");
                 failure.append(diagnostic.capture(payload), cleanup);
             }
             drop(failure);
@@ -857,31 +1221,39 @@ impl Drop for NativeReceiver {
 
 // The three fixed positions are independent authorities: Drain, Discard, and
 // the receiver's one terminal native failure. No phase can publish twice.
-#[allow(clippy::expect_used)] // Indices are the three private, fixed phase constants.
-fn store_failure(state: &mut State, index: usize, failure: BodyChannelFailure) {
-    let slot = state.failures.get_mut(index).expect("valid failure phase");
+/// Record the first failure for a phase with its observation order.
+fn store_failure(state: &mut State, phase: FailurePhase, failure: BodyChannelFailure) {
+    let [drain, discard, native] = &mut state.failures;
+    let slot = match phase {
+        FailurePhase::Drain => drain,
+        FailurePhase::Discard => discard,
+        FailurePhase::Native => native,
+    };
     debug_assert!(slot.is_none());
     let order = state.next_failure;
     state.next_failure += 1;
     *slot = Some((order, failure));
 }
-fn record_failure_record(record: &Record, index: usize, failure: BodyChannelFailure) {
+/// Publish an ordered phase failure under the channel state lock.
+fn record_failure_record(record: &Record, phase: FailurePhase, failure: BodyChannelFailure) {
     let mut state = record
         .state
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    store_failure(&mut state, index, failure);
+    store_failure(&mut state, phase, failure);
 }
-fn record_failure(control: &Control, index: usize, failure: BodyChannelFailure) {
-    record_failure_record(&control.record, index, failure);
+/// Record a failure on the selected control's physical channel.
+fn record_failure(control: &Control, phase: FailurePhase, failure: BodyChannelFailure) {
+    record_failure_record(&control.record, phase, failure);
 }
+/// Transfer the oldest recorded failure once settlement allows observation.
 fn take_failure(control: &Control) -> Option<(FailurePhase, BodyChannelFailure)> {
     let mut state = control
         .record
         .state
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if state.receiver_failure_in_flight || !settled(&state) {
+    if state.receiver.failure_in_flight || !settled(&state) {
         return None;
     }
     let index = state
@@ -891,38 +1263,62 @@ fn take_failure(control: &Control) -> Option<(FailurePhase, BodyChannelFailure)>
         .filter_map(|(index, entry)| entry.as_ref().map(|(order, _)| (index, *order)))
         .min_by_key(|(_, order)| *order)
         .map(|(index, _)| index)?;
-    state
-        .failures
-        .get_mut(index)?
-        .take()
-        .map(|(_, failure)| (match index { 0 => FailurePhase::Drain, 1 => FailurePhase::Discard, _ => FailurePhase::Native }, failure))
+    state.failures.get_mut(index)?.take().map(|(_, failure)| {
+        (
+            match index {
+                0 => FailurePhase::Drain,
+                1 => FailurePhase::Discard,
+                _ => FailurePhase::Native,
+            },
+            failure,
+        )
+    })
 }
 // During receiver retirement keep an existing primary owned outside the gate;
 // observers cannot overtake it until its cleanup is rejoined and restored.
+/// Retains a native failure outside the state lock while receiver cleanup is appended.
 struct ReceiverFailureGuard<'a> {
+    /// Channel temporarily fenced against observing the withdrawn native failure.
     control: &'a Control,
+    /// Original failure and sequence, restored after appending retirement failures.
     previous: Option<(u8, BodyChannelFailure)>,
 }
 impl<'a> ReceiverFailureGuard<'a> {
+    /// Withdraw the native failure and prevent observation until it is restored.
     fn new(control: &'a Control) -> Self {
         let mut state = control
             .record
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        debug_assert!(!state.receiver_failure_in_flight);
-        state.receiver_failure_in_flight = true;
+        debug_assert!(!state.receiver.failure_in_flight);
+        state.receiver.failure_in_flight = true;
         let previous = state.failures[2].take();
         drop(state);
         Self { control, previous }
     }
-    #[allow(clippy::unreachable)] // Unique receiver retirement can append only once.
+    /// Append a receiver-retirement defect while preserving the original primary failure.
     fn append(&mut self, defect: effect::Defect, cleanup: effect::CleanupFailures<QueueError>) {
         let (order, primary) = match self.previous.take() {
             Some((order, BodyChannelFailure::Queue(primary))) => (Some(order), Ok(primary)),
             Some((order, BodyChannelFailure::Memory(primary))) => (Some(order), Err(primary)),
-            Some((_order, BodyChannelFailure::MemoryWithCleanup { .. })) => {
-                unreachable!("receiver retirement appends only once")
+            Some((
+                order,
+                BodyChannelFailure::MemoryWithCleanup {
+                    primary,
+                    cleanup: prior,
+                },
+            )) => {
+                let mut accumulator = PreparedCleanupAccumulator::from_reserved(prior, cleanup);
+                accumulator.append_cleanup(Exit::Die(defect));
+                self.previous = Some((
+                    order,
+                    BodyChannelFailure::MemoryWithCleanup {
+                        primary,
+                        cleanup: accumulator.finish(),
+                    },
+                ));
+                return;
             }
             None => (None, Ok(Exit::Success(()))),
         };
@@ -959,6 +1355,7 @@ impl<'a> ReceiverFailureGuard<'a> {
     }
 }
 impl Drop for ReceiverFailureGuard<'_> {
+    /// Restore the ordered native failure and clear the withdrawal fence.
     fn drop(&mut self) {
         let mut state = self
             .control
@@ -968,18 +1365,20 @@ impl Drop for ReceiverFailureGuard<'_> {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         debug_assert!(state.failures[2].is_none());
         state.failures[2] = self.previous.take();
-        state.receiver_failure_in_flight = false;
+        state.receiver.failure_in_flight = false;
     }
 }
-fn settled(state: &State) -> bool {
+/// Test whether write, close, and receiver owners have all retired.
+const fn settled(state: &State) -> bool {
     !state.open
-        && state.discard_done
-        && !state.receiver_live
+        && state.shutdown.discard_done
+        && !state.receiver.live
         && state.active == 0
-        && !state.executing
+        && !state.shutdown.executing
         && state.desired.is_none()
-        && !state.receiver_failure_in_flight
+        && !state.receiver.failure_in_flight
 }
+/// Open the settlement latch once ownership retirement is complete.
 fn notify_settled(control: &Control) {
     let ready = {
         let state = control
@@ -993,6 +1392,7 @@ fn notify_settled(control: &Control) {
         let _ = control.settlement.open_now();
     }
 }
+/// Close new write admission and merge the requested queue shutdown stage.
 fn request_close(control: &Arc<Control>, mode: QueueShutdown) {
     {
         let mut state = control
@@ -1003,26 +1403,31 @@ fn request_close(control: &Arc<Control>, mode: QueueShutdown) {
         state.open = false;
         match mode {
             QueueShutdown::Drain
-                if !state.drain_done
-                    && !state.discard_done
+                if !state.shutdown.drain_done
+                    && !state.shutdown.discard_done
                     && !matches!(state.desired, Some(QueueShutdown::Discard)) =>
             {
-                state.desired = Some(QueueShutdown::Drain)
+                state.desired = Some(QueueShutdown::Drain);
             }
-            QueueShutdown::Discard if !state.discard_done => {
-                state.desired = Some(QueueShutdown::Discard)
+            QueueShutdown::Discard if !state.shutdown.discard_done => {
+                state.desired = Some(QueueShutdown::Discard);
             }
             QueueShutdown::Drain | QueueShutdown::Discard => {}
         }
     }
     drive_close(control);
 }
+/// Resumes an unfinished queue shutdown if its worker unwinds.
 struct CloseContinuation<'a> {
+    /// Counted channel on which the interrupted shutdown must be retried.
     control: &'a Arc<Control>,
+    /// Queue shutdown mode claimed by this worker.
     mode: QueueShutdown,
+    /// Whether this worker must restore its claimed step on drop.
     armed: bool,
 }
 impl Drop for CloseContinuation<'_> {
+    /// Restore unfinished shutdown work and release the execution claim before retrying.
     fn drop(&mut self) {
         if self.armed {
             {
@@ -1033,24 +1438,25 @@ impl Drop for CloseContinuation<'_> {
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
                 match self.mode {
-                    QueueShutdown::Discard if !state.discard_done => {
-                        state.desired = Some(QueueShutdown::Discard)
+                    QueueShutdown::Discard if !state.shutdown.discard_done => {
+                        state.desired = Some(QueueShutdown::Discard);
                     }
                     QueueShutdown::Drain
-                        if !state.drain_done
-                            && !state.discard_done
+                        if !state.shutdown.drain_done
+                            && !state.shutdown.discard_done
                             && !matches!(state.desired, Some(QueueShutdown::Discard)) =>
                     {
-                        state.desired = Some(QueueShutdown::Drain)
+                        state.desired = Some(QueueShutdown::Drain);
                     }
                     QueueShutdown::Drain | QueueShutdown::Discard => {}
                 }
-                state.executing = false;
+                state.shutdown.executing = false;
             }
             drive_close(self.control);
         }
     }
 }
+/// Drive eligible queue shutdown work without holding the state lock during cleanup.
 fn drive_close(control: &Arc<Control>) {
     loop {
         let mode = {
@@ -1059,14 +1465,14 @@ fn drive_close(control: &Arc<Control>) {
                 .state
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if state.executing {
+            if state.shutdown.executing {
                 return;
             }
             match state.desired {
                 Some(QueueShutdown::Drain) if state.active != 0 => return,
                 Some(mode) => {
                     state.desired = None;
-                    state.executing = true;
+                    state.shutdown.executing = true;
                     mode
                 }
                 None => return,
@@ -1083,45 +1489,46 @@ fn drive_close(control: &Arc<Control>) {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .take();
-        let result = match queue {
-            Some(queue) => {
+        let result = queue.map_or_else(
+            || Err(MemoryError::Busy),
+            |queue| {
                 let queue = QueueRestore {
                     record: &control.record,
                     queue: Some(queue),
                 };
-                #[allow(clippy::expect_used)]
-                // QueueRestore uniquely owns this queue until restoration.
-                let result = queue.queue.as_ref().expect("held queue").shutdown_now(mode);
+                let result = queue.queue.as_ref().map_or_else(
+                    || Err(MemoryError::ConstructionUnbound),
+                    |queue| queue.shutdown_now(mode),
+                );
                 drop(queue);
                 result
-            }
-            None => Err(MemoryError::Busy),
-        };
+            },
+        );
         {
             let mut state = control
                 .record
                 .state
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let index = match mode {
-                QueueShutdown::Drain => 0,
-                QueueShutdown::Discard => 1,
+            let phase = match mode {
+                QueueShutdown::Drain => FailurePhase::Drain,
+                QueueShutdown::Discard => FailurePhase::Discard,
             };
             match result {
                 Ok(Exit::Success(())) => {}
-                Ok(outcome) => store_failure(&mut state, index, BodyChannelFailure::Queue(outcome)),
-                Err(error) => store_failure(&mut state, index, BodyChannelFailure::Memory(error)),
+                Ok(outcome) => store_failure(&mut state, phase, BodyChannelFailure::Queue(outcome)),
+                Err(error) => store_failure(&mut state, phase, BodyChannelFailure::Memory(error)),
             }
             match mode {
-                QueueShutdown::Drain => state.drain_done = true,
-                QueueShutdown::Discard => state.discard_done = true,
+                QueueShutdown::Drain => state.shutdown.drain_done = true,
+                QueueShutdown::Discard => state.shutdown.discard_done = true,
             }
-            if state.discard_done
-                || state.drain_done && matches!(state.desired, Some(QueueShutdown::Drain))
+            if state.shutdown.discard_done
+                || state.shutdown.drain_done && matches!(state.desired, Some(QueueShutdown::Drain))
             {
                 state.desired = None;
             }
-            state.executing = false;
+            state.shutdown.executing = false;
         }
         continuation.armed = false;
         notify_settled(control);

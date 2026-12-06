@@ -17,6 +17,7 @@
 //! token. Row ids are derived from the row key with SHA-256.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::Write as _;
 use std::sync::Arc;
 
 use sha2::{Digest, Sha256};
@@ -39,11 +40,20 @@ use super::{
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum RelationFormError<E> {
     /// The lookup was rejected with its issues.
-    LookupRejected(Vec<String>),
+    LookupRejected(
+        /// Validation issue messages returned by the lookup.
+        Vec<String>,
+    ),
     /// The lookup was reported unavailable, with its typed payload.
-    LookupUnavailable(RelationLookupUnavailable<E>),
+    LookupUnavailable(
+        /// Typed outcome explaining lookup unavailability.
+        RelationLookupUnavailable<E>,
+    ),
     /// The lookup failed, with its typed payload.
-    LookupFailed(RelationLookupFailed<E>),
+    LookupFailed(
+        /// Typed failure reported by the lookup.
+        RelationLookupFailed<E>,
+    ),
     /// No admitted lookup result was supplied.
     LookupRequired,
     /// The descriptor does not match the admitted lookup.
@@ -87,7 +97,10 @@ pub enum RelationFormError<E> {
     /// A new row is missing its localized label.
     NewRowLabelRequired,
     /// The consumer's selection encoder failed.
-    SelectionEncoding(E),
+    SelectionEncoding(
+        /// Original failure from the selection encoder.
+        E,
+    ),
 }
 
 impl<E: std::fmt::Display> std::fmt::Display for RelationFormError<E> {
@@ -175,7 +188,28 @@ impl<E: std::error::Error + 'static> std::error::Error for RelationFormError<E> 
             Self::LookupUnavailable(unavailable) => relation_cause_source(unavailable.cause()),
             Self::LookupFailed(failed) => relation_cause_source(failed.cause()),
             Self::SelectionEncoding(error) => Some(error),
-            _ => None,
+            Self::LookupRejected(_)
+            | Self::LookupRequired
+            | Self::DescriptorMismatch
+            | Self::ControlIdentityAndLabelsRequired
+            | Self::SearchLabelsRequired
+            | Self::ChooseLabelRequired
+            | Self::ClientBindingsMustUseDataAttributes
+            | Self::PaginationLabelsRequired
+            | Self::InvalidAction
+            | Self::RejectedSelectionRequiresLabels
+            | Self::RequiredLabelRequired
+            | Self::RowsRequireRelatedRowControl
+            | Self::TransportValuesCollide
+            | Self::SingularRelationMultipleSelections
+            | Self::RowsRequireRenderer
+            | Self::StableRowIdentitiesRequired
+            | Self::RowOperationNotDeclared
+            | Self::RejectedRowCarriesAuthority
+            | Self::RejectedRowSelectionsRequireKeys
+            | Self::RowSelectionAvailabilityMissing
+            | Self::NewRowRequiresCreation
+            | Self::NewRowLabelRequired => None,
         }
     }
 }
@@ -206,51 +240,24 @@ where
     E: std::fmt::Display,
 {
     let result = relation_form_lookup_result(input.lookup)?;
-    if !input.descriptor.is_valid()
-        || !same_relation_form_descriptor(&input.descriptor, &result.query().descriptor())
-    {
-        return Err(RelationFormError::DescriptorMismatch);
-    }
-    if !valid_relation_control_id(input.id.as_str())
-        || input.name.trim().is_empty()
-        || input.labels.label.trim().is_empty()
-        || input.labels.empty.trim().is_empty()
-        || input.labels.unavailable.trim().is_empty()
-        || input.labels.status.is_empty()
-    {
-        return Err(RelationFormError::ControlIdentityAndLabelsRequired);
-    }
-    let control = input
-        .descriptor
-        .definition()
-        .map(|definition| definition.editor.control)
-        .unwrap_or_default();
-    if input.searchable
-        && (input.labels.search.trim().is_empty()
-            || input.labels.search_action.trim().is_empty()
-            || input
-                .search_action_attributes
-                .get("data-on:click")
-                .is_none_or(String::is_empty))
-    {
-        return Err(RelationFormError::SearchLabelsRequired);
-    }
-    if control != "related_rows" && input.labels.choose.is_empty() {
-        return Err(RelationFormError::ChooseLabelRequired);
-    }
-    relation_form_data_attributes(&[
-        &input.search_attributes,
-        &input.search_action_attributes,
-        &input.previous_attributes,
-        &input.next_attributes,
-    ])?;
-    if (!input.previous_href.is_empty() && input.previous_label.is_empty())
-        || (!input.next_href.is_empty() && input.next_label.is_empty())
-        || ((!input.previous_href.is_empty() || !input.next_href.is_empty())
-            && input.labels.pagination.is_empty())
-    {
-        return Err(RelationFormError::PaginationLabelsRequired);
-    }
+    let control = relation_control_admission(
+        &input.descriptor,
+        &result,
+        (&input.id, &input.name),
+        &input.labels,
+        input.searchable,
+        &[
+            &input.search_attributes,
+            &input.search_action_attributes,
+            &input.previous_attributes,
+            &input.next_attributes,
+        ],
+    )?;
+    relation_pagination_admission(
+        (&input.previous_href, &input.previous_label),
+        (&input.next_href, &input.next_label),
+        &input.labels.pagination,
+    )?;
     validate_relation_form_actions(&input.descriptor, &input.actions)?;
     let mut value = RelationFormValue {
         rejected_selections: input.rejected_selections.clone(),
@@ -274,23 +281,142 @@ where
         next_label: input.next_label.clone(),
         render_row: input.render_row.clone(),
     };
-    let mut rejected_keys = BTreeSet::new();
-    for draft in &input.rejected_selections {
-        if draft.key.is_empty()
-            || !rejected_keys.insert(draft.key.clone())
-            || draft.issues.is_empty()
-            || input.labels.remove_rejected.is_empty()
-        {
-            return Err(RelationFormError::RejectedSelectionRequiresLabels);
-        }
-        value.issues.extend(draft.issues.iter().cloned());
-    }
+    validate_rejected_relation_selections(&mut value)?;
     if relation_form_required(&input.descriptor) && input.labels.required.is_empty() {
         return Err(RelationFormError::RequiredLabelRequired);
     }
     if !input.rows.is_empty() && control != "related_rows" {
         return Err(RelationFormError::RowsRequireRelatedRowControl);
     }
+    let (visible, unavailable) =
+        prepare_relation_options(&result, &mut value, &input.labels.unavailable);
+    if let Some(encode) = input.encode_selection.as_ref() {
+        encode_relation_options(&mut value.options, encode.as_ref(), &visible, &unavailable)?;
+    }
+    let definition = input.descriptor.definition().unwrap_or_default();
+    if (definition.cardinality == "many_to_one" || definition.cardinality == "one_to_one")
+        && result.query().selected().len() > 1
+    {
+        return Err(RelationFormError::SingularRelationMultipleSelections);
+    }
+    if !input.rows.is_empty() && input.render_row.is_none() {
+        return Err(RelationFormError::RowsRequireRenderer);
+    }
+    let mut seen = BTreeSet::new();
+    for draft in &input.rows {
+        if draft.key.is_empty() || !seen.insert(draft.key.clone()) {
+            return Err(RelationFormError::StableRowIdentitiesRequired);
+        }
+        if !draft.operation.is_empty() && !input.descriptor.allows(draft.operation.as_str()) {
+            return Err(RelationFormError::RowOperationNotDeclared);
+        }
+        let (label, available) = row_availability(
+            &input.labels,
+            &input.descriptor,
+            &visible,
+            &unavailable,
+            draft,
+        )?;
+        validate_relation_form_actions(&input.descriptor, &draft.actions)?;
+        let mut row = prepared_relation_row(&input.id, draft, label, available);
+        for rejected in &draft.rejected_selections {
+            row.issues.extend(rejected.issues.iter().cloned());
+        }
+        for issue in &input.issues {
+            if issue.row == draft.key {
+                row.issues.push(issue.clone());
+            }
+        }
+        value.rows.push(RelationFormRow {
+            value: Some(Arc::new(row)),
+        });
+    }
+    Ok(RelationFormState {
+        value: Some(Arc::new(value)),
+    })
+}
+
+fn validate_rejected_relation_selections<E>(
+    value: &mut RelationFormValue,
+) -> Result<(), RelationFormError<E>> {
+    let mut rejected_keys = BTreeSet::new();
+    for draft in &value.rejected_selections {
+        if draft.key.is_empty()
+            || !rejected_keys.insert(draft.key.clone())
+            || draft.issues.is_empty()
+            || value.labels.remove_rejected.is_empty()
+        {
+            return Err(RelationFormError::RejectedSelectionRequiresLabels);
+        }
+        value.issues.extend(draft.issues.iter().cloned());
+    }
+    Ok(())
+}
+
+fn relation_control_admission<E>(
+    descriptor: &ResourceRelationDescriptor,
+    result: &RelationLookupResult,
+    identity: (&str, &str),
+    labels: &RelationFormLabels,
+    searchable: bool,
+    attributes: &[&BTreeMap<String, String>; 4],
+) -> Result<String, RelationFormError<E>> {
+    if !descriptor.is_valid()
+        || !same_relation_form_descriptor(descriptor, &result.query().descriptor())
+    {
+        return Err(RelationFormError::DescriptorMismatch);
+    }
+    if !valid_relation_control_id(identity.0)
+        || identity.1.trim().is_empty()
+        || labels.label.trim().is_empty()
+        || labels.empty.trim().is_empty()
+        || labels.unavailable.trim().is_empty()
+        || labels.status.is_empty()
+    {
+        return Err(RelationFormError::ControlIdentityAndLabelsRequired);
+    }
+    let control = descriptor
+        .definition()
+        .map_or_default(|definition| definition.editor.control);
+    let [_, search_action_attributes, _, _] = attributes;
+    if searchable
+        && (labels.search.trim().is_empty()
+            || labels.search_action.trim().is_empty()
+            || search_action_attributes
+                .get("data-on:click")
+                .is_none_or(String::is_empty))
+    {
+        return Err(RelationFormError::SearchLabelsRequired);
+    }
+    if control != "related_rows" && labels.choose.is_empty() {
+        return Err(RelationFormError::ChooseLabelRequired);
+    }
+    relation_form_data_attributes(attributes)?;
+    Ok(control)
+}
+
+const fn relation_pagination_admission<E>(
+    previous: (&str, &str),
+    next: (&str, &str),
+    pagination_label: &str,
+) -> Result<(), RelationFormError<E>> {
+    if (!previous.0.is_empty() && previous.1.is_empty())
+        || (!next.0.is_empty() && next.1.is_empty())
+        || ((!previous.0.is_empty() || !next.0.is_empty()) && pagination_label.is_empty())
+    {
+        return Err(RelationFormError::PaginationLabelsRequired);
+    }
+    Ok(())
+}
+
+fn prepare_relation_options(
+    result: &RelationLookupResult,
+    value: &mut RelationFormValue,
+    unavailable_label: &str,
+) -> (
+    BTreeMap<String, RelationLookupRecord>,
+    BTreeMap<String, RelationSelection>,
+) {
     let mut selected = BTreeSet::new();
     let mut visible: BTreeMap<String, RelationLookupRecord> = BTreeMap::new();
     for record in result.selected() {
@@ -324,90 +450,71 @@ where
         value.options.push(RelationFormOption {
             identity: identity.clone(),
             value: identity,
-            label: input.labels.unavailable.clone(),
+            label: unavailable_label.to_owned(),
             selected: true,
         });
     }
-    if let Some(encode) = input.encode_selection.as_ref() {
-        let mut encoded: BTreeMap<String, String> = BTreeMap::new();
-        for index in 0..value.options.len() {
-            let identity = value.options[index].identity.clone();
-            let selection = match unavailable.get(identity.as_str()) {
-                Some(selection) => selection.clone(),
-                None => match visible.get(identity.as_str()) {
-                    Some(record) => record.selection(),
-                    None => RelationSelection::default(),
-                },
-            };
-            let transport = encode(&selection).map_err(RelationFormError::SelectionEncoding)?;
-            if let Some(previous) = encoded.get(transport.as_str())
-                && previous != &identity
-            {
-                return Err(RelationFormError::TransportValuesCollide);
-            }
-            encoded.insert(transport.clone(), identity);
-            value.options[index].value = transport;
+    (visible, unavailable)
+}
+
+fn encode_relation_options<E>(
+    options: &mut [RelationFormOption],
+    encode: &(impl Fn(&RelationSelection) -> Result<String, E> + ?Sized),
+    visible: &BTreeMap<String, RelationLookupRecord>,
+    unavailable: &BTreeMap<String, RelationSelection>,
+) -> Result<(), RelationFormError<E>> {
+    let mut encoded: BTreeMap<String, String> = BTreeMap::new();
+    for option in options {
+        let identity = option.identity.clone();
+        let selection = unavailable.get(identity.as_str()).map_or_else(
+            || {
+                visible.get(identity.as_str()).map_or_else(
+                    RelationSelection::default,
+                    crate::queries::RelationLookupRecord::selection,
+                )
+            },
+            Clone::clone,
+        );
+        let transport = encode(&selection).map_err(RelationFormError::SelectionEncoding)?;
+        if let Some(previous) = encoded.get(transport.as_str())
+            && previous != &identity
+        {
+            return Err(RelationFormError::TransportValuesCollide);
         }
+        encoded.insert(transport.clone(), identity);
+        option.value = transport;
     }
-    let definition = input.descriptor.definition().unwrap_or_default();
-    if (definition.cardinality == "many_to_one" || definition.cardinality == "one_to_one")
-        && result.query().selected().len() > 1
-    {
-        return Err(RelationFormError::SingularRelationMultipleSelections);
+    Ok(())
+}
+
+fn prepared_relation_row(
+    input_id: &str,
+    draft: &RelationRowDraft,
+    label: String,
+    available: bool,
+) -> RelationFormRowValue {
+    RelationFormRowValue {
+        rejected_selections: draft.rejected_selections.clone(),
+        key: draft.key.clone(),
+        id: format!(
+            "{}-row-{}",
+            input_id,
+            Sha256::digest(draft.key.as_bytes())
+                .iter()
+                .fold(String::new(), |mut digest, byte| {
+                    // Built-in integer formatting into String cannot fail.
+                    let _ = write!(digest, "{byte:02x}");
+                    digest
+                })
+        ),
+        label,
+        operation: draft.operation.clone(),
+        selection: draft.selection.clone(),
+        available,
+        values: draft.values.clone(),
+        actions: draft.actions.clone(),
+        issues: Vec::new(),
     }
-    if !input.rows.is_empty() && input.render_row.is_none() {
-        return Err(RelationFormError::RowsRequireRenderer);
-    }
-    let mut seen = BTreeSet::new();
-    for draft in &input.rows {
-        if draft.key.is_empty() || !seen.insert(draft.key.clone()) {
-            return Err(RelationFormError::StableRowIdentitiesRequired);
-        }
-        if !draft.operation.is_empty() && !input.descriptor.allows(draft.operation.as_str()) {
-            return Err(RelationFormError::RowOperationNotDeclared);
-        }
-        let (label, available) = row_availability(
-            &input.labels,
-            &input.descriptor,
-            &visible,
-            &unavailable,
-            draft,
-        )?;
-        validate_relation_form_actions(&input.descriptor, &draft.actions)?;
-        let mut row = RelationFormRowValue {
-            rejected_selections: draft.rejected_selections.clone(),
-            key: draft.key.clone(),
-            id: format!(
-                "{}-row-{}",
-                input.id,
-                Sha256::digest(draft.key.as_bytes())
-                    .iter()
-                    .map(|byte| format!("{byte:02x}"))
-                    .collect::<String>()
-            ),
-            label,
-            operation: draft.operation.clone(),
-            selection: draft.selection.clone(),
-            available,
-            values: draft.values.clone(),
-            actions: draft.actions.clone(),
-            issues: Vec::new(),
-        };
-        for rejected in &draft.rejected_selections {
-            row.issues.extend(rejected.issues.iter().cloned());
-        }
-        for issue in &input.issues {
-            if issue.row == draft.key {
-                row.issues.push(issue.clone());
-            }
-        }
-        value.rows.push(RelationFormRow {
-            value: Some(Arc::new(row)),
-        });
-    }
-    Ok(RelationFormState {
-        value: Some(Arc::new(value)),
-    })
 }
 
 fn row_availability<E>(
@@ -423,7 +530,10 @@ fn row_availability<E>(
         }
         let mut keys = BTreeSet::new();
         for rejected in &draft.rejected_selections {
-            if rejected.key.is_empty() || !keys.insert(rejected.key.clone()) || rejected.issues.is_empty() {
+            if rejected.key.is_empty()
+                || !keys.insert(rejected.key.clone())
+                || rejected.issues.is_empty()
+            {
                 return Err(RelationFormError::RejectedRowSelectionsRequireKeys);
             }
         }
@@ -457,7 +567,9 @@ fn relation_form_lookup_result<E>(
 where
     E: std::fmt::Display,
 {
-    let Some(outcome)=outcome else{return Err(RelationFormError::LookupRequired)};
+    let Some(outcome) = outcome else {
+        return Err(RelationFormError::LookupRequired);
+    };
     match outcome {
         RelationLookupOutcome::Found(found) => {
             if found.result().is_valid() {
@@ -527,12 +639,16 @@ fn same_relation_definition(
         && left.operations == right.operations
         && same_keys(&left.keys, &right.keys)
         && left.targets.len() == right.targets.len()
-        && left.targets.iter().zip(&right.targets).all(|(left, right)| {
-            left.scope == right.scope
-                && left.tag == right.tag
-                && left.target == right.target
-                && same_keys(&left.keys, &right.keys)
-        })
+        && left
+            .targets
+            .iter()
+            .zip(&right.targets)
+            .all(|(left, right)| {
+                left.scope == right.scope
+                    && left.tag == right.tag
+                    && left.target == right.target
+                    && same_keys(&left.keys, &right.keys)
+            })
         && left.editor.control == right.editor.control
         && left.editor.label_query == right.editor.label_query
         && left.editor.locale_key == right.editor.locale_key
@@ -545,10 +661,15 @@ fn same_relation_definition(
         && left.editor.maximum == right.editor.maximum
 }
 
-fn same_keys(left: &[ResourceRelationKeyDefinition], right: &[ResourceRelationKeyDefinition]) -> bool {
+fn same_keys(
+    left: &[ResourceRelationKeyDefinition],
+    right: &[ResourceRelationKeyDefinition],
+) -> bool {
     left.len() == right.len()
         && left.iter().zip(right).all(|(left, right)| {
-            left.source == right.source && left.target == right.target && left.r#type == right.r#type
+            left.source == right.source
+                && left.target == right.target
+                && left.r#type == right.r#type
         })
 }
 
@@ -598,4 +719,3 @@ fn validate_relation_form_actions<E>(
     }
     Ok(())
 }
-

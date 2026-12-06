@@ -1,13 +1,19 @@
+//! Scrollarea markup, configuration, and rendering helpers.
+
 #![allow(non_snake_case)]
 
 use crate::components::{ComponentInfo, shared};
 use maud::{Markup, html};
 use std::collections::BTreeMap;
 
+/// Token selecting scroll orientation vertical (`vertical`).
 pub const SCROLL_ORIENTATION_VERTICAL: &str = "vertical";
+/// Token selecting scroll orientation horizontal (`horizontal`).
 pub const SCROLL_ORIENTATION_HORIZONTAL: &str = "horizontal";
+/// Token selecting scroll orientation both (`both`).
 pub const SCROLL_ORIENTATION_BOTH: &str = "both";
 
+/// Registry entries identifying the renderers exported by this module.
 pub const COMPONENTS: &[ComponentInfo] = &[ComponentInfo {
     family: "unstyled",
     module: "scrollarea",
@@ -15,13 +21,18 @@ pub const COMPONENTS: &[ComponentInfo] = &[ComponentInfo {
 }];
 
 #[derive(Clone, Debug, Eq, PartialEq)]
+/// Configuration for rendering scroll area markup.
 pub struct ScrollAreaProps {
+    /// Axis along which the component lays out its content.
     pub orientation: &'static str,
+    /// Additional CSS classes merged into the rendered element's class list.
     pub class: String,
+    /// Additional named HTML attributes available to the renderer.
     pub attributes: BTreeMap<String, String>,
 }
 
 impl Default for ScrollAreaProps {
+    /// Creates the initial property values used by this component.
     fn default() -> Self {
         Self {
             orientation: SCROLL_ORIENTATION_VERTICAL,
@@ -33,29 +44,34 @@ impl Default for ScrollAreaProps {
 
 impl ScrollAreaProps {
     #[must_use]
+    /// Sets `orientation` and returns the updated properties. Axis along which the component lays out its content.
     pub const fn with_orientation(mut self, value: &'static str) -> Self {
         self.orientation = value;
         self
     }
 
     #[must_use]
+    /// Sets `class` and returns the updated properties. Additional CSS classes merged into the rendered element's class list.
     pub fn with_class(mut self, value: impl Into<String>) -> Self {
         self.class = value.into();
         self
     }
 
     #[must_use]
+    /// Adds or replaces one named attribute and returns the updated properties.
     pub fn with_attribute(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
         self.attributes.insert(name.into(), value.into());
         self
     }
 
     #[must_use]
+    /// Computes classes from `class`.
     pub fn build_classes(&self) -> String {
         shared::build_classes(&["relative overflow-hidden", self.class.as_str()])
     }
 
     #[must_use]
+    /// Computes scroll classes from `orientation`.
     pub fn build_scroll_classes(&self) -> String {
         let scroll_class = match self.orientation {
             SCROLL_ORIENTATION_HORIZONTAL => "overflow-x-auto overflow-y-hidden",
@@ -66,13 +82,16 @@ impl ScrollAreaProps {
     }
 
     #[must_use]
+    /// Builds attributes from component configuration and supplied attribute values.
     pub fn build_attributes(&self) -> BTreeMap<String, String> {
         self.attributes.clone()
     }
 }
 
 #[must_use]
-pub fn ScrollArea(props: &ScrollAreaProps, children: Markup) -> Markup {
+/// Renders scroll area markup.
+pub fn ScrollArea(props: &ScrollAreaProps, children: impl std::borrow::Borrow<Markup>) -> Markup {
+    let children: &Markup = children.borrow();
     let attrs = props.build_attributes();
     html! {
         div
@@ -90,10 +109,12 @@ pub fn ScrollArea(props: &ScrollAreaProps, children: Markup) -> Markup {
 }
 
 #[cfg(test)]
+/// Rendering and property contract checks for this module.
 mod tests {
     use super::*;
 
     #[test]
+    /// Verifies helpers cover classes orientations and attributes.
     fn helpers_cover_classes_orientations_and_attributes() {
         let props = ScrollAreaProps::default();
         assert_eq!(props.orientation, SCROLL_ORIENTATION_VERTICAL);
@@ -133,6 +154,7 @@ mod tests {
     }
 
     #[test]
+    /// Verifies scroll area renders outer inner attributes and escaped children.
     fn scroll_area_renders_outer_inner_attributes_and_escaped_children() {
         let html = ScrollArea(
             &ScrollAreaProps::default()

@@ -1,6 +1,10 @@
 //! Private persistence storage and delivery machinery.
 
-pub(crate) mod cache_gate;
-pub(crate) mod memory_store;
-pub(crate) mod queue_delivery;
-pub(crate) mod rate_limit;
+/// Per-key cache coordination and shared fetch ownership.
+pub mod cache_gate;
+/// In-process key-value record storage and revision tracking.
+pub mod memory_store;
+/// Queue delivery ownership and acknowledgement transitions.
+pub mod queue_delivery;
+/// Rate-limit state and token-window accounting.
+pub mod rate_limit;

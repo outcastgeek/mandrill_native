@@ -1,4 +1,4 @@
-use mandrill_effect::{CpuExecutor, Defect, Effect, HasCpuExecutor, ScheduledJob};
+use effect::{CpuExecutor, Defect, Effect, HasCpuExecutor, ScheduledJob};
 struct Worker;
 impl CpuExecutor for Worker {
     fn submit(&self, job: ScheduledJob) -> Result<(), Defect> { drop(job); Ok(()) }

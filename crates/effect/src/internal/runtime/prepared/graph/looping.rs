@@ -1,13 +1,24 @@
 //! Reusable while-loop lanes use the existing prepared Step evaluator.
 use super::super::retention::{GroupLease, OriginGroup};
-use super::*;
+use super::{
+    AssertUnwindSafe, Bytes, Consume, Continuation, Defect, Demand, Description, Environment, Exit,
+    Finish, FramePool, FrameReservation, Invoke, Layout, MemoryError, Once, PhantomData,
+    PreparedMemory, PreparedOutputOwnerReservation, PreparedRunContext, RegionId, SlotPool, Spec,
+    Step, Transition, catch_unwind, output_origin_reserve, output_origin_shape, output_owner_shape,
+};
 use crate::memory::SlotLease;
 
 /// Descriptor for the existing lazy while-loop grammar.
 pub struct WhileLoop<G, F, M, N> {
+    /// Owner that keeps the protected state valid until this phase ends.
     guard: G,
+    /// Operation or admitted storage for the body phase.
     body: F,
+    /// Application error mapper for refused capacity admission.
     on_capacity: M,
+    /// Whether to check cancellation before rearming the transition.
+    check_before_rearm: bool,
+    /// Tracks type relationships without storing an additional value.
     marker: PhantomData<fn() -> N>,
 }
 /// Select a reusable guard, body factory, and typed runtime capacity mapping.
@@ -22,9 +33,34 @@ where
         guard,
         body,
         on_capacity,
+        check_before_rearm: false,
         marker: PhantomData,
     }
 }
+
+/// After a successful iteration, check the guard before reserving another
+/// body. A false guard completes without a redundant admission attempt.
+/// Initial body admission still precedes the first guard check.
+pub fn while_loop_check_before_rearm<G, F, M, N>(
+    guard: G,
+    body: F,
+    on_capacity: M,
+) -> WhileLoop<G, F, M, N>
+where
+    N: Description<Value = ()>,
+    G: Fn() -> bool + Send + Sync + 'static,
+    F: Fn() -> N + Send + Sync + 'static,
+    M: Fn(MemoryError) -> N::Error + Send + Sync + 'static,
+{
+    WhileLoop {
+        guard,
+        body,
+        on_capacity,
+        check_before_rearm: true,
+        marker: PhantomData,
+    }
+}
+
 impl<G, F, M, N> Description for WhileLoop<G, F, M, N>
 where
     N: Description<Value = ()>,
@@ -35,22 +71,35 @@ where
 }
 // During rearm the current advance and terminal remain live while the next
 // continuation, resume, and advance are admitted: five actual cells.
+/// Number of concrete control cells reserved per loop iteration.
 const CONTROL_CELLS: usize = 5;
+/// Ownership of one checked-out execution or construction lane.
 struct Lane<N: Description> {
+    /// Frame pool retained for executing the body.
     body_frames: FramePool<'static>,
+    /// Admitted controls carried into the next execution phase.
     controls: FramePool<'static>,
+    /// Pool of origin groups available for new publications.
     groups: SlotPool<'static, OriginGroup>,
+    /// Operation or admitted storage for the body phase.
     body: N::Storage,
 }
+/// Reusable storage for the loop body, nested scopes and iteration control cells.
 pub struct LoopStorage<N: Description> {
+    /// Provisioned lanes available to the runtime owner.
     lanes: SlotPool<'static, Lane<N>>,
 }
+/// Admission and ownership used to execute the scoped operation.
 struct ScopedState<V: Send + 'static, E: Send + 'static> {
+    /// Scope authority retained through this operation.
     scope: crate::PreparedScope<E>,
+    /// Cleanup authority retained through completion or abandonment.
     cleanup: PreparedRunContext<V, E>,
 }
+/// Concrete admission backing needed to dispatch an enclosing scoped description.
 type ScopedAdmission<'a, V, E> =
     Option<(&'a crate::PreparedScope<E>, &'a PreparedRunContext<V, E>)>;
+/// Current operation state protected by this owner.
 struct State<
     G: Send + 'static,
     F: Send + 'static,
@@ -58,24 +107,43 @@ struct State<
     N: Description<Value = ()>,
     V: Send + 'static,
 > {
+    /// Owner that keeps the protected state valid until this phase ends.
     guard: G,
+    /// Operation or admitted storage for the body phase.
     body: F,
+    /// Application error mapper for refused capacity admission.
     on_capacity: M,
+    /// Whether to check cancellation before rearming the transition.
+    check_before_rearm: bool,
+    /// Selected construction lane retained for this operation.
     lane: SlotLease<'static, Lane<N>>,
+    /// Parent identity or owner linked to this operation.
     parent: PreparedRunContext<V, N::Error>,
+    /// Frame pool retained from the enclosing execution.
     enclosing_frames: FramePool<'static>,
+    /// Environment retained for the duration of this operation.
     environment: Environment<N::Env>,
+    /// Scope-specific state retained by the operation.
     scoped: Option<ScopedState<V, N::Error>>,
+    /// Continuation that receives the completed operation outcome.
     finish: Finish<(), N::Error>,
+    /// Reserved publication backing used when this phase fails.
     failed: FrameReservation<'static, Invoke<(), N::Error>>,
+    /// Optional reservation for a panic diagnostic from this operation.
     panic: Option<crate::PreparedPanicReservation>,
 }
+/// Owns the description and reserved controls for one loop iteration.
 struct Iteration<N: Description<Value = ()>, V: Send + 'static> {
+    /// Concrete reservations retained until execution or abandonment.
     admission: N::Admission<V>,
+    /// Execution context retained across this operation.
     context: PreparedRunContext<V, N::Error>,
+    /// Retained owner of the selected record group.
     group: GroupLease,
+    /// Reserved backing for promoting this owner across the boundary.
     promotion: PreparedOutputOwnerReservation<GroupLease, V, N::Error>,
 }
+/// Concrete state retained between admission and continuation.
 struct Controls<
     G: Send + 'static,
     F: Send + 'static,
@@ -83,10 +151,14 @@ struct Controls<
     N: Description<Value = ()>,
     V: Send + 'static,
 > {
+    /// Control that hands the result to the next execution phase.
     continuation: FrameReservation<'static, Continue<G, F, M, N, V>>,
+    /// State retained until execution can resume.
     resume: FrameReservation<'static, Resume<G, F, M, N, V>>,
+    /// Backing or callback for advancing to the next stage.
     advance: FrameReservation<'static, Advance<G, F, M, N, V>>,
 }
+/// Reserved initial and iteration state for one admitted prepared loop.
 pub struct LoopAdmission<
     G: Send + 'static,
     F: Send + 'static,
@@ -94,9 +166,12 @@ pub struct LoopAdmission<
     N: Description<Value = ()>,
     V: Send + 'static,
 > {
+    /// Entry backing used when dispatch starts the operation.
     entry: FrameReservation<'static, Entry<G, F, M, N, V>>,
+    /// Initial state from which execution starts.
     initial: Initial<G, F, M, N, V>,
 }
+/// Retains the state needed before the first dispatch.
 struct Initial<
     G: Send + 'static,
     F: Send + 'static,
@@ -104,16 +179,26 @@ struct Initial<
     N: Description<Value = ()>,
     V: Send + 'static,
 > {
+    /// Selected construction lane retained for this operation.
     lane: SlotLease<'static, Lane<N>>,
+    /// Parent identity or owner linked to this operation.
     parent: PreparedRunContext<V, N::Error>,
+    /// Frame pool retained from the enclosing execution.
     enclosing_frames: FramePool<'static>,
+    /// Environment retained for the duration of this operation.
     environment: Environment<N::Env>,
+    /// Scope-specific state retained by the operation.
     scoped: Option<ScopedState<V, N::Error>>,
+    /// Retained state for the current iteration.
     iteration: Iteration<N, V>,
+    /// Admitted controls carried into the next execution phase.
     controls: Controls<G, F, M, N, V>,
+    /// Reserved publication backing used when this phase fails.
     failed: FrameReservation<'static, Invoke<(), N::Error>>,
+    /// Optional reservation for a panic diagnostic from this operation.
     panic: Option<crate::PreparedPanicReservation>,
 }
+/// Owns the description or value retained at this entry point.
 struct Entry<
     G: Send + 'static,
     F: Send + 'static,
@@ -121,10 +206,14 @@ struct Entry<
     N: Description<Value = ()>,
     V: Send + 'static,
 > {
+    /// Concrete executable description selected for this phase.
     description: WhileLoop<G, F, M, N>,
+    /// Initial state from which execution starts.
     initial: Initial<G, F, M, N, V>,
+    /// Continuation that receives the completed operation outcome.
     finish: Finish<(), N::Error>,
 }
+/// Control that advances execution after the current phase succeeds.
 struct Continue<
     G: Send + 'static,
     F: Send + 'static,
@@ -132,13 +221,20 @@ struct Continue<
     N: Description<Value = ()>,
     V: Send + 'static,
 > {
+    /// Current runtime state protected by this owner.
     state: State<G, F, M, N, V>,
+    /// Execution context retained across this operation.
     context: PreparedRunContext<V, N::Error>,
+    /// Retained owner of the selected record group.
     group: GroupLease,
+    /// Reserved backing for promoting this owner across the boundary.
     promotion: PreparedOutputOwnerReservation<GroupLease, V, N::Error>,
+    /// State retained until execution can resume.
     resume: FrameReservation<'static, Resume<G, F, M, N, V>>,
+    /// Backing or callback for advancing to the next stage.
     advance: FrameReservation<'static, Advance<G, F, M, N, V>>,
 }
+/// Continuation state transferred back into active execution.
 struct Resume<
     G: Send + 'static,
     F: Send + 'static,
@@ -146,13 +242,20 @@ struct Resume<
     N: Description<Value = ()>,
     V: Send + 'static,
 > {
+    /// Current runtime state protected by this owner.
     state: State<G, F, M, N, V>,
+    /// Execution context retained across this operation.
     context: PreparedRunContext<V, N::Error>,
+    /// Retained owner of the selected record group.
     group: GroupLease,
+    /// Reserved backing for promoting this owner across the boundary.
     promotion: PreparedOutputOwnerReservation<GroupLease, V, N::Error>,
+    /// Owned exit retained for transfer to the next consumer.
     outcome: Exit<(), N::Error>,
+    /// Backing or callback for advancing to the next stage.
     advance: FrameReservation<'static, Advance<G, F, M, N, V>>,
 }
+/// Controls the transition to the next continuation or iteration.
 struct Advance<
     G: Send + 'static,
     F: Send + 'static,
@@ -160,8 +263,10 @@ struct Advance<
     N: Description<Value = ()>,
     V: Send + 'static,
 > {
+    /// Current runtime state protected by this owner.
     state: State<G, F, M, N, V>,
 }
+/// Reserve the controls used to drive the loop and publish its terminal result.
 fn controls<
     G: Send + 'static,
     F: Send + 'static,
@@ -177,6 +282,7 @@ fn controls<
         advance: frames.reserve()?,
     })
 }
+/// Admit an iteration using the selected loop lane and enclosing scope.
 fn iteration<N: Description<Value = ()>, V: Send + 'static>(
     lane: &Lane<N>,
     parent: &PreparedRunContext<V, N::Error>,
@@ -206,6 +312,7 @@ fn iteration<N: Description<Value = ()>, V: Send + 'static>(
         promotion,
     })
 }
+/// Prepare the continuation used to publish the loop's terminal exit.
 fn terminal<G: Send + 'static, F: Send + 'static, M: Send + 'static, N, V>(
     state: State<G, F, M, N, V>,
     outcome: Exit<(), N::Error>,
@@ -222,6 +329,7 @@ where
         },
     ))
 }
+/// Forward a loop outcome after applying its configured error mapping.
 fn mapped<G: Send + 'static, F: Send + 'static, M, N, V>(
     mut state: State<G, F, M, N, V>,
     error: MemoryError,
@@ -240,10 +348,25 @@ where
     };
     terminal(state, outcome)
 }
+/// Run the loop guard under the selected cancellation and panic policy.
+fn check_guard<G, F, M, N, V>(state: &mut State<G, F, M, N, V>) -> Result<bool, Defect>
+where
+    N: Description<Value = ()>,
+    V: Send + 'static,
+    G: Fn() -> bool + Send + Sync + 'static,
+    F: Send + 'static,
+    M: Send + 'static,
+{
+    catch_unwind(AssertUnwindSafe(|| (state.guard)()))
+        .map_err(|panic| super::super::panic_defect(state.panic.take(), panic))
+}
+
+/// Start the loop body using the selected iteration backing.
 fn start<G, F, M, N, V>(
     mut state: State<G, F, M, N, V>,
     iteration: Iteration<N, V>,
     controls: Controls<G, F, M, N, V>,
+    guard_already_true: bool,
 ) -> Step
 where
     N: Description<Value = ()>,
@@ -255,12 +378,13 @@ where
     if state.parent.is_cancelled() {
         return terminal(state, Exit::Interrupted);
     }
-    let guard = catch_unwind(AssertUnwindSafe(|| (state.guard)()));
+    let guard = if guard_already_true {
+        Ok(true)
+    } else {
+        check_guard(&mut state)
+    };
     match guard {
-        Err(panic) => {
-            let defect = super::super::panic_defect(state.panic.take(), panic);
-            terminal(state, Exit::Die(defect))
-        }
+        Err(defect) => terminal(state, Exit::Die(defect)),
         Ok(false) => terminal(state, Exit::Success(())),
         Ok(true) => {
             let description = match catch_unwind(AssertUnwindSafe(|| (state.body)())) {
@@ -295,6 +419,7 @@ where
     F: Fn() -> N + Send + Sync + 'static,
     M: Fn(MemoryError) -> N::Error + Send + Sync + 'static,
 {
+    /// Consume this retained state and perform its typed handoff.
     fn consume(self, (): ()) -> Step {
         let Initial {
             lane,
@@ -311,6 +436,7 @@ where
             guard: self.description.guard,
             body: self.description.body,
             on_capacity: self.description.on_capacity,
+            check_before_rearm: self.description.check_before_rearm,
             lane,
             parent,
             enclosing_frames,
@@ -320,7 +446,7 @@ where
             failed,
             panic,
         };
-        start(state, iteration, controls)
+        start(state, iteration, controls, false)
     }
 }
 impl<G, F, M, N, V> Consume<Exit<(), N::Error>, Step> for Continue<G, F, M, N, V>
@@ -331,6 +457,7 @@ where
     F: Fn() -> N + Send + Sync + 'static,
     M: Fn(MemoryError) -> N::Error + Send + Sync + 'static,
 {
+    /// Consume this retained state and perform its typed handoff.
     fn consume(self, outcome: Exit<(), N::Error>) -> Step {
         Step::More(Once::prepared(
             self.resume,
@@ -353,6 +480,7 @@ where
     F: Fn() -> N + Send + Sync + 'static,
     M: Fn(MemoryError) -> N::Error + Send + Sync + 'static,
 {
+    /// Consume this retained state and perform its typed handoff.
     fn consume(self, (): ()) -> Step {
         match self.outcome {
             Exit::Success(()) => {
@@ -384,10 +512,19 @@ where
     F: Fn() -> N + Send + Sync + 'static,
     M: Fn(MemoryError) -> N::Error + Send + Sync + 'static,
 {
+    /// Consume this retained state and perform its typed handoff.
     fn consume(self, (): ()) -> Step {
-        let state = self.state;
+        let mut state = self.state;
         if state.parent.is_cancelled() {
             return terminal(state, Exit::Interrupted);
+        }
+        let guard_already_true = state.check_before_rearm;
+        if guard_already_true {
+            match check_guard(&mut state) {
+                Ok(true) => {}
+                Ok(false) => return terminal(state, Exit::Success(())),
+                Err(defect) => return terminal(state, Exit::Die(defect)),
+            }
         }
         let iteration = match iteration::<N, V>(
             &state.lane,
@@ -406,9 +543,10 @@ where
                 return mapped(state, error);
             }
         };
-        start(state, iteration, controls)
+        start(state, iteration, controls, guard_already_true)
     }
 }
+/// Reserve backing for the loop's private per-iteration state.
 fn private_cell<T>(continuation: bool) -> Demand {
     let mut demand = Demand::cell::<T>(continuation);
     demand.frames_per_run = 0;
@@ -416,6 +554,7 @@ fn private_cell<T>(continuation: bool) -> Demand {
     demand.descriptions = 0;
     demand
 }
+/// Compute the number of frames a loop body can retain across iterations.
 fn body_frame_count(demand: Demand) -> Result<usize, MemoryError> {
     let persistent = demand
         .origin_frames
@@ -426,6 +565,7 @@ fn body_frame_count(demand: Demand) -> Result<usize, MemoryError> {
         .checked_sub(persistent)
         .ok_or(MemoryError::ArithmeticOverflow)
 }
+/// Reserve the backing for the first loop iteration.
 fn reserve_initial<G, F, M, N, V>(
     frames: &FramePool<'static>,
     storage: &LoopStorage<N>,
@@ -489,11 +629,17 @@ where
     F: Fn() -> N + Send + Sync + 'static,
     M: Fn(MemoryError) -> N::Error + Send + Sync + 'static,
 {
+    /// Success value produced by this description.
     type Value = ();
+    /// Expected failure type carried by this description.
     type Error = N::Error;
+    /// Environment required by this description.
     type Env = N::Env;
+    /// Per-invocation ownership reserved before dispatch.
     type Admission<V: Send + 'static> = LoopAdmission<G, F, M, N, V>;
+    /// Reusable provisioned backing required by this description.
     type Storage = LoopStorage<N>;
+    /// Provision reusable backing for the selected invocation capacity.
     fn provision<V: Send + 'static>(
         memory: &PreparedMemory<'static>,
         region: RegionId,
@@ -529,6 +675,7 @@ where
         })?;
         Ok(LoopStorage { lanes })
     }
+    /// Compute the bytes needed for the selected backing capacity.
     fn storage_bytes<V: Send + 'static>(
         capacity: usize,
         layout: Layout,
@@ -540,9 +687,11 @@ where
             .checked_add(N::storage_bytes::<V>(1, layout)?)?;
         SlotPool::<Lane<N>>::storage_bytes(capacity)?.checked_add(lane.checked_mul(capacity)?)
     }
+    /// Count the finalizer entries needed from the enclosing scope.
     fn scope_finalizers() -> Result<usize, MemoryError> {
         N::scope_finalizers()
     }
+    /// Compute the concrete per-invocation storage demand for this description.
     fn shape<V: Send + 'static>() -> Result<Demand, MemoryError> {
         let mut body = N::shape::<V>()?;
         // Each possible origin gets one enclosing-pool headroom cell. Exact
@@ -561,6 +710,7 @@ where
             .add(Demand::panic_sites(1))?
             .add(output_origin_shape::<N::Env, V, N::Error>())
     }
+    /// Admit the operation using the enclosing scope and its cleanup context.
     fn reserve_scoped<V: Send + 'static>(
         frames: &FramePool<'static>,
         storage: &Self::Storage,
@@ -577,6 +727,7 @@ where
             Some((enclosing, cleanup)),
         )
     }
+    /// Reserve the concrete backing needed to admit this operation.
     fn reserve<V: Send + 'static>(
         frames: &FramePool<'static>,
         storage: &Self::Storage,
@@ -585,6 +736,7 @@ where
     ) -> Result<Self::Admission<V>, MemoryError> {
         reserve_initial(frames, storage, environment, context, None)
     }
+    /// Start the description with its matching admission and result continuation.
     fn dispatch<V: Send + 'static>(
         self,
         admission: Self::Admission<V>,

@@ -26,14 +26,27 @@
 //! source presentation and consumer-backed demo seeding. Presentation owns Maud
 //! markup; the composition module itself produces no HTML and opens no store.
 
+/// Media assets: asset/form/list values, consumer store contracts, preparation
+/// options, normalization and the default media resource declaration.
+///
 pub mod assets;
+/// Attachment replacement: store-backed preview, listing, current-input selection,
+/// ordered owner replacement and derived mutation media state.
+///
 pub mod attachmentflow;
+/// Stored content-media values and pure transformations.
 pub mod contentmedia;
+/// Media management: route names, list/form pages, command bindings and delete.
 pub mod management;
+/// Media runtime: the store-backed runtime, request/query resolvers and picker.
 pub mod runtime;
+/// Media surface query and state values shared by media workflows.
 pub mod surface;
 
+/// Deterministic media plans seeded through consumer-owned stores.
 pub mod demo;
+/// Media presentation: picker/dashboard/component contracts, labels and view props.
 pub mod presentation;
 
+/// Media fragment flows over supplied consumer capabilities and native replies.
 pub mod flows;

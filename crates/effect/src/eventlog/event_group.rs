@@ -1,7 +1,7 @@
 //! Registration of distinct event tags and versions.
 
 use super::{EventDefinition, EventGroupId, EventTag, EventVersion};
-use std::collections::BTreeMap;
+use std::collections::BTreeSet;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 /// An invalid stable group identity or incompatible group definition.
@@ -20,7 +20,7 @@ pub enum EventGroupError {
 /// A checked registry of application-owned event tags and revisions.
 pub struct EventGroup {
     id: EventGroupId,
-    events: BTreeMap<(EventTag, EventVersion), ()>,
+    events: BTreeSet<(EventTag, EventVersion)>,
 }
 
 impl EventGroup {
@@ -30,10 +30,10 @@ impl EventGroup {
     ///
     /// # Returns
     /// Type: `Self`.
-    fn empty(id: EventGroupId) -> Self {
+    const fn empty(id: EventGroupId) -> Self {
         Self {
             id,
-            events: BTreeMap::new(),
+            events: BTreeSet::new(),
         }
     }
 
@@ -50,6 +50,9 @@ impl EventGroup {
     ///
     /// # Returns
     /// Type: `Result<Self, EventGroupError>`.
+    ///
+    /// # Errors
+    /// Returns a group mismatch if the first definition belongs to a different group.
     pub fn from_event<P, A, E>(
         id: EventGroupId,
         first: &EventDefinition<P, A, E>,
@@ -71,6 +74,9 @@ impl EventGroup {
     ///
     /// # Returns
     /// Type: `Result<(), EventGroupError>`.
+    ///
+    /// # Errors
+    /// Returns a group mismatch or duplicate tag/version registration error.
     pub fn register<P, A, E>(
         &mut self,
         definition: &EventDefinition<P, A, E>,
@@ -79,7 +85,7 @@ impl EventGroup {
             return Err(EventGroupError::GroupMismatch);
         }
         let key = (definition.tag.clone(), definition.version);
-        if self.events.insert(key.clone(), ()).is_some() {
+        if !self.events.insert(key.clone()) {
             return Err(EventGroupError::DuplicateTag {
                 tag: key.0,
                 version: key.1,
@@ -93,7 +99,7 @@ impl EventGroup {
     ///
     /// # Returns
     /// Type: `&EventGroupId`.
-    pub fn id(&self) -> &EventGroupId {
+    pub const fn id(&self) -> &EventGroupId {
         &self.id
     }
 
@@ -108,13 +114,16 @@ impl EventGroup {
     /// Type: `bool`.
     /// Returns whether the requested condition holds.
     pub fn contains(&self, tag: &EventTag, version: EventVersion) -> bool {
-        self.events.contains_key(&(tag.clone(), version))
+        self.events.contains(&(tag.clone(), version))
     }
 }
 
 impl EventGroup {
     /// Start a checked group from an ordinary, aggregate-bound or handled definition view.
     /// Handler access stays on the original typed value; grouping stores only accepted identities.
+    ///
+    /// # Errors
+    /// Returns a group mismatch if the authoritative definition belongs to a different group.
     pub fn from_definition<D: super::EventDefinitionView>(
         group: EventGroupId,
         definition: &D,
@@ -122,6 +131,9 @@ impl EventGroup {
         Self::from_event(group, definition.definition())
     }
     /// Register the authoritative definition view, retaining current duplicate/group validation.
+    ///
+    /// # Errors
+    /// Returns a group mismatch or duplicate tag/version registration error.
     pub fn register_definition<D: super::EventDefinitionView>(
         &mut self,
         definition: &D,

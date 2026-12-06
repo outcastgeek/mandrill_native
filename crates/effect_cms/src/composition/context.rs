@@ -1,9 +1,36 @@
 //! Native request context used by the canonical form service.
-use std::sync::Arc;
+use crate::validation::{ValidationArgument, ValidationTranslation};
 use effect_server::Request;
-use crate::validation::{ValidationArgument,ValidationTranslation};
-pub type ValidationMessageTranslator=Arc<dyn Fn(&Request,&str,&[&ValidationArgument])->String+Send+Sync+'static>;
-#[derive(Clone)]
-pub struct CMSRequestContext{pub request:Request,pub validation_translate:Option<ValidationMessageTranslator>}
-impl CMSRequestContext{pub fn new(request:&Request,validation_translate:Option<ValidationMessageTranslator>)->Self{Self{request:request.clone(),validation_translate}}}
-impl ValidationTranslation for CMSRequestContext{fn translate(&self,key:&str,args:&[&ValidationArgument])->String{self.validation_translate.as_ref().map(|translate|translate(&self.request,key,args)).unwrap_or_else(||key.to_owned())}}
+use std::sync::Arc;
+/// Translate validation keys and typed arguments with the native request context.
+pub type ValidationMessageTranslator =
+    Arc<dyn Fn(&Request, &str, &[&ValidationArgument]) -> String + Send + Sync + 'static>;
+/// Native request and optional validation translator supplied to form workflows.
+pub struct CMSRequestContext {
+    /// Native request retained for form and validation translation context.
+    pub request: Request,
+    /// Optional request-aware translator for typed validation arguments.
+    pub validation_translate: Option<ValidationMessageTranslator>,
+}
+impl CMSRequestContext {
+    #[must_use]
+    /// Retain the native request and selected validation translation callback.
+    pub fn new(
+        request: Request,
+        validation_translate: Option<ValidationMessageTranslator>,
+    ) -> Self {
+        Self {
+            request,
+            validation_translate,
+        }
+    }
+}
+impl ValidationTranslation for CMSRequestContext {
+    /// Translate through the configured request callback, otherwise retain the validation key.
+    fn translate(&self, key: &str, args: &[&ValidationArgument]) -> String {
+        self.validation_translate.as_ref().map_or_else(
+            || key.to_owned(),
+            |translate| translate(&self.request, key, args),
+        )
+    }
+}

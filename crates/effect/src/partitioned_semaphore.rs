@@ -16,7 +16,9 @@ use std::sync::{Arc, Mutex};
 /// # Type parameters
 /// - `K`: Key type used for identity or lookup.
 struct State<K> {
+    /// Whether admission of new keyed permit requests has ended.
     closed: bool,
+    /// Existing per-key semaphores retained until idle pruning or close.
     partitions: BTreeMap<K, Semaphore>,
 }
 
@@ -25,17 +27,22 @@ struct State<K> {
 /// # Type parameters
 /// - `K`: Key type used for identity or lookup.
 struct Inner<K> {
+    /// Serializes partition lookup, insertion, pruning, and closure.
     state: Mutex<State<K>>,
+    /// Permit capacity applied independently to each keyed partition.
     capacity: NonZeroUsize,
 }
 
-/// Independent FIFO admission per typed key. Keys move into the index without
+/// Independent FIFO admission per typed key.
+///
+/// Keys move into the index without
 /// a Clone bound. Partitions remain indexed until explicit idle pruning or
 /// close; no hidden TTL, eviction cadence or unbounded background task exists.
 ///
 /// # Type parameters
 /// - `K`: Key type used for identity or lookup. Bound or type: `Ord + Send + 'static`.
 pub struct PartitionedSemaphore<K: Ord + Send + 'static> {
+    /// Shared partition index and per-key capacity policy.
     inner: Arc<Inner<K>>,
 }
 
@@ -195,15 +202,21 @@ impl<K: Ord + Send + 'static> PartitionedSemaphore<K> {
                 .state
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if state.closed {
+            let selected = if state.closed {
                 (None, Some(key))
             } else if let Some(existing) = state.partitions.get(&key) {
-                (Some(existing.clone()), Some(key))
+                (
+                    Some(existing.try_clone().map_err(SemaphoreError::Memory)?),
+                    Some(key),
+                )
             } else {
                 let semaphore = Semaphore::full(self.inner.capacity);
-                state.partitions.insert(key, semaphore.clone());
+                let retained = semaphore.try_clone().map_err(SemaphoreError::Memory)?;
+                state.partitions.insert(key, retained);
                 (Some(semaphore), None)
-            }
+            };
+            drop(state);
+            selected
         };
         drop(unused_key);
         semaphore.ok_or(SemaphoreError::Closed)

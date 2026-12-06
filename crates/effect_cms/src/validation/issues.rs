@@ -86,7 +86,7 @@ macro_rules! open_validation_value {
 
             /// The value exactly as written.
             #[must_use]
-            pub fn as_str(&self) -> &str {
+            pub const fn as_str(&self) -> &str {
                 self.0.as_str()
             }
         }
@@ -140,11 +140,20 @@ open_validation_value! {
 #[derive(Clone, Debug, PartialEq)]
 pub enum ValidationArgument {
     /// An integer argument.
-    Integer(i64),
+    Integer(
+        /// Signed integer substituted into the validation message.
+        i64,
+    ),
     /// A floating-point argument.
-    Number(f64),
+    Number(
+        /// Numeric value substituted into the validation message.
+        f64,
+    ),
     /// A text argument.
-    Text(String),
+    Text(
+        /// Owned text substituted into the validation message.
+        String,
+    ),
 }
 
 impl ValidationArgument {
@@ -157,10 +166,25 @@ impl ValidationArgument {
     pub fn as_integer(&self) -> i64 {
         match self {
             Self::Integer(value) => *value,
-            Self::Number(value) => *value as i64,
+            Self::Number(value) => integer_from_number(*value),
             Self::Text(value) => value.trim().parse().unwrap_or(0),
         }
     }
+}
+
+// Match Rust's float-to-integer truncation, NaN zero, and endpoint saturation.
+fn integer_from_number(value: f64) -> i64 {
+    if value.is_nan() {
+        return 0;
+    }
+    let negative = value.is_sign_negative();
+    let bound = if negative { i64::MIN } else { i64::MAX };
+    let Ok(magnitude) = std::time::Duration::try_from_secs_f64(value.abs().trunc()) else {
+        return bound;
+    };
+    let magnitude = i128::from(magnitude.as_secs());
+    let integer = if negative { -magnitude } else { magnitude };
+    i64::try_from(integer).unwrap_or(bound)
 }
 
 /// One validation issue, normalized to the owner's canonical shape.

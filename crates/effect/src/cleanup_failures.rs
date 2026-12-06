@@ -32,30 +32,38 @@ struct Prepared<E> {
     _frame: RuntimeFrame,
     marker: PhantomData<E>,
 }
+// SAFETY: Prepared exclusively owns this typed buffer through its paired frame.
+// The raw pointer never outlives the frame's retained SlotLease footer; collection
+// mutation/removal requires an exclusive owner borrow. Moving the pair preserves
+// that exclusivity, and E: Send permits retained cleanup payloads to move and be
+// destroyed on the destination thread. Frame retirement clears remaining entries
+// before returning the buffer, including during unwinding and descendant teardown.
+unsafe impl<E: Send> Send for Prepared<E> {}
 enum Storage<E> {
     Ordinary(Vec<CleanupFailure<E>>),
     Prepared(Prepared<E>),
 }
-/// Ordered cleanup entries. Ordinary `Clone` explicitly allocates an independent
+/// Ordered cleanup entries.
+///
+/// Ordinary `Clone` explicitly allocates an independent
 /// Global Vec, and is not a prepared or allocation-free operation. Prepared
 /// construction is fallible and uses physically reserved region-backed storage.
 pub struct CleanupFailures<E> {
     storage: Storage<E>,
 }
-// SAFETY: a prepared variant is constructed only for Send + 'static E; it owns
-// its sole typed buffer and its frame. Ordinary Vec has the same E bound.
-unsafe impl<E: Send> Send for CleanupFailures<E> {}
 // SAFETY: shared access only yields shared E references, never mutates buffers;
 // final retirement requires exclusive ownership and prepared E was Send.
 unsafe impl<E: Sync> Sync for CleanupFailures<E> {}
 impl<E> CleanupFailures<E> {
     #[must_use]
-    pub fn new() -> Self {
+    /// Construct an empty ordinary cleanup list.
+    pub const fn new() -> Self {
         Self {
             storage: Storage::Ordinary(Vec::new()),
         }
     }
     #[must_use]
+    /// Borrow cleanup failures in their recorded order.
     pub fn as_slice(&self) -> &[CleanupFailure<E>] {
         match &self.storage {
             Storage::Ordinary(values) => values,
@@ -64,15 +72,56 @@ impl<E> CleanupFailures<E> {
         }
     }
     #[must_use]
+    /// Return the number of retained cleanup entries.
     pub fn len(&self) -> usize {
         self.as_slice().len()
     }
     #[must_use]
+    /// Report whether no cleanup entries are retained.
     pub fn is_empty(&self) -> bool {
         self.as_slice().is_empty()
     }
+    pub(crate) fn clear(&mut self) {
+        match &mut self.storage {
+            Storage::Ordinary(values) => values.clear(),
+            // SAFETY: self exclusively owns the paired frame and buffer.
+            Storage::Prepared(prepared) => unsafe { prepared.buffer.as_mut().clear() },
+        }
+    }
+    /// Iterate over cleanup failures in their recorded order.
     pub fn iter(&self) -> std::slice::Iter<'_, CleanupFailure<E>> {
         self.as_slice().iter()
+    }
+
+    pub(crate) fn has_retained_room(&self) -> bool {
+        match &self.storage {
+            Storage::Ordinary(_) => true,
+            Storage::Prepared(prepared) => {
+                // SAFETY: the live frame retains this buffer for the borrow.
+                let values = unsafe { prepared.buffer.as_ref() };
+                let has_summary = values.as_slice().last().is_some_and(|entry| {
+                    matches!(entry, CleanupFailure::ReleaseDefect(defect)
+                        if matches!(defect.kind(), DefectKind::Library(LibraryDefect::CleanupOverflow { .. })))
+                });
+                values.len() - usize::from(has_summary) < values.capacity() - 1
+            }
+        }
+    }
+    /// Exact retained maximum for an owned canonical tail. An existing overflow
+    /// summary occupies its dedicated final slot and is preserved separately.
+    pub(crate) fn mapping_bound(&self) -> Option<usize> {
+        let mut retained = self.len();
+        for (index, failure) in self.iter().enumerate() {
+            if matches!(failure, CleanupFailure::ReleaseDefect(defect)
+                if matches!(defect.kind(), DefectKind::Library(LibraryDefect::CleanupOverflow { .. })))
+            {
+                if index.checked_add(1)? != self.len() {
+                    return None;
+                }
+                retained = retained.checked_sub(1)?;
+            }
+        }
+        Some(retained)
     }
     // Replace entries in their existing unique backing; the placeholder keeps
     // every slot initialized if a user mapper unwinds.
@@ -222,8 +271,16 @@ enum IteratorStorage<E> {
 pub struct CleanupFailuresIntoIter<E> {
     values: IteratorStorage<E>,
 }
-// SAFETY: ownership and read-only access have the same bounds as CleanupFailures.
-unsafe impl<E: Send> Send for CleanupFailuresIntoIter<E> {}
+
+impl<E> CleanupFailuresIntoIter<E> {
+    pub(crate) fn remaining(&self) -> &[CleanupFailure<E>] {
+        match &self.values {
+            IteratorStorage::Ordinary(values) => values.as_slice(),
+            // SAFETY: the iterator retains the paired frame and buffer.
+            IteratorStorage::Prepared(prepared) => unsafe { prepared.buffer.as_ref().as_slice() },
+        }
+    }
+}
 // SAFETY: shared iterator access never mutates the retained buffer.
 unsafe impl<E: Sync> Sync for CleanupFailuresIntoIter<E> {}
 impl<E> Iterator for CleanupFailuresIntoIter<E> {
@@ -269,8 +326,12 @@ impl<'a, E> IntoIterator for &'a CleanupFailures<E> {
 /// Startup-provisioned bounded buffers for independent cleanup outcomes.
 pub struct PreparedCleanupPool<E: Send + 'static> {
     buffers: SlotPool<'static, Buffer<E>>,
+    retained_entries: usize,
 }
 impl<E: Send + 'static> PreparedCleanupPool<E> {
+    ///
+    /// # Errors
+    /// Returns a memory error if the entry count overflows or the selected region cannot provide the cleanup slots and buffers.
     pub fn prepare(
         memory: &PreparedMemory<'static>,
         region: RegionId,
@@ -280,6 +341,9 @@ impl<E: Send + 'static> PreparedCleanupPool<E> {
         Self::prepare_with_return_listeners(memory, region, count, retained_entries, 0)
     }
     /// Prepare cleanup buffers and an explicit finite number of return listeners.
+    ///
+    /// # Errors
+    /// Returns a memory error if the entry count overflows or the selected region cannot provide the buffers, slots and return listeners.
     pub fn prepare_with_return_listeners(
         memory: &PreparedMemory<'static>,
         region: RegionId,
@@ -291,13 +355,17 @@ impl<E: Send + 'static> PreparedCleanupPool<E> {
             .checked_add(1)
             .ok_or(MemoryError::ArithmeticOverflow)?;
         Ok(Self {
+            retained_entries,
             buffers: memory.slots_with_return_listeners(region, count, listeners, |_| {
                 FixedVector::prepare(memory.allocator(region)?, entries)
             })?,
         })
     }
     /// Selected-region payload and slot metadata for this pool. Allocator
-    /// control and alignment are accounted by PreparedMemory itself.
+    /// control and alignment are accounted by `PreparedMemory` itself.
+    ///
+    /// # Errors
+    /// Returns a memory error if the retained-entry count, element layout or combined storage demand overflows.
     pub fn storage_bytes(
         count: usize,
         retained_entries: usize,
@@ -310,6 +378,9 @@ impl<E: Send + 'static> PreparedCleanupPool<E> {
         SlotPool::<Buffer<E>>::storage_bytes(count)?
             .checked_add(crate::memory::Bytes::new(layout.size()).checked_mul(count)?)
     }
+    ///
+    /// # Errors
+    /// Returns a memory error if the retained-entry count, buffer/listener layout or combined storage demand overflows.
     pub fn storage_bytes_with_return_listeners(
         count: usize,
         retained_entries: usize,
@@ -323,24 +394,33 @@ impl<E: Send + 'static> PreparedCleanupPool<E> {
         SlotPool::<Buffer<E>>::storage_bytes_with_return_listeners(count, listeners)?
             .checked_add(crate::memory::Bytes::new(layout.size()).checked_mul(count)?)
     }
+    ///
+    /// # Errors
+    /// Returns a memory error if retaining the cleanup-buffer pool fails.
     pub fn try_clone(&self) -> Result<Self, MemoryError> {
         Ok(Self {
             buffers: self.buffers.try_clone()?,
+            retained_entries: self.retained_entries,
         })
     }
     #[must_use]
-    pub fn capacity(&self) -> usize {
+    /// Return the number of simultaneously admitted cleanup buffers.
+    pub const fn capacity(&self) -> usize {
         self.buffers.capacity()
     }
     /// Demand for the separate pre-reserved destruction frame.
     #[must_use]
-    pub fn frame_layout() -> std::alloc::Layout {
+    pub const fn frame_layout() -> std::alloc::Layout {
         std::alloc::Layout::new::<Record<E>>()
     }
     /// Reserves both physical buffer and frame before finalizer/business work.
+    /// Wait only for slot metadata; lack of buffer capacity still returns `NoSlot`.
+    ///
+    /// # Errors
+    /// Returns a memory error if the caller frames cannot admit the destruction record or no cleanup-buffer slot is available.
     pub fn reserve(&self, frames: &FramePool<'static>) -> Result<CleanupFailures<E>, MemoryError> {
         let frame: FrameReservation<'static, Record<E>> = frames.reserve()?;
-        let mut buffer = self.buffers.try_checkout()?;
+        let mut buffer = self.buffers.checkout()?;
         let pointer = NonNull::from(&mut *buffer);
         let frame = frame.retain_parts(Clear { buffer: pointer }, buffer);
         Ok(CleanupFailures {
@@ -434,6 +514,9 @@ fn primary_failure<E>(primary: crate::PrimaryOutcome<E>) -> Option<CleanupFailur
 impl<E: Send + 'static> PreparedCleanupPool<E> {
     /// Reserve actual backing before invoking work that may require cleanup.
     #[allow(clippy::result_large_err)] // Returning the original outcome avoids allocating an error box.
+    ///
+    /// # Errors
+    /// Returns the memory refusal together with the unchanged primary outcome if reserving its cleanup buffer or destruction frame fails.
     pub fn reserve_accumulator<A>(
         &self,
         frames: &FramePool<'static>,
@@ -475,6 +558,9 @@ impl<A, E: Send + 'static> PreparedCleanupAccumulator<A, E> {
     /// may instead carry any valid owned prepared buffer directly in its `rest`
     /// field. Its existing capacity and selected storage remain in effect.
     #[allow(clippy::result_large_err, clippy::type_complexity)]
+    ///
+    /// # Errors
+    /// Returns the supplied outcome and spare buffer if the spare is nonempty or not prepared, or if neither input provides a prepared buffer.
     pub fn rejoin(
         outcome: crate::Exit<A, E>,
         spare: Option<CleanupFailures<E>>,
@@ -558,7 +644,7 @@ impl<A, E: Send + 'static> PreparedCleanupAccumulator<A, E> {
             .run();
         }
     }
-    fn push(&mut self, failure: CleanupFailure<E>) {
+    pub(crate) fn push(&mut self, failure: CleanupFailure<E>) {
         self.flush_previous();
         if self.first.is_some() {
             self.rest.push(failure);
@@ -605,7 +691,7 @@ impl<A, E: Send + 'static> PreparedCleanupAccumulator<A, E> {
                 None,
             ),
             crate::Exit::Interrupted => {
-                self.drain_failures(None, Some(CleanupFailure::ReleaseInterrupted), None, None)
+                self.drain_failures(None, Some(CleanupFailure::ReleaseInterrupted), None, None);
             }
             crate::Exit::FinalizationFailed(details) => self.drain_failures(
                 None,
@@ -699,7 +785,8 @@ impl<A, E: Send + 'static> PreparedCleanupAccumulator<A, E> {
     }
 }
 
-pub(crate) fn append_reserved<A, E: Send + 'static>(
+/// Append one cleanup outcome to a primary exit using already reserved diagnostic storage.
+pub fn append_reserved<A, E: Send + 'static>(
     primary: crate::Exit<A, E>,
     cleanup: crate::Exit<(), E>,
     rest: CleanupFailures<E>,
@@ -715,11 +802,15 @@ pub struct PreparedCleanupConfig<E: Send + 'static> {
     pub(crate) frames: FramePool<'static>,
 }
 impl<E: Send + 'static> PreparedCleanupConfig<E> {
+    pub(crate) const fn retained_entries(&self) -> usize {
+        self.pool.retained_entries
+    }
     #[must_use]
-    pub fn new(pool: PreparedCleanupPool<E>, frames: FramePool<'static>) -> Self {
+    /// Pair the prepared diagnostic buffers with their separate destruction-frame pool.
+    pub const fn new(pool: PreparedCleanupPool<E>, frames: FramePool<'static>) -> Self {
         Self { pool, frames }
     }
-    pub(crate) fn validate_frames(&self) -> Result<(), MemoryError> {
+    pub(crate) const fn validate_frames(&self) -> Result<(), MemoryError> {
         let required = PreparedCleanupPool::<E>::frame_layout();
         let available = self.frames.layout();
         if required.align() > available.align() {
@@ -736,6 +827,9 @@ impl<E: Send + 'static> PreparedCleanupConfig<E> {
         }
         Ok(())
     }
+    ///
+    /// # Errors
+    /// Returns a memory error if retaining the buffer pool or caller frame pool fails.
     pub fn try_clone(&self) -> Result<Self, MemoryError> {
         Ok(Self {
             pool: self.pool.try_clone()?,
@@ -743,10 +837,16 @@ impl<E: Send + 'static> PreparedCleanupConfig<E> {
         })
     }
     /// Reserve physical cleanup backing before starting the associated work.
+    ///
+    /// # Errors
+    /// Returns a memory error if the selected buffer slot or destruction frame cannot be reserved.
     pub fn reserve_failures(&self) -> Result<CleanupFailures<E>, MemoryError> {
         self.pool.reserve(&self.frames)
     }
     /// Reserve one listener in each actual pool for a single waiting host.
+    ///
+    /// # Errors
+    /// Returns a memory error if either pool cannot admit a return listener or its retained pool owner.
     pub fn subscribe_returns(&self) -> Result<CleanupReturnWaiter<E>, MemoryError> {
         Ok(CleanupReturnWaiter {
             buffers: self.pool.buffers.subscribe_returns()?,
@@ -757,6 +857,9 @@ impl<E: Send + 'static> PreparedCleanupConfig<E> {
     }
     #[allow(clippy::result_large_err)] // Failure preserves the original outcome without allocation.
     /// Reserve an accumulator before the work whose failures it will retain.
+    ///
+    /// # Errors
+    /// Returns the memory refusal together with the unchanged primary outcome if its cleanup backing cannot be reserved.
     pub fn reserve<A>(
         &self,
         primary: crate::Exit<A, E>,
@@ -808,19 +911,25 @@ impl<E: Send + 'static> CleanupReturnWaiter<E> {
         })
     }
     /// Try a complete pair; all partial reservations return before failure.
+    ///
+    /// # Errors
+    /// Returns a memory error if either complete buffer/frame reservation fails. Partial reservations are returned before the error.
     pub fn try_reserve_pair(&self) -> Result<[CleanupFailures<E>; 2], MemoryError> {
         let first = self.reserve_one().map_err(|(_, error)| error)?;
         let second = self.reserve_one().map_err(|(_, error)| error)?;
         Ok([first, second])
     }
     /// Wait without holding resources, registering before checking both pools.
+    ///
+    /// # Errors
+    /// Returns a memory error if either pool reports a capacity-query failure or cannot ever provide two reusable slots.
     pub async fn wait_pair_available(&mut self) -> Result<(), MemoryError> {
         let registration = CleanupWaitRegistration(self);
         std::future::poll_fn(move |cx| registration.0.poll_pair_available(cx)).await
     }
     fn poll_pair_available(
-        &mut self,
-        cx: &mut std::task::Context<'_>,
+        &self,
+        cx: &std::task::Context<'_>,
     ) -> std::task::Poll<Result<(), MemoryError>> {
         self.frames.register(cx.waker());
         self.buffers.register(cx.waker());

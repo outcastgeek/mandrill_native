@@ -51,7 +51,7 @@
 //! `effect-server` supplies byte-form snapshots and native request readers. No database, SQL,
 //! schema, migration, pool, backend, credential handling or consumer store
 //! invocation exists anywhere in this owner. The adapter uses the required effect
-//! macros; no identity or OTel capability is introduced.
+//! macros; no identity or `OTel` capability is introduced.
 //!
 //! # Private implementation
 //!
@@ -59,22 +59,31 @@
 //! the declarations and the mechanics, while this module is the owner's deliberate
 //! public surface.
 
-use effect_server::ByteFormData;
 use crate::commands::InputBytes;
+use effect_server::ByteFormData;
 
+/// The attachment input algebra: collection, item conversion, dedupe, role
+/// normalization, attach/promote/remove, index lookup, selected identities, the
+/// media shortcode and the repeated-form-value fallback.
 mod inputs;
+/// Attachment item, surface and manager contracts.
 mod items;
+/// Prepared ordered attachment rows over checked metadata backing.
 mod prepared;
+/// Native merged form initialization, shared with other request consumers.
 mod request;
 
 pub use self::inputs::{MediaAttachmentRoleOptions, RoleNormalizer, RoleNormalizerRef};
-pub use self::prepared::{PreparedAttachmentCapacity, PreparedAttachmentInput, PreparedAttachmentInputs, PreparedAttachmentPool};
-pub use self::request::{InitializeForm, MediaFormPolicy, initialize_media_form};
 pub use self::items::{
     MEDIA_ATTACHMENT_ROLE_DOWNLOAD, MEDIA_ATTACHMENT_ROLE_GALLERY, MEDIA_ATTACHMENT_ROLE_HERO,
     MEDIA_ATTACHMENT_ROLE_INLINE, MediaAttachmentFormItem, MediaAttachmentInput,
     MediaAttachmentManagerProps, MediaAttachmentStoreRecord, MediaSurfaceMounts,
 };
+pub use self::prepared::{
+    PreparedAttachmentCapacity, PreparedAttachmentInput, PreparedAttachmentInputs,
+    PreparedAttachmentPool,
+};
+pub use self::request::{InitializeForm, MediaFormPolicy, initialize_media_form};
 
 /// Collect ordered attachment inputs from the request's decoded form.
 ///

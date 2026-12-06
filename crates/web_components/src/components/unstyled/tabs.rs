@@ -1,13 +1,19 @@
+//! Tabs markup, configuration, and rendering helpers.
+
 #![allow(non_snake_case)]
 
 use crate::components::{ComponentInfo, shared};
 use maud::{Markup, html};
 use std::collections::BTreeMap;
 
+/// Default client-side signal used to track the active tab.
 const TABS_SIGNAL_NAME: &str = "activeTab";
+/// Token selecting tab list variant pill (`pill`).
 pub const TAB_LIST_VARIANT_PILL: &str = "pill";
+/// Token selecting tab list variant underline (`underline`).
 pub const TAB_LIST_VARIANT_UNDERLINE: &str = "underline";
 
+/// Registry entries identifying the renderers exported by this module.
 pub const COMPONENTS: &[ComponentInfo] = &[
     ComponentInfo {
         family: "unstyled",
@@ -57,15 +63,22 @@ pub const COMPONENTS: &[ComponentInfo] = &[
 ];
 
 #[derive(Clone, Debug, Eq, PartialEq)]
+/// Configuration for rendering tabs markup.
 pub struct TabsProps {
+    /// Initial value used when configuring the rendered control.
     pub default_value: String,
+    /// Axis along which the component lays out its content.
     pub orientation: String,
+    /// Additional CSS classes merged into the rendered element's class list.
     pub class: String,
+    /// Additional named HTML attributes available to the renderer.
     pub attributes: BTreeMap<String, String>,
+    /// Named HTML attributes supplied for the data element.
     pub data_attributes: BTreeMap<String, String>,
 }
 
 impl Default for TabsProps {
+    /// Creates the initial property values used by this component.
     fn default() -> Self {
         Self {
             default_value: String::new(),
@@ -79,30 +92,35 @@ impl Default for TabsProps {
 
 impl TabsProps {
     #[must_use]
+    /// Sets `default_value` and returns the updated properties. Initial value used when configuring the rendered control.
     pub fn with_default_value(mut self, value: impl Into<String>) -> Self {
         self.default_value = value.into();
         self
     }
 
     #[must_use]
+    /// Sets `orientation` and returns the updated properties. Axis along which the component lays out its content.
     pub fn with_orientation(mut self, value: impl Into<String>) -> Self {
         self.orientation = value.into();
         self
     }
 
     #[must_use]
+    /// Sets `class` and returns the updated properties. Additional CSS classes merged into the rendered element's class list.
     pub fn with_class(mut self, value: impl Into<String>) -> Self {
         self.class = value.into();
         self
     }
 
     #[must_use]
+    /// Adds or replaces one named attribute and returns the updated properties.
     pub fn with_attribute(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
         self.attributes.insert(name.into(), value.into());
         self
     }
 
     #[must_use]
+    /// Adds or replaces one named attribute and returns the updated properties.
     pub fn with_data_attribute(
         mut self,
         name: impl Into<String>,
@@ -113,6 +131,7 @@ impl TabsProps {
     }
 
     #[must_use]
+    /// Computes classes from `orientation`, `class`.
     pub fn build_classes(&self) -> String {
         let orientation_classes = if self.orientation == "vertical" {
             "flex flex-row gap-4"
@@ -123,6 +142,7 @@ impl TabsProps {
     }
 
     #[must_use]
+    /// Builds attributes from component configuration and supplied attribute values.
     pub fn build_attributes(&self) -> BTreeMap<String, String> {
         let mut attrs = self.attributes.clone();
         if !self.default_value.is_empty() {
@@ -142,39 +162,49 @@ impl TabsProps {
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
+/// Configuration for rendering tab list markup.
 pub struct TabListProps {
+    /// Visual variant token used to choose colors and emphasis.
     pub variant: &'static str,
+    /// Additional CSS classes merged into the rendered element's class list.
     pub class: String,
+    /// Additional named HTML attributes available to the renderer.
     pub attributes: BTreeMap<String, String>,
+    /// Accessible name supplied to assistive technology.
     pub aria_label: String,
 }
 
 impl TabListProps {
     #[must_use]
+    /// Sets `variant` and returns the updated properties. Visual variant token used to choose colors and emphasis.
     pub const fn with_variant(mut self, value: &'static str) -> Self {
         self.variant = value;
         self
     }
 
     #[must_use]
+    /// Sets `class` and returns the updated properties. Additional CSS classes merged into the rendered element's class list.
     pub fn with_class(mut self, value: impl Into<String>) -> Self {
         self.class = value.into();
         self
     }
 
     #[must_use]
+    /// Adds or replaces one named attribute and returns the updated properties.
     pub fn with_attribute(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
         self.attributes.insert(name.into(), value.into());
         self
     }
 
     #[must_use]
+    /// Sets `aria_label` and returns the updated properties. Accessible name supplied to assistive technology.
     pub fn with_aria_label(mut self, value: impl Into<String>) -> Self {
         self.aria_label = value.into();
         self
     }
 
     #[must_use]
+    /// Computes classes from `variant`, `class`.
     pub fn build_classes(&self) -> String {
         let base = if self.variant == TAB_LIST_VARIANT_UNDERLINE {
             "tabs-underlined-list"
@@ -185,59 +215,74 @@ impl TabListProps {
     }
 
     #[must_use]
+    /// Builds attributes from component configuration and supplied attribute values.
     pub fn build_attributes(&self) -> BTreeMap<String, String> {
         self.attributes.clone()
     }
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
+/// Configuration for rendering tab trigger markup.
 pub struct TabTriggerProps {
+    /// Current value used to render the component.
     pub value: String,
+    /// Whether the control is rendered in its disabled state.
     pub disabled: bool,
+    /// List variant used when rendering this component.
     pub list_variant: &'static str,
+    /// Additional CSS classes merged into the rendered element's class list.
     pub class: String,
+    /// Additional named HTML attributes available to the renderer.
     pub attributes: BTreeMap<String, String>,
+    /// Accessible name supplied to assistive technology.
     pub aria_label: String,
 }
 
 impl TabTriggerProps {
     #[must_use]
+    /// Sets `value` and returns the updated properties. Current value used to render the component.
     pub fn with_value(mut self, value: impl Into<String>) -> Self {
         self.value = value.into();
         self
     }
 
     #[must_use]
+    /// Sets `disabled` and returns the updated properties. Whether the control is rendered in its disabled state.
     pub const fn with_disabled(mut self, value: bool) -> Self {
         self.disabled = value;
         self
     }
 
     #[must_use]
+    /// Sets `list_variant` and returns the updated properties.
     pub const fn with_list_variant(mut self, value: &'static str) -> Self {
         self.list_variant = value;
         self
     }
 
     #[must_use]
+    /// Sets `class` and returns the updated properties. Additional CSS classes merged into the rendered element's class list.
     pub fn with_class(mut self, value: impl Into<String>) -> Self {
         self.class = value.into();
         self
     }
 
     #[must_use]
+    /// Adds or replaces one named attribute and returns the updated properties.
     pub fn with_attribute(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
         self.attributes.insert(name.into(), value.into());
         self
     }
 
     #[must_use]
+    /// Sets `aria_label` and returns the updated properties. Accessible name supplied to assistive technology.
     pub fn with_aria_label(mut self, value: impl Into<String>) -> Self {
         self.aria_label = value.into();
         self
     }
 
     #[must_use]
+    /// Computes classes from `disabled`, `list_variant`, `class`.
     pub fn build_classes(&self) -> String {
         let disabled_classes = if self.disabled {
             "pointer-events-none opacity-50"
@@ -253,6 +298,7 @@ impl TabTriggerProps {
     }
 
     #[must_use]
+    /// Builds attributes from component configuration and supplied attribute values.
     pub fn build_attributes(&self) -> BTreeMap<String, String> {
         let mut attrs = self.attributes.clone();
         if !self.value.is_empty() {
@@ -284,32 +330,40 @@ impl TabTriggerProps {
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
+/// Configuration for rendering tab content markup.
 pub struct TabContentProps {
+    /// Current value used to render the component.
     pub value: String,
+    /// Additional CSS classes merged into the rendered element's class list.
     pub class: String,
+    /// Additional named HTML attributes available to the renderer.
     pub attributes: BTreeMap<String, String>,
 }
 
 impl TabContentProps {
     #[must_use]
+    /// Sets `value` and returns the updated properties. Current value used to render the component.
     pub fn with_value(mut self, value: impl Into<String>) -> Self {
         self.value = value.into();
         self
     }
 
     #[must_use]
+    /// Sets `class` and returns the updated properties. Additional CSS classes merged into the rendered element's class list.
     pub fn with_class(mut self, value: impl Into<String>) -> Self {
         self.class = value.into();
         self
     }
 
     #[must_use]
+    /// Adds or replaces one named attribute and returns the updated properties.
     pub fn with_attribute(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
         self.attributes.insert(name.into(), value.into());
         self
     }
 
     #[must_use]
+    /// Computes classes from `class`.
     pub fn build_classes(&self) -> String {
         shared::build_classes(&[
             "mt-2 ring-offset-background focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 data-[state=active]:animate-tab-content-in",
@@ -318,6 +372,7 @@ impl TabContentProps {
     }
 
     #[must_use]
+    /// Builds attributes from component configuration and supplied attribute values.
     pub fn build_attributes(&self) -> BTreeMap<String, String> {
         let mut attrs = self.attributes.clone();
         if !self.value.is_empty() {
@@ -335,26 +390,31 @@ impl TabContentProps {
     }
 }
 
+/// Computes quote value for the component's markup or client-side bindings.
 fn quote_value(value: &str) -> String {
     format!("{value:?}")
 }
 
 #[must_use]
+/// Computes build tabs signals for the component's markup or client-side bindings.
 pub fn buildTabsSignals(default_value: &str) -> String {
     format!("{{{TABS_SIGNAL_NAME}: {}}}", quote_value(default_value))
 }
 
 #[must_use]
+/// Computes build tab click expr for the component's markup or client-side bindings.
 pub fn buildTabClickExpr(value: &str) -> String {
     format!("${TABS_SIGNAL_NAME} = {}", quote_value(value))
 }
 
 #[must_use]
+/// Computes build tab selected expr for the component's markup or client-side bindings.
 pub fn buildTabSelectedExpr(value: &str) -> String {
     format!("${TABS_SIGNAL_NAME} === {}", quote_value(value))
 }
 
 #[must_use]
+/// Computes build tab state expr for the component's markup or client-side bindings.
 pub fn buildTabStateExpr(value: &str) -> String {
     format!(
         "${TABS_SIGNAL_NAME} === {} ? 'active' : 'inactive'",
@@ -363,6 +423,7 @@ pub fn buildTabStateExpr(value: &str) -> String {
 }
 
 #[must_use]
+/// Computes build tab tab index expr for the component's markup or client-side bindings.
 pub fn buildTabTabIndexExpr(value: &str) -> String {
     format!(
         "${TABS_SIGNAL_NAME} === {} ? '0' : '-1'",
@@ -371,6 +432,7 @@ pub fn buildTabTabIndexExpr(value: &str) -> String {
 }
 
 #[must_use]
+/// Returns tab list aria label for the current component configuration.
 pub fn resolveTabListAriaLabel(props: &TabListProps) -> String {
     if props.aria_label.is_empty() {
         "Tabs".to_string()
@@ -380,7 +442,9 @@ pub fn resolveTabListAriaLabel(props: &TabListProps) -> String {
 }
 
 #[must_use]
-pub fn Tabs(props: &TabsProps, children: Markup) -> Markup {
+/// Renders tabs markup. Initializes the client-side signals used by its bindings.
+pub fn Tabs(props: &TabsProps, children: impl std::borrow::Borrow<Markup>) -> Markup {
+    let children: &Markup = children.borrow();
     let attrs = props.build_attributes();
     html! {
         div
@@ -399,7 +463,9 @@ pub fn Tabs(props: &TabsProps, children: Markup) -> Markup {
 }
 
 #[must_use]
-pub fn TabList(props: &TabListProps, children: Markup) -> Markup {
+/// Renders tab list markup.
+pub fn TabList(props: &TabListProps, children: impl std::borrow::Borrow<Markup>) -> Markup {
+    let children: &Markup = children.borrow();
     let attrs = props.build_attributes();
     html! {
         div
@@ -415,7 +481,9 @@ pub fn TabList(props: &TabListProps, children: Markup) -> Markup {
 }
 
 #[must_use]
-pub fn TabTrigger(props: &TabTriggerProps, children: Markup) -> Markup {
+/// Renders tab trigger markup. Emits client-side event bindings for its controls.
+pub fn TabTrigger(props: &TabTriggerProps, children: impl std::borrow::Borrow<Markup>) -> Markup {
+    let children: &Markup = children.borrow();
     let attrs = props.build_attributes();
     html! {
         button
@@ -439,7 +507,9 @@ pub fn TabTrigger(props: &TabTriggerProps, children: Markup) -> Markup {
 }
 
 #[must_use]
-pub fn TabContent(props: &TabContentProps, children: Markup) -> Markup {
+/// Renders tab content markup.
+pub fn TabContent(props: &TabContentProps, children: impl std::borrow::Borrow<Markup>) -> Markup {
+    let children: &Markup = children.borrow();
     let attrs = props.build_attributes();
     html! {
         div
@@ -459,6 +529,7 @@ pub fn TabContent(props: &TabContentProps, children: Markup) -> Markup {
 }
 
 #[must_use]
+/// Renders simple tabs markup.
 pub fn SimpleTabs(default_value: &str, class: &str, children: Markup) -> Markup {
     Tabs(
         &TabsProps::default()
@@ -470,6 +541,7 @@ pub fn SimpleTabs(default_value: &str, class: &str, children: Markup) -> Markup 
 }
 
 #[must_use]
+/// Renders vertical tabs markup.
 pub fn VerticalTabs(default_value: &str, class: &str, children: Markup) -> Markup {
     Tabs(
         &TabsProps::default()
@@ -481,6 +553,7 @@ pub fn VerticalTabs(default_value: &str, class: &str, children: Markup) -> Marku
 }
 
 #[must_use]
+/// Renders simple tab list markup.
 pub fn SimpleTabList(aria_label: &str, class: &str, children: Markup) -> Markup {
     TabList(
         &TabListProps::default()
@@ -491,6 +564,7 @@ pub fn SimpleTabList(aria_label: &str, class: &str, children: Markup) -> Markup 
 }
 
 #[must_use]
+/// Renders simple tab trigger markup.
 pub fn SimpleTabTrigger(value: &str, class: &str, children: Markup) -> Markup {
     TabTrigger(
         &TabTriggerProps::default()
@@ -501,6 +575,7 @@ pub fn SimpleTabTrigger(value: &str, class: &str, children: Markup) -> Markup {
 }
 
 #[must_use]
+/// Renders simple tab content markup.
 pub fn SimpleTabContent(value: &str, class: &str, children: Markup) -> Markup {
     TabContent(
         &TabContentProps::default()
@@ -511,10 +586,12 @@ pub fn SimpleTabContent(value: &str, class: &str, children: Markup) -> Markup {
 }
 
 #[cfg(test)]
+/// Rendering and property contract checks for this module.
 mod tests {
     use super::*;
 
     #[test]
+    /// Verifies tabs helpers cover classes attributes data and expressions.
     fn tabs_helpers_cover_classes_attributes_data_and_expressions() {
         let props = TabsProps::default();
         assert_eq!(props.orientation, "horizontal");
@@ -565,6 +642,7 @@ mod tests {
     }
 
     #[test]
+    /// Verifies tab list trigger and content helpers cover variants and overrides.
     fn tab_list_trigger_and_content_helpers_cover_variants_and_overrides() {
         assert_eq!(TabListProps::default().build_classes(), "tabs-pill-list");
         assert_eq!(
@@ -633,6 +711,7 @@ mod tests {
     }
 
     #[test]
+    /// Verifies tabs parts render datastar attributes and escaped children.
     fn tabs_parts_render_datastar_attributes_and_escaped_children() {
         let rendered = Tabs(
             &TabsProps::default()
@@ -680,6 +759,7 @@ mod tests {
     }
 
     #[test]
+    /// Verifies convenience tab components render expected variations.
     fn convenience_tab_components_render_expected_variations() {
         let simple = SimpleTabs("home", "custom", html! { "Body" }).into_string();
         assert!(simple.contains("class=\"tabs flex flex-col gap-2 custom\""));

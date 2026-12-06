@@ -13,13 +13,20 @@ use std::sync::Arc;
 /// Native cryptographic algorithms, their internal data, and Tokio blocking
 /// workers remain with the supplied providers.
 pub struct PreparedIdentityCrypto {
+    /// Shared application-wide native password-work semaphore.
     workers: PreparedSemaphore,
+    /// Prepared shared-value slots retaining active invocation permits.
     retained: PreparedSharedValuePool<PreparedSemaphorePermit>,
+    /// Maximum worker request accepted by this selected crypto owner.
     maximum: NonZeroUsize,
 }
 
 impl PreparedIdentityCrypto {
     /// Actual regional semaphore and retained invocation records.
+    ///
+    /// # Errors
+    ///
+    /// Returns an arithmetic or layout error if the selected manager capacity cannot be represented.
     pub fn storage_bytes(managers: NonZeroUsize) -> Result<Bytes, MemoryError> {
         PreparedSemaphore::storage_bytes(0)?.checked_add(PreparedSharedValuePool::<
             PreparedSemaphorePermit,
@@ -28,6 +35,10 @@ impl PreparedIdentityCrypto {
 
     /// Provision the combined worker quota and affine invocation records.
     /// Share the same owner across definitions using this native worker budget.
+    ///
+    /// # Errors
+    ///
+    /// Propagates memory or semaphore admission errors while provisioning the selected worker quota and retained records.
     pub fn prepare(
         memory: &PreparedMemory<'static>,
         region: RegionId,
@@ -37,13 +48,14 @@ impl PreparedIdentityCrypto {
         Self::storage_bytes(managers).map_err(memory_error)?;
         Ok(Self {
             workers: PreparedSemaphore::prepare(memory, region, workers, workers.get(), 0)
-                .map_err(semaphore_error)?,
+                .map_err(|error| semaphore_error(&error))?,
             retained: PreparedSharedValuePool::prepare(memory, region, managers.get())
                 .map_err(memory_error)?,
             maximum: workers,
         })
     }
 
+    /// Reject manager worker limits exceeding this shared cryptographic budget.
     pub(super) fn validate(&self, workers: NonZeroUsize) -> Result<(), IdentityError> {
         if workers > self.maximum {
             return Err(IdentityError::Configuration("identity password work limit"));
@@ -51,6 +63,8 @@ impl PreparedIdentityCrypto {
         Ok(())
     }
 
+    /// Admit a retained manager record and acquire its complete worker quota immediately.
+    /// Capacity refusal releases the record without starting native password work.
     pub(super) fn reserve(
         self: &Arc<Self>,
         workers: NonZeroUsize,
@@ -59,7 +73,7 @@ impl PreparedIdentityCrypto {
         let permit = self
             .workers
             .try_acquire_now(workers)
-            .map_err(semaphore_error)?
+            .map_err(|error| semaphore_error(&error))?
             .ok_or(IdentityError::Admission(PreparedAdmissionError::Admission(
                 AdmissionError::Full,
             )))?;
@@ -74,12 +88,18 @@ impl PreparedIdentityCrypto {
 /// Affine admission token transferred to one selected native manager.
 /// The underlying work quota follows any retained native child alias.
 pub struct PreparedPasswordWork {
+    /// Retained worker permit following native child aliases.
     permit: SharedValue<PreparedSemaphorePermit>,
+    /// Exact crypto-owner identity that minted this work token.
     owner: Arc<PreparedIdentityCrypto>,
+    /// Exact worker count admitted for this native-manager token.
     workers: NonZeroUsize,
 }
 
 impl PreparedPasswordWork {
+    /// Transfer the retained permit only for the exact selected owner and worker count.
+    ///
+    /// Mismatched composition returns `WrongConfiguration` and retires this token.
     pub(super) fn admitted_hasher(
         self,
         owner: &Arc<PreparedIdentityCrypto>,
@@ -92,13 +112,16 @@ impl PreparedPasswordWork {
     }
 }
 
-fn memory_error(error: MemoryError) -> IdentityError {
+/// Preserve prepared memory refusal in the Identity admission error channel.
+const fn memory_error(error: MemoryError) -> IdentityError {
     IdentityError::Admission(PreparedAdmissionError::Memory(error))
 }
 
-fn semaphore_error(error: PreparedSemaphoreError) -> IdentityError {
+/// Map closed/full infrastructure separately from invalid worker-budget configuration.
+const fn semaphore_error(error: &PreparedSemaphoreError) -> IdentityError {
     match error {
-        PreparedSemaphoreError::Memory(error) => memory_error(error),
+        PreparedSemaphoreError::Memory(error)
+        | PreparedSemaphoreError::Semaphore(SemaphoreError::Memory(error)) => memory_error(*error),
         PreparedSemaphoreError::Semaphore(SemaphoreError::Closed) => {
             IdentityError::Admission(PreparedAdmissionError::Admission(AdmissionError::Closed))
         }

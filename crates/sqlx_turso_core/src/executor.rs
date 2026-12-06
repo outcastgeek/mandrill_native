@@ -1,15 +1,19 @@
+//! Native statement execution, batch traversal, and incremental prepared cursor capture.
+//!
+//! Returned streams own execution state; prepared cursors additionally retain
+//! physical row backing and report capacity failures separately from native errors.
+
+use crate::prepared_rows::metadata::ColumnStorage;
 use std::{collections::HashSet, sync::Arc};
 
 use either::Either;
 use futures_core::{future::BoxFuture, stream::BoxStream};
 use futures_util::{FutureExt, StreamExt, TryStreamExt, stream};
 use sqlx_core::{
-    HashMap,
     column::Column,
     connection::LogSettings,
     error::Error,
     executor::{Execute, Executor},
-    ext::ustr::UStr,
     logger::QueryLogger,
     sql_str::{AssertSqlSafe, SqlSafeStr, SqlStr},
     statement::Statement,
@@ -19,14 +23,22 @@ use turso_parser::{lexer::Lexer, parser::Parser, token::TokenType};
 use crate::{
     PreparedTursoCursorReservation, PreparedTursoRowError, PreparedTursoRowMemoryError,
     PreparedTursoRowsPool, Turso, TursoArguments, TursoColumn, TursoConnection, TursoQueryResult,
-    TursoRow, TursoStatement, TursoValue, column::collect_column_names, error::unsupported_sqlx,
+    TursoRow, TursoStatement, TursoValue, error::unsupported_sqlx,
 };
 
 /// Native cursor error preserving actual prepared row backing refusal.
 #[derive(Debug)]
 pub enum PreparedTursoCursorError {
-    Native(Error),
-    Memory(PreparedTursoRowMemoryError),
+    /// Native preparation or execution failed through the `SQLx` error boundary.
+    Native(
+        /// Native preparation or execution diagnostic.
+        Error,
+    ),
+    /// Prepared cursor backing admission or row capture exceeded its physical resources.
+    Memory(
+        /// Reason cursor backing or captured row storage was refused.
+        PreparedTursoRowMemoryError,
+    ),
 }
 impl std::fmt::Display for PreparedTursoCursorError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -49,20 +61,28 @@ impl From<Error> for PreparedTursoCursorError {
         Self::Native(e)
     }
 }
-#[expect(
-    clippy::unreachable,
-    reason = "ordinary cursors never supply a prepared row pool"
-)]
+/// Map prepared backing errors into `SQLx` IO categories for the ordinary executor interface.
 fn ordinary_error(e: PreparedTursoCursorError) -> Error {
     match e {
         PreparedTursoCursorError::Native(e) => e,
-        PreparedTursoCursorError::Memory(_) => unreachable!("ordinary cursor has no row pool"),
+        PreparedTursoCursorError::Memory(error) => {
+            let kind = match error {
+                PreparedTursoRowMemoryError::NoSlot => std::io::ErrorKind::WouldBlock,
+                PreparedTursoRowMemoryError::Capacity | PreparedTursoRowMemoryError::Allocation => {
+                    std::io::ErrorKind::OutOfMemory
+                }
+                PreparedTursoRowMemoryError::ArithmeticOverflow => std::io::ErrorKind::InvalidData,
+            };
+            Error::Io(std::io::Error::from(kind))
+        }
     }
 }
 
+/// Owned prepared cursor stream retaining row/result state with scalar backing failures.
 type PreparedCursorItems =
     BoxStream<'static, Result<Either<TursoQueryResult, TursoRow>, PreparedTursoCursorError>>;
 
+/// Return native open failures immediately while surfacing prepared capacity refusal as a stream item.
 fn prepared_open(
     state: Result<IncrementalState, PreparedTursoCursorError>,
 ) -> Result<PreparedCursorItems, Error> {
@@ -76,6 +96,7 @@ fn prepared_open(
 }
 
 impl TursoConnection {
+    /// Clear deferred rollback and open an owned stream yielding all statement results and rows.
     pub(crate) async fn fetch_many_sql(
         &mut self,
         sql: SqlStr,
@@ -96,8 +117,7 @@ impl TursoConnection {
         }
 
         let mut statement = self.prepare_query_statement(sql, persistent).await?;
-        let columns: Arc<[TursoColumn]> = turso_columns(&statement.columns()).into();
-        let column_names = collect_column_names(&columns);
+        let columns = ColumnStorage::ordinary(turso_columns(&statement.columns()));
         let rows = match arguments {
             Some(arguments) => statement
                 .query(turso::params::Params::Positional(
@@ -115,7 +135,6 @@ impl TursoConnection {
                 statement,
                 connection,
                 columns,
-                column_names,
                 pending_row: None,
                 logger,
             },
@@ -140,6 +159,7 @@ impl TursoConnection {
         .boxed())
     }
 
+    /// Reserve prepared backing and open a native incremental cursor against it.
     pub(crate) async fn fetch_many_incremental_prepared(
         &mut self,
         sql: SqlStr,
@@ -150,11 +170,12 @@ impl TursoConnection {
         Error,
     > {
         prepared_open(
-            self.incremental_state(sql, arguments, Some(pool), None)
+            self.incremental_state(sql, arguments, Some((*pool).clone()), None)
                 .await,
         )
     }
 
+    /// Open incremental execution using a cursor reservation admitted before this call.
     pub(crate) async fn fetch_many_incremental_reserved(
         &mut self,
         sql: SqlStr,
@@ -171,12 +192,13 @@ impl TursoConnection {
         )
     }
 
+    /// Prepare owned incremental traversal state after settling pending rollback.
     async fn incremental_state(
         &mut self,
         sql: SqlStr,
         arguments: Option<TursoArguments>,
-        pool: Option<Arc<PreparedTursoRowsPool>>,
-        first: Option<crate::PreparedTursoRowReservation>,
+        pool: Option<PreparedTursoRowsPool>,
+        mut first: Option<crate::PreparedTursoRowReservation>,
     ) -> Result<IncrementalState, PreparedTursoCursorError> {
         self.clear_pending_rollback().await?;
         let commands = parse_batch_commands(sql.as_str())?;
@@ -195,10 +217,15 @@ impl TursoConnection {
                 None => turso::params::Params::None,
             };
             let mut statement = self
-                .prepare_query_statement_checked(sql.clone(), true, pool.as_deref())
+                .prepare_query_statement_checked(sql.clone(), true, pool.as_ref())
                 .await?;
-            let columns: Arc<[TursoColumn]> = turso_columns(&statement.columns()).into();
-            let column_names = collect_column_names(&columns);
+            let native_columns = statement.columns();
+            let columns = match pool.as_ref() {
+                Some(pool) => pool
+                    .capture_columns(&native_columns, first.as_mut())
+                    .map_err(PreparedTursoCursorError::Memory)?,
+                None => ColumnStorage::ordinary(turso_columns(&native_columns)),
+            };
             let rows = statement.query(params).await.map_err(map_turso_error)?;
             (
                 Some(FetchState::Rows {
@@ -206,7 +233,6 @@ impl TursoConnection {
                     statement,
                     connection: connection.clone(),
                     columns,
-                    column_names,
                     pending_row: None,
                     logger: QueryLogger::new(sql, settings.clone()),
                 }),
@@ -225,32 +251,35 @@ impl TursoConnection {
         })
     }
 
+    /// Execute parsed statements in order while accumulating native completion metadata.
     async fn execute_batch_sql(
-        &mut self,
+        &self,
         commands: Vec<String>,
         mut logger: QueryLogger,
     ) -> Result<Vec<Either<TursoQueryResult, TursoRow>>, Error> {
         let batch = self.raw().batch(commands).await.map_err(map_turso_error)?;
-        let mut items = Vec::new();
+        let row_count: usize = batch.iter().map(|result| result.rows().len()).sum();
+        let item_count = batch.len() + row_count;
+        let mut items = Vec::with_capacity(item_count);
 
         for result in batch {
-            let columns: Arc<[TursoColumn]> = turso_columns(result.columns()).into();
-            let column_names = collect_column_names(&columns);
-
-            for row in result.rows() {
-                let mut values = Vec::with_capacity(columns.len());
-                for (index, column) in columns.iter().enumerate() {
-                    values.push(
-                        TursoValue::from_turso(row.get_value(index).map_err(map_turso_error)?)
-                            .with_type_info(column.type_info().clone()),
-                    );
+            let rows = result.rows();
+            if !rows.is_empty() {
+                let columns = ColumnStorage::ordinary(turso_columns(result.columns()));
+                for row in rows {
+                    let mut values = Vec::with_capacity(columns.len());
+                    for (index, column) in columns.iter().enumerate() {
+                        values.push(
+                            TursoValue::from_turso(row.get_value(index).map_err(map_turso_error)?)
+                                .with_type_info(column.type_info().clone()),
+                        );
+                    }
+                    items.push(Either::Right(TursoRow::with_shared_columns(
+                        columns.clone(),
+                        values,
+                    )));
+                    logger.increment_rows_returned();
                 }
-                items.push(Either::Right(TursoRow::with_shared_columns(
-                    columns.clone(),
-                    column_names.clone(),
-                    values,
-                )));
-                logger.increment_rows_returned();
             }
 
             logger.increase_rows_affected(result.rows_affected());
@@ -263,12 +292,14 @@ impl TursoConnection {
         Ok(items)
     }
 
+    /// Prepare or reuse a native statement and capture its parameter/column metadata.
     async fn prepare_sql(&mut self, sql: SqlStr) -> Result<TursoStatement, Error> {
         self.prepare_sql_checked(sql, None)
             .await
             .map_err(ordinary_error)
     }
 
+    /// Prepare SQL after applying the caller's persistence and backing policy.
     async fn prepare_sql_checked(
         &mut self,
         sql: SqlStr,
@@ -296,15 +327,16 @@ impl TursoConnection {
         }
         let parameters = Some(parameter_count(sql.as_str())?);
         let statement = TursoStatement::with_raw(
-            sql.as_str().to_owned(),
+            sql,
             turso_columns(&statement.columns()),
             parameters,
             statement,
         );
-        self.cache_statement(sql.as_str(), statement.clone());
+        self.cache_statement(&statement);
         Ok(statement)
     }
 
+    /// Prepare a query with argument ownership and the ordinary error boundary.
     async fn prepare_query_statement(
         &mut self,
         sql: SqlStr,
@@ -315,16 +347,27 @@ impl TursoConnection {
             .map_err(ordinary_error)
     }
 
+    /// Prepare and bind a query while retaining prepared cursor memory failures separately.
     async fn prepare_query_statement_checked(
         &mut self,
         sql: SqlStr,
         persistent: bool,
         pool: Option<&PreparedTursoRowsPool>,
     ) -> Result<turso::Statement, PreparedTursoCursorError> {
-        if persistent
-            && let Some(statement) = self.prepare_sql_checked(sql.clone(), pool).await?.raw()
-        {
-            return Ok(statement);
+        if persistent {
+            if pool.is_none() {
+                if let Some(statement) = self.prepare_sql_checked(sql.clone(), None).await?.raw() {
+                    return Ok(statement);
+                }
+            } else if let Some(statement) = self
+                .cached_statement(sql.as_str())
+                .and_then(|statement| statement.raw())
+            {
+                pool.map(|pool| pool.check_columns(statement.column_count()))
+                    .transpose()
+                    .map_err(PreparedTursoCursorError::Memory)?;
+                return Ok(statement);
+            }
         }
         let statement = self
             .raw()
@@ -339,24 +382,36 @@ impl TursoConnection {
     }
 }
 
+/// Ordinary native fetch state traversing statements, rows, and completion metadata in order.
 enum FetchState {
+    /// Retain an executing native statement while it can still yield rows.
     Rows {
+        /// The native row iterator for the active statement.
         rows: turso::Rows,
+        /// The statement used to read the final count of affected rows.
         statement: turso::Statement,
+        /// The connection used to read the last inserted row identifier.
         connection: turso::Connection,
-        columns: Arc<[TursoColumn]>,
-        column_names: Arc<HashMap<UStr, usize>>,
+        /// Shared result column metadata applied to each decoded row.
+        columns: ColumnStorage,
+        /// One prefetched native row retained for the next iteration.
         pending_row: Option<turso::Row>,
+        /// Query logger accumulating row counts until the statement completes.
         logger: QueryLogger,
     },
+    /// Retain completion metadata until the next poll emits it.
     QueryResult {
+        /// The native changes and last row identifier for the completed statement.
         result: TursoQueryResult,
+        /// Logger retired immediately before emitting the completion item.
         logger: QueryLogger,
     },
+    /// Mark the statement cursor as exhausted.
     Done,
 }
 
 impl FetchState {
+    /// Emit the next row or statement completion, reserving prepared backing before polling native rows.
     async fn next(
         self,
         lookahead: bool,
@@ -373,7 +428,6 @@ impl FetchState {
             statement,
             connection,
             columns,
-            column_names,
             pending_row,
             mut logger,
         } = self
@@ -411,7 +465,7 @@ impl FetchState {
 
         let result_row = if let Some(permit) = permit {
             permit
-                .copy_native(&row, columns.clone(), column_names.clone())
+                .copy_native_with_metadata(&row, columns.clone())
                 .map_err(|e| match e {
                     PreparedTursoRowError::Memory(e) => PreparedTursoCursorError::Memory(e),
                     PreparedTursoRowError::Native(e) => {
@@ -426,7 +480,7 @@ impl FetchState {
                         .with_type_info(column.type_info().clone()),
                 );
             }
-            TursoRow::with_shared_columns(columns.clone(), column_names.clone(), values)
+            TursoRow::with_shared_columns(columns.clone(), values)
         };
 
         if !lookahead {
@@ -437,7 +491,6 @@ impl FetchState {
                     statement,
                     connection,
                     columns,
-                    column_names,
                     pending_row: None,
                     logger,
                 },
@@ -451,7 +504,6 @@ impl FetchState {
                 statement,
                 connection: connection.clone(),
                 columns: columns.clone(),
-                column_names: column_names.clone(),
                 pending_row,
                 logger,
             }
@@ -468,15 +520,23 @@ impl FetchState {
     }
 }
 
+/// Native incremental cursor owning pending commands, bindings, and optional prepared backing.
 struct IncrementalState {
+    /// The active statement cursor, if the command list has started.
     current: Option<FetchState>,
+    /// Remaining SQL commands in execution order.
     commands: std::vec::IntoIter<String>,
+    /// Native connection retained across incremental statements.
     connection: turso::Connection,
+    /// Logging settings supplied to each statement cursor.
     settings: LogSettings,
-    pool: Option<Arc<PreparedTursoRowsPool>>,
+    /// Optional caller-prepared pool used to admit result rows.
+    pool: Option<PreparedTursoRowsPool>,
+    /// The initial preadmitted row reservation, consumed by the first row state.
     first: Option<crate::PreparedTursoRowReservation>,
 }
 impl IncrementalState {
+    /// Drain the current cursor before preparing another command and return one native item per advance.
     async fn next(
         mut self,
     ) -> Result<Option<(Either<TursoQueryResult, TursoRow>, Self)>, PreparedTursoCursorError> {
@@ -487,8 +547,7 @@ impl IncrementalState {
                 } else {
                     None
                 };
-                if let Some((item, next)) = current.next(false, self.pool.as_deref(), first).await?
-                {
+                if let Some((item, next)) = current.next(false, self.pool.as_ref(), first).await? {
                     if !matches!(next, FetchState::Done) {
                         self.current = Some(next);
                     }
@@ -508,15 +567,19 @@ impl IncrementalState {
                 pool.check_columns(statement.column_count())
                     .map_err(PreparedTursoCursorError::Memory)?;
             }
-            let columns: Arc<[TursoColumn]> = turso_columns(&statement.columns()).into();
-            let column_names = collect_column_names(&columns);
+            let native_columns = statement.columns();
+            let columns = match self.pool.as_ref() {
+                Some(pool) => pool
+                    .capture_columns(&native_columns, None)
+                    .map_err(PreparedTursoCursorError::Memory)?,
+                None => ColumnStorage::ordinary(turso_columns(&native_columns)),
+            };
             let rows = statement.query(()).await.map_err(map_turso_error)?;
             self.current = Some(FetchState::Rows {
                 rows,
                 statement,
                 connection: self.connection.clone(),
                 columns,
-                column_names,
                 pending_row: None,
                 logger: QueryLogger::new(sql, self.settings.clone()),
             });
@@ -603,6 +666,7 @@ impl<'c> Executor<'c> for &'c mut TursoConnection {
 }
 
 /// Validates every command; zero or one command returns an empty batch marker.
+/// Parse native SQL commands without splitting semicolons embedded in literals.
 fn parse_batch_commands(sql: &str) -> Result<Vec<String>, Error> {
     let mut commands = Parser::new(sql.as_bytes());
     let Some(first) = commands
@@ -630,9 +694,11 @@ fn parse_batch_commands(sql: &str) -> Result<Vec<String>, Error> {
     Ok(result)
 }
 
+/// Compute native parameter slot demand from parsed SQL, preserving numbered and repeated slots.
 fn parameter_count(sql: &str) -> Result<usize, Error> {
     let mut last_id = 0_usize;
-    let mut named = HashSet::new();
+    let mut first_name = None;
+    let mut additional_names = HashSet::new();
 
     for token in Lexer::new(sql.as_bytes()) {
         let token = token.map_err(|error| Error::Protocol(error.to_string()))?;
@@ -640,7 +706,7 @@ fn parameter_count(sql: &str) -> Result<usize, Error> {
             continue;
         }
 
-        let value = token.as_bytes();
+        let value = token.value;
         if value == b"?" {
             last_id += 1;
         } else if value.first() == Some(&b'?') {
@@ -652,14 +718,25 @@ fn parameter_count(sql: &str) -> Result<usize, Error> {
                 .parse::<usize>()
                 .map_err(Error::config)?;
             last_id = last_id.max(index);
-        } else if named.insert(value.to_vec()) {
-            last_id += 1;
+        } else {
+            // A single distinct name needs only the borrowed slice, even when repeated.
+            match first_name {
+                None => {
+                    first_name = Some(value);
+                    last_id += 1;
+                }
+                Some(first) if first != value && additional_names.insert(value) => {
+                    last_id += 1;
+                }
+                Some(_) => {}
+            }
         }
     }
 
     Ok(last_id)
 }
 
+/// Copy native column descriptors into ordinary adapter metadata.
 fn turso_columns(columns: &[turso::Column]) -> Vec<TursoColumn> {
     columns
         .iter()
@@ -668,11 +745,13 @@ fn turso_columns(columns: &[turso::Column]) -> Vec<TursoColumn> {
         .collect()
 }
 
-pub(crate) fn map_turso_error(error: turso::Error) -> Error {
+/// Translate a structured native failure into a `SQLx` database error.
+pub fn map_turso_error(error: turso::Error) -> Error {
     crate::error::TursoDatabaseError::from_turso(error)
 }
 
-pub(crate) fn map_turso_error_with_options(
+/// Translate a native failure while redacting credentials supplied in connection options.
+pub fn map_turso_error_with_options(
     error: turso::Error,
     options: &crate::TursoConnectOptions,
 ) -> Error {
@@ -680,7 +759,9 @@ pub(crate) fn map_turso_error_with_options(
 }
 
 #[cfg(test)]
+/// Native query execution, binding, metadata, logging, and prepared cache contracts.
 mod tests {
+    #[cfg(feature = "json")]
     use serde_json::json;
 
     use std::sync::Mutex;
@@ -693,16 +774,21 @@ mod tests {
         error::{Error, ErrorKind},
         executor::Executor,
         row::Row,
-        sql_str::SqlStr,
+        sql_str::{AssertSqlSafe, SqlSafeStr, SqlStr},
         statement::Statement,
         value::ValueRef,
     };
 
     use crate::{TursoConnectOptions, TursoRow};
 
+    /// Process logger used by the fixture to inspect SQL query messages.
     static QUERY_LOGGER: CapturingLogger = CapturingLogger(Mutex::new(Vec::new()));
 
-    struct CapturingLogger(Mutex<Vec<String>>);
+    /// Fixture logger that captures emitted SQL query messages.
+    struct CapturingLogger(
+        /// Mutex-protected captured messages in emission order.
+        Mutex<Vec<String>>,
+    );
 
     impl log::Log for CapturingLogger {
         fn enabled(&self, metadata: &log::Metadata<'_>) -> bool {
@@ -722,6 +808,7 @@ mod tests {
     }
 
     #[tokio::test]
+    /// Verify ordinary literal execution returns values and completion metadata through SQLx.
     async fn executes_literal_sql_and_fetches_rows() -> sqlx_core::Result<()> {
         let mut connection = TursoConnectOptions::new().connect().await?;
 
@@ -751,6 +838,7 @@ mod tests {
     }
 
     #[tokio::test]
+    /// Verify native row IDs are exposed and unsigned bindings reject values outside signed INTEGER range.
     async fn reports_last_insert_rowid_and_checked_u64_encoding() -> sqlx_core::Result<()> {
         let mut connection = TursoConnectOptions::new().connect().await?;
         (&mut connection)
@@ -786,6 +874,7 @@ mod tests {
     }
 
     #[tokio::test]
+    /// Verify floating-point decoders accept native INTEGER storage as numeric input.
     async fn decodes_integer_storage_as_real() -> sqlx_core::Result<()> {
         let mut connection = TursoConnectOptions::new().connect().await?;
         let row = (&mut connection).fetch_one("SELECT 7 AS value").await?;
@@ -794,6 +883,7 @@ mod tests {
     }
 
     #[tokio::test]
+    /// Verify native batch execution traverses every statement in source order.
     async fn executes_multi_statement_batch() -> sqlx_core::Result<()> {
         let mut connection = TursoConnectOptions::new().connect().await?;
 
@@ -814,6 +904,7 @@ mod tests {
     }
 
     #[tokio::test]
+    /// Verify rows and completion results remain interleaved in native statement order.
     async fn streams_every_batch_row_and_statement_result_in_order() -> sqlx_core::Result<()> {
         let mut connection = TursoConnectOptions::new().connect().await?;
 
@@ -821,6 +912,7 @@ mod tests {
             .fetch_many(
                 "CREATE TABLE test (id INTEGER PRIMARY KEY, name TEXT); \
                  INSERT INTO test (name) VALUES ('alice'); \
+                 SELECT id, name FROM test WHERE id = -1; \
                  SELECT id, name FROM test; \
                  INSERT INTO test (name) VALUES ('bob') RETURNING id, name",
             )
@@ -838,7 +930,19 @@ mod tests {
                 Either::Left(_) => None,
             })
             .collect::<Vec<_>>();
-        assert_eq!(result_count, 4);
+        assert_eq!(result_count, 5);
+        assert!(matches!(
+            items.as_slice(),
+            [
+                Either::Left(_),
+                Either::Left(_),
+                Either::Left(_),
+                Either::Right(_),
+                Either::Left(_),
+                Either::Right(_),
+                Either::Left(_),
+            ]
+        ));
         assert_eq!(rows.len(), 2);
 
         let mut rows = rows.into_iter();
@@ -857,6 +961,7 @@ mod tests {
     }
 
     #[tokio::test]
+    /// Verify a failing batch stops later SQL while retaining earlier nontransactional changes.
     async fn batch_stops_at_failure_and_preserves_prior_effects() -> sqlx_core::Result<()> {
         let mut connection = TursoConnectOptions::new().connect().await?;
 
@@ -883,6 +988,7 @@ mod tests {
     }
 
     #[tokio::test]
+    /// Verify optional fetch distinguishes empty results from provider failure.
     async fn optional_fetch_returns_none_for_no_rows() -> sqlx_core::Result<()> {
         let mut connection = TursoConnectOptions::new().connect().await?;
 
@@ -895,6 +1001,7 @@ mod tests {
     }
 
     #[tokio::test]
+    /// Verify batch parsing preserves semicolons inside SQL string literals.
     async fn semicolon_inside_string_stays_single_statement() -> sqlx_core::Result<()> {
         let mut connection = TursoConnectOptions::new().connect().await?;
 
@@ -905,6 +1012,7 @@ mod tests {
     }
 
     #[tokio::test]
+    /// Verify anonymous and explicit numbered placeholders use native parameter ordering.
     async fn binds_anonymous_and_numbered_arguments() -> sqlx_core::Result<()> {
         let mut connection = TursoConnectOptions::new().connect().await?;
 
@@ -925,6 +1033,7 @@ mod tests {
     }
 
     #[tokio::test]
+    /// Verify repeated named placeholders reuse their native binding slot.
     async fn binds_named_and_repeated_placeholders_by_native_slot() -> sqlx_core::Result<()> {
         let mut connection = TursoConnectOptions::new().connect().await?;
 
@@ -943,6 +1052,7 @@ mod tests {
     }
 
     #[tokio::test]
+    /// Verify NULL, INTEGER, REAL, TEXT, and BLOB preserve their adapter representations.
     async fn round_trips_basic_storage_classes() -> sqlx_core::Result<()> {
         let mut connection = TursoConnectOptions::new().connect().await?;
 
@@ -970,6 +1080,7 @@ mod tests {
     }
 
     #[tokio::test]
+    /// Verify negative native INTEGER values cannot wrap into unsigned Rust outputs.
     async fn checked_unsigned_decode_rejects_negative_values() -> sqlx_core::Result<()> {
         let mut connection = TursoConnectOptions::new().connect().await?;
 
@@ -980,6 +1091,7 @@ mod tests {
     }
 
     #[tokio::test]
+    /// Verify declared type names influence Rust compatibility beyond raw storage classes.
     async fn declared_type_affinity_drives_decode_compatibility() -> sqlx_core::Result<()> {
         let mut connection = TursoConnectOptions::new().connect().await?;
 
@@ -1020,6 +1132,7 @@ mod tests {
     }
 
     #[tokio::test]
+    /// Verify query description reports native parameter slots for checked macro use.
     async fn describe_uses_native_parameter_slot_metadata() -> sqlx_core::Result<()> {
         let mut connection = TursoConnectOptions::new().connect().await?;
 
@@ -1037,10 +1150,18 @@ mod tests {
             .await?;
         assert_eq!(sparse.parameters(), Some(either::Either::Right(4)));
 
+        let mixed = (&mut connection)
+            .prepare(SqlStr::from_static(
+                "SELECT :named, @named, ?7, :named, @named, $named, $named, ?",
+            ))
+            .await?;
+        assert_eq!(mixed.parameters(), Some(either::Either::Right(9)));
+
         Ok(())
     }
 
     #[tokio::test]
+    /// Verify row and prepared statement lookup agree on captured column names.
     async fn row_and_statement_name_lookup_use_same_metadata() -> sqlx_core::Result<()> {
         let mut connection = TursoConnectOptions::new().connect().await?;
 
@@ -1064,6 +1185,7 @@ mod tests {
     }
 
     #[tokio::test]
+    /// Verify missing names and out-of-range ordinals remain distinguishable indexing failures.
     async fn row_and_statement_indexing_returns_precise_errors() -> sqlx_core::Result<()> {
         let mut connection = TursoConnectOptions::new().connect().await?;
         let sql = SqlStr::from_static("SELECT 1 AS duplicate, 2 AS duplicate");
@@ -1096,6 +1218,7 @@ mod tests {
     }
 
     #[tokio::test]
+    /// Verify the native regexp operator remains available through ordinary SQLx queries.
     async fn supports_builtin_regexp_operator() -> sqlx_core::Result<()> {
         let mut connection = TursoConnectOptions::new().connect().await?;
 
@@ -1108,6 +1231,7 @@ mod tests {
     }
 
     #[tokio::test]
+    /// Verify structured native failures cross the SQLx database-error boundary.
     async fn maps_turso_database_errors_to_sqlx_database_errors() -> sqlx_core::Result<()> {
         let mut connection = TursoConnectOptions::new().connect().await?;
 
@@ -1141,6 +1265,7 @@ mod tests {
     }
 
     #[tokio::test]
+    /// Verify constraint failures map to SQLx's precise constraint categories.
     async fn classifies_all_sqlite_constraint_kinds() -> sqlx_core::Result<()> {
         let mut connection = TursoConnectOptions::new().connect().await?;
 
@@ -1197,6 +1322,7 @@ mod tests {
     }
 
     #[tokio::test]
+    /// Verify query logging reports rows, duration, and configured slow-query classification.
     async fn logs_query_counts_latency_and_slow_classification() -> sqlx_core::Result<()> {
         log::set_logger(&QUERY_LOGGER).map_err(Error::config)?;
         log::set_max_level(log::LevelFilter::Trace);
@@ -1237,6 +1363,7 @@ mod tests {
 
     #[cfg(feature = "offline")]
     #[tokio::test]
+    /// Verify captured metadata survives the offline representation consumed by query macros.
     async fn serializes_describe_metadata_for_offline_mode() -> sqlx_core::Result<()> {
         use sqlx_core::sql_str::SqlSafeStr;
 
@@ -1273,6 +1400,7 @@ mod tests {
 
     #[cfg(feature = "uuid")]
     #[tokio::test]
+    /// Verify enabled UUID bindings and decoders preserve their native stored payload.
     async fn round_trips_uuid_values() -> sqlx_core::Result<()> {
         let mut connection = TursoConnectOptions::new().connect().await?;
         let id =
@@ -1290,6 +1418,7 @@ mod tests {
 
     #[cfg(feature = "json")]
     #[tokio::test]
+    /// Verify enabled JSON bindings and decoders preserve structured content through TEXT storage.
     async fn round_trips_json_values() -> sqlx_core::Result<()> {
         let mut connection = TursoConnectOptions::new().connect().await?;
         let value = json!({"name": "alice", "count": 2});
@@ -1307,6 +1436,7 @@ mod tests {
 
     #[cfg(feature = "chrono")]
     #[tokio::test]
+    /// Verify enabled chrono types round-trip through native temporal representations.
     async fn round_trips_chrono_values() -> sqlx_core::Result<()> {
         use chrono::{NaiveDate, NaiveDateTime, NaiveTime};
 
@@ -1335,6 +1465,7 @@ mod tests {
 
     #[cfg(feature = "time")]
     #[tokio::test]
+    /// Verify enabled time types round-trip through native temporal representations.
     async fn round_trips_time_values() -> sqlx_core::Result<()> {
         use time::{Date, Month, PrimitiveDateTime, Time};
 
@@ -1363,6 +1494,7 @@ mod tests {
     }
 
     #[tokio::test]
+    /// Verify abandoning a fetch stream retires enough native state for subsequent queries.
     async fn dropped_stream_allows_connection_reuse() -> sqlx_core::Result<()> {
         let mut connection = TursoConnectOptions::new().connect().await?;
 
@@ -1385,6 +1517,7 @@ mod tests {
     }
 
     #[tokio::test]
+    /// Verify construction and abandonment without polling leave SQL effects unapplied.
     async fn dropped_unpolled_stream_does_not_execute_sql() -> sqlx_core::Result<()> {
         let mut connection = TursoConnectOptions::new().connect().await?;
 
@@ -1399,18 +1532,22 @@ mod tests {
     }
 
     #[tokio::test]
+    /// Verify persistent preparation respects configured capacity and explicit cache clearing.
     async fn bounds_and_clears_statement_cache() -> sqlx_core::Result<()> {
         let mut connection = TursoConnectOptions::new()
             .statement_cache_capacity(2)
             .connect()
             .await?;
 
-        (&mut connection)
-            .prepare(SqlStr::from_static("SELECT 1"))
-            .await?;
-        (&mut connection)
-            .prepare(SqlStr::from_static("SELECT 2"))
-            .await?;
+        let literal = SqlStr::from_static("SELECT 1");
+        let literal_address = literal.as_str().as_ptr();
+        let first = (&mut connection).prepare(literal).await?;
+        assert_eq!(first.sql().as_str().as_ptr(), literal_address);
+
+        let dynamic = AssertSqlSafe(String::from("SELECT 2")).into_sql_str();
+        let dynamic_address = dynamic.as_str().as_ptr();
+        let second = (&mut connection).prepare(dynamic).await?;
+        assert_eq!(second.sql().as_str().as_ptr(), dynamic_address);
         assert_eq!(connection.cached_statements_size(), 2);
 
         (&mut connection)

@@ -18,9 +18,24 @@ struct State<T: Send + Sync + 'static> {
     gate: PreparedSemaphore,
     panics: PreparedPanicPool,
 }
+type StateSlot<T> = SharedSlot<'static, State<T>>;
+type RetiringStateSlot<T> = std::mem::DropGuard<StateSlot<T>, fn(StateSlot<T>)>;
+
+fn retire_synchronized_state<T: Send + Sync + 'static>(slot: StateSlot<T>) {
+    if let Some(lease) = slot.into_last() {
+        let value = lease
+            .current
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        drop(value);
+        drop(lease);
+    }
+}
+
 /// A checked shared owner of one prepared current value and admission gate.
 pub struct PreparedSynchronizedRef<T: Send + Sync + 'static> {
-    state: Option<SharedSlot<'static, State<T>>>,
+    state: RetiringStateSlot<T>,
 }
 /// Physical state demand; cleanup and panic authorities are separately supplied.
 #[derive(Clone, Copy, Debug)]
@@ -32,8 +47,21 @@ pub struct PreparedSynchronizedRefDemand {
     /// Independently owned cleanup carrier per admitted update.
     pub cleanup_buffers_per_update: usize,
 }
+struct UpdateAdmission<T: Send + Sync + 'static, E: Send + 'static> {
+    candidate: crate::prepared_payload::PreparedPayloadReservation<T>,
+    owner: PreparedSynchronizedRef<T>,
+    cleanup: CleanupFailures<E>,
+    first: PreparedPanicReservation,
+    second: PreparedPanicReservation,
+    acquisition: crate::PreparedSemaphoreAcquire,
+}
 impl<T: Send + Sync + 'static> PreparedSynchronizedRef<T> {
     /// Report actual fixed region demand for caller-selected versions and waiters.
+    ///
+    /// # Errors
+    ///
+    /// Returns layout or arithmetic failure if selected state, version-cell or
+    /// semaphore demand cannot be represented.
     pub fn demand(
         versions: usize,
         waiters: usize,
@@ -47,6 +75,11 @@ impl<T: Send + Sync + 'static> PreparedSynchronizedRef<T> {
         })
     }
     /// Prepare all state before consuming the original initial value.
+    ///
+    /// # Errors
+    ///
+    /// Returns semaphore or selected memory/panic-storage admission failure
+    /// together with the original input value.
     #[allow(clippy::result_large_err)]
     pub fn prepare(
         memory: &PreparedMemory<'static>,
@@ -96,26 +129,33 @@ impl<T: Send + Sync + 'static> PreparedSynchronizedRef<T> {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(view);
         Ok(Self {
-            state: Some(lease.share()),
+            state: std::mem::DropGuard::new(lease.share(), retire_synchronized_state::<T>),
         })
     }
     /// Retain the prepared current state without allocating.
+    ///
+    /// # Errors
+    ///
+    /// Returns checked regional ownership refusal. The original reference and
+    /// its current value remain unchanged.
     pub fn try_clone(&self) -> Result<Self, MemoryError> {
         Ok(Self {
-            state: Some(
-                self.state
-                    .as_ref()
-                    .ok_or(MemoryError::Closed)?
-                    .try_clone()?,
+            state: std::mem::DropGuard::new(
+                self.state.try_clone()?,
+                retire_synchronized_state::<T>,
             ),
         })
     }
-    #[allow(clippy::expect_used)] // Every live handle retains its initialized root.
     fn state(&self) -> &State<T> {
-        self.state.as_deref().expect("live synchronized reference")
+        &self.state
     }
     /// Retain the current immutable value and its actual version cell.
-    #[allow(clippy::expect_used)]
+    ///
+    /// # Errors
+    ///
+    /// Returns `MemoryError::ConstructionUnbound` if the current value is missing,
+    /// or the checked ownership refusal if its immutable version cannot be
+    /// retained. No value is cloned or fabricated.
     pub fn read_now(&self) -> Result<PreparedPayloadView<T>, MemoryError> {
         let current = self
             .state()
@@ -124,21 +164,8 @@ impl<T: Send + Sync + 'static> PreparedSynchronizedRef<T> {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         current
             .as_ref()
-            .expect("initialized synchronized value")
+            .ok_or(MemoryError::ConstructionUnbound)?
             .try_clone()
-    }
-}
-impl<T: Send + Sync + 'static> Drop for PreparedSynchronizedRef<T> {
-    fn drop(&mut self) {
-        if let Some(lease) = self.state.take().and_then(SharedSlot::into_last) {
-            let value = lease
-                .current
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .take();
-            drop(value);
-            drop(lease);
-        }
     }
 }
 // Context Closed denotes observation termination, not cancellation. Register
@@ -164,8 +191,47 @@ async fn wait_context<E: Send + 'static, F: Future>(
     .await
 }
 impl<T: Send + Sync + 'static> PreparedSynchronizedRef<T> {
+    fn reserve_update<E: Send + 'static>(
+        &self,
+        cleanup: &PreparedCleanupConfig<E>,
+    ) -> Result<UpdateAdmission<T, E>, PreparedSemaphoreError> {
+        let candidate = self
+            .state()
+            .versions
+            .reserve()
+            .map_err(PreparedSemaphoreError::Memory)?;
+        let owner = self.try_clone().map_err(PreparedSemaphoreError::Memory)?;
+        let cleanup = cleanup
+            .reserve_failures()
+            .map_err(PreparedSemaphoreError::Memory)?;
+        let first = self
+            .state()
+            .panics
+            .try_reserve()
+            .map_err(PreparedSemaphoreError::Memory)?;
+        let second = self
+            .state()
+            .panics
+            .try_reserve()
+            .map_err(PreparedSemaphoreError::Memory)?;
+        let acquisition = self.state().gate.acquire(NonZeroUsize::MIN)?;
+        Ok(UpdateAdmission {
+            candidate,
+            owner,
+            cleanup,
+            first,
+            second,
+            acquisition,
+        })
+    }
     /// Admit all update owners before the callback. A refusal returns its
     /// original context, callback and mapper without invoking user code.
+    ///
+    /// # Errors
+    ///
+    /// Returns candidate-version, reference, cleanup, panic-token or semaphore
+    /// admission failure with the original context, callback and error mapper.
+    /// The update callback is not invoked on admission refusal.
     #[allow(clippy::result_large_err, clippy::type_complexity)]
     pub fn admit_update<B, E, F, Fut, M>(
         &self,
@@ -184,30 +250,14 @@ impl<T: Send + Sync + 'static> PreparedSynchronizedRef<T> {
         Fut: Future<Output = Exit<(B, T), E>> + Send + 'static,
         M: Fn(PreparedSemaphoreError) -> E + Send + 'static,
     {
-        let admitted = (|| {
-            let candidate = self
-                .state()
-                .versions
-                .reserve()
-                .map_err(PreparedSemaphoreError::Memory)?;
-            let owner = self.try_clone().map_err(PreparedSemaphoreError::Memory)?;
-            let cleanup = cleanup
-                .reserve_failures()
-                .map_err(PreparedSemaphoreError::Memory)?;
-            let first = self
-                .state()
-                .panics
-                .try_reserve()
-                .map_err(PreparedSemaphoreError::Memory)?;
-            let second = self
-                .state()
-                .panics
-                .try_reserve()
-                .map_err(PreparedSemaphoreError::Memory)?;
-            let acquisition = self.state().gate.acquire(NonZeroUsize::MIN)?;
-            Ok::<_, PreparedSemaphoreError>((candidate, owner, cleanup, first, second, acquisition))
-        })();
-        let (candidate, owner, cleanup, first, second, acquisition) = match admitted {
+        let UpdateAdmission {
+            candidate,
+            owner,
+            cleanup,
+            first,
+            second,
+            acquisition,
+        } = match self.reserve_update(cleanup) {
             Ok(value) => value,
             Err(error) => return Err((error, context, update, map_error)),
         };
@@ -241,16 +291,21 @@ impl<T: Send + Sync + 'static> PreparedSynchronizedRef<T> {
                 // The pinned update is destroyed within this catch before commit or cancellation completes.
                 let outcome = wait_context(&mut context, update(current)).await;
                 match outcome {
-                    None => Exit::Interrupted,
                     Some(Exit::Success((result, next))) => {
                         if context.is_requested() {
-                            drop((result, next));
+                            let mut failures = crate::defect::CleanupUnwinds::new();
+                            failures.capture(|| drop(result));
+                            failures.capture(|| drop(next));
+                            failures.finish();
                             return Exit::Interrupted;
                         }
                         let next = match candidate.publish(next) {
                             Ok(next) => next,
                             Err((_candidate, next)) => {
-                                drop((result, next));
+                                let mut failures = crate::defect::CleanupUnwinds::new();
+                                failures.capture(|| drop(result));
+                                failures.capture(|| drop(next));
+                                failures.finish();
                                 return Exit::Fail(map_error(PreparedSemaphoreError::Memory(
                                     MemoryError::ConstructionAlreadyBound,
                                 )));
@@ -269,80 +324,145 @@ impl<T: Send + Sync + 'static> PreparedSynchronizedRef<T> {
                     }
                     Some(Exit::Fail(error)) => Exit::Fail(error),
                     Some(Exit::Die(defect)) => Exit::Die(defect),
-                    Some(Exit::Interrupted) => Exit::Interrupted,
+                    None | Some(Exit::Interrupted) => Exit::Interrupted,
                     Some(Exit::FinalizationFailed(details)) => Exit::FinalizationFailed(details),
                 }
             })
             .catch_unwind()
             .await;
-            let (primary, spare_first) = match body {
-                Ok(outcome) => (outcome, Some(first)),
-                Err(payload) => (Exit::Die(first.capture(payload)), None),
+            let Some(permit) = permit else {
+                return match body {
+                    Ok(outcome) => outcome,
+                    Err(payload) => Exit::Die(first.capture(payload)),
+                };
             };
-            let Some(mut permit) = permit else {
-                return primary;
+            release_update(permit, body, cleanup, first, second, &map_error)
+        })
+    }
+}
+fn release_update<B, E, M>(
+    mut permit: PreparedSemaphorePermit,
+    body: std::thread::Result<Exit<B, E>>,
+    cleanup: CleanupFailures<E>,
+    first: PreparedPanicReservation,
+    second: PreparedPanicReservation,
+    map_error: &M,
+) -> Exit<B, E>
+where
+    B: Send + 'static,
+    E: Send + 'static,
+    M: Fn(PreparedSemaphoreError) -> E,
+{
+    // A success has not consumed either diagnostic. Its value carries
+    // the second token until release chooses the exact retirement token.
+    let (primary, release_token) = match body {
+        Ok(Exit::Success(value)) => (
+            ReleasePrimary::Success {
+                value,
+                drop_token: second,
+            },
+            first,
+        ),
+        Ok(outcome) => (
+            ReleasePrimary::Other {
+                outcome,
+                spare: Some(second),
+            },
+            first,
+        ),
+        Err(payload) => (
+            ReleasePrimary::Other {
+                outcome: Exit::Die(first.capture(payload)),
+                spare: None,
+            },
+            second,
+        ),
+    };
+    let release = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        permit
+            .release_now()
+            .map(|_| ())
+            .map_err(|error| map_error(PreparedSemaphoreError::Semaphore(error)))
+    }));
+    finish_with_release(primary, release, cleanup, release_token)
+}
+
+enum ReleasePrimary<B, E> {
+    Success {
+        value: B,
+        drop_token: PreparedPanicReservation,
+    },
+    Other {
+        outcome: Exit<B, E>,
+        spare: Option<PreparedPanicReservation>,
+    },
+}
+
+fn finish_with_release<B, E: Send + 'static>(
+    primary: ReleasePrimary<B, E>,
+    release: std::thread::Result<Result<(), E>>,
+    cleanup: CleanupFailures<E>,
+    release_token: PreparedPanicReservation,
+) -> Exit<B, E> {
+    match primary {
+        ReleasePrimary::Success { value, drop_token } => {
+            let (release, drop_token) = match release {
+                Ok(Ok(())) => {
+                    drop(release_token);
+                    return Exit::Success(value);
+                }
+                Ok(Err(error)) => {
+                    drop(drop_token);
+                    (Exit::Fail(error), release_token)
+                }
+                Err(payload) => (Exit::Die(release_token.capture(payload)), drop_token),
             };
-            let (release_token, mut spare_second) = match spare_first {
-                Some(first) => (first, Some(second)),
-                None => (second, None),
-            };
-            let release = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                permit
-                    .release_now()
-                    .map(|_| ())
-                    .map_err(|error| map_error(PreparedSemaphoreError::Semaphore(error)))
-            }));
+            finish_success_with_release(value, release, cleanup, drop_token)
+        }
+        ReleasePrimary::Other { outcome, mut spare } => {
             let release = match release {
                 Ok(Ok(())) => {
                     drop(release_token);
-                    return primary;
+                    return outcome;
                 }
                 Ok(Err(error)) => {
-                    drop(spare_second);
-                    spare_second = Some(release_token);
+                    drop(spare);
+                    spare = Some(release_token);
                     Exit::Fail(error)
                 }
                 Err(payload) => Exit::Die(release_token.capture(payload)),
             };
-            finish_with_release(primary, release, cleanup, spare_second)
-        })
-    }
-}
-#[allow(clippy::unreachable, clippy::expect_used)]
-fn finish_with_release<B, E: Send + 'static>(
-    primary: Exit<B, E>,
-    release: Exit<(), E>,
-    cleanup: CleanupFailures<E>,
-    token: Option<PreparedPanicReservation>,
-) -> Exit<B, E> {
-    match primary {
-        Exit::Success(value) => {
-            let mut accumulator =
-                PreparedCleanupAccumulator::from_reserved(Exit::Success(()), cleanup);
-            accumulator.append_cleanup(release);
-            if std::mem::needs_drop::<B>() {
-                let token = token.expect("preadmitted success-drop diagnostic");
-                if let Err(payload) =
-                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(value)))
-                {
-                    accumulator.append_cleanup(Exit::Die(token.capture(payload)));
-                }
-            } else {
-                drop(value);
-            }
-            match accumulator.finish() {
-                Exit::FinalizationFailed(details) => Exit::FinalizationFailed(details),
-                Exit::Success(()) | Exit::Fail(_) | Exit::Die(_) | Exit::Interrupted => {
-                    unreachable!("failed release creates cleanup details")
-                }
-            }
-        }
-        other
-        @ (Exit::Fail(_) | Exit::Die(_) | Exit::Interrupted | Exit::FinalizationFailed(_)) => {
-            let mut accumulator = PreparedCleanupAccumulator::from_reserved(other, cleanup);
+            // Keep the same unused reservation alive until aggregation finishes.
+            let _spare = spare;
+            let mut accumulator = PreparedCleanupAccumulator::from_reserved(outcome, cleanup);
             accumulator.append_cleanup(release);
             accumulator.finish()
         }
+    }
+}
+
+fn finish_success_with_release<B, E: Send + 'static>(
+    value: B,
+    release: Exit<(), E>,
+    cleanup: CleanupFailures<E>,
+    token: PreparedPanicReservation,
+) -> Exit<B, E> {
+    let mut accumulator = PreparedCleanupAccumulator::from_reserved(Exit::Success(()), cleanup);
+    accumulator.append_cleanup(release);
+    if std::mem::needs_drop::<B>() {
+        if let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(value)))
+        {
+            accumulator.append_cleanup(Exit::Die(token.capture(payload)));
+        }
+    } else {
+        drop(value);
+    }
+    match accumulator.finish() {
+        Exit::FinalizationFailed(details) => Exit::FinalizationFailed(details),
+        Exit::Fail(error) => Exit::Fail(error),
+        Exit::Die(defect) => Exit::Die(defect),
+        Exit::Interrupted => Exit::Interrupted,
+        Exit::Success(()) => Exit::Die(MemoryError::UnsupportedRunContract.into()),
     }
 }
 
@@ -471,12 +591,14 @@ where
             .permit
             .into_inner()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        match permit.as_mut() {
-            Some(permit) => permit
-                .release_now()
-                .map(|_| ())
-                .map_err(|error| (self.map_error)(PreparedSemaphoreError::Semaphore(error))),
-            None => Ok(()),
-        }
+        permit.as_mut().map_or_else(
+            || Ok(()),
+            |permit| {
+                permit
+                    .release_now()
+                    .map(|_| ())
+                    .map_err(|error| (self.map_error)(PreparedSemaphoreError::Semaphore(error)))
+            },
+        )
     }
 }

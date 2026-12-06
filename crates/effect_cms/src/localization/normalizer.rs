@@ -24,7 +24,8 @@ use std::sync::Arc;
 pub type Normalizer = Arc<dyn Fn(&str) -> String + Send + Sync + 'static>;
 
 /// A content-format callback over exact input bytes.
-pub type FormatNormalizer = Arc<dyn Fn(&[u8]) -> crate::commands::InputBytes + Send + Sync + 'static>;
+pub type FormatNormalizer =
+    Arc<dyn Fn(&[u8]) -> crate::commands::InputBytes + Send + Sync + 'static>;
 /// A borrowed content-format callback.
 pub type FormatNormalizerRef<'a> = &'a (dyn Fn(&[u8]) -> crate::commands::InputBytes + Send + Sync);
 
@@ -55,10 +56,10 @@ pub struct ContractLanguageNormalizerOptions {
 /// normalizer means trim only.
 #[must_use]
 pub fn normalized_language(lang: &str, normalize: Option<NormalizerRef<'_>>) -> String {
-    match normalize {
-        Some(normalize) => normalize(lang).trim().to_owned(),
-        None => lang.trim().to_owned(),
-    }
+    normalize.map_or_else(
+        || lang.trim().to_owned(),
+        |normalize| normalize(lang).trim().to_owned(),
+    )
 }
 
 /// Construct the owner's language normalizer.

@@ -1,9 +1,12 @@
+//! Stack markup, configuration, and rendering helpers.
+
 #![allow(non_snake_case)]
 
 use crate::components::{ComponentInfo, shared};
 use maud::{Markup, html};
 use std::collections::BTreeMap;
 
+/// Registry entries identifying the renderers exported by this module.
 pub const COMPONENTS: &[ComponentInfo] = &[
     ComponentInfo {
         family: "unstyled",
@@ -28,17 +31,26 @@ pub const COMPONENTS: &[ComponentInfo] = &[
 ];
 
 #[derive(Clone, Debug, Eq, PartialEq)]
+/// Configuration for rendering stack markup.
 pub struct StackProps {
+    /// Direction used when rendering this component.
     pub direction: &'static str,
+    /// Spacing token between adjacent children.
     pub gap: &'static str,
+    /// Alignment token for content within the available space.
     pub align: &'static str,
+    /// Distribution token for children along the layout axis.
     pub justify: &'static str,
+    /// Whether children may wrap onto another line.
     pub wrap: bool,
+    /// Additional CSS classes merged into the rendered element's class list.
     pub class: String,
+    /// Additional named HTML attributes available to the renderer.
     pub attributes: BTreeMap<String, String>,
 }
 
 impl Default for StackProps {
+    /// Creates the initial property values with `direction = shared::STACK_VERTICAL`, `gap = shared::SIZE_MD`, `align = shared::STACK_ALIGN_STRETCH`, `justify = shared::STACK_JUSTIFY_START`, `wrap = false`.
     fn default() -> Self {
         Self {
             direction: shared::STACK_VERTICAL,
@@ -54,59 +66,65 @@ impl Default for StackProps {
 
 impl StackProps {
     #[must_use]
-    pub fn with_direction(mut self, direction: &'static str) -> Self {
+    /// Sets `direction` and returns the updated properties.
+    pub const fn with_direction(mut self, direction: &'static str) -> Self {
         self.direction = direction;
         self
     }
 
     #[must_use]
-    pub fn with_gap(mut self, gap: &'static str) -> Self {
+    /// Sets `gap` and returns the updated properties. Spacing token between adjacent children.
+    pub const fn with_gap(mut self, gap: &'static str) -> Self {
         self.gap = gap;
         self
     }
 
     #[must_use]
-    pub fn with_align(mut self, align: &'static str) -> Self {
+    /// Sets `align` and returns the updated properties. Alignment token for content within the available space.
+    pub const fn with_align(mut self, align: &'static str) -> Self {
         self.align = align;
         self
     }
 
     #[must_use]
-    pub fn with_justify(mut self, justify: &'static str) -> Self {
+    /// Sets `justify` and returns the updated properties. Distribution token for children along the layout axis.
+    pub const fn with_justify(mut self, justify: &'static str) -> Self {
         self.justify = justify;
         self
     }
 
     #[must_use]
+    /// Sets `wrap` and returns the updated properties. Whether children may wrap onto another line.
     pub const fn with_wrap(mut self, wrap: bool) -> Self {
         self.wrap = wrap;
         self
     }
 
     #[must_use]
+    /// Sets `class` and returns the updated properties. Additional CSS classes merged into the rendered element's class list.
     pub fn with_class(mut self, class: impl Into<String>) -> Self {
         self.class = class.into();
         self
     }
 
     #[must_use]
+    /// Adds or replaces one named attribute and returns the updated properties.
     pub fn with_attribute(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
         self.attributes.insert(name.into(), value.into());
         self
     }
 
     #[must_use]
+    /// Computes classes from `direction`, `gap`, `align`, `justify`, `wrap`.
     pub fn build_classes(&self) -> String {
         let direction_class = match self.direction {
             shared::STACK_HORIZONTAL => "flex-row",
-            shared::STACK_VERTICAL => "flex-col",
             _ => "flex-col",
         };
         let gap_class = match self.gap {
             "none" => "gap-0",
             shared::SIZE_XS => "gap-1",
             shared::SIZE_SM => "gap-2",
-            shared::SIZE_MD => "gap-4",
             shared::SIZE_LG => "gap-6",
             shared::SIZE_XL => "gap-8",
             _ => "gap-4",
@@ -115,7 +133,6 @@ impl StackProps {
             shared::STACK_ALIGN_START => "items-start",
             shared::STACK_ALIGN_CENTER => "items-center",
             shared::STACK_ALIGN_END => "items-end",
-            shared::STACK_ALIGN_STRETCH => "items-stretch",
             _ => "items-stretch",
         };
         let justify_class = match self.justify {
@@ -139,13 +156,16 @@ impl StackProps {
     }
 
     #[must_use]
+    /// Builds attributes from component configuration and supplied attribute values.
     pub fn build_attributes(&self) -> BTreeMap<String, String> {
         self.attributes.clone()
     }
 }
 
 #[must_use]
-pub fn Stack(props: &StackProps, children: Markup) -> Markup {
+/// Renders stack markup. Emits client-side event bindings for its controls.
+pub fn Stack(props: &StackProps, children: impl std::borrow::Borrow<Markup>) -> Markup {
+    let children: &Markup = children.borrow();
     let attrs = props.build_attributes();
     html! {
         div
@@ -163,6 +183,7 @@ pub fn Stack(props: &StackProps, children: Markup) -> Markup {
 }
 
 #[must_use]
+/// Renders vstack markup.
 pub fn VStack(
     gap: &'static str,
     align: &'static str,
@@ -181,6 +202,7 @@ pub fn VStack(
 }
 
 #[must_use]
+/// Renders hstack markup.
 pub fn HStack(
     gap: &'static str,
     align: &'static str,
@@ -199,6 +221,7 @@ pub fn HStack(
 }
 
 #[must_use]
+/// Renders spacer markup.
 pub fn Spacer() -> Markup {
     html! {
         div class="flex-1" {}
@@ -206,14 +229,17 @@ pub fn Spacer() -> Markup {
 }
 
 #[cfg(test)]
+/// Rendering and property contract checks for this module.
 mod tests {
     use super::*;
 
+    /// Supported directions exercised by the rendering contract checks.
     const DIRECTIONS: &[(&str, &str)] = &[
         (shared::STACK_VERTICAL, "flex-col"),
         (shared::STACK_HORIZONTAL, "flex-row"),
         ("unknown", "flex-col"),
     ];
+    /// Supported gaps exercised by the rendering contract checks.
     const GAPS: &[(&str, &str)] = &[
         ("none", "gap-0"),
         (shared::SIZE_XS, "gap-1"),
@@ -223,6 +249,7 @@ mod tests {
         (shared::SIZE_XL, "gap-8"),
         ("unknown", "gap-4"),
     ];
+    /// Supported aligns exercised by the rendering contract checks.
     const ALIGNS: &[(&str, &str)] = &[
         (shared::STACK_ALIGN_START, "items-start"),
         (shared::STACK_ALIGN_CENTER, "items-center"),
@@ -230,6 +257,7 @@ mod tests {
         (shared::STACK_ALIGN_STRETCH, "items-stretch"),
         ("unknown", "items-stretch"),
     ];
+    /// Supported justifies exercised by the rendering contract checks.
     const JUSTIFIES: &[(&str, &str)] = &[
         (shared::STACK_JUSTIFY_START, "justify-start"),
         (shared::STACK_JUSTIFY_CENTER, "justify-center"),
@@ -241,6 +269,7 @@ mod tests {
     ];
 
     #[test]
+    /// Verifies default props match go defaults.
     fn default_props_match_go_defaults() {
         let props = StackProps::default();
         assert_eq!(props.direction, shared::STACK_VERTICAL);
@@ -251,6 +280,7 @@ mod tests {
     }
 
     #[test]
+    /// Verifies build classes covers all direction gap align justify wrap combinations.
     fn build_classes_covers_all_direction_gap_align_justify_wrap_combinations() {
         for &(direction, direction_class) in DIRECTIONS {
             for &(gap, gap_class) in GAPS {
@@ -281,6 +311,7 @@ mod tests {
     }
 
     #[test]
+    /// Verifies build attributes returns custom attributes.
     fn build_attributes_returns_custom_attributes() {
         let attrs = StackProps::default()
             .with_attribute("data-on:click", "$open = true")
@@ -295,6 +326,7 @@ mod tests {
     }
 
     #[test]
+    /// Verifies stack renders actual html attributes children and escaping.
     fn stack_renders_actual_html_attributes_children_and_escaping() {
         let html = Stack(
             &StackProps::default()
@@ -315,6 +347,7 @@ mod tests {
     }
 
     #[test]
+    /// Verifies convenience stacks and spacer render expected html.
     fn convenience_stacks_and_spacer_render_expected_html() {
         let vstack = VStack(
             shared::SIZE_SM,

@@ -96,9 +96,9 @@ pub struct NdjsonDecodeFailure {
 /// A JSON encoding or line-framing failure while writing NDJSON.
 pub enum NdjsonEncodeError {
     /// JSON parsing or encoding failed. Retains the `serde_json::Error` detail.
-    Json(serde_json::Error),
+    Json(#[doc = "Original typed encoding, schema, or storage cause retained for this failure."] serde_json::Error),
     /// The input does not satisfy the selected framing rules. Retains the `NdjsonError` detail.
-    Framing(NdjsonError),
+    Framing(#[doc = "Original typed encoding, schema, or storage cause retained for this failure."] NdjsonError),
 }
 
 impl std::fmt::Display for NdjsonEncodeError {
@@ -136,6 +136,9 @@ impl std::error::Error for NdjsonEncodeError {
 ///
 /// # Returns
 /// Type: `Result<Vec<u8>, NdjsonEncodeError>`.
+///
+/// # Errors
+/// Returns a JSON encoding error or a line-length/arithmetic policy error.
 pub fn encode_ndjson(
     value: &JsonValue,
     policy: NdjsonPolicy,
@@ -150,10 +153,11 @@ pub fn encode_ndjson(
         value.serialize(serde_stacker::Serializer::new(&mut serializer))
     };
     if let Err(error) = result {
-        return match writer.exceeded {
-            Some(error) => Err(NdjsonEncodeError::Framing(error)),
-            None => Err(NdjsonEncodeError::Json(error)),
-        };
+        return writer
+            .exceeded
+            .map_or(Err(NdjsonEncodeError::Json(error)), |error| {
+                Err(NdjsonEncodeError::Framing(error))
+            });
     }
     writer.bytes.push(b'\n');
     Ok(writer.bytes)
@@ -161,8 +165,11 @@ pub fn encode_ndjson(
 
 /// Typed bounded json writer used by encoding ndjson.
 struct BoundedJsonWriter {
+    /// Encoded JSON bytes accumulated before the terminating newline is appended.
     bytes: Vec<u8>,
+    /// Maximum permitted JSON record bytes, excluding its line terminator.
     maximum: usize,
+    /// First framing or length failure retained across the serializer’s I/O error boundary.
     exceeded: Option<NdjsonError>,
 }
 
@@ -208,11 +215,12 @@ impl Write for BoundedJsonWriter {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PreparedNdjsonError {
     /// Original NDJSON framing rejection.
-    Framing(NdjsonError),
+    Framing(#[doc = "Original typed encoding, schema, or storage cause retained for this failure."] NdjsonError),
     /// Actual prepared storage refusal.
-    Memory(crate::memory::MemoryError),
+    Memory(#[doc = "Original typed encoding, schema, or storage cause retained for this failure."] crate::memory::MemoryError),
 }
 impl std::fmt::Display for PreparedNdjsonError {
+    /// Format the retained encoding or physical-memory failure through its typed representation.
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Framing(error) => error.fmt(f),
@@ -221,6 +229,7 @@ impl std::fmt::Display for PreparedNdjsonError {
     }
 }
 impl std::error::Error for PreparedNdjsonError {
+    /// Borrow the original typed encoding or storage cause for chained diagnostics.
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Framing(error) => Some(error),
@@ -237,55 +246,76 @@ pub struct PreparedNdjsonDecodeFailure {
     /// Exact framing or physical failure.
     pub error: PreparedNdjsonError,
 }
+/// Common line-buffer operations used by ordinary and prepared NDJSON framing.
 trait LinePayload {
+    /// Return the initialized payload byte count without consuming its retained backing.
     fn len(&self) -> usize;
+    /// Borrow the final byte for CRLF and truncated-line policy checks.
     fn last(&self) -> Option<u8>;
+    /// Remove the final byte when an accepted CRLF terminator includes a carriage return.
     fn pop(&mut self);
+    /// Append the next payload bytes, preserving prepared-backing refusal before publication.
     fn append(&mut self, input: &[u8]) -> Result<(), crate::memory::MemoryError>;
 }
 impl LinePayload for Vec<u8> {
+    /// Return the initialized payload byte count without consuming its retained backing.
     fn len(&self) -> usize {
-        Vec::len(self)
+        Self::len(self)
     }
+    /// Borrow the final byte for CRLF and truncated-line policy checks.
     fn last(&self) -> Option<u8> {
         self.as_slice().last().copied()
     }
+    /// Remove the final byte when an accepted CRLF terminator includes a carriage return.
     fn pop(&mut self) {
-        let _ = Vec::pop(self);
+        let _ = Self::pop(self);
     }
+    /// Append the next payload bytes, preserving prepared-backing refusal before publication.
     fn append(&mut self, input: &[u8]) -> Result<(), crate::memory::MemoryError> {
         self.extend_from_slice(input);
         Ok(())
     }
 }
 impl LinePayload for super::PreparedBytes {
+    /// Return the initialized payload byte count without consuming its retained backing.
     fn len(&self) -> usize {
         self.as_slice().len()
     }
+    /// Borrow the final byte for CRLF and truncated-line policy checks.
     fn last(&self) -> Option<u8> {
         self.as_slice().last().copied()
     }
+    /// Remove the final byte when an accepted CRLF terminator includes a carriage return.
     fn pop(&mut self) {
         if let Some(buffer) = self.buffer_mut() {
             buffer.truncate(buffer.len().saturating_sub(1));
         }
     }
+    /// Append the next payload bytes, preserving prepared-backing refusal before publication.
     fn append(&mut self, input: &[u8]) -> Result<(), crate::memory::MemoryError> {
         self.buffer_mut()
             .ok_or(crate::memory::MemoryError::NoSlot)?
             .extend_from_slice(input)
     }
 }
+/// Destination admitting unfinished line backing and taking ownership of completed payloads.
 trait LineOutput<P: LinePayload> {
+    /// Admit and return an empty payload before the decoder copies input into it.
     fn begin(&mut self) -> Result<P, crate::memory::MemoryError>;
+    /// Transfer one completed payload into the output collection, preserving any collection admission failure.
     fn complete(&mut self, payload: P) -> Result<(), crate::memory::MemoryError>;
 }
+/// Shared incremental line-framing state with explicit newline policy and permanent failure poisoning.
 struct NdjsonCore<P> {
+    /// Explicit newline, blank-line, final-line, and length policy selected for this decoder.
     policy: NdjsonPolicy,
+    /// Partially assembled record retained until a delimiter, completion, or terminal error.
     pending: Option<P>,
+    /// First terminal error preventing the decoder from consuming further input.
     poisoned: Option<PreparedNdjsonError>,
 }
 impl<P: LinePayload> NdjsonCore<P> {
+    /// Initialize an empty decoder with the caller-selected line-framing policy.
     const fn new(policy: NdjsonPolicy) -> Self {
         Self {
             policy,
@@ -293,11 +323,13 @@ impl<P: LinePayload> NdjsonCore<P> {
             poisoned: None,
         }
     }
+    /// Poison the decoder with its first error and release its unfinished line backing.
     fn fail<T>(&mut self, error: PreparedNdjsonError) -> Result<T, PreparedNdjsonError> {
         self.poisoned = Some(error);
         self.pending = None;
         Err(error)
     }
+    /// Check line-length arithmetic and policy limits before admitting or extending the pending payload.
     fn extend(
         &mut self,
         input: &[u8],
@@ -336,6 +368,7 @@ impl<P: LinePayload> NdjsonCore<P> {
         }
         Ok(())
     }
+    /// Split the input at line feeds, apply CRLF and blank-line policy, and preserve completed lines if a later segment fails.
     fn push(
         &mut self,
         input: &[u8],
@@ -395,6 +428,7 @@ impl<P: LinePayload> NdjsonCore<P> {
         }
         Ok(())
     }
+    /// Validate the final partial line against newline, carriage-return, and length policies before returning its payload.
     fn finish(mut self) -> Result<Option<P>, PreparedNdjsonError> {
         if let Some(error) = self.poisoned {
             return Err(error);
@@ -420,13 +454,17 @@ impl<P: LinePayload> NdjsonCore<P> {
         Ok(self.pending.take())
     }
 }
+/// Ordinary owned-byte destination collecting completed NDJSON records.
 struct OrdinaryLines {
+    /// Owned completed records preserved even if a later record in the same input fails.
     complete: Vec<Vec<u8>>,
 }
 impl LineOutput<Vec<u8>> for OrdinaryLines {
+    /// Admit and return an empty payload before the decoder copies input into it.
     fn begin(&mut self) -> Result<Vec<u8>, crate::memory::MemoryError> {
         Ok(Vec::new())
     }
+    /// Transfer one completed payload into the output collection, preserving any collection admission failure.
     fn complete(&mut self, value: Vec<u8>) -> Result<(), crate::memory::MemoryError> {
         self.complete.push(value);
         Ok(())
@@ -434,6 +472,7 @@ impl LineOutput<Vec<u8>> for OrdinaryLines {
 }
 /// Incremental line framing using ordinary owned bytes.
 pub struct NdjsonDecoder {
+    /// Incremental framing state shared between ordinary and prepared payload representations.
     core: NdjsonCore<Vec<u8>>,
 }
 impl NdjsonDecoder {
@@ -445,6 +484,9 @@ impl NdjsonDecoder {
         }
     }
     /// Consume a chunk, retaining completed lines on failure.
+    ///
+    /// # Errors
+    /// Returns a framing failure with all lines completed before the invalid input.
     pub fn push(&mut self, input: &[u8]) -> Result<Vec<Vec<u8>>, NdjsonDecodeFailure> {
         let mut output = OrdinaryLines {
             complete: Vec::new(),
@@ -461,6 +503,9 @@ impl NdjsonDecoder {
         }
     }
     /// Finish a byte stream using the configured final-line policy.
+    ///
+    /// # Errors
+    /// Returns the recorded framing error or an error for an unfinished final line under the selected policy.
     pub fn finish(self) -> Result<Option<Vec<u8>>, NdjsonError> {
         self.core.finish().map_err(|error| match error {
             PreparedNdjsonError::Framing(error) => error,
@@ -468,14 +513,19 @@ impl NdjsonDecoder {
         })
     }
 }
+/// Prepared destination admitting payload buffers and retaining completed records in a bounded array.
 struct PreparedLines<'a> {
+    /// Prepared byte-buffer pool checked out before copying the next record.
     pool: &'a super::PreparedBytePool,
+    /// Owned completed records preserved even if a later record in the same input fails.
     complete: &'a mut crate::PreparedJsonArray<super::PreparedBytes>,
 }
 impl LineOutput<super::PreparedBytes> for PreparedLines<'_> {
+    /// Admit and return an empty payload before the decoder copies input into it.
     fn begin(&mut self) -> Result<super::PreparedBytes, crate::memory::MemoryError> {
         self.pool.checkout()
     }
+    /// Transfer one completed payload into the output collection, preserving any collection admission failure.
     fn complete(&mut self, value: super::PreparedBytes) -> Result<(), crate::memory::MemoryError> {
         self.complete
             .push(value)
@@ -490,11 +540,16 @@ impl LineOutput<super::PreparedBytes> for PreparedLines<'_> {
 /// returns [`NdjsonError::LengthOverflow`]. Completed-result array storage
 /// is admitted separately from the live payload cells.
 pub struct PreparedNdjsonDecoder {
+    /// Incremental framing state shared between ordinary and prepared payload representations.
     core: NdjsonCore<super::PreparedBytes>,
+    /// Prepared byte-buffer pool checked out before copying the next record.
     pool: super::PreparedBytePool,
 }
 impl PreparedNdjsonDecoder {
     /// Retain an existing prepared payload pool.
+    ///
+    /// # Errors
+    /// Returns a memory error if the supplied byte-pool owner cannot be retained.
     pub fn prepare(
         policy: NdjsonPolicy,
         pool: &super::PreparedBytePool,
@@ -505,6 +560,9 @@ impl PreparedNdjsonDecoder {
         })
     }
     /// Admit result storage first; a mid-chunk physical refusal poisons the decoder.
+    ///
+    /// # Errors
+    /// Returns a framing or backing admission failure, retaining completed lines when output admission succeeded.
     pub fn push(
         &mut self,
         input: &[u8],
@@ -535,6 +593,9 @@ impl PreparedNdjsonDecoder {
         }
     }
     /// Finish and transfer an allowed final unterminated line.
+    ///
+    /// # Errors
+    /// Returns a recorded framing/backing error or a final-line policy error.
     pub fn finish(self) -> Result<Option<super::PreparedBytes>, PreparedNdjsonError> {
         self.core.finish()
     }
@@ -544,13 +605,14 @@ impl PreparedNdjsonDecoder {
 #[derive(Debug)]
 pub enum PreparedNdjsonEncodeError {
     /// Line-length or arithmetic rejection.
-    Framing(NdjsonError),
+    Framing(#[doc = "Original typed encoding, schema, or storage cause retained for this failure."] NdjsonError),
     /// Actual prepared-memory refusal.
-    Memory(crate::memory::MemoryError),
+    Memory(#[doc = "Original typed encoding, schema, or storage cause retained for this failure."] crate::memory::MemoryError),
     /// Other prepared writer or representation failure.
-    Schema(crate::SchemaIssue),
+    Schema(#[doc = "Original typed encoding, schema, or storage cause retained for this failure."] crate::SchemaIssue),
 }
 impl std::fmt::Display for PreparedNdjsonEncodeError {
+    /// Format the retained encoding or physical-memory failure through its typed representation.
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Framing(error) => error.fmt(f),
@@ -560,6 +622,7 @@ impl std::fmt::Display for PreparedNdjsonEncodeError {
     }
 }
 impl std::error::Error for PreparedNdjsonEncodeError {
+    /// Borrow the original typed encoding or storage cause for chained diagnostics.
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Framing(error) => Some(error),
@@ -568,6 +631,7 @@ impl std::error::Error for PreparedNdjsonEncodeError {
         }
     }
 }
+/// Map bounded JSON-writing failure into the prepared NDJSON encoding error family.
 fn prepared_encode_issue(issue: crate::SchemaIssue) -> PreparedNdjsonEncodeError {
     if let crate::SchemaIssueKind::Memory(error) = issue.kind() {
         PreparedNdjsonEncodeError::Memory(*error)
@@ -577,6 +641,9 @@ fn prepared_encode_issue(issue: crate::SchemaIssue) -> PreparedNdjsonEncodeError
 }
 /// Append a managed JSON record and LF to a fixed buffer transactionally.
 /// The writer's actual chunking determines the observed lower bound on a line-size failure.
+///
+/// # Errors
+/// Returns a writer/backing admission error, JSON encoding error, or line-length/arithmetic policy error.
 pub fn encode_prepared_ndjson_into(
     value: &crate::SharedPreparedJsonValue,
     output: &mut crate::memory::Buffer<'_>,
@@ -599,11 +666,13 @@ pub fn encode_prepared_ndjson_into(
         ) && let Some(attempted) = writer.byte_limit_attempt()
         {
             return Err(PreparedNdjsonEncodeError::Framing(match attempted {
-                Some(observed_at_least) => NdjsonError::LineTooLong {
-                    maximum: policy.maximum_line.get(),
-                    observed_at_least,
-                },
-                None => NdjsonError::LengthOverflow,
+                crate::schema::ByteLimitAttempt::Overflow => NdjsonError::LengthOverflow,
+                crate::schema::ByteLimitAttempt::Exceeded(observed_at_least) => {
+                    NdjsonError::LineTooLong {
+                        maximum: policy.maximum_line.get(),
+                        observed_at_least,
+                    }
+                }
             }));
         }
         return Err(prepared_encode_issue(issue));

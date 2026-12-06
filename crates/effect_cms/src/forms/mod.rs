@@ -55,13 +55,22 @@
 //! `relation_form` are genuine child owners with their own vocabulary, rules and
 //! rendering consumers. This module is the owner's deliberate public surface.
 
+/// The consumer-facing draft render state and slug target resolution.
 mod draft;
+/// Localized tabs: the localized form-tab contract, its builder surface and the
+/// authoring/media helper state.
 mod localized_tabs;
+/// The W5 form mode decision and the form/submit action filters.
 mod mode;
+/// The form page source, frame resolution and page assembly.
 mod page;
+/// Prepared merged query, URL-encoded, and multipart fields.
 mod prepared_input;
+/// Relation form state: the typed relation editor contract and its rendering.
 mod relation_form;
+/// Form section, field and page view models and their validation attachment.
 mod sections;
+/// The W5 form page service and localized form status.
 mod service;
 
 pub use self::draft::{
@@ -72,9 +81,8 @@ pub use self::draft::{
 };
 pub use self::localized_tabs::{
     LOCALIZED_TAB_LABEL_LANGUAGE_NAME, LOCALIZED_TAB_LABEL_TRANSLATED,
-    LOCALIZED_TAB_LABEL_TRANSLATED_WITH_LANGUAGE_NAME,
-    LOCALIZED_TRANSLATION_WIDGET_KEY_FIELD_NAME, LocalizedAuthoringSignals,
-    LocalizedContentTabSetOptions, LocalizedContentTabsOptions,
+    LOCALIZED_TAB_LABEL_TRANSLATED_WITH_LANGUAGE_NAME, LOCALIZED_TRANSLATION_WIDGET_KEY_FIELD_NAME,
+    LocalizedAuthoringSignals, LocalizedContentTabSetOptions, LocalizedContentTabsOptions,
     LocalizedFormatOption, LocalizedFormatOptionDefinition, LocalizedFormatSelectConfig,
     LocalizedFormatSelectProps, LocalizedFormatSelectVM, LocalizedLanguageNameFunc,
     LocalizedMediaToolsOptions, LocalizedMediaToolsProps, LocalizedTab, LocalizedTabLabelMode,
@@ -83,36 +91,32 @@ pub use self::localized_tabs::{
     LocalizedTabsPropsOptions, LocalizedTabsRuntime, LocalizedTextAreaPanelVM,
     LocalizedTextTabSetOptions, LocalizedTextTabsOptions, MEDIA_SHORTCODE_TOOLBAR_HELP_KEY,
     build_localized_content_description_tab_set, build_localized_content_description_tabs,
-    build_localized_content_tab_set, build_localized_content_tabs,
-    build_localized_text_tab_set, build_localized_text_tabs, language_name_tab_label,
-    localized_authoring_form_attributes, localized_authoring_form_attributes_for_widgets,
-    localized_authoring_signals_for_widget, localized_editor_text_area_class,
-    localized_field_attributes, localized_field_id_func, localized_field_name_func,
-    localized_field_signal_name, localized_form_error_alert, localized_form_error_alert_class,
-    localized_format_attributes, localized_format_options, localized_format_select,
-    localized_format_signal_name, localized_has_content_signal_name,
+    build_localized_content_tab_set, build_localized_content_tabs, build_localized_text_tab_set,
+    build_localized_text_tabs, language_name_tab_label, localized_authoring_form_attributes,
+    localized_authoring_form_attributes_for_widgets, localized_authoring_signals_for_widget,
+    localized_editor_text_area_class, localized_field_attributes, localized_field_id_func,
+    localized_field_name_func, localized_field_signal_name, localized_form_error_alert,
+    localized_form_error_alert_class, localized_format_attributes, localized_format_options,
+    localized_format_select, localized_format_signal_name, localized_has_content_signal_name,
     localized_live_submit_alerts, localized_live_submit_blocked_alert,
     localized_live_submit_error_alert, localized_media_insert_helper, localized_media_open_url,
-    localized_normalize_language, localized_submit_control_attributes,
-    localized_tab_error_message, localized_tabs, localized_tabs_has_media_tools,
-    localized_text_area_panel, new_default_localized_tabs_authoring_config,
-    new_default_localized_tabs_media_tools_config, new_localized_format_select_helper,
-    new_localized_media_tools_props, new_localized_tabs_authoring_props,
-    new_localized_tabs_props, normalize_localized_signal_part,
-    set_localized_authoring_availability, translated_language_name_tab_label,
-    translated_tab_label,
+    localized_normalize_language, localized_submit_control_attributes, localized_tab_error_message,
+    localized_tabs, localized_tabs_has_media_tools, localized_text_area_panel,
+    new_default_localized_tabs_authoring_config, new_default_localized_tabs_media_tools_config,
+    new_localized_format_select_helper, new_localized_media_tools_props,
+    new_localized_tabs_authoring_props, new_localized_tabs_props, normalize_localized_signal_part,
+    set_localized_authoring_availability, translated_language_name_tab_label, translated_tab_label,
 };
 pub use self::mode::{
     Action, ModeDecision, decide_mode, filter_form_actions, filter_submit_actions, hidden_action,
 };
-pub use self::prepared_input::{MergedFormCapacity, PreparedMergedForm, PreparedMergedForms};
-pub use crate::form_media::{InitializeForm, MergedFormPolicy};
 pub use self::page::{
     EditPageFunc, FormPageBinding, FormPageSource, NewPageFunc, PageFunc, RehydratePageFunc,
     ResourceFormFrame, bind_form_page_source, build_resource_form_page,
     resolve_resource_form_frame, resolve_resource_form_frame_with_validation,
     resource_form_frame_validation,
 };
+pub use self::prepared_input::{MergedFormCapacity, PreparedMergedForm, PreparedMergedForms};
 pub use self::relation_form::{
     RelationFormActionInput, RelationFormError, RelationFormInput, RelationFormIssue,
     RelationFormLabels, RelationFormRow, RelationFormState, RelationRejectedSelectionDraft,
@@ -129,6 +133,7 @@ pub use self::service::{
     FormPageError, FormPageValidator, Options, ResourceModeTitleResolver, Service,
     localized_form_status, new_service,
 };
+pub use crate::form_media::{InitializeForm, MergedFormPolicy};
 
 /// Compile-time witness that the owner keeps its required effect/callback shapes.
 ///
@@ -155,9 +160,5 @@ const _: fn() = || {
             &crate::definitions::ResourceKind,
         ) -> effect::Effect<ResourceFormPageVM, FormPageError<E>, R> = Service::edit_page;
     }
-    witness::<
-        crate::validation::BackgroundValidationTranslation,
-        (),
-        (),
-    >();
+    witness::<crate::validation::BackgroundValidationTranslation, (), ()>();
 };

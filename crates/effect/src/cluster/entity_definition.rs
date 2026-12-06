@@ -5,10 +5,7 @@ use super::{
 };
 use crate::rpc::RpcEnvelopePolicy;
 use crate::{Effect, Scope};
-use crate::{
-    effect, effect_map, effect_map_error, effect_provide_some, effect_sync,
-    service,
-};
+use crate::{effect, effect_map, effect_map_error, effect_provide_some, effect_sync, service};
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
@@ -50,7 +47,7 @@ impl<S: Send + Sync + 'static, E: Send + 'static, R: Send + Sync + 'static>
     }
     /// Borrow the explicit stable type identity used by the catalog and dispatcher.
     #[must_use]
-    pub fn entity_type(&self) -> &ClusterEntityType {
+    pub const fn entity_type(&self) -> &ClusterEntityType {
         &self.entity_type
     }
     /// Acquire under the supplied scope, then register handlers which retain the resulting state.
@@ -122,6 +119,9 @@ impl<E: Send + 'static, R: Send + Sync + 'static> ClusterDefinition<E, R> {
         }
     }
     /// Register a typed resource-aware entity without executing its plan.
+    ///
+    /// # Errors
+    /// Returns `ClusterDefinitionError::Duplicate` if the entity type is already registered.
     pub fn register<S: Send + Sync + 'static>(
         &mut self,
         definition: EntityDefinition<S, E, R>,
@@ -138,6 +138,9 @@ impl<E: Send + 'static, R: Send + Sync + 'static> ClusterDefinition<E, R> {
     }
     /// Register an existing dispatcher as an explicitly identified entity catalog entry.
     /// Its own addressed acceptance and handler conflict checks remain authoritative.
+    ///
+    /// # Errors
+    /// Returns `ClusterDefinitionError::Duplicate` if the entity type is already registered.
     pub fn register_dispatcher(
         &mut self,
         identity: ClusterEntityType,
@@ -159,6 +162,9 @@ impl<E: Send + 'static, R: Send + Sync + 'static> ClusterDefinition<E, R> {
         Ok(())
     }
     /// Finish checked assembly without acquiring resources or dispatching messages.
+    ///
+    /// # Errors
+    /// Returns `ClusterDefinitionError::Empty` if no entity definitions are registered.
     pub fn finish(self) -> Result<Self, ClusterDefinitionError> {
         if self.entities.is_empty() {
             Err(ClusterDefinitionError::Empty)
@@ -172,18 +178,19 @@ impl<E: Send + 'static, R: Send + Sync + 'static> ClusterDefinition<E, R> {
         scope: Scope<E>,
         owner: ClusterOwner,
     ) -> Effect<EntityDispatcher<R>, EntityDefinitionError<E>, R> {
-        match self.entities.get(&owner.address.entity_type) {
-            Some(activate) => activate(scope, owner, self.policy),
-            None => {
-                crate::effect_fail! { error: EntityDefinitionError::UnknownEntity, }
-            }
-        }
+        self.entities.get(&owner.address.entity_type).map_or_else(
+            || crate::effect_fail! { error: EntityDefinitionError::UnknownEntity, },
+            |activate| activate(scope, owner, self.policy),
+        )
     }
 }
 /// A catalog accepts resource definitions or explicitly paired legacy registrations.
 /// Implementations are sealed to retain the same dispatch/runtime boundary.
 pub trait ClusterEntry<E: Send + 'static, R: Send + Sync + 'static>: entry_sealed::Sealed {
     /// Register without execution, retaining typed resource/registration validation.
+    ///
+    /// # Errors
+    /// Returns the selected catalog assembly failure; already checked catalogs are accepted unchanged.
     fn register_in(
         self,
         catalog: &mut ClusterDefinition<E, R>,
@@ -277,7 +284,7 @@ where
             let __dsl_program = effect_map_error! { program: crate::effect! { wall_now; }, map: EntityActivationError::Clock, };
             effect! {
             let owner = owner.clone(); let now = __dsl_program.clone()?; {
-                let owner = owner.clone();
+                let owner = owner;
                 let inspect_owner = owner.clone();
                 {
                     let __dsl_program = effect_map_error! {
@@ -286,8 +293,8 @@ where
                     let inspect_owner = inspect_owner.clone(); let store = __dsl_program.clone()?; {
                         effect_provide_some! {
                             program: store
-                            .inspect_activation(inspect_owner.address.clone()), project: |_: &R| (), }
-                    }? } }, map: EntityActivationError::Store, }; let owner = owner.clone(); effect! {
+                            .inspect_activation(inspect_owner.address), project: |_: &R| (), }
+                    }? } }, map: EntityActivationError::Store, }; effect! {
                         let __dsl_program = __dsl_program.clone(); let owner = owner.clone(); let status = __dsl_program?; {
                             crate::effect_from_result! { once; result: if status.is_some_and(|status| {
                                     status.phase == super::ActivationPhase::Active
@@ -306,20 +313,26 @@ where
     pub fn execute(
         &self,
         address: super::ClusterAddress,
-        request: Arc<[u8]>,
+        request: crate::memory::BufferView<'static>,
     ) -> EntityActivationEffect<super::SavedReply, std::convert::Infallible, R> {
         use super::ClusterExecutor;
         if address != self.owner.address {
             return crate::effect_fail! { error: EntityActivationError::AddressMismatch, };
         }
         let dispatcher = self.dispatcher.clone();
+        let request = std::sync::Mutex::new(Some(request));
+        let request = crate::effect_try_sync! {
+            body: move || request.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take().ok_or(EntityActivationError::Dispatch(super::EntityDispatchError::InputConsumed)),
+            on_error: std::convert::identity,
+        };
         {
             let __dsl_program = self.validate();
             effect! {
                 let __dsl_program = __dsl_program.clone(); let address = address.clone(); let dispatcher = dispatcher.clone(); let request = request.clone(); let () = __dsl_program?; {
+                let request = request.clone()?;
                 effect_map_error! {
                     program: dispatcher
-                    .execute(address.clone(), Arc::clone(&request)), map: EntityActivationError::Dispatch, }
+                    .execute(address.clone(), request), map: EntityActivationError::Dispatch, }
             }? }
         }
     }
@@ -343,7 +356,7 @@ where
             let live_owner = live_owner.clone(); let dispatcher = __dsl_program.clone()?; {
                 let active = ActivatedEntity {
                     dispatcher,
-                    owner: live_owner.clone(),
+                    owner: live_owner,
                 };
                 let result = active.clone();
                 effect_map! { program: active.validate(), map: move |()| result.clone(), }
@@ -368,7 +381,7 @@ where
             let live_owner = live_owner.clone(); let dispatcher = __dsl_program.clone()?; {
                 let active = ActivatedEntity {
                     dispatcher,
-                    owner: live_owner.clone(),
+                    owner: live_owner,
                 };
                 let result = active.clone();
                 effect_map! { program: active.validate(), map: move |()| result.clone(), }
@@ -390,7 +403,7 @@ where
     fn execute(
         &self,
         address: super::ClusterAddress,
-        request: Arc<[u8]>,
+        request: crate::memory::BufferView<'static>,
     ) -> Effect<super::SavedReply, Self::Error, R> {
         self.execute(address, request)
     }

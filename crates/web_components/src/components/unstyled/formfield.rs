@@ -1,9 +1,12 @@
+//! Formfield markup, configuration, and rendering helpers.
+
 #![allow(non_snake_case)]
 
 use crate::components::{ComponentInfo, shared};
 use maud::{Markup, html};
 use std::collections::BTreeMap;
 
+/// Registry entries identifying the renderers exported by this module.
 pub const COMPONENTS: &[ComponentInfo] = &[
     ComponentInfo {
         family: "unstyled",
@@ -23,21 +26,34 @@ pub const COMPONENTS: &[ComponentInfo] = &[
 ];
 
 #[derive(Clone, Debug, Eq, PartialEq)]
+/// Configuration for rendering form field markup.
 pub struct FormFieldProps {
+    /// Visible label displayed alongside the component's value or control.
     pub label: String,
+    /// DOM identifier for the for element or controlled region.
     pub for_id: String,
+    /// Supporting text displayed with the field or control.
     pub helper_text: String,
+    /// Error content or state displayed by the component.
     pub error: String,
+    /// Whether the form control requires a value for submission.
     pub required: bool,
+    /// Whether to display the optional-field indication.
     pub optional: bool,
+    /// Whether the control is rendered in its disabled state.
     pub disabled: bool,
+    /// Layout used when rendering this component.
     pub layout: &'static str,
+    /// Additional CSS classes merged into the rendered element's class list.
     pub class: String,
+    /// Additional named HTML attributes available to the renderer.
     pub attributes: BTreeMap<String, String>,
+    /// IDs of elements that provide an accessible description.
     pub aria_described_by: String,
 }
 
 impl Default for FormFieldProps {
+    /// Creates the initial property values with `required = false`, `optional = false`, `disabled = false`.
     fn default() -> Self {
         Self {
             label: String::new(),
@@ -57,77 +73,90 @@ impl Default for FormFieldProps {
 
 impl FormFieldProps {
     #[must_use]
+    /// Sets `label` and returns the updated properties. Visible label displayed alongside the component's value or control.
     pub fn with_label(mut self, label: impl Into<String>) -> Self {
         self.label = label.into();
         self
     }
 
     #[must_use]
+    /// Sets `for_id` and returns the updated properties.
     pub fn with_for(mut self, for_id: impl Into<String>) -> Self {
         self.for_id = for_id.into();
         self
     }
 
     #[must_use]
+    /// Sets `helper_text` and returns the updated properties. Supporting text displayed with the field or control.
     pub fn with_helper_text(mut self, text: impl Into<String>) -> Self {
         self.helper_text = text.into();
         self
     }
 
     #[must_use]
+    /// Sets `error` and returns the updated properties. Error content or state displayed by the component.
     pub fn with_error(mut self, error: impl Into<String>) -> Self {
         self.error = error.into();
         self
     }
 
     #[must_use]
+    /// Sets `required` and returns the updated properties. Whether the form control requires a value for submission.
     pub const fn with_required(mut self, required: bool) -> Self {
         self.required = required;
         self
     }
 
     #[must_use]
+    /// Sets `optional` and returns the updated properties. Whether to display the optional-field indication.
     pub const fn with_optional(mut self, optional: bool) -> Self {
         self.optional = optional;
         self
     }
 
     #[must_use]
+    /// Sets `disabled` and returns the updated properties. Whether the control is rendered in its disabled state.
     pub const fn with_disabled(mut self, disabled: bool) -> Self {
         self.disabled = disabled;
         self
     }
 
     #[must_use]
+    /// Sets `layout` and returns the updated properties.
     pub const fn with_layout(mut self, layout: &'static str) -> Self {
         self.layout = layout;
         self
     }
 
     #[must_use]
+    /// Sets `class` and returns the updated properties. Additional CSS classes merged into the rendered element's class list.
     pub fn with_class(mut self, class: impl Into<String>) -> Self {
         self.class = class.into();
         self
     }
 
     #[must_use]
+    /// Adds or replaces one named attribute and returns the updated properties.
     pub fn with_attribute(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
         self.attributes.insert(name.into(), value.into());
         self
     }
 
     #[must_use]
+    /// Sets `aria_described_by` and returns the updated properties. IDs of elements that provide an accessible description.
     pub fn with_aria_described_by(mut self, described_by: impl Into<String>) -> Self {
         self.aria_described_by = described_by.into();
         self
     }
 
     #[must_use]
-    pub fn has_error(&self) -> bool {
+    /// Reports whether the component has error for the current configuration.
+    pub const fn has_error(&self) -> bool {
         !self.error.is_empty()
     }
 
     #[must_use]
+    /// Computes classes from `layout`, `has_error`, `disabled`, `class`.
     pub fn build_classes(&self) -> String {
         let layout_class = if self.layout == "horizontal" {
             "flex flex-row items-start gap-4"
@@ -152,6 +181,7 @@ impl FormFieldProps {
     }
 
     #[must_use]
+    /// Computes label classes from `has_error`.
     pub fn build_label_classes(&self) -> String {
         shared::build_classes(&[
             "text-sm font-medium",
@@ -164,16 +194,19 @@ impl FormFieldProps {
     }
 
     #[must_use]
+    /// Computes helper classes for the selected configuration.
     pub const fn build_helper_classes(&self) -> &'static str {
         "text-xs text-muted-foreground"
     }
 
     #[must_use]
+    /// Computes error classes for the selected configuration.
     pub const fn build_error_classes(&self) -> &'static str {
         "text-xs text-destructive"
     }
 
     #[must_use]
+    /// Computes generate described by for the component's markup or client-side bindings.
     pub fn generate_described_by(&self) -> String {
         let mut parts = Vec::new();
         if !self.helper_text.is_empty() && !self.for_id.is_empty() {
@@ -189,6 +222,7 @@ impl FormFieldProps {
     }
 
     #[must_use]
+    /// Computes helper id for the component's markup or client-side bindings.
     pub fn helper_id(&self) -> Option<String> {
         if self.for_id.is_empty() {
             None
@@ -198,6 +232,7 @@ impl FormFieldProps {
     }
 
     #[must_use]
+    /// Computes error id for the component's markup or client-side bindings.
     pub fn error_id(&self) -> Option<String> {
         if self.for_id.is_empty() {
             None
@@ -207,6 +242,7 @@ impl FormFieldProps {
     }
 }
 
+/// Computes label for the component's markup or client-side bindings.
 fn label(props: &FormFieldProps) -> Markup {
     html! {
         @if !props.label.is_empty() {
@@ -230,6 +266,7 @@ fn label(props: &FormFieldProps) -> Markup {
     }
 }
 
+/// Computes helper or error for the component's markup or client-side bindings.
 fn helper_or_error(props: &FormFieldProps) -> Markup {
     html! {
         @if !props.helper_text.is_empty() && !props.has_error() {
@@ -256,7 +293,9 @@ fn helper_or_error(props: &FormFieldProps) -> Markup {
 }
 
 #[must_use]
-pub fn FormField(props: &FormFieldProps, children: Markup) -> Markup {
+/// Renders form field markup.
+pub fn FormField(props: &FormFieldProps, children: impl std::borrow::Borrow<Markup>) -> Markup {
+    let children = children.borrow();
     html! {
         div class=(props.build_classes()) {
             (label(props))
@@ -269,12 +308,15 @@ pub fn FormField(props: &FormFieldProps, children: Markup) -> Markup {
 }
 
 #[must_use]
+/// Renders form field with icon markup.
 pub fn FormFieldWithIcon(
     props: &FormFieldProps,
-    icon: Markup,
+    icon: impl std::borrow::Borrow<Markup>,
     icon_position: &str,
-    children: Markup,
+    children: impl std::borrow::Borrow<Markup>,
 ) -> Markup {
+    let icon = icon.borrow();
+    let children = children.borrow();
     html! {
         div class=(props.build_classes()) {
             (label(props))
@@ -297,6 +339,7 @@ pub fn FormFieldWithIcon(
 }
 
 #[must_use]
+/// Renders horizontal form field markup.
 pub fn HorizontalFormField(
     label: impl Into<String>,
     for_id: impl Into<String>,
@@ -318,10 +361,12 @@ pub fn HorizontalFormField(
 }
 
 #[cfg(test)]
+/// Rendering and property contract checks for this module.
 mod tests {
     use super::*;
 
     #[test]
+    /// Verifies defaults and helpers match go behavior.
     fn defaults_and_helpers_match_go_behavior() {
         let props = FormFieldProps::default();
         assert_eq!(props.layout, "vertical");
@@ -344,6 +389,7 @@ mod tests {
     }
 
     #[test]
+    /// Verifies helpers cover error disabled horizontal and describedby combinations.
     fn helpers_cover_error_disabled_horizontal_and_describedby_combinations() {
         let props = FormFieldProps::default()
             .with_for("email")
@@ -381,6 +427,7 @@ mod tests {
     }
 
     #[test]
+    /// Verifies form field renders label helper error required optional and children.
     fn form_field_renders_label_helper_error_required_optional_and_children() {
         let html = FormField(
             &FormFieldProps::default()
@@ -425,6 +472,7 @@ mod tests {
     }
 
     #[test]
+    /// Verifies form field with icon and horizontal variant render expected html.
     fn form_field_with_icon_and_horizontal_variant_render_expected_html() {
         let left = FormFieldWithIcon(
             &FormFieldProps::default().with_label("Search"),

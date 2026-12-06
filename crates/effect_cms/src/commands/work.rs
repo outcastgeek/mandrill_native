@@ -27,11 +27,17 @@ pub struct PreparedCommandWork {
 
 impl PreparedCommandWork {
     /// Region demand for the command admission slots.
+    ///
+    /// # Errors
+    /// Returns a memory error if the command slot-table layout overflows.
     pub fn storage_bytes(limits: CommandWorkLimits) -> Result<Bytes, MemoryError> {
         SlotPool::<()>::storage_bytes(limits.active.get())
     }
 
     /// Provision the working lifetimes before requests begin.
+    ///
+    /// # Errors
+    /// Returns a memory error if the selected region cannot provide the admission slot table.
     pub fn prepare(
         memory: &PreparedMemory<'static>,
         region: RegionId,
@@ -52,8 +58,15 @@ impl PreparedCommandWork {
         self.slots.try_checkout()
     }
 
-    pub(super) fn check_identity(&self, kind: &ResourceKind, action: &ResourceAction) -> Result<(), MemoryError> {
-        let bytes = kind.as_str().len().checked_add(action.as_str().len())
+    pub(super) fn check_identity(
+        &self,
+        kind: &ResourceKind,
+        action: &ResourceAction,
+    ) -> Result<(), MemoryError> {
+        let bytes = kind
+            .as_str()
+            .len()
+            .checked_add(action.as_str().len())
             .ok_or(MemoryError::ArithmeticOverflow)?;
         check_size(bytes, self.limits.metadata.get())
     }
@@ -106,7 +119,7 @@ impl PreparedCommandWork {
     }
 }
 
-fn check_size(requested: usize, capacity: usize) -> Result<(), MemoryError> {
+const fn check_size(requested: usize, capacity: usize) -> Result<(), MemoryError> {
     if requested > capacity {
         return Err(MemoryError::ValueTooLarge {
             requested: Bytes::new(requested),

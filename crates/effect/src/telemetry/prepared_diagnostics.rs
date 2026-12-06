@@ -1,7 +1,7 @@
 //! Reusable diagnostic text and retained FIFO drain pages.
 
 use super::DiagnosticOverflow;
-use crate::internal::waiting::Waiting;
+use crate::internal::waiting::PreparedWaiting;
 use crate::memory::{
     Bytes, MemoryError, PreparedMemory, RegionId, SlotLease, SlotPool, Text, TextFormatError,
 };
@@ -28,10 +28,14 @@ pub struct PreparedDiagnosticCapacity {
 
 impl PreparedDiagnosticCapacity {
     /// Regional demand excluding allocator headers and alignment padding.
+    ///
+    /// # Errors
+    /// Returns a layout or arithmetic error if the queue, message text, and
+    /// retained drain-page storage cannot be represented.
     pub fn storage_bytes(self) -> Result<Bytes, MemoryError> {
         let message = std::alloc::Layout::array::<u8>(self.bytes_per_message.get())
             .map_err(|_| MemoryError::InvalidLayout)?;
-        Waiting::<PreparedDiagnostic>::payload_bytes(self.entries.get())?
+        PreparedWaiting::<PreparedDiagnostic>::payload_bytes(self.entries.get())?
             .checked_add(SlotPool::<Text<'static>>::storage_bytes(
                 self.messages.get(),
             )?)?
@@ -46,7 +50,9 @@ impl PreparedDiagnosticCapacity {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 /// The diagnostic could not be formatted or stored in its selected backing.
 pub enum PreparedDiagnosticError {
+    /// Prepared message or drain-page storage could not admit the diagnostic.
     Memory(MemoryError),
+    /// The selected message formatter refused to produce diagnostic text.
     Formatter(fmt::Error),
 }
 
@@ -80,21 +86,25 @@ pub struct PreparedDiagnostic {
 
 impl PreparedDiagnostic {
     #[must_use]
+    /// Read the defect classification recorded with this diagnostic.
     pub const fn kind(&self) -> DefectKind {
         self.kind
     }
 
     #[must_use]
+    /// Borrow the message retained in its reusable prepared text slot.
     pub fn message(&self) -> &str {
         self.message.as_str()
     }
 
     #[must_use]
+    /// Report whether the original panic message exceeded the retained text quota.
     pub const fn panic_message_truncated(&self) -> bool {
         self.panic.truncated
     }
 
     #[must_use]
+    /// Read the original panic message byte length when the payload supplied one.
     pub const fn panic_original_length(&self) -> Option<usize> {
         self.panic.original_length
     }
@@ -108,6 +118,7 @@ pub struct PreparedDiagnosticSnapshot {
 
 impl PreparedDiagnosticSnapshot {
     #[must_use]
+    /// Borrow drained diagnostics in their original FIFO order.
     pub fn entries(&self) -> &[PreparedDiagnostic] {
         self.entries.as_slice()
     }
@@ -120,12 +131,12 @@ impl PreparedDiagnosticSnapshot {
 }
 
 struct State {
-    entries: Waiting<PreparedDiagnostic>,
+    entries: PreparedWaiting<PreparedDiagnostic>,
     discarded: usize,
 }
 
 impl State {
-    fn discard(&mut self) {
+    const fn discard(&mut self) {
         self.discarded = self.discarded.saturating_add(1);
     }
 }
@@ -147,6 +158,10 @@ pub struct PreparedDiagnostics {
 
 impl PreparedDiagnostics {
     /// Provision the queue, UTF-8 owners and drain pages before recording.
+    ///
+    /// # Errors
+    /// Returns a layout, regional allocation, or preparation error if the
+    /// queue, message buffers, or drain pages cannot be provisioned.
     pub fn prepare(
         memory: &PreparedMemory<'static>,
         region: RegionId,
@@ -154,7 +169,7 @@ impl PreparedDiagnostics {
         overflow: DiagnosticOverflow,
     ) -> Result<Self, MemoryError> {
         capacity.storage_bytes()?;
-        let entries = Waiting::prepare(memory, region, capacity.entries.get())?;
+        let entries = PreparedWaiting::prepare(memory, region, capacity.entries.get())?;
         let messages = memory.slots(region, capacity.messages.get(), |_| {
             memory
                 .buffer(region, capacity.bytes_per_message)
@@ -184,6 +199,11 @@ impl PreparedDiagnostics {
     }
 
     /// Record borrowed text. `Ok(false)` is an intentional discard-newest decision.
+    ///
+    /// # Errors
+    /// Returns a memory error if a message cell cannot be reserved, the text
+    /// exceeds its byte capacity, or queue insertion fails. Intentional
+    /// discard-newest decisions return `Ok(false)` instead.
     pub fn try_record(
         &self,
         kind: DefectKind,
@@ -196,6 +216,11 @@ impl PreparedDiagnostics {
 
     /// Admit a message slot before invoking any formatting implementation.
     /// Oversize text and formatting failures count as one discarded diagnostic.
+    ///
+    /// # Errors
+    /// Returns a memory error if message storage cannot be reserved, formatted
+    /// text exceeds its byte capacity, or queue insertion fails. Returns a
+    /// formatter error if the supplied formatting implementation returns one.
     pub fn try_record_format(
         &self,
         kind: DefectKind,
@@ -207,6 +232,10 @@ impl PreparedDiagnostics {
     }
 
     /// Copy a typed defect into the selected text owner without cloning its native text.
+    ///
+    /// # Errors
+    /// Returns a memory error if a message cell cannot be reserved, the defect
+    /// message exceeds its byte capacity, or queue insertion fails.
     pub fn record_defect(&self, defect: &Defect) -> Result<bool, PreparedDiagnosticError> {
         let panic = PanicMetadata {
             truncated: defect.panic_message_truncated(),
@@ -227,6 +256,7 @@ impl PreparedDiagnostics {
             let mut state = self.state();
             if state.entries.len() == self.core.limit.get() {
                 state.discard();
+                drop(state);
                 return Ok(false);
             }
         }
@@ -266,6 +296,10 @@ impl PreparedDiagnostics {
     }
 
     /// Reserve a complete drain page before removing any queued event.
+    ///
+    /// # Errors
+    /// Returns the snapshot-page checkout error before removing queued events
+    /// if a complete drain page cannot be reserved.
     pub fn try_drain(&self) -> Result<PreparedDiagnosticSnapshot, MemoryError> {
         let mut entries = self.core.snapshots.try_checkout()?;
         let mut state = self.state();
@@ -279,6 +313,7 @@ impl PreparedDiagnostics {
     }
 
     #[must_use]
+    /// Read the total number of diagnostics discarded by the configured overflow policy.
     pub fn discarded(&self) -> usize {
         self.state().discarded
     }

@@ -18,7 +18,9 @@ use std::{
     sync::{Arc, Mutex},
 };
 
-/// Typed selected native factory. It receives the real invocation-scoped backend,
+/// Typed selected native factory.
+///
+/// It receives the real invocation-scoped backend,
 /// explicit native-compatible clock and retained policy generation. Factories
 /// preserve selected validators/crypto/session/principal/transport components;
 /// they must not reacquire defaults or perform I/O during pure construction.
@@ -26,6 +28,10 @@ pub trait IdentityComponents<B: NativeBackend, P>: Send + Sync + 'static {
     /// Actual owned native user/sign-in/role composition used by the workflow.
     type Native: Send + Sync + 'static;
     /// Bind only the invocation's actual store into the selected native services.
+    ///
+    /// # Errors
+    ///
+    /// Returns the selected native composition factory error for this backend, clock and policy generation.
     fn construct(
         &self,
         backend: B,
@@ -34,11 +40,19 @@ pub trait IdentityComponents<B: NativeBackend, P>: Send + Sync + 'static {
     ) -> Result<Self::Native, IdentityError>;
 
     /// Reserve selected shared password work before constructing a manager.
+    ///
+    /// # Errors
+    ///
+    /// Returns the selected password-work reservation error; implementations without prepared work return `Ok(None)`.
     fn reserve_password_work(&self) -> Result<Option<PreparedPasswordWork>, IdentityError> {
         Ok(None)
     }
 
     /// Use the already-admitted worker ownership when composing the manager.
+    ///
+    /// # Errors
+    ///
+    /// Rejects unsupported supplied work and propagates the selected composition factory error.
     fn construct_with_password_work(
         &self,
         backend: B,
@@ -76,6 +90,7 @@ impl<B: NativeBackend, P, C: Send + Sync + 'static, F, N: Send + Sync + 'static>
 where
     F: Fn(Arc<C>, B, IdentityClock, Arc<P>) -> Result<N, IdentityError> + Send + Sync + 'static,
 {
+    /// The concrete native composition produced by this selected factory.
     type Native = N;
     /// Supply retained component/policy handles and the exact invocation backend.
     fn construct(
@@ -88,6 +103,7 @@ where
     }
 }
 /// A retained native factory whose input types are inferred from the installed definition.
+///
 /// Construction is inert; the same actual invocation backend, clock and policies
 /// reach every native operation without boxing or selecting another provider.
 pub struct NativeComponents<F, N> {
@@ -101,6 +117,7 @@ impl<B: NativeBackend, P, F, N: Send + Sync + 'static> IdentityComponents<B, P>
 where
     F: Fn(B, IdentityClock, Arc<P>) -> Result<N, IdentityError> + Send + Sync + 'static,
 {
+    /// The concrete native composition produced by this selected factory.
     type Native = N;
     /// Invoke the retained pure factory with this execution's exact backend and policies.
     fn construct(
@@ -146,42 +163,59 @@ where
 /// Give an inline pure error role its real IdentityError input during Rust inference.
 #[doc(hidden)]
 #[must_use]
-pub fn error_mapper<M, E>(mapper: M) -> M
+pub const fn error_mapper<M, E>(mapper: M) -> M
 where
     M: Fn(IdentityError) -> E,
 {
     mapper
 }
 #[derive(Clone)]
+/// Selected workflow gate: awaited native semaphore or finite prepared admission.
 enum WorkflowAdmission {
-    Ordinary(Arc<tokio::sync::Semaphore>),
-    Prepared(Arc<PreparedProviderAdmission>),
+    /// Awaited ordinary workflow semaphore.
+    Ordinary(#[doc = "Selected shared ordinary workflow gate."] Arc<tokio::sync::Semaphore>),
+    /// Immediate prepared workflow gate.
+    Prepared(#[doc = "Selected fixed-capacity workflow admission owner."] Arc<PreparedProviderAdmission>),
 }
 
+/// Owned workflow permit retained until the complete native invocation settles.
 enum WorkflowPermit {
+    /// Ordinary owned workflow permit.
     Ordinary {
+        /// Workflow admission retained until native invocation settlement.
         _permit: tokio::sync::OwnedSemaphorePermit,
     },
+    /// Prepared workflow admission permit.
     Prepared {
+        /// Workflow admission retained until native invocation settlement.
         _permit: PreparedAdmissionPermit,
     },
 }
 
+/// Invocation-scoped backend, selected password-work token and workflow permit.
 struct Invocation<B: NativeBackend> {
+    /// Fresh invocation-scoped backend retaining diagnostic and storage identity.
     backend: B,
+    /// Optional preadmitted password-worker token consumed by native construction.
     password: Option<PreparedPasswordWork>,
+    /// Workflow admission retained until native invocation settlement.
     _permit: WorkflowPermit,
 }
 
 /// One affine, definition-bound admission for a prepared Identity invocation.
 /// This owns workflow, selected password capacity and invocation-store controls.
 pub struct PreparedIdentityInvocation<B: NativeBackend> {
+    /// Admitted backend and workflow/worker capacity awaiting owned input.
     invocation: Invocation<B>,
+    /// Exact definition identity used to reject cross-definition token use.
     identity: Arc<AuthorityIdentity>,
+    /// Exact prepared gate identity used to reject unrelated workflow tokens.
     admission: Arc<PreparedProviderAdmission>,
 }
 
 impl WorkflowAdmission {
+    /// Acquire the selected workflow gate. Ordinary admission waits for a permit;
+    /// prepared admission returns its immediate typed refusal.
     async fn acquire(&self) -> Result<WorkflowPermit, IdentityError> {
         match self {
             Self::Ordinary(semaphore) => semaphore
@@ -236,6 +270,10 @@ impl<
 {
     /// Select all definition services without acquiring SQL, issuing tickets, reading
     /// the clock or invoking provider callbacks. Actual operations remain lazy.
+    ///
+    /// # Errors
+    ///
+    /// Rejects an unsupported admission bound, incompatible backend clock or invalid grant policy.
     pub fn new(
         storage: S,
         components: C,
@@ -280,11 +318,15 @@ impl<
         &self.policies
     }
     /// Borrow private grant issuance/revalidation over this real backend generation.
-    pub fn authority(&self) -> &IdentityAuthority<S::Backend> {
+    pub const fn authority(&self) -> &IdentityAuthority<S::Backend> {
         &self.authority
     }
 
     /// Reserve the complete selected invocation before decoding request data.
+    ///
+    /// # Errors
+    ///
+    /// Rejects ordinary admission and propagates prepared admission or invocation-construction failures.
     pub fn reserve_prepared_invocation(
         &self,
     ) -> Result<PreparedIdentityInvocation<S::Backend>, IdentityError>
@@ -304,6 +346,7 @@ impl<
         })
     }
 
+    /// Apply the definition's selected pure mapper to an expected Identity error.
     pub(crate) fn map_error<E>(&self, error: IdentityError) -> E
     where
         M: Fn(IdentityError) -> E,
@@ -311,6 +354,8 @@ impl<
         (self.errors)(error)
     }
 
+    /// Reserve optional password capacity and obtain a fresh invocation-scoped backend.
+    /// Earlier admissions retire if a subsequent reservation fails.
     fn invocation(&self, permit: WorkflowPermit) -> Result<Invocation<S::Backend>, IdentityError>
     where
         C: IdentityComponents<S::Backend, P>,
@@ -324,6 +369,8 @@ impl<
         })
     }
 
+    /// Accept only admission minted by this exact definition and prepared gate.
+    /// A mismatched token is rejected before invoking native components.
     fn accept_prepared(
         &self,
         admitted: PreparedIdentityInvocation<S::Backend>,
@@ -336,6 +383,8 @@ impl<
         Ok(admitted.invocation)
     }
 
+    /// Construct the selected native components and run one callback while retaining
+    /// workflow and password capacity, then restore any captured backend outcome.
     async fn run_invocation<A, F, Fut>(
         &self,
         invocation: Invocation<S::Backend>,
@@ -411,7 +460,7 @@ impl<
         }
     }
     /// Run a typed native authorization block against this invocation's scoped authority.
-    /// Request and resource grants remain minted/revalidated by IdentityAuthority;
+    /// Request and resource grants remain minted/revalidated by `IdentityAuthority`;
     /// this adapter only omits the unused native manager from the callback signature.
     pub fn authorize_once<I, A, E, R, F, Fut>(&self, input: I, authorize: F) -> Effect<A, E, R>
     where
@@ -467,6 +516,8 @@ impl<
         self.invoke_once_with(Some(admission), input, operation)
     }
 
+    /// Move the input, callback and optional prepared token into one lazy invocation.
+    /// The existing consumed-factory defect prevents replay of owned credential inputs.
     fn invoke_once_with<I, A, E, R, F, Fut>(
         &self,
         admission: Option<PreparedIdentityInvocation<S::Backend>>,
@@ -484,8 +535,7 @@ impl<
         Fut: Future<Output = Result<A, IdentityError>> + Send + 'static,
     {
         let definition = self.clone();
-        let operation = Arc::new(operation);
-        let pending = Mutex::new(Some((input, admission)));
+        let pending = Mutex::new(Some((input, admission, operation)));
         effect_uninterruptible! {
             program: effect_future! { exit_with_context; body: move |_: Arc<R>, _| {
             let candidate = pending
@@ -493,9 +543,8 @@ impl<
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .take();
             let definition = definition.clone();
-            let operation = operation.clone();
             async move {
-                let Some((input, admission)) = candidate else {
+                let Some((input, admission, operation)) = candidate else {
                     return Exit::Die(effect::Defect::from(
                         effect::LibraryDefect::FutureFactoryConsumed,
                     ));
@@ -559,7 +608,7 @@ impl<
     /// Arbitrary ticket/user extensions are not forwarded as authentication evidence.
     /// The callback receives current private authority and selected policy handles;
     /// any host external-evidence resolver remains an explicit trusted application service.
-    /// Render the result with Server Reply::native, preserving its original body.
+    /// Render the result with Server `Reply::native`, preserving its original body.
     /// Native handler work must settle before returning; streaming application work
     /// follows Server's existing owned-body Effect integration instead.
     pub fn native_http<E, R, F, Fut>(
@@ -635,8 +684,14 @@ impl<
                 exit_with_context; body: move |_: Arc<R>, _| {
                 let definition = definition.clone();
                 let provider = provider.clone();
-                let request = request.clone();
+                let request = request.try_clone();
                 async move {
+                    let request = match request {
+                        Ok(request) => request,
+                        Err(error) => return Exit::Fail((definition.errors)(IdentityError::Input(
+                            effect_server::ServerError::Memory(error),
+                        ))),
+                    };
                     let result = async {
                         let headers = request.headers();
                         let values = headers.get_all(http::header::AUTHORIZATION);
@@ -656,8 +711,7 @@ impl<
                         let grant =
                             match definition.authority.bearer(provider.as_ref(), token).await {
                                 Ok(Some(grant)) => grant,
-                                Ok(None) => return Ok(false),
-                                Err(IdentityError::Bearer(
+                                Ok(None) | Err(IdentityError::Bearer(
                                     identity_rs::identity::tokens::BearerTokenError::InvalidToken,
                                 )) => return Ok(false),
                                 Err(error) => return Err(error),
@@ -698,8 +752,14 @@ impl<
                 exit_with_context; body: move |_: Arc<R>, _| {
                 let definition = definition.clone();
                 let browser = browser.clone();
-                let request = request.clone();
+                let request = request.try_clone();
                 async move {
+                    let request = match request {
+                        Ok(request) => request,
+                        Err(error) => return Exit::Fail((definition.errors)(IdentityError::Input(
+                            effect_server::ServerError::Memory(error),
+                        ))),
+                    };
                     if request.method() == http::Method::GET
                         || request.method() == http::Method::HEAD
                         || request.method() == http::Method::OPTIONS
@@ -751,9 +811,9 @@ pub struct LoginInput {
 /// Native authentication result with privately minted, version-bound workflow authority.
 pub enum LoginOutcome {
     /// Native rejected result preserved as the original session value.
-    Rejected(Arc<identity_rs::identity::SignInSession>),
+    Rejected(#[doc = "Original rejected native sign-in session."] Arc<identity_rs::identity::SignInSession>),
     /// Owned primary evidence, never accepted as completed self authority.
-    Pending(PendingLoginGrant),
+    Pending(#[doc = "Primary verification evidence awaiting native second-factor completion."] PendingLoginGrant),
     /// Verified completion, current self authority and tighter sensitive freshness.
     Completed {
         /// Original native completion/ticket result retained without payload cloning.

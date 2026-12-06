@@ -26,9 +26,15 @@ use crate::forms::LocalizedAuthoringSignals;
 #[serde(untagged)]
 pub enum TranslationSignalValue {
     /// A boolean signal.
-    Bool(bool),
+    Bool(
+        /// Boolean value sent to the client.
+        bool,
+    ),
     /// A text signal.
-    Text(String),
+    Text(
+        /// Text value sent to the client.
+        String,
+    ),
 }
 
 /// One signal patch keyed by the consumer's signal names.
@@ -82,10 +88,8 @@ pub fn authoring_translation_status_patch(
 pub fn authoring_translation_failure_patch(
     options: &AuthoringTranslationPatchOptions,
 ) -> AuthoringTranslationPatch {
-    let mut patch = authoring_translation_status_patch(
-        &options.signals,
-        options.failed_status_text.as_str(),
-    );
+    let mut patch =
+        authoring_translation_status_patch(&options.signals, options.failed_status_text.as_str());
     if !options.submit_error_open_signal.trim().is_empty() {
         patch.insert(
             options.submit_error_open_signal.clone(),
@@ -133,10 +137,7 @@ fn datastar_signal_patch_event(signals: &str) -> String {
 /// Encode the payload as the event's signal JSON, using the supplied fallback text
 /// when encoding fails.
 fn encoded_signals(payload: &AuthoringTranslationPatch, fallback_signals_json: &str) -> String {
-    match serde_json::to_string(payload) {
-        Ok(raw) => raw,
-        Err(_) => fallback_signals_json.to_owned(),
-    }
+    serde_json::to_string(payload).unwrap_or_else(|_| fallback_signals_json.to_owned())
 }
 
 /// Write one signal patch as a completed SSE reply.
@@ -177,10 +178,8 @@ pub fn authoring_translation_fallback_signals_json(
     signals: &AuthoringTranslationSignals,
     status_text: &str,
 ) -> String {
-    match serde_json::to_string(&authoring_translation_status_patch(signals, status_text)) {
-        Ok(raw) => raw,
-        Err(_) => "{}".to_owned(),
-    }
+    serde_json::to_string(&authoring_translation_status_patch(signals, status_text))
+        .unwrap_or_else(|_| "{}".to_owned())
 }
 
 /// Write one authoring translation signal patch as a completed SSE reply.

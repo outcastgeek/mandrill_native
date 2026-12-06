@@ -27,10 +27,7 @@ pub fn media_translate(
     if key.is_empty() {
         return String::new();
     }
-    match translate {
-        Some(translate) => translate(request, key),
-        None => key.to_owned(),
-    }
+    translate.map_or_else(|| key.to_owned(), |translate| translate(request, key))
 }
 
 /// Resolve a kind label through its canonical key.

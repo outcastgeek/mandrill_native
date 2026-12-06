@@ -27,7 +27,7 @@ macro_rules! open_vocabulary_value {
 
             /// The value exactly as written.
             #[must_use]
-            pub fn as_str(&self) -> &str {
+            pub const fn as_str(&self) -> &str {
                 self.0.as_str()
             }
         }

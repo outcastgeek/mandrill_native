@@ -1,9 +1,12 @@
 //! Injectable monotonic clocks and deterministic test time.
 
-use crate::internal::runtime::{self, Step};
+use crate::internal::destruction::MetadataLock;
+use crate::internal::runtime::{self, Finish, Step};
+use crate::internal::runtime_storage::FutureReservation;
 use crate::internal::waiting::{Position, Waiting};
+use crate::memory::{FramePool, MemoryError, RuntimeFrame, SharedFrameValue};
 use crate::{Cancellation, Defect, Effect, Exit, LibraryDefect, effect_fail};
-use std::collections::BTreeMap;
+use futures_util::task::AtomicWaker;
 use std::future::{Future, poll_fn};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::pin::Pin;
@@ -31,9 +34,94 @@ pub enum ClockError {
     Defect(Defect),
 }
 
-/// Owned clock wait. Polling uses a boxed future's Rust vtable; the future is
-/// local execution state and is never persisted as a recoverable deadline.
-pub type ClockFuture = Pin<Box<dyn Future<Output = Result<ClockTick, ClockError>> + Send>>;
+type ClockResult = Result<ClockTick, ClockError>;
+
+/// An owned, object-safe clock wait. A provider may pin its concrete future
+/// in the selected execution region before any native timer is registered.
+#[must_use = "drive or retire the clock wait"]
+pub struct ClockFuture(ClockWait);
+
+enum ClockWait {
+    Regional {
+        frame: RuntimeFrame,
+        poll: fn(&mut RuntimeFrame, &mut Context<'_>) -> Poll<ClockResult>,
+    },
+    Ready(Option<ClockResult>),
+    Immediate(Option<Cancellation>),
+}
+
+impl ClockFuture {
+    /// Admit a lazy provider future in the caller's selected frames. Refusal
+    /// drops the unpolled future and leaves native registration untouched.
+    ///
+    /// # Errors
+    /// Returns a memory error if the selected frame pool cannot admit the concrete provider future. Refusal drops it without polling.
+    pub fn in_frames<F>(frames: &FramePool<'static>, future: F) -> Result<Self, MemoryError>
+    where
+        F: Future<Output = ClockResult> + Send + 'static,
+    {
+        fn poll_frame<F: Future<Output = ClockResult> + Send + 'static>(
+            frame: &mut RuntimeFrame,
+            context: &mut Context<'_>,
+        ) -> Poll<ClockResult> {
+            // SAFETY: admission pairs the concrete future and this poll thunk.
+            // Exclusive access pins the stored value at its address until drop.
+            unsafe { Pin::new_unchecked(&mut *frame.pointer().cast::<F>().as_ptr()) }.poll(context)
+        }
+        let frame = frames.reserve::<F>()?.erase(future);
+        Ok(Self(ClockWait::Regional {
+            frame,
+            poll: poll_frame::<F>,
+        }))
+    }
+
+    /// An immediate clock outcome requires no timer registration or wait slot.
+    pub const fn ready(outcome: ClockResult) -> Self {
+        Self(ClockWait::Ready(Some(outcome)))
+    }
+
+    fn into_immediate(self) -> Result<ClockResult, Self> {
+        match self.0 {
+            ClockWait::Ready(Some(outcome)) => Ok(outcome),
+            ClockWait::Ready(None) | ClockWait::Immediate(None) => Ok(Err(ClockError::Defect(
+                Defect::static_message("clock wait already completed"),
+            ))),
+            ClockWait::Immediate(Some(cancellation)) => Ok(if cancellation.is_requested() {
+                Err(ClockError::Interrupted)
+            } else {
+                Ok(ClockTick::elapsed())
+            }),
+            wait @ ClockWait::Regional { .. } => Err(Self(wait)),
+        }
+    }
+}
+
+impl Future for ClockFuture {
+    type Output = ClockResult;
+
+    fn poll(mut self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<Self::Output> {
+        match &mut self.0 {
+            ClockWait::Regional { frame, poll } => poll(frame, context),
+            ClockWait::Ready(outcome) => Poll::Ready(outcome.take().unwrap_or_else(|| {
+                Err(ClockError::Defect(Defect::static_message(
+                    "clock wait already completed",
+                )))
+            })),
+            ClockWait::Immediate(cancellation) => {
+                let Some(cancellation) = cancellation.take() else {
+                    return Poll::Ready(Err(ClockError::Defect(Defect::static_message(
+                        "clock wait already completed",
+                    ))));
+                };
+                Poll::Ready(if cancellation.is_requested() {
+                    Err(ClockError::Interrupted)
+                } else {
+                    Ok(ClockTick::elapsed())
+                })
+            }
+        }
+    }
+}
 
 /// Supplies monotonic time and cancellable waits for local execution.
 /// An environment can use a concrete clock or an object-safe `dyn Clock`;
@@ -42,13 +130,19 @@ pub trait Clock: Send + Sync + 'static {
     /// # Returns
     /// Type: `Duration`.
     fn now(&self) -> Duration;
-    /// # Parameters
-    /// - `duration` (`Duration`): The elapsed-time duration to use.
-    /// - `cancellation` (`Cancellation`): The cancellation token for this operation.
+    /// Describe a cancellable wait using the caller's selected execution frames.
+    /// Providers requiring regional storage return a memory error if those
+    /// frames or their cancellation observer cannot admit the wait. A refusal
+    /// occurs before the provider registers its timer.
     ///
-    /// # Returns
-    /// Type: `ClockFuture`.
-    fn sleep(&self, duration: Duration, cancellation: Cancellation) -> ClockFuture;
+    /// # Errors
+    /// Returns a memory error if the selected execution frames or cancellation observer cannot admit the wait, before timer registration.
+    fn sleep(
+        &self,
+        duration: Duration,
+        cancellation: Cancellation,
+        frames: Option<&FramePool<'static>>,
+    ) -> Result<ClockFuture, MemoryError>;
 }
 /// Selects a monotonic clock in an application environment.
 pub trait HasClock {
@@ -59,11 +153,20 @@ pub trait HasClock {
     fn clock(&self) -> &Self::Clock;
 }
 
-#[derive(Default)]
 /// Typed acknowledgement used by clock.
 struct Acknowledgement {
     done: AtomicBool,
-    waiter: Mutex<Option<Waker>>,
+    waiter: AtomicWaker,
+    next: MetadataLock<Option<SharedFrameValue<Self>>>,
+}
+impl Default for Acknowledgement {
+    fn default() -> Self {
+        Self {
+            done: AtomicBool::new(false),
+            waiter: AtomicWaker::new(),
+            next: MetadataLock::new(None),
+        }
+    }
 }
 impl Acknowledgement {
     ///
@@ -71,35 +174,23 @@ impl Acknowledgement {
     /// Type: `()`.
     fn finish(&self) {
         self.done.store(true, Ordering::Release);
-        let waiter = self
-            .waiter
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .take();
-        if let Some(waiter) = waiter {
-            let _ = catch_unwind(AssertUnwindSafe(|| waiter.wake()));
-        }
+        crate::defect::wake_observer(&self.waiter);
     }
     ///
     /// # Parameters
-    /// - `cx` (`&mut Context<'_>`): Rust task context used to register the current waker.
+    /// - `cx` (`&Context<'_>`): Rust task context used to register the current waker.
     ///
     /// # Returns
     /// Type: `Poll<()>`.
     /// Returns `Poll<()>`.
-    fn poll(&self, cx: &mut Context<'_>) -> Poll<()> {
-        let mut waiter = self
-            .waiter
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+    fn poll(&self, cx: &Context<'_>) -> Poll<()> {
         if self.done.load(Ordering::Acquire) {
             return Poll::Ready(());
         }
-        if !waiter
-            .as_ref()
-            .is_some_and(|prior| prior.will_wake(cx.waker()))
-        {
-            *waiter = Some(cx.waker().clone());
+        self.waiter.register(cx.waker());
+        if self.done.load(Ordering::Acquire) {
+            crate::defect::drop_observer_waker(self.waiter.take());
+            return Poll::Ready(());
         }
         Poll::Pending
     }
@@ -108,7 +199,7 @@ impl Acknowledgement {
 /// A timer's elapsed completion. Virtual clocks may retain an acknowledgement
 /// until the clock-driven interpreter reaches its next native wait or outcome.
 pub struct ClockTick {
-    acknowledgement: Option<Arc<Acknowledgement>>,
+    acknowledgement: Option<SharedFrameValue<Acknowledgement>>,
 }
 impl ClockTick {
     #[must_use]
@@ -126,24 +217,21 @@ impl Drop for ClockTick {
     /// Type: `()`.
     fn drop(&mut self) {
         if let Some(acknowledgement) = self.acknowledgement.take() {
-            acknowledgement.finish();
+            acknowledgement.value().finish();
         }
     }
 }
 
-#[derive(Default)]
 /// Typed frontier used by clock.
-pub(crate) struct Frontier {
-    present: AtomicBool,
-    ticks: Mutex<Vec<ClockTick>>,
+pub struct Frontier {
+    pending: MetadataLock<Option<SharedFrameValue<Acknowledgement>>>,
 }
 impl Frontier {
     /// # Returns
     /// Type: `Self`.
     pub(crate) const fn new() -> Self {
         Self {
-            present: AtomicBool::new(false),
-            ticks: Mutex::new(Vec::new()),
+            pending: MetadataLock::new(None),
         }
     }
     /// # Parameters
@@ -151,27 +239,159 @@ impl Frontier {
     ///
     /// # Returns
     /// Type: `()`.
-    pub(crate) fn retain(&self, tick: ClockTick) {
-        if tick.acknowledgement.is_some() {
-            self.ticks
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .push(tick);
-            self.present.store(true, Ordering::Release);
+    pub(crate) fn retain(&self, mut tick: ClockTick) {
+        if let Some(acknowledgement) = tick.acknowledgement.take() {
+            self.pending.with(|head| {
+                *acknowledgement.value().next.lock() = head.take();
+                *head = Some(acknowledgement);
+            });
         }
     }
     /// # Returns
     /// Type: `()`.
     pub(crate) fn acknowledge(&self) {
-        if self.present.swap(false, Ordering::AcqRel) {
-            let ticks = std::mem::take(
-                &mut *self
-                    .ticks
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner),
-            );
-            drop(ticks);
+        let mut pending = self.pending.with(Option::take);
+        let mut ordered = None;
+        // Walk the retained records in delivery order. No callback runs while
+        // the frontier is locked, so waking can register another timer.
+        while let Some(acknowledgement) = pending {
+            pending = acknowledgement
+                .value()
+                .next
+                .with(|next| std::mem::replace(next, ordered.take()));
+            ordered = Some(acknowledgement);
         }
+        while let Some(acknowledgement) = ordered {
+            ordered = acknowledgement.value().next.with(Option::take);
+            acknowledgement.value().finish();
+        }
+    }
+}
+
+impl Drop for Frontier {
+    fn drop(&mut self) {
+        self.acknowledge();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::memory::{Bytes, MemoryPlan, Partition, RegionId};
+    use std::alloc::Layout;
+    use std::sync::atomic::AtomicUsize;
+    use std::task::Wake;
+
+    struct RecordWake {
+        order: Arc<AtomicUsize>,
+        digit: usize,
+    }
+
+    impl Wake for RecordWake {
+        fn wake(self: Arc<Self>) {
+            let _ = self
+                .order
+                .try_update(Ordering::SeqCst, Ordering::SeqCst, |order| {
+                    Some(order * 10 + self.digit)
+                });
+        }
+    }
+
+    #[test]
+    fn frontier_drop_acknowledges_regional_ticks_in_order_without_allocating()
+    -> Result<(), MemoryError> {
+        let region = RegionId::named("clock-frontier-test");
+        let capacity = Bytes::new(32 * 1024);
+        let memory = MemoryPlan::new(
+            capacity,
+            &[Partition {
+                id: region,
+                capacity,
+            }],
+        )?
+        .metadata(region)?
+        .prepare()?;
+        let records = memory.frames(region, 2, Layout::new::<Acknowledgement>())?;
+        let _memory = memory.seal();
+        let order = Arc::new(AtomicUsize::new(0));
+        let prepare_tick = |digit| -> Result<ClockTick, MemoryError> {
+            let acknowledgement = records
+                .reserve()?
+                .initialize_shared(Acknowledgement::default());
+            let waker = Waker::from(Arc::new(RecordWake {
+                order: Arc::clone(&order),
+                digit,
+            }));
+            assert!(
+                acknowledgement
+                    .value()
+                    .poll(&mut Context::from_waker(&waker))
+                    .is_pending()
+            );
+            Ok(ClockTick {
+                acknowledgement: Some(acknowledgement),
+            })
+        };
+        let first = prepare_tick(1)?;
+        let second = prepare_tick(2)?;
+        let ((), allocations) = crate::telemetry::counted_test_allocations(|| {
+            let frontier = Frontier::new();
+            frontier.retain(first);
+            frontier.retain(second);
+            assert_eq!(order.load(Ordering::SeqCst), 0);
+            drop(frontier);
+        });
+        assert_eq!(allocations, 0);
+        assert_eq!(order.load(Ordering::SeqCst), 12);
+        assert_eq!(records.active(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn regional_sleep_refuses_before_timer_registration_when_cancel_observers_are_full()
+    -> Result<(), MemoryError> {
+        let region = RegionId::named("clock-wait-admission-test");
+        let capacity = Bytes::new(64 * 1024);
+        let memory = MemoryPlan::new(
+            capacity,
+            &[Partition {
+                id: region,
+                capacity,
+            }],
+        )?
+        .metadata(region)?
+        .alignment(64)?
+        .prepare()?;
+        let frames = memory.frames(region, 3, Layout::from_size_align(4096, 64).unwrap())?;
+        let cancellations = crate::PreparedCancellationPool::prepare(&memory, region, 1, 1)?;
+        let _memory = memory.seal();
+        let clock = TestClock::default();
+        let cancellation = cancellations.reserve()?;
+        let existing = cancellation.reserve_prepared_wait_owned()?;
+        let duration = Duration::from_secs(1);
+
+        let (refusal, allocations) = crate::telemetry::counted_test_allocations(|| {
+            clock.sleep(duration, cancellation.try_clone()?, Some(&frames))
+        });
+        assert!(matches!(refusal, Err(MemoryError::NoSlot)));
+        assert_eq!(allocations, 0);
+        assert_eq!(frames.active(), 0);
+        assert_eq!(clock.pending(), 0);
+
+        drop(existing);
+        let mut wait = clock.sleep(duration, cancellation.try_clone()?, Some(&frames))?;
+        let mut context = Context::from_waker(Waker::noop());
+        assert!(Pin::new(&mut wait).poll(&mut context).is_pending());
+        assert_eq!(clock.pending(), 1);
+        assert!(cancellation.request());
+        assert!(matches!(
+            Pin::new(&mut wait).poll(&mut context),
+            Poll::Ready(Err(ClockError::Interrupted))
+        ));
+        drop(wait);
+        assert_eq!(clock.pending(), 0);
+        assert_eq!(frames.active(), 0);
+        Ok(())
     }
 }
 
@@ -184,62 +404,236 @@ impl<E: Send + 'static, R: HasClock + Send + Sync + 'static> Effect<Duration, E,
     ///
     /// # Returns
     /// Type: `Self`.
-    pub fn clock_now() -> Self {
-        Self::ready(|env, _| Exit::Success(env.clock().now()))
+    pub fn clock_now(storage: &crate::EffectConstruction<R, E>) -> Self {
+        Self::service_with_storage(storage, |env| env.clock().now())
     }
 }
 impl<E: Send + 'static, R: HasClock + Send + Sync + 'static> Effect<(), E, R> {
-    /// Wait for the requested duration using the selected clock and cancellation token.
-    ///
-    /// # Type parameters
-    /// - `E`: Domain-error type. Bound: `Send + 'static`.
-    /// - `R`: Environment type. Bound: `HasClock + Send + Sync + 'static`.
-    ///
-    /// # Parameters
-    /// - `duration` (`Duration`): The elapsed-time duration to use.
-    ///
-    /// # Returns
-    /// Type: `Self`.
-    pub fn sleep(duration: Duration) -> Self {
-        Self::new(move |env, context, finish| {
-            let future = match catch_unwind(AssertUnwindSafe(|| {
-                env.clock().sleep(duration, context.cancellation.clone())
-            })) {
-                Ok(future) => future,
-                Err(panic) => return runtime::finish(finish, Exit::Die(Defect::from_panic(panic))),
+    /// Regional interpreter storage around the caller-selected clock provider.
+    pub fn sleep_with_storage(
+        storage: &crate::EffectConstruction<R, E>,
+        duration: Duration,
+    ) -> Self {
+        let mapper = storage.on_capacity;
+        Self::from_exit_future_with_context_with_storage(storage, move |env, native| async move {
+            let context = match native.admitted() {
+                Ok(context) => context,
+                Err(error) => return runtime::capacity_failure(mapper, error),
             };
-            Step::suspended(Box::pin(async move {
-                let result = futures_util::FutureExt::catch_unwind(AssertUnwindSafe(future)).await;
-                let outcome = match result {
-                    Ok(Ok(tick)) => {
-                        context.clock_tick(tick);
-                        Exit::Success(())
-                    }
-                    Ok(Err(ClockError::Interrupted)) => Exit::Interrupted,
-                    Ok(Err(ClockError::Overflow)) => {
-                        Exit::Die(Defect::from(LibraryDefect::ClockDeadlineOverflow))
-                    }
-                    Ok(Err(ClockError::Defect(defect))) => Exit::Die(defect),
-                    Err(panic) => Exit::Die(Defect::from_panic(panic)),
-                };
-                drop(env);
-                runtime::finish(finish, outcome)
-            }))
+            let cancellation = match context.cancellation.try_clone() {
+                Ok(cancellation) => cancellation,
+                Err(error) => return runtime::capacity_failure(mapper, error),
+            };
+            let pending = match env.clock().sleep(duration, cancellation, context.frames()) {
+                Ok(pending) => pending,
+                Err(error) => return runtime::capacity_failure(mapper, error),
+            };
+            match pending.await {
+                Ok(tick) => {
+                    context.clock_tick(tick);
+                    Exit::Success(())
+                }
+                Err(ClockError::Interrupted) => Exit::Interrupted,
+                Err(ClockError::Overflow) => Exit::Die(LibraryDefect::ClockDeadlineOverflow.into()),
+                Err(ClockError::Defect(defect)) => Exit::Die(defect),
+            }
         })
     }
 }
 
-/// Typed sleep state used by clock.
-struct SleepState {
-    outcome: Option<Result<ClockTick, ClockError>>,
-    wake: Option<Waker>,
+/// Drive a single ordinary wait after the interpreter enters its clock boundary.
+pub fn start_ordinary_sleep<E, R>(
+    duration: Duration,
+    env: Arc<R>,
+    context: runtime::Context,
+    finish: Finish<(), E>,
+) -> Step
+where
+    E: Send + 'static,
+    R: HasClock + Send + Sync + 'static,
+{
+    let Ok(reservation) = context.frames().map(FutureReservation::reserve).transpose() else {
+        return runtime::finish(
+            finish,
+            Exit::Die(LibraryDefect::ProviderCapacityFull.into()),
+        );
+    };
+    let future = match catch_unwind(AssertUnwindSafe(|| {
+        env.clock().sleep(
+            duration,
+            context.cancellation.try_clone()?,
+            context.frames(),
+        )
+    })) {
+        Ok(Ok(future)) => future,
+        Ok(Err(MemoryError::MissingRuntimeStorage)) => {
+            return runtime::finish(
+                finish,
+                Exit::Die(LibraryDefect::RuntimeStorageRefused.into()),
+            );
+        }
+        Ok(Err(_)) => {
+            return runtime::finish(
+                finish,
+                Exit::Die(LibraryDefect::ProviderCapacityFull.into()),
+            );
+        }
+        Err(panic) => return runtime::finish(finish, Exit::Die(Defect::from_panic(panic))),
+    };
+    let future = match future.into_immediate() {
+        Ok(result) => {
+            let outcome = ordinary_clock_outcome(result, &context);
+            drop(env);
+            return runtime::finish(finish, outcome);
+        }
+        Err(future) => future,
+    };
+    let Some(reservation) = reservation else {
+        return runtime::finish(
+            finish,
+            Exit::Die(LibraryDefect::RuntimeStorageRefused.into()),
+        );
+    };
+    let pending = async move {
+        let outcome = match futures_util::FutureExt::catch_unwind(AssertUnwindSafe(future)).await {
+            Ok(result) => ordinary_clock_outcome(result, &context),
+            Err(panic) => Exit::Die(Defect::from_panic(panic)),
+        };
+        drop(env);
+        outcome
+    };
+    reservation.start(|| pending, finish)
 }
+
+fn ordinary_clock_outcome<E>(result: ClockResult, context: &runtime::Context) -> Exit<(), E> {
+    match result {
+        Ok(tick) => {
+            context.clock_tick(tick);
+            Exit::Success(())
+        }
+        Err(ClockError::Interrupted) => Exit::Interrupted,
+        Err(ClockError::Overflow) => Exit::Die(LibraryDefect::ClockDeadlineOverflow.into()),
+        Err(ClockError::Defect(defect)) => Exit::Die(defect),
+    }
+}
+
 /// Typed sleeper used by clock.
 struct Sleeper {
-    state: Mutex<SleepState>,
+    outcome: MetadataLock<Option<ClockResult>>,
+    wake: AtomicWaker,
     cancellation: Cancellation,
+    acknowledgement: MetadataLock<
+        Option<(
+            SharedFrameValue<Acknowledgement>,
+            SharedFrameValue<Acknowledgement>,
+        )>,
+    >,
+    next: MetadataLock<Option<ScheduledSleep>>,
+}
+
+struct ScheduledSleep {
+    deadline: Duration,
+    sleeper: SharedFrameValue<Sleeper>,
+}
+
+#[derive(Default)]
+struct Sleepers {
+    first: Option<ScheduledSleep>,
+    len: usize,
+}
+
+impl Sleepers {
+    fn insert(&mut self, deadline: Duration, sleeper: SharedFrameValue<Sleeper>) {
+        // Insert after existing registrations at the same deadline.
+        let prefix = self.detach_prefix(|entry| entry.deadline <= deadline);
+        *sleeper.value().next.lock() = self.first.take();
+        self.first = Some(ScheduledSleep { deadline, sleeper });
+        self.restore_prefix(prefix);
+        self.len += 1;
+    }
+
+    fn remove(
+        &mut self,
+        deadline: Duration,
+        sleeper: &SharedFrameValue<Sleeper>,
+    ) -> Option<ScheduledSleep> {
+        let prefix = self.detach_prefix(|entry| {
+            entry.deadline <= deadline && !entry.sleeper.same_owner(sleeper)
+        });
+        let removed = if self
+            .first
+            .as_ref()
+            .is_some_and(|entry| entry.sleeper.same_owner(sleeper))
+        {
+            self.pop_first()
+        } else {
+            None
+        };
+        self.restore_prefix(prefix);
+        removed
+    }
+
+    fn pop_due(&mut self, through: Duration) -> Option<ScheduledSleep> {
+        if self.first.as_ref()?.deadline > through {
+            return None;
+        }
+        self.pop_first()
+    }
+
+    fn pop_first(&mut self) -> Option<ScheduledSleep> {
+        let first = self.first.take()?;
+        self.first = first.sleeper.value().next.with(Option::take);
+        self.len -= 1;
+        Some(first)
+    }
+
+    // Reverse the visited links so traversal uses a constant amount of stack
+    // and needs no second storage owner. The clock's state gate encloses edits.
+    fn detach_prefix(&mut self, take: impl Fn(&ScheduledSleep) -> bool) -> Option<ScheduledSleep> {
+        let mut prefix = None;
+        while let Some(first) = self.first.take() {
+            if !take(&first) {
+                self.first = Some(first);
+                break;
+            }
+            self.first = first
+                .sleeper
+                .value()
+                .next
+                .with(|next| std::mem::replace(next, prefix.take()));
+            prefix = Some(first);
+        }
+        prefix
+    }
+
+    fn restore_prefix(&mut self, mut prefix: Option<ScheduledSleep>) {
+        while let Some(first) = prefix {
+            prefix = first
+                .sleeper
+                .value()
+                .next
+                .with(|next| std::mem::replace(next, self.first.take()));
+            self.first = Some(first);
+        }
+    }
 }
 impl Sleeper {
+    const fn new(
+        cancellation: Cancellation,
+        acknowledgement: (
+            SharedFrameValue<Acknowledgement>,
+            SharedFrameValue<Acknowledgement>,
+        ),
+    ) -> Self {
+        Self {
+            outcome: MetadataLock::new(None),
+            wake: AtomicWaker::new(),
+            cancellation,
+            acknowledgement: MetadataLock::new(Some(acknowledgement)),
+            next: MetadataLock::new(None),
+        }
+    }
+
     ///
     /// # Parameters
     /// - `outcome` (`Result<ClockTick, ClockError>`): Complete terminal outcome, including expected errors and cleanup failures.
@@ -247,19 +641,14 @@ impl Sleeper {
     /// # Returns
     /// Type: `Result<(), ClockError>`.
     fn complete(&self, outcome: Result<ClockTick, ClockError>) -> Result<(), ClockError> {
-        let wake = {
-            let mut state = self
-                .state
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            state.outcome = Some(outcome);
-            state.wake.take()
-        };
-        match wake {
-            Some(wake) => catch_unwind(AssertUnwindSafe(|| wake.wake()))
-                .map_err(|panic| ClockError::Defect(Defect::from_panic(panic))),
-            None => Ok(()),
-        }
+        *self.outcome.lock() = Some(outcome);
+        self.wake.take().map_or_else(
+            || Ok(()),
+            |wake| {
+                catch_unwind(AssertUnwindSafe(|| wake.wake()))
+                    .map_err(|panic| ClockError::Defect(Defect::from_panic(panic)))
+            },
+        )
     }
 }
 #[derive(Default)]
@@ -277,15 +666,17 @@ impl AdvanceEntry {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .take();
-        if let Some(wake) = wake {
-            let _ = catch_unwind(AssertUnwindSafe(|| wake.wake()));
+        if let Some(wake) = wake
+            && let Err(payload) = catch_unwind(AssertUnwindSafe(|| wake.wake()))
+        {
+            crate::defect::retire_panic_payload(payload);
         }
     }
 }
 /// Typed virtual state used by clock.
 struct VirtualState {
     now: Duration,
-    sleepers: BTreeMap<Duration, Waiting<Arc<Sleeper>>>,
+    sleepers: Sleepers,
     advances: Waiting<Arc<AdvanceEntry>>,
     active: Option<Arc<AdvanceEntry>>,
 }
@@ -294,7 +685,10 @@ struct VirtualState {
 #[derive(crate::EffectEnvironment)]
 #[effect_environment(clock(provider = Self, get = self))]
 pub struct TestClock {
-    state: Arc<Mutex<VirtualState>>,
+    // Time/registration metadata only; wake and user continuation delivery occur
+    // after releasing this gate. Inline storage avoids a cold native mutex heap
+    // allocation merely to observe now(), including during regional execution.
+    state: Arc<MetadataLock<VirtualState>>,
 }
 impl Default for TestClock {
     ///
@@ -315,9 +709,9 @@ impl TestClock {
     /// Type: `Self`.
     pub fn new(initial: Duration) -> Self {
         Self {
-            state: Arc::new(Mutex::new(VirtualState {
+            state: Arc::new(MetadataLock::new(VirtualState {
                 now: initial,
-                sleepers: BTreeMap::new(),
+                sleepers: Sleepers::default(),
                 advances: Waiting::default(),
                 active: None,
             })),
@@ -330,13 +724,7 @@ impl TestClock {
     /// Type: `usize`.
     pub fn pending(&self) -> usize {
         // The retained entries are actual registrations, not generated sequence IDs.
-        self.state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .sleepers
-            .values()
-            .map(Waiting::len)
-            .sum()
+        self.state.lock().sleepers.len
     }
     /// Move the recorded position forward after validating the intervening state.
     ///
@@ -347,10 +735,7 @@ impl TestClock {
     /// Type: `TestClockAdvance`.
     pub fn advance(&self, duration: Duration) -> TestClockAdvance {
         let entry = Arc::new(AdvanceEntry::default());
-        let mut state = self
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut state = self.state.lock();
         let position = state.advances.push_back(Arc::clone(&entry));
         if state.active.is_none() {
             state.active = state.advances.pop_front();
@@ -368,25 +753,11 @@ impl TestClock {
     ///
     /// # Parameters
     /// - `deadline` (`Duration`): The deadline for the pending operation.
-    /// - `position` (`Position`): The position supplied to this operation.
-    /// - `sleeper` (`&Arc<Sleeper>`): The sleeper supplied to this operation.
     ///
     /// # Returns
     /// Type: `()`.
-    fn remove_sleep(&self, deadline: Duration, position: Position, sleeper: &Arc<Sleeper>) {
-        let removed = {
-            let mut state = self
-                .state
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let removed = state.sleepers.get_mut(&deadline).and_then(|waits| {
-                waits.remove_where(position, |actual| Arc::ptr_eq(actual, sleeper))
-            });
-            if state.sleepers.get(&deadline).is_some_and(Waiting::is_empty) {
-                let _ = state.sleepers.remove(&deadline);
-            }
-            removed
-        };
+    fn remove_sleep(&self, deadline: Duration, sleeper: &SharedFrameValue<Sleeper>) {
+        let removed = self.state.lock().sleepers.remove(deadline, sleeper);
         drop(removed);
     }
 }
@@ -396,10 +767,7 @@ impl Clock for TestClock {
     /// Type: `Duration`.
     /// Returns `Duration`.
     fn now(&self) -> Duration {
-        self.state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .now
+        self.state.lock().now
     }
     ///
     /// # Parameters
@@ -409,68 +777,56 @@ impl Clock for TestClock {
     /// # Returns
     /// Type: `ClockFuture`.
     /// Returns `ClockFuture`.
-    fn sleep(&self, duration: Duration, cancellation: Cancellation) -> ClockFuture {
+    fn sleep(
+        &self,
+        duration: Duration,
+        cancellation: Cancellation,
+        frames: Option<&FramePool<'static>>,
+    ) -> Result<ClockFuture, MemoryError> {
+        if cancellation.is_requested() {
+            return Ok(ClockFuture::ready(Err(ClockError::Interrupted)));
+        }
+        if duration.is_zero() {
+            return Ok(ClockFuture(ClockWait::Immediate(Some(cancellation))));
+        }
+        let frames = frames.ok_or(MemoryError::MissingRuntimeStorage)?;
+        let sleeper_frame = frames.reserve()?;
+        let acknowledgement = frames
+            .reserve()?
+            .initialize_shared(Acknowledgement::default());
+        let advance = acknowledgement.try_clone()?;
+        let sleeper = sleeper_frame.initialize_shared(Sleeper::new(
+            cancellation.try_clone()?,
+            (advance, acknowledgement),
+        ));
+        let registered = sleeper.try_clone()?;
+        let observer = cancellation.reserve_wait_owned()?;
         let clock = self.clone();
-        Box::pin(async move {
+        let pending = async move {
             if cancellation.is_requested() {
                 return Err(ClockError::Interrupted);
             }
-            if duration.is_zero() {
-                return Ok(ClockTick::elapsed());
-            }
-            let sleeper = Arc::new(Sleeper {
-                cancellation: cancellation.clone(),
-                state: Mutex::new(SleepState {
-                    outcome: None,
-                    wake: None,
-                }),
-            });
-            let (deadline, position) = {
-                let mut state = clock
-                    .state
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let deadline = {
+                let mut state = clock.state.lock();
                 let Some(deadline) = state.now.checked_add(duration) else {
                     return Err(ClockError::Overflow);
                 };
-                let position = state
-                    .sleepers
-                    .entry(deadline)
-                    .or_default()
-                    .push_back(Arc::clone(&sleeper));
-                (deadline, position)
+                state.sleepers.insert(deadline, registered);
+                deadline
             };
             let guard = SleepRegistration {
                 clock,
                 sleeper,
                 deadline,
-                position,
             };
-            let requested = cancellation.clone();
-            let mut cancelled = Box::pin(async move {
-                requested.cancelled().await;
-            });
+            let mut cancelled = std::pin::pin!(observer.wait());
             poll_fn(|cx| {
                 if cancellation.is_requested() {
-                    guard.clock.remove_sleep(deadline, position, &guard.sleeper);
                     return Poll::Ready(Err(ClockError::Interrupted));
                 }
-                {
-                    let mut state = guard
-                        .sleeper
-                        .state
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    if let Some(outcome) = state.outcome.take() {
-                        return Poll::Ready(outcome);
-                    }
-                    if !state
-                        .wake
-                        .as_ref()
-                        .is_some_and(|wake| wake.will_wake(cx.waker()))
-                    {
-                        state.wake = Some(cx.waker().clone());
-                    }
+                guard.sleeper.value().wake.register(cx.waker());
+                if let Some(outcome) = guard.sleeper.value().outcome.with(Option::take) {
+                    return Poll::Ready(outcome);
                 }
                 if cancelled.as_mut().poll(cx).is_ready() {
                     cx.waker().wake_by_ref();
@@ -478,23 +834,23 @@ impl Clock for TestClock {
                 Poll::Pending
             })
             .await
-        })
+        };
+        ClockFuture::in_frames(frames, pending)
     }
 }
 /// Typed sleep registration used by clock.
 struct SleepRegistration {
     clock: TestClock,
-    sleeper: Arc<Sleeper>,
+    sleeper: SharedFrameValue<Sleeper>,
     deadline: Duration,
-    position: Position,
 }
 impl Drop for SleepRegistration {
     ///
     /// # Returns
     /// Type: `()`.
     fn drop(&mut self) {
-        self.clock
-            .remove_sleep(self.deadline, self.position, &self.sleeper);
+        self.clock.remove_sleep(self.deadline, &self.sleeper);
+        drop(self.sleeper.value().wake.take());
     }
 }
 
@@ -506,7 +862,7 @@ pub struct TestClockAdvance {
     position: Position,
     duration: Duration,
     target: Option<Duration>,
-    awaiting: Option<Arc<Acknowledgement>>,
+    awaiting: Option<SharedFrameValue<Acknowledgement>>,
     finished: bool,
 }
 impl TestClockAdvance {
@@ -519,11 +875,7 @@ impl TestClockAdvance {
         }
         self.finished = true;
         let next = {
-            let mut state = self
-                .clock
-                .state
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut state = self.clock.state.lock();
             if state
                 .active
                 .as_ref()
@@ -560,7 +912,7 @@ impl Future for TestClockAdvance {
         }
         loop {
             if let Some(awaiting) = &this.awaiting {
-                if awaiting.poll(cx).is_pending() {
+                if awaiting.value().poll(cx).is_pending() {
                     return Poll::Pending;
                 }
                 this.awaiting = None;
@@ -571,11 +923,7 @@ impl Future for TestClockAdvance {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(cx.waker().clone());
             let ready = {
-                let mut state = this
-                    .clock
-                    .state
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let mut state = this.clock.state.lock();
                 if !state
                     .active
                     .as_ref()
@@ -585,46 +933,44 @@ impl Future for TestClockAdvance {
                 }
                 let target = match this.target {
                     Some(target) => target,
-                    None => match state.now.checked_add(this.duration) {
-                        Some(target) => {
+                    None => {
+                        if let Some(target) = state.now.checked_add(this.duration) {
                             this.target = Some(target);
                             target
-                        }
-                        None => {
+                        } else {
                             drop(state);
                             this.finish();
                             return Poll::Ready(Err(ClockError::Overflow));
                         }
-                    },
+                    }
                 };
-                match state.sleepers.first_entry() {
-                    Some(mut earliest) if *earliest.key() <= target => {
-                        let deadline = *earliest.key();
-                        let sleeper = earliest.get_mut().pop_front();
-                        if earliest.get().is_empty() {
-                            let _ = earliest.remove_entry();
-                        }
-                        state.now = deadline;
-                        sleeper
-                    }
-                    Some(_) | None => {
-                        state.now = target;
-                        None
-                    }
+                if let Some(ready) = state.sleepers.pop_due(target) {
+                    state.now = ready.deadline;
+                    Some(ready.sleeper)
+                } else {
+                    state.now = target;
+                    None
                 }
             };
             let Some(sleeper) = ready else {
                 this.finish();
                 return Poll::Ready(Ok(()));
             };
+            let sleeper = sleeper.value();
             if sleeper.cancellation.is_requested() {
                 if let Err(error) = sleeper.complete(Err(ClockError::Interrupted)) {
                     this.finish();
                     return Poll::Ready(Err(error));
                 }
             } else {
-                let acknowledgement = Arc::new(Acknowledgement::default());
-                this.awaiting = Some(Arc::clone(&acknowledgement));
+                let Some((advance, acknowledgement)) = sleeper.acknowledgement.with(Option::take)
+                else {
+                    this.finish();
+                    return Poll::Ready(Err(ClockError::Defect(Defect::static_message(
+                        "due sleep acknowledgement already consumed",
+                    ))));
+                };
+                this.awaiting = Some(advance);
                 let tick = ClockTick {
                     acknowledgement: Some(acknowledgement),
                 };
@@ -667,20 +1013,31 @@ impl<
     /// Type: `Self`.
     pub fn timeout(
         self,
+        storage: &crate::EffectConstruction<R, E>,
+        execution: &crate::PreparedScopedExecution<E>,
         duration: Duration,
         on_timeout: impl Fn() -> E + Send + Sync + 'static,
     ) -> Self {
-        let on_timeout = Arc::new(on_timeout);
+        let expired = effect_fail! { storage: storage, error: on_timeout(), };
+        if let Some(error) = expired.construction_error() {
+            return Self::construction_refused(storage, error);
+        }
+        let sleep = crate::effect! { sleep; storage: storage, duration: duration, };
+        if let Some(error) = sleep.construction_error() {
+            return Self::construction_refused(storage, error);
+        }
+        let timer = crate::effect! {
+            bind; storage: storage,
+            program: sleep,
+            body: move |()| expired.clone(),
+        };
+        if let Some(error) = timer.construction_error() {
+            return Self::construction_refused(storage, error);
+        }
         crate::effect_race! {
+            storage: storage, execution: execution,
             program: self,
-            right: crate::effect! {
-                bind;
-                program: crate::effect! { sleep; duration: duration, },
-                body: move |()| {
-                    let on_timeout = Arc::clone(&on_timeout);
-                    effect_fail! { error: on_timeout(), }
-                },
-            },
+            right: timer,
         }
     }
 }

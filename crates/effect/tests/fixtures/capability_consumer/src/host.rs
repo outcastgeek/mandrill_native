@@ -5,21 +5,29 @@ use std::thread;
 
 use crate::drive;
 
+/// Operations carried through the same bounded application worker queue.
 enum Work {
-    Task(ScheduledTask),
-    Job(ScheduledJob),
+    /// A scheduled asynchronous continuation.
+    Task(/** Continuation driven to completion by a worker. */ ScheduledTask),
+    /// A scheduled CPU or blocking operation.
+    Job(/** Job whose reported defect the worker retains. */ ScheduledJob),
 }
 
 /// Application-authored, bounded provider. Its worker and queue capacities
 /// are constructor inputs; Effect creates neither workers nor an executor.
 pub struct WorkerPool {
+    /// Queue sender taken during shutdown to disconnect workers.
     sender: Option<mpsc::SyncSender<Work>>,
+    /// Join handles for the native workers spawned by this pool.
     workers: Mutex<Vec<thread::JoinHandle<()>>>,
+    /// Defects reported by scheduled jobs, checked after draining.
     failures: Arc<Mutex<Vec<Defect>>>,
+    /// Number of accepted operations still pending and its idle notification.
     pending: Arc<(Mutex<usize>, Condvar)>,
 }
 
 impl WorkerPool {
+    /// Create the selected bounded worker queue and spawn the requested native workers.
     pub fn new(workers: NonZeroUsize, queued: NonZeroUsize) -> Result<Self, String> {
         let (sender, receiver) = mpsc::sync_channel(queued.get());
         let receiver = Arc::new(Mutex::new(receiver));
@@ -68,6 +76,7 @@ impl WorkerPool {
         })
     }
 
+    /// Tries to enqueue immediately and rolls back pending accounting when the queue refuses.
     fn submit(&self, work: Work) -> Result<(), Defect> {
         let (count, changed) = &*self.pending;
         let mut count = count
@@ -90,6 +99,7 @@ impl WorkerPool {
         result
     }
 
+    /// Wait until every accepted task or job has retired from the fixture worker pool.
     pub fn wait_idle(&self) {
         let (count, changed) = &*self.pending;
         let mut count = count
@@ -102,6 +112,7 @@ impl WorkerPool {
         }
     }
 
+    /// Assert that no native job reported a defect to this provider.
     pub fn assert_healthy(&self) {
         assert!(
             self.failures
@@ -114,24 +125,28 @@ impl WorkerPool {
 }
 
 impl TaskSpawner for WorkerPool {
+    /// Enqueues a task for the pool's asynchronous task driver.
     fn spawn(&self, task: ScheduledTask) -> Result<(), Defect> {
         self.submit(Work::Task(task))
     }
 }
 
 impl CpuExecutor for WorkerPool {
+    /// Enqueues a CPU job through the same capacity accounting as other work.
     fn submit(&self, job: ScheduledJob) -> Result<(), Defect> {
         self.submit(Work::Job(job))
     }
 }
 
 impl BlockingExecutor for WorkerPool {
+    /// Enqueues a blocking job through the worker queue.
     fn submit(&self, job: ScheduledJob) -> Result<(), Defect> {
         self.submit(Work::Job(job))
     }
 }
 
 impl Drop for WorkerPool {
+    /// Disconnects the queue and joins its workers after accepted work drains.
     fn drop(&mut self) {
         self.sender.take();
         let workers = std::mem::take(

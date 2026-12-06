@@ -14,12 +14,14 @@ use opentelemetry_sdk::logs::{LoggerProviderBuilder, SdkLoggerProvider};
 use opentelemetry_sdk::metrics::{MeterProviderBuilder, SdkMeterProvider};
 use opentelemetry_sdk::trace::{SdkTracerProvider, TracerProviderBuilder};
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+/// Prepared batch admission, encoded export storage, and SDK exporter adapters.
 mod prepared_export;
+/// Prepared provider acquisition, shared close completion, and retained observer outcomes.
 mod prepared_lifecycle;
+/// Independently admitted native flush and shutdown commands with bounded failure reports.
 mod prepared_shutdown;
 pub use prepared_export::{
     ExportBuffer, ExportConfigurationError, PreparedBatchLimits, PreparedExport,
@@ -59,9 +61,9 @@ pub enum LifecyclePhase {
 #[derive(Clone, Debug)]
 pub enum LifecycleCause {
     /// Official SDK error shared without flattening to absence/success.
-    Sdk(Arc<opentelemetry_sdk::error::OTelSdkError>),
+    Sdk(#[doc = "Original typed cause retained for this failure."] Arc<opentelemetry_sdk::error::OTelSdkError>),
     /// Checked native configuration callback failure or caught panic.
-    Native(NativeError),
+    Native(#[doc = "Original typed cause retained for this failure."] NativeError),
     /// Caller-supplied shutdown budget elapsed before this native operation.
     BudgetExpired,
 }
@@ -79,11 +81,43 @@ pub struct LifecycleFailure {
 
 /// Ordered nonempty lifecycle failures shared by all concurrent close observers.
 #[derive(Clone, Debug)]
+enum LifecycleFailures {
+    /// Retain the ordered lifecycle failures through shared ownership.
+    Shared(#[doc = "Shared owner retaining the selected native resource or ordered failure records."] Arc<[LifecycleFailure]>),
+    /// Retain the single lifecycle failure directly in the report value.
+    Inline(#[doc = "Single lifecycle failure stored inline when shared report retention is unavailable."] [LifecycleFailure; 1]),
+}
+impl std::ops::Deref for LifecycleFailures {
+    /// Underlying resource exposed through this ownership wrapper.
+    type Target = [LifecycleFailure];
+    /// Borrow the selected retained resource without changing its ownership state.
+    fn deref(&self) -> &[LifecycleFailure] {
+        match self {
+            Self::Shared(failures) => failures,
+            Self::Inline(failures) => failures,
+        }
+    }
+}
+#[derive(Clone, Debug)]
+/// Ordered provider lifecycle failures together with any failure to retain their report.
 pub struct LifecycleError {
     /// First failure is the primary native failure, followed by cleanup failures.
-    failures: Arc<[LifecycleFailure]>,
+    failures: LifecycleFailures,
 }
 impl LifecycleError {
+    // Retention can refuse before any SDK call. Keep that one native memory
+    // cause inline rather than allocating diagnostic Vec/Arc backing on refusal.
+    /// Construct a lifecycle failure for report-memory refusal in the indicated phase.
+    const fn memory(error: effect::memory::MemoryError, phase: LifecyclePhase) -> Self {
+        Self {
+            failures: LifecycleFailures::Inline([LifecycleFailure {
+                signal: Signal::Traces,
+                phase,
+                cause: LifecycleCause::Native(NativeError::Memory(error)),
+            }]),
+        }
+    }
+
     /// Borrow the ordered failures; shared errors copy no business payload.
     #[must_use]
     pub fn failures(&self) -> &[LifecycleFailure] {
@@ -92,7 +126,7 @@ impl LifecycleError {
     /// Construct only after a failing native boundary has produced evidence.
     fn from_failures(failures: Vec<LifecycleFailure>) -> Self {
         Self {
-            failures: failures.into(),
+            failures: LifecycleFailures::Shared(failures.into()),
         }
     }
 }
@@ -130,6 +164,9 @@ impl ShutdownPolicy {
     /// readers with bounded behavior. Each shutdown receives the remaining budget
     /// (zero after expiry) and release is attempted for every acquired signal.
     /// It cannot forcibly interrupt a running synchronous SDK callback.
+    ///
+    /// # Errors
+    /// Returns a native configuration error if the shutdown budget is zero.
     pub fn new(budget: Duration, flush_before_shutdown: bool) -> Result<Self, NativeError> {
         if budget.is_zero() {
             return Err(NativeError::Native(effect::Defect::new(
@@ -143,17 +180,27 @@ impl ShutdownPolicy {
     }
     /// Borrow the shutdown budget in duration units, with no epoch interpretation.
     #[must_use]
-    pub fn budget(&self) -> Duration {
+    pub const fn budget(&self) -> Duration {
         self.budget
     }
 }
+
+/// Capability state controlling access to ordinary admission or prepared export storage.
+enum ProviderAccess {
+    /// Use the ordinary shared ownership or admission route.
+    Ordinary(#[doc = "Selected admission authority retained while provider operations are accepted."] effect::ProviderAdmission),
+    /// Use explicitly provisioned fixed storage and admission.
+    Prepared(#[doc = "Selected admission authority retained while provider operations are accepted."] PreparedProviderAdmission),
+}
+
+/// The native trace, metric, and log providers acquired and closed as one lifecycle.
+type NativeProviders = (SdkTracerProvider, SdkMeterProvider, SdkLoggerProvider);
 
 /// Retained host-owned SDK handles; no extension shutdown occurs on this value.
 ///
 /// The host must retain its original SDK owners until all borrowed work settles.
 /// The SDK itself shuts down on its last owner drop. Cloning this adapter merely
 /// shares provider handles; it is not acquisition or a new application runtime.
-#[derive(Clone)]
 pub struct BorrowedProviders {
     /// Native SDK trace handle; no exporter is constructed here.
     traces: SdkTracerProvider,
@@ -161,48 +208,79 @@ pub struct BorrowedProviders {
     metrics: SdkMeterProvider,
     /// Native SDK logging handle used by the official tracing appender.
     logs: SdkLoggerProvider,
-    /// Owned-mode admission closes atomically before shutdown begins.
-    open: Option<Arc<AtomicBool>>,
     /// Core admission joins in-flight checked SDK operations before owned shutdown.
-    admission: effect::ProviderAdmission,
-    prepared_admission: Option<Arc<PreparedProviderAdmission>>,
+    access: ProviderAccess,
 }
 impl BorrowedProviders {
+    /// Share the SDK handles and retain the same provider admission with checked ownership.
+    ///
+    /// # Errors
+    /// Returns the actual memory refusal if lifecycle or admission ownership
+    /// cannot be retained.
+    pub fn try_clone(&self) -> Result<Self, effect::memory::MemoryError> {
+        let access = match &self.access {
+            ProviderAccess::Ordinary(admission) => ProviderAccess::Ordinary(admission.try_clone()?),
+            ProviderAccess::Prepared(admission) => ProviderAccess::Prepared(admission.try_clone()?),
+        };
+        Ok(Self::with_access(
+            (self.traces.clone(), self.metrics.clone(), self.logs.clone()),
+            access,
+        ))
+    }
+
     /// Borrow providers by sharing their handles; retain the originals in the host.
-    #[must_use]
+    ///
+    /// # Errors
+    /// Returns the actual memory refusal if the independent admission owner
+    /// cannot be allocated.
     pub fn new(
         traces: &SdkTracerProvider,
         metrics: &SdkMeterProvider,
         logs: &SdkLoggerProvider,
-    ) -> Self {
+    ) -> Result<Self, effect::memory::MemoryError> {
+        let admission = effect::ProviderAdmission::try_new(effect::AdmissionCapacity::Unbounded)?;
+        Ok(Self::with_access(
+            (traces.clone(), metrics.clone(), logs.clone()),
+            ProviderAccess::Ordinary(admission),
+        ))
+    }
+
+    /// Wrap the acquired native provider tuple with its selected access policy.
+    fn with_access((traces, metrics, logs): NativeProviders, access: ProviderAccess) -> Self {
         Self {
-            traces: traces.clone(),
-            metrics: metrics.clone(),
-            logs: logs.clone(),
-            open: None,
-            admission: effect::ProviderAdmission::new(effect::AdmissionCapacity::Unbounded),
-            prepared_admission: None,
+            traces,
+            metrics,
+            logs,
+            access,
         }
     }
+
     /// Reject new extension native operations once owned shutdown starts.
     /// Host-borrowed shutdown remains the host's responsibility.
+    ///
+    /// # Errors
+    /// Returns `NativeError::ProviderClosed` once owned shutdown closes admission.
     pub fn ensure_open(&self) -> Result<(), NativeError> {
-        if self
-            .open
-            .as_ref()
-            .is_some_and(|open| !open.load(Ordering::Acquire))
-        {
-            Err(NativeError::ProviderClosed)
-        } else {
+        let open = match &self.access {
+            ProviderAccess::Ordinary(admission) => admission.is_open(),
+            ProviderAccess::Prepared(admission) => admission.is_open(),
+        };
+        if open {
             Ok(())
+        } else {
+            Err(NativeError::ProviderClosed)
         }
     }
+
     /// Reserve a native invocation atomically with owned close admission.
     /// The core permit is retained until synchronous callback/export observation ends.
     pub(crate) fn admit(&self) -> Result<SpanAdmission, NativeError> {
-        self.ensure_open()?;
-        if let Some(admission) = &self.prepared_admission {
-            return admission
+        match &self.access {
+            ProviderAccess::Ordinary(admission) => admission
+                .admit()
+                .map(SpanAdmission::Ordinary)
+                .map_err(Self::admission_error),
+            ProviderAccess::Prepared(admission) => admission
                 .admit()
                 .map(SpanAdmission::Prepared)
                 .map_err(|error| match error {
@@ -211,14 +289,11 @@ impl BorrowedProviders {
                     PreparedAdmissionError::Memory(_) => {
                         Self::admission_error(effect::AdmissionError::Overflow)
                     }
-                });
+                }),
         }
-        self.admission
-            .admit()
-            .map(SpanAdmission::Ordinary)
-            .map_err(Self::admission_error)
     }
 
+    /// Map native provider admission refusal into the adapter’s native error representation.
     fn admission_error(error: effect::AdmissionError) -> NativeError {
         match error {
             effect::AdmissionError::Closed => NativeError::ProviderClosed,
@@ -228,6 +303,7 @@ impl BorrowedProviders {
         }
     }
 
+    /// Force-flush only the SDK provider selected by the signal kind.
     fn flush_signal(&self, signal: Signal) -> opentelemetry_sdk::error::OTelSdkResult {
         match signal {
             Signal::Logs => self.logs.force_flush(),
@@ -236,6 +312,7 @@ impl BorrowedProviders {
         }
     }
 
+    /// Shut down the selected SDK provider using the remaining shared timeout budget.
     fn shutdown_signal(
         &self,
         signal: Signal,
@@ -249,17 +326,17 @@ impl BorrowedProviders {
     }
     /// Borrow native trace configuration; caller explicitly owns native escape use.
     #[must_use]
-    pub fn tracer(&self) -> &SdkTracerProvider {
+    pub const fn tracer(&self) -> &SdkTracerProvider {
         &self.traces
     }
     /// Borrow native meter/provider for observable instruments and custom scopes.
     #[must_use]
-    pub fn meter(&self) -> &SdkMeterProvider {
+    pub const fn meter(&self) -> &SdkMeterProvider {
         &self.metrics
     }
     /// Borrow native log provider for official appender/subscriber composition.
     #[must_use]
-    pub fn logger(&self) -> &SdkLoggerProvider {
+    pub const fn logger(&self) -> &SdkLoggerProvider {
         &self.logs
     }
 
@@ -269,9 +346,11 @@ impl BorrowedProviders {
     where
         R: HasBlockingExecutor + Send + Sync + 'static,
     {
-        let providers = self.clone();
+        let providers = self.try_clone();
         effect_try_blocking! {
         body: move |_| {
+            let providers = providers.as_ref()
+                .map_err(|error| LifecycleError::memory(*error, LifecyclePhase::Flush))?;
             let _permit = providers.admit().map_err(|error| {
                 LifecycleError::from_failures(vec![LifecycleFailure {
                     signal: Signal::Traces,
@@ -280,7 +359,7 @@ impl BorrowedProviders {
                 }])
             })?;
             let mut failures = Vec::new();
-            flush_all(&providers, &mut failures);
+            flush_all(providers, &mut failures);
             result(failures)
         }, on_error: std::convert::identity, }
     }
@@ -297,11 +376,16 @@ pub struct ProviderFactories {
     /// Caller selects log processors/exporters without any implicit collector.
     logger:
         Arc<dyn Fn(LoggerProviderBuilder) -> Result<SdkLoggerProvider, NativeError> + Send + Sync>,
+    /// Admission control retained until accepted work settles.
     admission: effect::AdmissionCapacity,
 }
 impl ProviderFactories {
     /// Supply all native SDK hooks; factories execute only on Effect acquisition.
     #[must_use]
+    ///
+    /// # Errors
+    /// Returns the actual memory refusal if the independent admission owner
+    /// cannot be allocated.
     pub fn new(
         trace: impl Fn(TracerProviderBuilder) -> Result<SdkTracerProvider, NativeError>
         + Send
@@ -326,16 +410,31 @@ impl ProviderFactories {
 }
 
 /// One owned SDK acquisition with one canonical close result.
-#[derive(Clone)]
 pub struct OwnedProviders {
-    /// Complete retained set; access checks its owned admission flag.
+    /// Complete retained set with one shared admission owner.
     providers: BorrowedProviders,
+    /// Admission control retained until accepted work settles.
+    admission: effect::ProviderAdmission,
     /// Core deferred joins concurrent close without a new lifecycle interpreter.
     closing: Arc<Mutex<Option<Deferred<(), LifecycleError>>>>,
     /// Every observer joins the policy chosen at acquisition, not its own timeout.
     policy: ShutdownPolicy,
 }
 impl OwnedProviders {
+    /// Retain all lifecycle controls before publishing another owned view.
+    ///
+    /// # Errors
+    /// Returns the actual memory refusal if lifecycle or admission ownership
+    /// cannot be retained.
+    pub fn try_clone(&self) -> Result<Self, effect::memory::MemoryError> {
+        Ok(Self {
+            providers: self.providers.try_clone()?,
+            admission: self.admission.try_clone()?,
+            closing: Arc::clone(&self.closing),
+            policy: self.policy,
+        })
+    }
+
     /// Acquire fresh providers on the blocking capability selected by `R`.
     ///
     /// Partial acquisition is already owned before the next factory runs. Failure
@@ -361,11 +460,13 @@ impl OwnedProviders {
     where
         R: HasBlockingExecutor + Send + Sync + 'static,
     {
-        effect_scope_acquire! {
+        let acquired = effect_scope_acquire! {
         scope: scope, acquire: otel! { start; factories: factories, shutdown: policy, }, release: |providers| {
                     otel! { close; source: providers, }
                 },
-        }
+        };
+        drop(scope);
+        acquired
     }
 
     /// Acquire in an application's existing typed scope with explicit error mapping.
@@ -387,19 +488,23 @@ impl OwnedProviders {
             program: otel! { start; factories: factories, shutdown: policy, },
             map: move |error| acquire_error(error),
         };
-        effect_scope_acquire! {
+        let acquired = effect_scope_acquire! {
         scope: scope, acquire: acquisition, release: move |providers| {
                     let on_error = Arc::clone(&on_error);
                     effect_map_error! { program: otel! { close; source: providers, }, map: move |error| on_error(error), }
                 },
-        }
+        };
+        drop(scope);
+        acquired
     }
 
     /// Share checked native handles with a scoped application environment.
     /// These handles do not transfer the shutdown owner; close revokes admission.
-    #[must_use]
-    pub fn borrowed(&self) -> BorrowedProviders {
-        self.providers.clone()
+    ///
+    /// # Errors
+    /// Returns the actual memory refusal if provider admission cannot be retained.
+    pub fn borrowed(&self) -> Result<BorrowedProviders, effect::memory::MemoryError> {
+        self.providers.try_clone()
     }
 
     /// Close exactly once and join the canonical complete Effect exit concurrently.
@@ -412,46 +517,59 @@ impl OwnedProviders {
     where
         R: HasBlockingExecutor + Send + Sync + 'static,
     {
-        let owned = self.clone();
+        let owned = self.try_clone();
         effect_uninterruptible! {
             program: effect_future! {
             exit_with_context; body: move |env: Arc<R>, context| {
-            let owned = owned.clone();
+            let owned = owned.as_ref().map_err(|error| *error).and_then(Self::try_clone);
             async move {
-                let (completion, first) = {
+                let owned = match owned {
+                    Ok(owned) => owned,
+                    Err(error) => return Exit::Fail(LifecycleError::memory(error, LifecyclePhase::Shutdown)),
+                };
+                // Reserve the shutdown view before publishing the first closer
+                // or revoking provider admission. The worker then takes a move.
+                let shutdown_providers = match owned.providers.try_clone() {
+                    Ok(providers) => providers,
+                    Err(error) => return Exit::Fail(LifecycleError::memory(error, LifecyclePhase::Shutdown)),
+                };
+                let shutdown_admission = match owned.admission.try_clone() {
+                    Ok(admission) => admission,
+                    Err(error) => return Exit::Fail(LifecycleError::memory(error, LifecyclePhase::Shutdown)),
+                };
+                let (completion, drain) = {
                     let mut closing = owned
                         .closing
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    match closing.as_ref() {
-                        Some(completion) => (completion.clone(), false),
-                        None => {
-                            let completion = Deferred::new();
-                            *closing = Some(completion.clone());
-                            if let Some(open) = &owned.providers.open {
-                                open.store(false, Ordering::Release);
-                            }
-                            (completion, true)
-                        }
+                    if let Some(completion) = closing.as_ref().cloned() {
+                        drop(closing);
+                        (completion, None)
+                    } else {
+                        let completion = Deferred::new();
+                        *closing = Some(completion.clone());
+                        drop(closing);
+                        (completion, Some(shutdown_admission.stop_owned()))
                     }
                 };
-                if first {
-                    owned.providers.admission.stop().wait().await;
-                    let providers = owned.providers.clone();
-                    let policy = owned.policy;
-                    let close = effect_try_blocking! {
-                        body: move |_| {
-                            let mut failures = Vec::new();
-                            let started = Instant::now();
-                            if policy.flush {
-                                flush_all(&providers, &mut failures);
-                            }
-                            shutdown_all(&providers, started, policy, &mut failures);
-                            result(failures)
-                        }, on_error: std::convert::identity, };
-                    let outcome = effect::effect! {
-                        run_in_context; context: context, program: close, environment: Arc::clone(&env),
-                    }.await;
+                if let Some(drain) = drain {
+                    let outcome = if let Err(error) = drain.wait().await { Exit::Die(effect::Defect::new(error.to_string())) } else {
+                        let providers = shutdown_providers;
+                        let policy = owned.policy;
+                        let close = effect_try_blocking! {
+                            body: move |_| {
+                                let mut failures = Vec::new();
+                                let started = Instant::now();
+                                if policy.flush {
+                                    flush_all(&providers, &mut failures);
+                                }
+                                shutdown_all(&providers, started, policy, &mut failures);
+                                result(failures)
+                            }, on_error: std::convert::identity, };
+                        effect::effect! {
+                            run_in_context; context: context, program: close, environment: Arc::clone(&env),
+                        }.await
+                    };
                     // Publish even a provider-admission defect so every waiter joins it.
                     let published = effect::effect! {
                         run_in_context; context: context,
@@ -497,18 +615,28 @@ fn build(
     factories: &ProviderFactories,
     policy: ShutdownPolicy,
 ) -> Result<OwnedProviders, LifecycleError> {
-    let providers = build_providers(factories, policy)?;
+    let admission = effect::ProviderAdmission::try_new(factories.admission)
+        .map_err(|error| LifecycleError::memory(error, LifecyclePhase::Acquire))?;
+    let borrowed_admission = admission
+        .try_clone()
+        .map_err(|error| LifecycleError::memory(error, LifecyclePhase::Acquire))?;
+    let closing = Arc::new(Mutex::new(None));
+    let native = build_providers(factories, policy)?;
+    let providers =
+        BorrowedProviders::with_access(native, ProviderAccess::Ordinary(borrowed_admission));
     Ok(OwnedProviders {
         providers,
-        closing: Arc::new(Mutex::new(None)),
+        admission,
+        closing,
         policy,
     })
 }
 
+/// Acquire trace, metric, and log SDK providers in order and close earlier acquisitions if a later one fails.
 fn build_providers(
     factories: &ProviderFactories,
     policy: ShutdownPolicy,
-) -> Result<BorrowedProviders, LifecycleError> {
+) -> Result<NativeProviders, LifecycleError> {
     let traces = factory(Signal::Traces, || {
         (factories.trace)(SdkTracerProvider::builder())
     })
@@ -544,16 +672,10 @@ fn build_providers(
             return Err(LifecycleError::from_failures(failures));
         }
     };
-    Ok(BorrowedProviders {
-        traces,
-        metrics,
-        logs,
-        open: Some(Arc::new(AtomicBool::new(true))),
-        admission: effect::ProviderAdmission::new(factories.admission),
-        prepared_admission: None,
-    })
+    Ok((traces, metrics, logs))
 }
 
+/// Provider shutdown order used when closing the acquired telemetry lifecycle.
 const TERMINAL_SIGNALS: [Signal; 3] = [Signal::Logs, Signal::Traces, Signal::Metrics];
 
 /// Attempt every native flush so a first failure never suppresses later signals.

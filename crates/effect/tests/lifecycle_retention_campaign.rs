@@ -5,8 +5,8 @@ mod campaign_report;
 
 use effect::cluster::{
     AcceptancePolicy, AcceptedRequest, ClusterAddress, ClusterEntityId, ClusterEntityType,
-    ClusterMessageStore, ClusterRequestId, ClusterShardId, MemoryClusterMessageStore,
-    MessageAcceptance, MessageStoreCapacity, PayloadConflictPolicy,
+    ClusterMessageStore, ClusterRequestId, ClusterShardId, MessageAcceptance,
+    PayloadConflictPolicy,
 };
 use effect::eventlog::{
     AggregateId, AppendDecision, AppendReceipt, EventEnvelope, EventGroupId, EventId, EventJournal,
@@ -56,11 +56,13 @@ impl Drop for DropProbe {
     }
 }
 
+/// Builds a stable lifecycle identifier from one numeric key segment.
 fn key(namespace: &KeyNamespace<Domain>, number: u64) -> Result<StableKey<Domain>, String> {
     StableKey::new(namespace, [KeySegment::Unsigned(number)])
         .map_err(|error| format!("stable key: {error:?}"))
 }
 
+/// Drives the lifecycle operation and requires it to finish successfully.
 fn run<A: Send + 'static, E: Send + 'static>(operation: Effect<A, E>) -> Result<A, String> {
     let Exit::Success(value) = block_on(operation.run(Arc::new(()))) else {
         return Err(String::from("lifecycle operation must succeed"));
@@ -68,6 +70,7 @@ fn run<A: Send + 'static, E: Send + 'static>(operation: Effect<A, E>) -> Result<
     Ok(value)
 }
 
+/// Looks up an unsigned lifecycle campaign setting by its configuration path.
 fn number(config: &JsonValue, path: &[&str]) -> Result<u64, String> {
     path.iter()
         .try_fold(config, |value, field| {
@@ -80,6 +83,7 @@ fn number(config: &JsonValue, path: &[&str]) -> Result<u64, String> {
 }
 
 #[test]
+/// Verify configured lifecycle cycles release retained owners across all eight feature families.
 fn configured_lifecycle_cycles_release_all_eight_feature_families() -> Result<(), String> {
     let configured = std::env::var_os("EFFECT_CAMPAIGN_CONFIG")
         .map(std::fs::read_to_string)
@@ -159,9 +163,12 @@ fn configured_lifecycle_cycles_release_all_eight_feature_families() -> Result<()
         })
         .map_err(|error| format!("reactive graph: {error:?}"))?;
         let atom_id = AtomId::from_stable(identity.clone());
-        let atom = reactive_source! { registry: graph.clone(), id: atom_id.clone(), initial: DropProbe(Arc::clone(&drops)), capacity: NonZeroUsize::MIN, overflow: PubSubOverflow::Backpressure,  }
+        let atom = reactive_source! { registry: graph.try_clone().map_err(|error| format!("retain graph: {error:?}"))?, id: atom_id.clone(), initial: DropProbe(Arc::clone(&drops)), capacity: NonZeroUsize::MIN, overflow: PubSubOverflow::Backpressure,  }
         .map_err(|error| format!("register atom: {error:?}"))?;
-        let subscription = run(graph.invalidations().subscribe::<()>())?;
+        let invalidations = graph
+            .invalidations()
+            .map_err(|error| format!("retain invalidations: {error:?}"))?;
+        let subscription = run(invalidations.subscribe::<()>())?;
         let value = run(atom.read::<()>())?;
         drop(value);
         assert!(run(graph.remove::<()>(atom_id))?);
@@ -171,9 +178,42 @@ fn configured_lifecycle_cycles_release_all_eight_feature_families() -> Result<()
         drop(atom);
         drop(graph);
 
-        let cluster = Arc::new(MemoryClusterMessageStore::new(
-            MessageStoreCapacity::Unbounded,
-        ));
+        let cluster = Arc::new(
+            (|| -> Result<_, effect::memory::MemoryError> {
+                use effect::memory::{Bytes, MemoryPlan, Partition, RegionId};
+                let records = NonZeroUsize::MIN;
+                let capacity = effect::cluster::PreparedClusterStoreCapacity {
+                    activation: effect::cluster::PreparedClusterActivationCapacity {
+                        addresses: records,
+                        identity_bytes_per_address: Bytes::new(1024),
+                    },
+                    records,
+                    chunks_per_record: NonZeroUsize::MIN,
+                    observers_per_record: NonZeroUsize::MIN,
+                    identity_bytes_per_record: Bytes::new(1024),
+                    identity_bytes_per_observer: Bytes::new(256),
+                    payloads: records.saturating_mul(NonZeroUsize::MIN.saturating_add(7)),
+                    bytes_per_payload: Bytes::new(4096),
+                    snapshots: NonZeroUsize::MIN.saturating_add(3),
+                    records_per_page: records,
+                };
+                let region = RegionId::named("cluster-store");
+                let bytes = capacity
+                    .storage_bytes()?
+                    .checked_add(Bytes::new(64 * 1024))?;
+                let memory = MemoryPlan::new(
+                    bytes,
+                    &[Partition {
+                        id: region,
+                        capacity: bytes,
+                    }],
+                )?
+                .metadata(region)?
+                .prepare()?;
+                effect::cluster! { memory: &memory, region: region, store_capacity: capacity, }
+            })()
+            .map_err(|error| format!("cluster store preparation: {error:?}"))?,
+        );
         let cluster_weak = Arc::downgrade(&cluster);
         let address = ClusterAddress {
             entity_type: ClusterEntityType::new("lifecycle")

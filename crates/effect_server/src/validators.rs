@@ -12,6 +12,11 @@ use std::time::SystemTime;
 pub struct BodyStatus(StatusCode);
 impl BodyStatus {
     /// Validate dynamic status and reject informational/204/205/304 body combinations.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Invalid` for informational, 204, 205 or 304 statuses, which
+    /// cannot describe this body-bearing response.
     pub fn new(status: StatusCode) -> Result<Self, ServerError> {
         if status.is_informational()
             || matches!(
@@ -49,7 +54,7 @@ pub type HttpStatus = BodyStatus;
 pub struct ResourceValidators {
     /// Whether the selected current resource exists.
     pub exists: bool,
-    /// Native ETag retains weak/strong semantics and checked quoted syntax.
+    /// Native `ETag` retains weak/strong semantics and checked quoted syntax.
     pub etag: Option<ETag>,
     /// Native date comparisons use HTTP second precision.
     pub last_modified: Option<SystemTime>,
@@ -76,9 +81,14 @@ impl ResourceValidators {
     }
     /// Evaluate If-Match, If-Unmodified-Since, If-None-Match, If-Modified-Since in protocol order.
     /// Malformed tag syntax is typed; invalid dates are ignored as RFC 9110 requires.
+    ///
+    /// # Errors
+    ///
+    /// Propagates malformed entity-tag condition or singleton-header decoding
+    /// errors. Invalid date conditions remain ignored in protocol order.
     pub fn evaluate(&self, request: &Request) -> Result<ConditionalOutcome, ServerError> {
-        validate_tag_condition(request, http::header::IF_MATCH)?;
-        validate_tag_condition(request, http::header::IF_NONE_MATCH)?;
+        validate_tag_condition(request, &http::header::IF_MATCH)?;
+        validate_tag_condition(request, &http::header::IF_NONE_MATCH)?;
         let matched = request.typed_header::<IfMatch>()?;
         if let Some(condition) = matched {
             let passes = self.exists
@@ -105,13 +115,13 @@ impl ResourceValidators {
                 .get_all(http::header::IF_NONE_MATCH)
                 .iter()
                 .any(|value| value.as_bytes() == b"*");
-            let matches = self.exists
+            let representation_matches = self.exists
                 && (wildcard
                     || self
                         .etag
                         .as_ref()
                         .is_some_and(|tag| !condition.precondition_passes(tag)));
-            if matches {
+            if representation_matches {
                 return Ok(if retrieval {
                     ConditionalOutcome::NotModified
                 } else {
@@ -132,37 +142,38 @@ impl ResourceValidators {
     }
 }
 
-/// Validate every entity-tag list member using the native ETag parser, retaining quoted commas.
-fn validate_tag_condition(request: &Request, name: http::HeaderName) -> Result<(), ServerError> {
-    let mut tokens = Vec::new();
-    for value in request.headers().get_all(&name) {
-        let value = value
-            .to_str()
-            .map_err(|_| ServerError::Invalid(name.to_string()))?;
+/// Validate every entity-tag list member using the native `ETag` parser, retaining quoted commas.
+fn validate_tag_condition(request: &Request, name: &http::HeaderName) -> Result<(), ServerError> {
+    let invalid = || ServerError::Invalid(name.as_str().to_owned());
+    let mut last_was_wildcard = None;
+    let mut validate = |value: &str| -> Result<(), ServerError> {
+        let value = value.trim();
+        let wildcard = value == "*";
+        if last_was_wildcard == Some(true) || (wildcard && last_was_wildcard.is_some()) {
+            return Err(invalid());
+        }
+        if !wildcard {
+            value.parse::<ETag>().map_err(|_| invalid())?;
+        }
+        last_was_wildcard = Some(wildcard);
+        Ok(())
+    };
+    for value in request.headers().get_all(name) {
+        let value = value.to_str().map_err(|_| invalid())?;
         let mut quoted = false;
         let mut start = 0;
         for (index, byte) in value.bytes().enumerate() {
             if byte == b'"' {
                 quoted.toggle();
             } else if byte == b',' && !quoted {
-                tokens.push(value.get(start..index).unwrap_or("").trim().to_owned());
-                start = index.saturating_add(1);
+                validate(&value[start..index])?;
+                start = index + 1;
             }
         }
         if quoted {
-            return Err(ServerError::Invalid(name.to_string()));
+            return Err(invalid());
         }
-        tokens.push(value.get(start..).unwrap_or("").trim().to_owned());
-    }
-    if tokens.iter().any(|value| value == "*") && tokens.len() != 1 {
-        return Err(ServerError::Invalid(name.to_string()));
-    }
-    for value in tokens {
-        if value != "*" {
-            value
-                .parse::<ETag>()
-                .map_err(|_| ServerError::Invalid(name.to_string()))?;
-        }
+        validate(&value[start..])?;
     }
     Ok(())
 }

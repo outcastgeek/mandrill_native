@@ -2,7 +2,6 @@
 
 use super::view_text;
 
-
 use crate::attachments::{MEDIA_ATTACHMENT_ROLE_HERO, normalize_media_attachment_role};
 use crate::media::assets::{
     MEDIA_KIND_IMAGE, MEDIA_KIND_VIDEO, MediaAssetURLResolver, media_shortcode_asset_ids,
@@ -12,10 +11,10 @@ use crate::media::contentmedia::{
 };
 use crate::media::presentation::contracts::{
     ContentMediaCollectionView, ContentMediaCollectionViewOptions,
-    ContentMediaDetailSectionOptions,
-    ContentMediaDetailSectionProps, ContentVideoDetailSectionProps, ContentVideoMediaView,
-    ContentVideoMediaViewOptions, HeroMediaProps, MediaSlideDeckProps, MediaSlideItem,
-    MediaSlideItemsOptions, MediaSlideSectionProps, VideoPlayerProps,
+    ContentMediaDetailSectionOptions, ContentMediaDetailSectionProps,
+    ContentVideoDetailSectionProps, ContentVideoMediaView, ContentVideoMediaViewOptions,
+    HeroMediaProps, MediaSlideDeckProps, MediaSlideItem, MediaSlideItemsOptions,
+    MediaSlideSectionProps, VideoPlayerProps,
 };
 use crate::queries::first_non_blank;
 use crate::seo::StructuredVideo;
@@ -140,16 +139,31 @@ pub fn content_media_slide_items(
 ) -> Vec<MediaSlideItem> {
     let embedded = media_shortcode_asset_ids(&options.content);
     let mut slides = Vec::with_capacity(items.len());
-    for (index,item) in items.iter().enumerate() {
-        if i64::try_from(index).ok() == Some(options.hero_index) { continue; }
-        if item.id.to_str().ok().is_some_and(|id| !id.trim().is_empty() && embedded.contains(id.trim())) { continue; }
-        let preview = if item.thumbnail.trim().is_empty() { &item.url } else { &item.thumbnail };
+    for (index, item) in items.iter().enumerate() {
+        if i64::try_from(index).ok() == Some(options.hero_index) {
+            continue;
+        }
+        if item
+            .id
+            .to_str()
+            .is_ok_and(|id| !id.trim().is_empty() && embedded.contains(id.trim()))
+        {
+            continue;
+        }
+        let preview = if item.thumbnail.trim().is_empty() {
+            &item.url
+        } else {
+            &item.thumbnail
+        };
         slides.push(MediaSlideItem {
-            id: view_text(item.id.trim()), kind: item.kind.trim().to_owned(),
+            id: view_text(item.id.trim()),
+            kind: item.kind.trim().to_owned(),
             url: resolve_asset_url(options.resolve_url.as_ref(), &item.url),
             thumbnail: resolve_asset_url(options.resolve_url.as_ref(), preview),
-            alt: view_text(item.alt.trim()), title: first_non_blank(&[view_text(&item.title),view_text(&item.id)]),
-            description: view_text(item.description.trim()), provider: view_text(item.provider.trim()),
+            alt: view_text(item.alt.trim()),
+            title: first_non_blank(&[view_text(&item.title), view_text(&item.id)]),
+            description: view_text(item.description.trim()),
+            provider: view_text(item.provider.trim()),
             ..MediaSlideItem::default()
         });
     }
@@ -182,14 +196,17 @@ pub fn build_media_slide_items(
 
 /// Build the hero video view.
 #[must_use]
-pub fn build_content_video_media_view(options: &ContentVideoMediaViewOptions) -> ContentVideoMediaView {
+pub fn build_content_video_media_view(
+    options: &ContentVideoMediaViewOptions,
+) -> ContentVideoMediaView {
     let video = options
         .video_json
         .as_deref()
         .and_then(|raw| parse_content_video_json(Some(raw)).ok())
         .flatten();
     let hero_image_url = resolve_asset_url(options.resolve_url.as_ref(), &options.image);
-    let mut share_image_url = resolve_asset_url(options.resolve_absolute_url.as_ref(), &options.image);
+    let mut share_image_url =
+        resolve_asset_url(options.resolve_absolute_url.as_ref(), &options.image);
     if share_image_url.is_empty()
         && let Some(video) = video.as_ref()
     {
@@ -232,10 +249,8 @@ pub fn build_content_media_collection_view(
             resolve_url: options.resolve_url.clone(),
         },
     );
-    let share_image_url = content_media_share_image_url(
-        hero.as_ref(),
-        options.resolve_absolute_url.as_ref(),
-    );
+    let share_image_url =
+        content_media_share_image_url(hero.as_ref(), options.resolve_absolute_url.as_ref());
     ContentMediaCollectionView {
         hero_block: content_hero_media_props(
             hero.as_ref(),
@@ -316,12 +331,16 @@ pub fn build_resource_preview_image_map<Row>(
     key: Option<&(dyn Fn(&Row) -> String + Send + Sync)>,
     preview_image: Option<&(dyn Fn(&Row) -> String + Send + Sync)>,
 ) -> std::collections::BTreeMap<String, String> {
-    let (Some(key),Some(preview_image)) = (key,preview_image) else { return Default::default(); };
+    let (Some(key), Some(preview_image)) = (key, preview_image) else {
+        return std::collections::BTreeMap::default();
+    };
     let mut out = std::collections::BTreeMap::new();
     for row in rows {
         let row_key = key(row).trim().to_owned();
-        if row_key.is_empty() { continue; }
-        out.insert(row_key,preview_image(row).trim().to_owned());
+        if row_key.is_empty() {
+            continue;
+        }
+        out.insert(row_key, preview_image(row).trim().to_owned());
     }
     out
 }
@@ -331,9 +350,7 @@ pub fn build_resource_preview_image_map<Row>(
 /// # Errors
 ///
 /// Returns the content-media parse failure unchanged.
-pub fn parse_content_video(
-    raw: Option<&str>,
-) -> Result<Option<ContentVideo>, serde_json::Error> {
+pub fn parse_content_video(raw: Option<&str>) -> Result<Option<ContentVideo>, serde_json::Error> {
     parse_content_video_json(raw)
 }
 
@@ -342,22 +359,17 @@ pub fn parse_content_video(
 /// # Errors
 ///
 /// Returns the content-media parse failure unchanged.
-pub fn parse_content_media(
-    raw: &str,
-) -> Result<Option<Vec<ContentMediaItem>>, serde_json::Error> {
+pub fn parse_content_media(raw: &str) -> Result<Option<Vec<ContentMediaItem>>, serde_json::Error> {
     parse_content_media_json(raw)
 }
 
 fn resolve_asset_url(resolve: Option<&MediaAssetURLResolver>, raw: impl AsRef<[u8]>) -> String {
     let raw = crate::validation::trim_unicode_whitespace(raw.as_ref());
-    match resolve {
-        Some(resolve) => view_text(resolve(raw).trim()),
-        None => view_text(raw),
-    }
+    resolve.map_or_else(|| view_text(raw), |resolve| view_text(resolve(raw).trim()))
 }
 
 fn resolve_slide_url(resolve: Option<&MediaAssetURLResolver>, raw: &str) -> String {
-    resolve_asset_url(resolve,raw)
+    resolve_asset_url(resolve, raw)
 }
 
 fn slide_preview_url(item: &MediaSlideItem) -> String {

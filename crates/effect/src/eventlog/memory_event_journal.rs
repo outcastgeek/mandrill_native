@@ -11,12 +11,12 @@ use std::collections::BTreeMap;
 use std::num::{NonZeroU64, NonZeroUsize};
 use std::sync::{Arc, Mutex};
 
+/// Physical stream indexes, encoded values and retained replay pages.
 mod prepared;
 pub use prepared::{
-    PreparedAppendDecision, PreparedEncodedEventOutcome, PreparedEventAppend,
-    PreparedEventHeader, PreparedEventInspection, PreparedJournalEntry, PreparedJournalError,
-    PreparedJournalRead, PreparedJournalReadOutcome, PreparedMemoryEventJournal,
-    PreparedMemoryJournalCapacity,
+    PreparedAppendDecision, PreparedEncodedEventOutcome, PreparedEventAppend, PreparedEventHeader,
+    PreparedEventInspection, PreparedJournalEntry, PreparedJournalError, PreparedJournalRead,
+    PreparedJournalReadOutcome, PreparedMemoryEventJournal, PreparedMemoryJournalCapacity,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -192,6 +192,7 @@ impl EventJournal for MemoryEventJournal {
             );
             stream.entries.push(entry.clone());
             stream.cursor = sequence.get();
+            drop(state);
             Ok(AppendReceipt::Decided(AppendDecision::Committed(entry)))
         }, on_error: std::convert::identity, }
     }
@@ -217,7 +218,7 @@ impl EventJournal for MemoryEventJournal {
             let Some(stream) = state.streams.get(&stream) else {
                 return Ok(EventInspection::Missing);
             };
-            match stream.by_id.get(&event) {
+            let inspection = match stream.by_id.get(&event) {
                 None => Ok(EventInspection::Missing),
                 Some(EntryLocation::Compacted) => Ok(EventInspection::Compacted),
                 Some(EntryLocation::Retained(index)) => stream
@@ -226,7 +227,9 @@ impl EventJournal for MemoryEventJournal {
                     .cloned()
                     .map(EventInspection::Present)
                     .ok_or(MemoryJournalError::CorruptIndex),
-            }
+            };
+            drop(state);
+            inspection
         }, on_error: std::convert::identity, }
     }
 
@@ -278,6 +281,7 @@ impl EventJournal for MemoryEventJournal {
             let remaining = stream.entries.get(start..).unwrap_or(&[]);
             let has_more = remaining.len() > limit.get();
             let entries: Vec<_> = remaining.iter().take(limit.get()).cloned().collect();
+            drop(state);
             let next = entries
                 .last()
                 .map_or(after, |entry| JournalCursor::new(entry.sequence.get()));
@@ -302,7 +306,9 @@ impl EventJournal for MemoryEventJournal {
             let state = state
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            JournalCursor::new(state.streams.get(&stream).map_or(0, |stream| stream.cursor))
+            let cursor = state.streams.get(&stream).map_or(0, |stream| stream.cursor);
+            drop(state);
+            JournalCursor::new(cursor)
         }, }
     }
 }
@@ -381,6 +387,8 @@ impl JournalCompaction for MemoryEventJournal {
             }
             stream.tombstones = next_tombstones;
             stream.first_available = boundary;
+            drop(state);
+            drop(retention);
             Ok(CompactionOutcome::Compacted {
                 removed,
                 first_available: JournalCursor::new(boundary),

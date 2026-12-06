@@ -1,3 +1,5 @@
+//! Testimonialcard markup, configuration, and rendering helpers.
+
 #![allow(non_snake_case)]
 
 use crate::components::unstyled::starrating::{StarRating, StarRatingProps};
@@ -5,6 +7,7 @@ use crate::components::{ComponentInfo, shared};
 use maud::{Markup, html};
 use std::collections::BTreeMap;
 
+/// Registry entries identifying the renderers exported by this module.
 pub const COMPONENTS: &[ComponentInfo] = &[
     ComponentInfo {
         family: "unstyled",
@@ -19,21 +22,34 @@ pub const COMPONENTS: &[ComponentInfo] = &[
 ];
 
 #[derive(Clone, Debug, PartialEq)]
+/// Configuration for rendering testimonial card markup.
 pub struct TestimonialCardProps {
+    /// Quote used when rendering this component.
     pub quote: String,
+    /// Name used to identify this value in forms or component state.
     pub name: String,
+    /// Semantic role used by the component.
     pub role: String,
+    /// Company used when rendering this component.
     pub company: String,
+    /// Company logo used when rendering this component.
     pub company_logo: String,
+    /// Source URL used to load the avatar.
     pub avatar_url: String,
+    /// Avatar alt used when rendering this component.
     pub avatar_alt: String,
+    /// Rating value represented by the rendered stars or score.
     pub rating: f64,
+    /// Upper bound of the rating scale.
     pub max_rating: i32,
+    /// Additional CSS classes merged into the rendered element's class list.
     pub class: String,
+    /// Additional named HTML attributes available to the renderer.
     pub attributes: BTreeMap<String, String>,
 }
 
 impl Default for TestimonialCardProps {
+    /// Creates the initial property values used by this component.
     fn default() -> Self {
         Self {
             quote: String::new(),
@@ -53,11 +69,13 @@ impl Default for TestimonialCardProps {
 
 impl TestimonialCardProps {
     #[must_use]
+    /// Sets `quote` and returns the updated properties.
     pub fn with_quote(mut self, value: impl Into<String>) -> Self {
         self.quote = value.into();
         self
     }
     #[must_use]
+    /// Sets `name`, `role`, `company` and returns the updated properties.
     pub fn with_author(
         mut self,
         name: impl Into<String>,
@@ -70,47 +88,56 @@ impl TestimonialCardProps {
         self
     }
     #[must_use]
+    /// Sets `avatar_url`, `avatar_alt` and returns the updated properties.
     pub fn with_avatar(mut self, url: impl Into<String>, alt: impl Into<String>) -> Self {
         self.avatar_url = url.into();
         self.avatar_alt = alt.into();
         self
     }
     #[must_use]
+    /// Sets `company_logo` and returns the updated properties.
     pub fn with_company_logo(mut self, value: impl Into<String>) -> Self {
         self.company_logo = value.into();
         self
     }
     #[must_use]
+    /// Sets `rating` and returns the updated properties. Rating value represented by the rendered stars or score.
     pub const fn with_rating(mut self, value: f64) -> Self {
         self.rating = value;
         self
     }
     #[must_use]
+    /// Sets `max_rating` and returns the updated properties. Upper bound of the rating scale.
     pub const fn with_max_rating(mut self, value: i32) -> Self {
         self.max_rating = value;
         self
     }
     #[must_use]
+    /// Sets `class` and returns the updated properties. Additional CSS classes merged into the rendered element's class list.
     pub fn with_class(mut self, value: impl Into<String>) -> Self {
         self.class = value.into();
         self
     }
     #[must_use]
+    /// Adds or replaces one named attribute and returns the updated properties.
     pub fn with_attribute(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
         self.attributes.insert(name.into(), value.into());
         self
     }
     #[must_use]
+    /// Computes classes from `class`.
     pub fn build_classes(&self) -> String {
         shared::build_classes(&["p-6 flex flex-col gap-4", self.class.as_str()])
     }
     #[must_use]
+    /// Builds attributes from component configuration and supplied attribute values.
     pub fn build_attributes(&self) -> BTreeMap<String, String> {
         self.attributes.clone()
     }
 }
 
 #[must_use]
+/// Computes author initial for the component's markup or client-side bindings.
 pub fn author_initial(name: &str) -> String {
     name.chars()
         .next()
@@ -118,6 +145,7 @@ pub fn author_initial(name: &str) -> String {
 }
 
 #[must_use]
+/// Computes author line for the component's markup or client-side bindings.
 pub fn author_line(role: &str, company: &str) -> String {
     if company.is_empty() {
         role.to_string()
@@ -127,6 +155,7 @@ pub fn author_line(role: &str, company: &str) -> String {
 }
 
 #[must_use]
+/// Renders testimonial card markup.
 pub fn TestimonialCard(props: &TestimonialCardProps) -> Markup {
     let attrs = props.build_attributes();
     html! {
@@ -173,6 +202,7 @@ pub fn TestimonialCard(props: &TestimonialCardProps) -> Markup {
 }
 
 #[must_use]
+/// Renders simple testimonial card markup.
 pub fn SimpleTestimonialCard(quote: &str, name: &str, role: &str, rating: f64) -> Markup {
     TestimonialCard(
         &TestimonialCardProps::default()
@@ -183,10 +213,12 @@ pub fn SimpleTestimonialCard(quote: &str, name: &str, role: &str, rating: f64) -
 }
 
 #[cfg(test)]
+/// Rendering and property contract checks for this module.
 mod tests {
     use super::*;
 
     #[test]
+    /// Verifies helpers cover defaults builders classes attributes initials and author line.
     fn helpers_cover_defaults_builders_classes_attributes_initials_and_author_line() {
         let props = TestimonialCardProps::default();
         assert_eq!(props.rating, 5.0);
@@ -233,6 +265,7 @@ mod tests {
     }
 
     #[test]
+    /// Verifies renders rating quote avatar author company and logo.
     fn renders_rating_quote_avatar_author_company_and_logo() {
         let rendered = TestimonialCard(
             &TestimonialCardProps::default()
@@ -261,6 +294,7 @@ mod tests {
     }
 
     #[test]
+    /// Verifies renders initial fallback and skips optional sections.
     fn renders_initial_fallback_and_skips_optional_sections() {
         let rendered = TestimonialCard(
             &TestimonialCardProps::default()
@@ -282,6 +316,7 @@ mod tests {
     }
 
     #[test]
+    /// Verifies simple testimonial card renders expected defaults.
     fn simple_testimonial_card_renders_expected_defaults() {
         let rendered = SimpleTestimonialCard("Great", "Lin", "Founder", 3.0).into_string();
         assert!(rendered.contains(

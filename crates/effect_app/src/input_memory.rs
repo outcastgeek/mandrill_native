@@ -16,48 +16,57 @@ use std::fs::File;
 use std::io::{self, Read};
 use std::num::NonZeroUsize;
 use std::path::Path;
-use std::sync::Arc;
 
 // A record/object or positional record, its samples array, and an integer.
+/// Maximum nesting depth needed by the sample document and its integer array.
 const INPUT_DEPTH: NonZeroUsize = NonZeroUsize::MIN.saturating_add(2);
 /// Failures while loading samples into a selected application memory policy.
 #[derive(Debug)]
 pub enum InputLoadError {
     /// Physical admission failed or the input exceeded a configured limit.
-    Memory(MemoryError),
+    Memory(#[doc = "Original typed cause retained for this failure."] MemoryError),
     /// Opening or reading the input failed.
-    Io(io::Error),
+    Io(#[doc = "Original typed cause retained for this failure."] io::Error),
     /// The bounded JSON parser rejected the input.
-    Json(SchemaIssue),
+    Json(#[doc = "Structured bounded JSON diagnostic retaining its source path and failure details."] SchemaIssue),
     /// The document does not match the sample schema.
-    Document(&'static str),
+    Document(#[doc = "Static validation detail identifying the rejected configuration or input shape."] &'static str),
     /// The document supplied no samples.
     EmptySamples,
 }
 
 impl From<MemoryError> for InputLoadError {
+    /// Preserve the source error in the corresponding typed adapter failure.
     fn from(error: MemoryError) -> Self {
         Self::Memory(error)
     }
 }
 
 impl From<io::Error> for InputLoadError {
+    /// Preserve the source error in the corresponding typed adapter failure.
     fn from(error: io::Error) -> Self {
         Self::Io(error)
     }
 }
 
+/// Preprovisioned input-byte and sample pools reused across admitted input runs.
 struct Reusable {
+    /// Backing bytes retained for this record, layout, or bounded output.
     bytes: SlotPool<'static, Allocation<'static>>,
+    /// Decoded sample backing, sample-array layout, or reusable sample pool.
     samples: PreparedChunkPool<i64>,
 }
 
+/// Input-byte backing selected between a reusable lease and a bounded allocation.
 enum ByteStorage {
-    Reused(SlotLease<'static, Allocation<'static>>),
-    Allocated(Allocation<'static>),
+    /// Retain a reusable backing lease until its current operation finishes.
+    Reused(#[doc = "Reusable input-byte allocation returned when the current input run releases its lease."] SlotLease<'static, Allocation<'static>>),
+    /// Own a bounded allocation created under the selected memory authority.
+    Allocated(#[doc = "Bounded input-byte allocation retained during file staging and decoding."] Allocation<'static>),
 }
 
 impl ByteStorage {
+    /// Borrow the writable input bytes from the selected storage policy.
     fn as_mut_slice(&mut self) -> &mut [u8] {
         match self {
             Self::Reused(lease) => lease,
@@ -66,12 +75,16 @@ impl ByteStorage {
     }
 }
 
+/// Integer sample backing selected between a reusable chunk and bounded vector allocation.
 enum SampleStorage {
-    Reused(PreparedChunkValues<i64>),
-    Allocated(FixedVector<'static, i64>),
+    /// Retain a reusable backing lease until its current operation finishes.
+    Reused(#[doc = "Reusable decoded integer samples retained through the CPU stage."] PreparedChunkValues<i64>),
+    /// Own a bounded allocation created under the selected memory authority.
+    Allocated(#[doc = "Bounded allocated integer samples retained through the CPU stage."] FixedVector<'static, i64>),
 }
 
 impl SampleStorage {
+    /// Append a sample, translating exhausted backing capacity into a collection reservation failure.
     fn push(&mut self, sample: i64) -> Result<(), MemoryError> {
         match self {
             Self::Reused(values) => values.try_push(sample),
@@ -80,6 +93,7 @@ impl SampleStorage {
         .map_err(|_| MemoryError::CollectionReservationFailed)
     }
 
+    /// Borrow decoded integer samples while retaining the storage and input-run lease.
     fn as_slice(&self) -> &[i64] {
         match self {
             Self::Reused(values) => values.as_slice(),
@@ -89,27 +103,38 @@ impl SampleStorage {
 }
 
 /// Retains the decoded samples and their input-run admission through CPU use.
-pub(crate) struct Samples {
+pub struct Samples {
+    /// Retained sample, attribute, or propagation-value backing.
     values: SampleStorage,
+    /// Input-run admission retained through sample consumption.
     _run: SlotLease<'static, ()>,
 }
 
 impl Samples {
+    /// Borrow decoded integer samples while retaining the storage and input-run lease.
     pub(crate) fn as_slice(&self) -> &[i64] {
         self.values.as_slice()
     }
 }
 
+/// Checked layouts and bounded JSON parser capacities derived from the application’s explicit input limits.
 struct InputPlan {
+    /// Backing bytes retained for this record, layout, or bounded output.
     bytes: Layout,
+    /// Decoded sample backing, sample-array layout, or reusable sample pool.
     samples: Layout,
+    /// Prepared bounded JSON parser or its checked capacity specification.
     parser: PreparedJsonParserCapacity,
+    /// Prepared JSON writer or its capacity used during bounded input validation.
     writer: PreparedJsonWriterCapacity,
+    /// Prepared schema-issue capacity retained for bounded JSON diagnostics.
     issues: PreparedIssueMemoryCapacity,
+    /// Explicit storage, parsing, or metric policy selected for this adapter.
     policy: ParsePolicy,
 }
 
 impl InputPlan {
+    /// Construct the configured local fixture or adapter with its required retained resources.
     fn new(limits: AppMemoryLimits) -> Result<Self, MemoryError> {
         let bytes = Layout::array::<u8>(limits.input_bytes.get())
             .map_err(|_| MemoryError::InvalidLayout)?;
@@ -172,6 +197,7 @@ impl InputPlan {
         })
     }
 
+    /// Calculate all backing and control storage required by the selected capacities with checked arithmetic.
     fn storage_bytes(
         &self,
         limits: AppMemoryLimits,
@@ -184,6 +210,14 @@ impl InputPlan {
             .storage_bytes()?
             .checked_add(self.writer.storage_bytes()?)?
             .checked_add(FramePool::storage_bytes(0, Layout::new::<()>())?)?
+            .checked_add(FramePool::storage_bytes(
+                1,
+                Layout::new::<PreparedIssueMemory>(),
+            )?)?
+            .checked_add(FramePool::storage_bytes(
+                1,
+                Layout::new::<PreparedJsonWriterPool>(),
+            )?)?
             .checked_add(issues.region_bytes)?
             .checked_add(SlotPool::<()>::storage_bytes(runs)?)?
             .checked_add(Bytes::new(self.bytes.size()).checked_mul(runs)?)?;
@@ -206,6 +240,7 @@ impl InputPlan {
         }
     }
 
+    /// Provision the bounded parser, writer, and issue-memory controls in the selected input region.
     fn parser(
         &self,
         memory: &PreparedMemory<'static>,
@@ -223,24 +258,40 @@ impl InputPlan {
             frames(demand.children)?,
             frames(demand.text)?,
         )?;
+        let issues = memory
+            .frames(region, 1, Layout::new::<PreparedIssueMemory>())?
+            .reserve()?
+            .initialize_shared(issues);
         let writer = PreparedJsonWriterPool::prepare(
             memory,
             region,
             self.writer,
             memory.frames(region, 0, Layout::new::<()>())?,
         )?
-        .with_issue_memory(Arc::new(issues));
-        PreparedJsonParserPool::prepare(memory, region, self.parser, Arc::new(writer))
+        .with_prepared_issue_memory(issues);
+        let writer = memory
+            .frames(region, 1, Layout::new::<PreparedJsonWriterPool>())?
+            .reserve()?
+            .initialize_shared(writer);
+        PreparedJsonParserPool::prepare_with_prepared_writer(memory, region, self.parser, writer)
     }
 }
 
-pub(crate) struct InputMemory {
+/// Input admission and parser storage retained under the selected application memory policy.
+pub struct InputMemory {
+    /// Selected region identifier funding this adapter’s physical backing.
     region: RegionId,
+    /// Configured input path or retained input-memory workspace.
     input: Layout,
+    /// Configured maximum number of decoded integer samples.
     sample_limit: usize,
+    /// Admission slots limiting simultaneously retained application input runs.
     runs: SlotPool<'static, ()>,
+    /// Optional preprovisioned byte and sample pools for repeated input runs.
     reusable: Option<Reusable>,
+    /// Prepared bounded JSON parser or its checked capacity specification.
     parser: PreparedJsonParserPool,
+    /// Explicit storage, parsing, or metric policy selected for this adapter.
     policy: ParsePolicy,
 }
 
@@ -253,6 +304,7 @@ impl InputMemory {
         InputPlan::new(limits)?.storage_bytes(limits, policy)
     }
 
+    /// Provision the selected typed backing and control storage before publishing the adapter.
     pub(crate) fn prepare(
         memory: &PreparedMemory<'static>,
         region: RegionId,
@@ -355,10 +407,12 @@ impl InputMemory {
     }
 }
 
-fn sample_bytes(count: usize) -> Result<Bytes, MemoryError> {
+/// Compute the byte demand for an integer sample array with checked layout arithmetic.
+const fn sample_bytes(count: usize) -> Result<Bytes, MemoryError> {
     Bytes::new(std::mem::size_of::<i64>()).checked_mul(count)
 }
 
+/// Refuse further input work when the caller’s cancellation predicate is set.
 fn check_cancelled(cancelled: &impl Fn() -> bool) -> io::Result<()> {
     if cancelled() {
         Err(io::ErrorKind::Interrupted.into())
@@ -367,6 +421,7 @@ fn check_cancelled(cancelled: &impl Fn() -> bool) -> io::Result<()> {
     }
 }
 
+/// Open and fill the selected input buffer, checking cancellation and refusing files larger than the buffer.
 fn read_input<'a>(
     path: &Path,
     input: &'a mut [u8],
@@ -397,6 +452,7 @@ fn read_input<'a>(
     Ok(input)
 }
 
+/// Read bytes with cancellation checks before and after the filesystem operation.
 fn read_checked(
     file: &mut File,
     bytes: &mut [u8],

@@ -31,20 +31,30 @@ impl StorageConfiguration {
     }
 }
 /// Native manager/store interoperability independent of a SQL provider feature.
+///
 /// Custom native providers retain their documented authority/diagnostic contracts;
-/// the SQLx implementation preserves original failures through its private carrier.
+/// the `SQLx` implementation preserves original failures through its private carrier.
 pub trait NativeBackend:
     identity_rs::identity::store::UserStore + identity_rs::identity::store::RoleStore + Clone + 'static
 {
     /// Retain the actual provider's private configuration identity.
     fn configuration(&self) -> StorageConfiguration;
     /// Establish an owned native diagnostic scope without acquiring a provider or runtime.
+    #[must_use]
     fn scoped(&self) -> Self;
     /// Reserve the selected provider's invocation diagnostic storage when available.
+    ///
+    /// # Errors
+    ///
+    /// Returns the selected backend failure when an invocation diagnostic scope cannot be reserved.
     fn try_scoped(&self) -> Result<Self, IdentityError> {
         Ok(self.scoped())
     }
     /// Restore a completed native result after its narrower store calls have settled.
+    ///
+    /// # Errors
+    ///
+    /// Returns the original identity error or the backend diagnostic error restored from the completed native calls.
     fn capture_outcome<A>(&self, result: Result<A, IdentityError>) -> Result<A, IdentityError>;
     /// Report a provider-retained fn-pointer UTC clock where its native store API
     /// requires one; None makes no claim about an application's stateful clock.
@@ -62,6 +72,7 @@ impl NativeBackend for crate::SqlxIdentityStore {
     fn scoped(&self) -> Self {
         self.invocation().store()
     }
+    /// Reserve invocation diagnostics and map its memory refusal to Identity admission.
     fn try_scoped(&self) -> Result<Self, IdentityError> {
         self.try_invocation()
             .map(|invocation| invocation.store())
@@ -84,7 +95,7 @@ impl NativeBackend for crate::SqlxIdentityStore {
 }
 
 /// Selected persistence services expose their actual private configuration fence.
-/// Application callbacks use SelectedHook; SQL adapters never accept rebinding.
+/// Application callbacks use `SelectedHook`; SQL adapters never accept rebinding.
 pub trait StorageBound: Send + Sync + 'static {
     /// Check exact selected storage ownership, not connection strings or table names.
     fn belongs_to(&self, configuration: &StorageConfiguration) -> bool;
@@ -92,7 +103,7 @@ pub trait StorageBound: Send + Sync + 'static {
 /// Explicitly absent optional selection; no native memory/default service is created.
 pub struct Missing;
 /// A retained selected service handle; Clone copies only its Arc configuration.
-pub struct Selected<T>(Arc<T>);
+pub struct Selected<T>(#[doc = "Exact installed service generation retained by configuration handles."] Arc<T>);
 impl<T> Selected<T> {
     /// Retain an explicitly selected component once without performing provider work.
     pub(crate) fn new(value: T) -> Self {
@@ -115,9 +126,14 @@ pub trait CapabilitySlot {
     /// Actual selected service type; absence has the uninhabited Infallible type.
     type Service;
     /// Borrow the installed service or return its precise missing-selection category.
+    ///
+    /// # Errors
+    ///
+    /// Propagates the selected capability slot error, including a missing-capability selection.
     fn selected(&self, name: CapabilityName) -> Result<&Self::Service, IdentityError>;
 }
 impl CapabilitySlot for Missing {
+    /// Uninhabited service type representing an absent storage capability.
     type Service = std::convert::Infallible;
     /// Return typed absence without constructing a fallback service.
     fn selected(&self, name: CapabilityName) -> Result<&Self::Service, IdentityError> {
@@ -125,6 +141,7 @@ impl CapabilitySlot for Missing {
     }
 }
 impl<T> CapabilitySlot for Selected<T> {
+    /// The exact service type retained by this selected capability.
     type Service = T;
     /// Borrow exactly the installed service generation.
     fn selected(&self, _: CapabilityName) -> Result<&T, IdentityError> {
@@ -148,7 +165,7 @@ impl<T> SelectedHook<T> {
         }
     }
     /// Borrow the actual selected callback/policy without performing work.
-    pub fn service(&self) -> &T {
+    pub const fn service(&self) -> &T {
         &self.service
     }
 }
@@ -257,7 +274,7 @@ pub struct IdentityStores<
     Uq = Missing,
     Rq = Missing,
 > {
-    /// Mandatory explicitly selected native account/role backend; SQLx supplies the production adapter.
+    /// Mandatory explicitly selected native account/role backend; `SQLx` supplies the production adapter.
     backend: B,
     /// Explicit optional accounts selection.
     accounts: A,
@@ -316,11 +333,11 @@ pub trait StoreSelections {
     type Notifications<Next>;
     /// Exact builder result after replacing Jobs; every other slot retains its type.
     type Jobs<Next>;
-    /// Exact builder result after replacing PersonalData; every other slot retains its type.
+    /// Exact builder result after replacing `PersonalData`; every other slot retains its type.
     type PersonalData<Next>;
-    /// Exact builder result after replacing NativeUserQueries; every other slot retains its type.
+    /// Exact builder result after replacing `NativeUserQueries`; every other slot retains its type.
     type NativeUserQueries<Next>;
-    /// Exact builder result after replacing NativeRoleQueries; every other slot retains its type.
+    /// Exact builder result after replacing `NativeRoleQueries`; every other slot retains its type.
     type NativeRoleQueries<Next>;
 }
 impl<B, A, S, K, Ro, P, Ch, Q, Au, Co, D, N, J, Pd, Uq, Rq> StoreSelections
@@ -386,17 +403,17 @@ impl<B, A, S, K, Ro, P, Ch, Q, Au, Co, D, N, J, Pd, Uq, Rq> StoreSelections
         IdentityStores<B, A, S, K, Ro, P, Ch, Q, Au, Co, D, N, Selected<Next>, Pd, Uq, Rq>,
         IdentityError,
     >;
-    /// Preserve the concrete bag and its existing slots when replacing PersonalData.
+    /// Preserve the concrete bag and its existing slots when replacing `PersonalData`.
     type PersonalData<Next> = Result<
         IdentityStores<B, A, S, K, Ro, P, Ch, Q, Au, Co, D, N, J, Selected<Next>, Uq, Rq>,
         IdentityError,
     >;
-    /// Preserve the concrete bag and its existing slots when replacing NativeUserQueries.
+    /// Preserve the concrete bag and its existing slots when replacing `NativeUserQueries`.
     type NativeUserQueries<Next> = Result<
         IdentityStores<B, A, S, K, Ro, P, Ch, Q, Au, Co, D, N, J, Pd, Selected<Next>, Rq>,
         IdentityError,
     >;
-    /// Preserve the concrete bag and its existing slots when replacing NativeRoleQueries.
+    /// Preserve the concrete bag and its existing slots when replacing `NativeRoleQueries`.
     type NativeRoleQueries<Next> = Result<
         IdentityStores<B, A, S, K, Ro, P, Ch, Q, Au, Co, D, N, J, Pd, Uq, Selected<Next>>,
         IdentityError,
@@ -450,8 +467,8 @@ pub type WithNativeRoleQueries<Current, Next> =
     <Current as StoreSelections>::NativeRoleQueries<Next>;
 
 impl<B: NativeBackend> IdentityStores<B> {
-    /// Select the mandatory SQLx backend with every auxiliary capability explicitly absent.
-    pub fn new(backend: B) -> Self {
+    /// Select the mandatory `SQLx` backend with every auxiliary capability explicitly absent.
+    pub const fn new(backend: B) -> Self {
         Self {
             backend,
             accounts: Missing,
@@ -475,8 +492,8 @@ impl<B: NativeBackend> IdentityStores<B> {
 impl<B: NativeBackend, A, S, K, Ro, P, Ch, Q, Au, Co, D, N, J, Pd, Uq, Rq>
     IdentityStores<B, A, S, K, Ro, P, Ch, Q, Au, Co, D, N, J, Pd, Uq, Rq>
 {
-    /// Borrow the actual native SQLx backend shared by this capability generation.
-    pub fn backend(&self) -> &B {
+    /// Borrow the actual native `SQLx` backend shared by this capability generation.
+    pub const fn backend(&self) -> &B {
         &self.backend
     }
     /// Select configuration-owned accounts without I/O or default acquisition.
@@ -522,6 +539,10 @@ impl<B: NativeBackend, A, S, K, Ro, P, Ch, Q, Au, Co, D, N, J, Pd, Uq, Rq>
         })
     }
     /// Borrow the selected accounts service; missing selection is typed.
+    ///
+    /// # Errors
+    ///
+    /// Propagates the selected capability slot error, including a missing-capability selection.
     pub fn accounts(&self) -> Result<&<A as CapabilitySlot>::Service, IdentityError>
     where
         A: CapabilitySlot,
@@ -571,6 +592,10 @@ impl<B: NativeBackend, A, S, K, Ro, P, Ch, Q, Au, Co, D, N, J, Pd, Uq, Rq>
         })
     }
     /// Borrow the selected sessions service; missing selection is typed.
+    ///
+    /// # Errors
+    ///
+    /// Propagates the selected capability slot error, including a missing-capability selection.
     pub fn sessions(&self) -> Result<&<S as CapabilitySlot>::Service, IdentityError>
     where
         S: CapabilitySlot,
@@ -620,6 +645,10 @@ impl<B: NativeBackend, A, S, K, Ro, P, Ch, Q, Au, Co, D, N, J, Pd, Uq, Rq>
         })
     }
     /// Borrow the selected keys service; missing selection is typed.
+    ///
+    /// # Errors
+    ///
+    /// Propagates the selected capability slot error, including a missing-capability selection.
     pub fn keys(&self) -> Result<&<K as CapabilitySlot>::Service, IdentityError>
     where
         K: CapabilitySlot,
@@ -669,6 +698,10 @@ impl<B: NativeBackend, A, S, K, Ro, P, Ch, Q, Au, Co, D, N, J, Pd, Uq, Rq>
         })
     }
     /// Borrow the selected roles service; missing selection is typed.
+    ///
+    /// # Errors
+    ///
+    /// Propagates the selected capability slot error, including a missing-capability selection.
     pub fn roles(&self) -> Result<&<Ro as CapabilitySlot>::Service, IdentityError>
     where
         Ro: CapabilitySlot,
@@ -718,6 +751,10 @@ impl<B: NativeBackend, A, S, K, Ro, P, Ch, Q, Au, Co, D, N, J, Pd, Uq, Rq>
         })
     }
     /// Borrow the selected permissions service; missing selection is typed.
+    ///
+    /// # Errors
+    ///
+    /// Propagates the selected capability slot error, including a missing-capability selection.
     pub fn permissions(&self) -> Result<&<P as CapabilitySlot>::Service, IdentityError>
     where
         P: CapabilitySlot,
@@ -767,6 +804,10 @@ impl<B: NativeBackend, A, S, K, Ro, P, Ch, Q, Au, Co, D, N, J, Pd, Uq, Rq>
         })
     }
     /// Borrow the selected challenges service; missing selection is typed.
+    ///
+    /// # Errors
+    ///
+    /// Propagates the selected capability slot error, including a missing-capability selection.
     pub fn challenges(&self) -> Result<&<Ch as CapabilitySlot>::Service, IdentityError>
     where
         Ch: CapabilitySlot,
@@ -816,6 +857,10 @@ impl<B: NativeBackend, A, S, K, Ro, P, Ch, Q, Au, Co, D, N, J, Pd, Uq, Rq>
         })
     }
     /// Borrow the selected queries service; missing selection is typed.
+    ///
+    /// # Errors
+    ///
+    /// Propagates the selected capability slot error, including a missing-capability selection.
     pub fn queries(&self) -> Result<&<Q as CapabilitySlot>::Service, IdentityError>
     where
         Q: CapabilitySlot,
@@ -865,6 +910,10 @@ impl<B: NativeBackend, A, S, K, Ro, P, Ch, Q, Au, Co, D, N, J, Pd, Uq, Rq>
         })
     }
     /// Borrow the selected audit service; missing selection is typed.
+    ///
+    /// # Errors
+    ///
+    /// Propagates the selected capability slot error, including a missing-capability selection.
     pub fn audit(&self) -> Result<&<Au as CapabilitySlot>::Service, IdentityError>
     where
         Au: CapabilitySlot,
@@ -914,6 +963,10 @@ impl<B: NativeBackend, A, S, K, Ro, P, Ch, Q, Au, Co, D, N, J, Pd, Uq, Rq>
         })
     }
     /// Borrow the selected consent service; missing selection is typed.
+    ///
+    /// # Errors
+    ///
+    /// Propagates the selected capability slot error, including a missing-capability selection.
     pub fn consent(&self) -> Result<&<Co as CapabilitySlot>::Service, IdentityError>
     where
         Co: CapabilitySlot,
@@ -963,6 +1016,10 @@ impl<B: NativeBackend, A, S, K, Ro, P, Ch, Q, Au, Co, D, N, J, Pd, Uq, Rq>
         })
     }
     /// Borrow the selected delivery service; missing selection is typed.
+    ///
+    /// # Errors
+    ///
+    /// Propagates the selected capability slot error, including a missing-capability selection.
     pub fn delivery(&self) -> Result<&<D as CapabilitySlot>::Service, IdentityError>
     where
         D: CapabilitySlot,
@@ -1015,6 +1072,10 @@ impl<B: NativeBackend, A, S, K, Ro, P, Ch, Q, Au, Co, D, N, J, Pd, Uq, Rq>
         })
     }
     /// Borrow the selected notifications service; missing selection is typed.
+    ///
+    /// # Errors
+    ///
+    /// Propagates the selected capability slot error, including a missing-capability selection.
     pub fn notifications(&self) -> Result<&<N as CapabilitySlot>::Service, IdentityError>
     where
         N: CapabilitySlot,
@@ -1064,6 +1125,10 @@ impl<B: NativeBackend, A, S, K, Ro, P, Ch, Q, Au, Co, D, N, J, Pd, Uq, Rq>
         })
     }
     /// Borrow the selected jobs service; missing selection is typed.
+    ///
+    /// # Errors
+    ///
+    /// Propagates the selected capability slot error, including a missing-capability selection.
     pub fn jobs(&self) -> Result<&<J as CapabilitySlot>::Service, IdentityError>
     where
         J: CapabilitySlot,
@@ -1116,6 +1181,10 @@ impl<B: NativeBackend, A, S, K, Ro, P, Ch, Q, Au, Co, D, N, J, Pd, Uq, Rq>
         })
     }
     /// Borrow the selected personal data service; missing selection is typed.
+    ///
+    /// # Errors
+    ///
+    /// Propagates the selected capability slot error, including a missing-capability selection.
     pub fn personal_data(&self) -> Result<&<Pd as CapabilitySlot>::Service, IdentityError>
     where
         Pd: CapabilitySlot,
@@ -1168,6 +1237,10 @@ impl<B: NativeBackend, A, S, K, Ro, P, Ch, Q, Au, Co, D, N, J, Pd, Uq, Rq>
         })
     }
     /// Borrow the selected native user queries service; missing selection is typed.
+    ///
+    /// # Errors
+    ///
+    /// Propagates the selected capability slot error, including a missing-capability selection.
     pub fn native_user_queries(&self) -> Result<&<Uq as CapabilitySlot>::Service, IdentityError>
     where
         Uq: CapabilitySlot,
@@ -1221,6 +1294,10 @@ impl<B: NativeBackend, A, S, K, Ro, P, Ch, Q, Au, Co, D, N, J, Pd, Uq, Rq>
         })
     }
     /// Borrow the selected native role queries service; missing selection is typed.
+    ///
+    /// # Errors
+    ///
+    /// Propagates the selected capability slot error, including a missing-capability selection.
     pub fn native_role_queries(&self) -> Result<&<Rq as CapabilitySlot>::Service, IdentityError>
     where
         Rq: CapabilitySlot,
@@ -1249,8 +1326,9 @@ impl<
     Rq: Send + Sync + 'static,
 > StoreSelection for IdentityStores<B, A, S, K, Ro, P, Ch, Q, Au, Co, D, N, J, Pd, Uq, Rq>
 {
-    /// Borrow the mandatory native account/browser SQLx backend of this generation.
+    /// Borrow the mandatory native account/browser `SQLx` backend of this generation.
     type Backend = B;
+    /// Borrow the mandatory native backend from this exact selected storage bundle.
     fn backend(&self) -> &B {
         &self.backend
     }

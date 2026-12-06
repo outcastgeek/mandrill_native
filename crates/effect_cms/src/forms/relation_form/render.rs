@@ -14,9 +14,11 @@
 use maud::{Markup, html};
 
 use web_components::components::shared;
-use web_components::components::unstyled::button::{ButtonProps,Button};
-use web_components::components::unstyled::input::{INPUT_TYPE_HIDDEN, INPUT_TYPE_TEXT, InputProps,Input,InputWithLabel};
-use web_components::components::unstyled::select::{SelectOption, SelectProps,Select};
+use web_components::components::unstyled::button::{Button, ButtonProps};
+use web_components::components::unstyled::input::{
+    INPUT_TYPE_HIDDEN, INPUT_TYPE_TEXT, Input, InputProps, InputWithLabel,
+};
+use web_components::components::unstyled::select::{Select, SelectOption, SelectProps};
 
 use super::super::localized_tabs::localized_submit_control_attributes;
 use super::{RelationFormActionInput, RelationFormState, relation_form_description_ids};
@@ -50,7 +52,7 @@ pub fn relation_control(state: &RelationFormState) -> Markup {
                     (relation_search_action(state))
                 }
             }
-            @if value.descriptor.definition().map(|definition| definition.editor.control).unwrap_or_default() == "related_rows" {
+            @if value.descriptor.definition().map_or_default(|definition| definition.editor.control) == "related_rows" {
                 (relation_rows_control(state))
             } @else {
                 (relation_select(state))
@@ -135,16 +137,28 @@ fn relation_search_input(state: &RelationFormState) -> Markup {
                 .unwrap_or_else(|_| "\"\"".to_owned())
         ),
     );
-    let props=InputProps{attributes,..props};
-    InputWithLabel(&props,&value.labels.search,"")
+    let props = InputProps {
+        attributes,
+        ..props
+    };
+    InputWithLabel(&props, &value.labels.search, "")
 }
 
 fn relation_search_action(state: &RelationFormState) -> Markup {
     let Some(value) = state.value.as_ref() else {
         return Markup::default();
     };
-    let mut attributes=value.search_action_attributes.clone();attributes.insert("id".into(),format!("{}-search-action",value.id));
-    Button(&ButtonProps{variant:shared::VARIANT_OUTLINE,button_type:"button",attributes,..Default::default()},html!{(&value.labels.search_action)})
+    let mut attributes = value.search_action_attributes.clone();
+    attributes.insert("id".into(), format!("{}-search-action", value.id));
+    Button(
+        &ButtonProps {
+            variant: shared::VARIANT_OUTLINE,
+            button_type: "button",
+            attributes,
+            ..Default::default()
+        },
+        html! {(&value.labels.search_action)},
+    )
 }
 
 fn relation_select(state: &RelationFormState) -> Markup {
@@ -152,7 +166,8 @@ fn relation_select(state: &RelationFormState) -> Markup {
         return Markup::default();
     };
     let definition = value.descriptor.definition().unwrap_or_default();
-    let multiple = definition.cardinality == "one_to_many" || definition.cardinality == "many_to_many";
+    let multiple =
+        definition.cardinality == "one_to_many" || definition.cardinality == "many_to_many";
     let mut options = Vec::new();
     let mut selected_value = String::new();
     if !multiple {
@@ -164,20 +179,23 @@ fn relation_select(state: &RelationFormState) -> Markup {
     }
     for option in &value.options {
         if !multiple && option.selected {
-            selected_value = option.value.clone();
+            selected_value.clone_from(&option.value);
         }
         options.push(SelectOption {
             label: option.label.clone(),
             value: option.value.clone(),
             disabled: false,
             selected: option.selected,
-            attributes: Default::default(),
+            attributes: std::collections::BTreeMap::default(),
         });
     }
     let props = SelectProps {
         id: format!("{}-selection", value.id),
         name: value.name.clone(),
-        required: super::relation_form_required(&value.descriptor),
+        input: web_components::components::unstyled::select::SelectInputState {
+            required: super::relation_form_required(&value.descriptor),
+            ..Default::default()
+        },
         value: selected_value,
         options,
         class: "[&[multiple]]:h-auto".to_owned(),
@@ -185,10 +203,18 @@ fn relation_select(state: &RelationFormState) -> Markup {
         aria_described_by: relation_form_description_ids(state),
         ..SelectProps::default()
     };
-    let mut attributes=std::collections::BTreeMap::new();
-    attributes.insert("aria-invalid".into(),(!value.issues.is_empty()).to_string());
-    if multiple{attributes.insert("multiple".into(),"multiple".into());}
-    Select(&SelectProps{attributes,..props})
+    let mut attributes = std::collections::BTreeMap::new();
+    attributes.insert(
+        "aria-invalid".into(),
+        (!value.issues.is_empty()).to_string(),
+    );
+    if multiple {
+        attributes.insert("multiple".into(), "multiple".into());
+    }
+    Select(&SelectProps {
+        attributes,
+        ..props
+    })
 }
 
 fn relation_rejected_selection(
@@ -235,7 +261,13 @@ fn relation_remove_rejected_button(state: &RelationFormState, key: &str) -> Mark
         ..ButtonProps::default()
     };
     let submit_attributes = localized_submit_control_attributes(attributes);
-    Button(&ButtonProps{attributes:submit_attributes,..props},html!{(&value.labels.remove_rejected)})
+    Button(
+        &ButtonProps {
+            attributes: submit_attributes,
+            ..props
+        },
+        html! {(&value.labels.remove_rejected)},
+    )
 }
 
 fn relation_rows_control(state: &RelationFormState) -> Markup {
@@ -288,10 +320,21 @@ fn relation_operation_button_ref(action: &RelationFormActionInput, context_label
     attributes.insert("name".to_owned(), action.name.clone());
     attributes.insert("value".to_owned(), action.value.clone());
     let submit_attributes = localized_submit_control_attributes(attributes);
-    Button(&ButtonProps{attributes:submit_attributes,..props},html!{(&action.label)})
+    Button(
+        &ButtonProps {
+            attributes: submit_attributes,
+            ..props
+        },
+        html! {(&action.label)},
+    )
 }
 
-
-fn relation_navigation_attributes(values:&std::collections::BTreeMap<String,String>,id:&str,direction:&str)->std::collections::BTreeMap<String,String>{
-    let mut attributes=values.clone();attributes.insert("id".into(),format!("{id}-{direction}"));attributes
+fn relation_navigation_attributes(
+    values: &std::collections::BTreeMap<String, String>,
+    id: &str,
+    direction: &str,
+) -> std::collections::BTreeMap<String, String> {
+    let mut attributes = values.clone();
+    attributes.insert("id".into(), format!("{id}-{direction}"));
+    attributes
 }

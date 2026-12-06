@@ -1,100 +1,196 @@
+//! Neomorphic mod markup built on the unstyled component contracts.
+
+/// Neomorphic accordion renderers layered over the base component.
 pub mod accordion;
+/// Neomorphic activityfeed renderers layered over the base component.
 pub mod activityfeed;
+/// Neomorphic alert renderers layered over the base component.
 pub mod alert;
+/// Neomorphic autocomplete renderers layered over the base component.
 pub mod autocomplete;
+/// Neomorphic avatar renderers layered over the base component.
 pub mod avatar;
+/// Neomorphic badge renderers layered over the base component.
 pub mod badge;
+/// Neomorphic blockquote renderers layered over the base component.
 pub mod blockquote;
+/// Neomorphic bottomnav renderers layered over the base component.
 pub mod bottomnav;
+/// Neomorphic breadcrumb renderers layered over the base component.
 pub mod breadcrumb;
+/// Neomorphic button renderers layered over the base component.
 pub mod button;
+/// Neomorphic card renderers layered over the base component.
 pub mod card;
+/// Neomorphic carousel renderers layered over the base component.
 pub mod carousel;
+/// Neomorphic chatinput renderers layered over the base component.
 pub mod chatinput;
+/// Neomorphic chatmessage renderers layered over the base component.
 pub mod chatmessage;
+/// Neomorphic checkbox renderers layered over the base component.
 pub mod checkbox;
+/// Neomorphic checkmarkitem renderers layered over the base component.
 pub mod checkmarkitem;
+/// Neomorphic checkmarklist renderers layered over the base component.
 pub mod checkmarklist;
+/// Neomorphic code renderers layered over the base component.
 pub mod code;
+/// Neomorphic collapsible renderers layered over the base component.
 pub mod collapsible;
+/// Neomorphic command renderers layered over the base component.
 pub mod command;
+/// Neomorphic companylogo renderers layered over the base component.
 pub mod companylogo;
+/// Neomorphic companylogosgrid renderers layered over the base component.
 pub mod companylogosgrid;
+/// Neomorphic componentpreview renderers layered over the base component.
 pub mod componentpreview;
+/// Neomorphic confirmdialog renderers layered over the base component.
 pub mod confirmdialog;
+/// Neomorphic container renderers layered over the base component.
 pub mod container;
+/// Neomorphic copybutton renderers layered over the base component.
 pub mod copybutton;
+/// Neomorphic dashboard renderers layered over the base component.
 pub mod dashboard;
+/// Neomorphic datepicker renderers layered over the base component.
 pub mod datepicker;
+/// Neomorphic datetimepicker renderers layered over the base component.
 pub mod datetimepicker;
+/// Neomorphic democard renderers layered over the base component.
 pub mod democard;
+/// Neomorphic dialog renderers layered over the base component.
 pub mod dialog;
+/// Neomorphic divider renderers layered over the base component.
 pub mod divider;
+/// Neomorphic drawer renderers layered over the base component.
 pub mod drawer;
+/// Neomorphic durationbadge renderers layered over the base component.
 pub mod durationbadge;
+/// Neomorphic emptystate renderers layered over the base component.
 pub mod emptystate;
+/// Neomorphic featuregrid renderers layered over the base component.
 pub mod featuregrid;
+/// Neomorphic field renderers layered over the base component.
 pub mod field;
+/// Neomorphic form renderers layered over the base component.
 pub mod form;
+/// Neomorphic formerror renderers layered over the base component.
 pub mod formerror;
+/// Neomorphic formfield renderers layered over the base component.
 pub mod formfield;
+/// Neomorphic gamification renderers layered over the base component.
 pub mod gamification;
+/// Neomorphic gradienttext renderers layered over the base component.
 pub mod gradienttext;
+/// Neomorphic grid renderers layered over the base component.
 pub mod grid;
+/// Neomorphic heading renderers layered over the base component.
 pub mod heading;
+/// Neomorphic iconbox renderers layered over the base component.
 pub mod iconbox;
+/// Neomorphic input renderers layered over the base component.
 pub mod input;
+/// Neomorphic label renderers layered over the base component.
 pub mod label;
+/// Neomorphic languageselector renderers layered over the base component.
 pub mod languageselector;
+/// Neomorphic learning renderers layered over the base component.
 pub mod learning;
+/// Neomorphic list renderers layered over the base component.
 pub mod list;
+/// Neomorphic megadropdown renderers layered over the base component.
 pub mod megadropdown;
+/// Neomorphic megamenufooter renderers layered over the base component.
 pub mod megamenufooter;
+/// Neomorphic menu renderers layered over the base component.
 pub mod menu;
+/// Neomorphic minimalfeaturelink renderers layered over the base component.
 pub mod minimalfeaturelink;
+/// Neomorphic nav renderers layered over the base component.
 pub mod nav;
+/// Neomorphic navigationarrow renderers layered over the base component.
 pub mod navigationarrow;
+/// Neomorphic pagination renderers layered over the base component.
 pub mod pagination;
+/// Neomorphic paginationdots renderers layered over the base component.
 pub mod paginationdots;
+/// Neomorphic playbutton renderers layered over the base component.
 pub mod playbutton;
+/// Neomorphic popover renderers layered over the base component.
 pub mod popover;
+/// Neomorphic producticoncard renderers layered over the base component.
 pub mod producticoncard;
+/// Neomorphic producticongrid renderers layered over the base component.
 pub mod producticongrid;
+/// Neomorphic productlink renderers layered over the base component.
 pub mod productlink;
+/// Neomorphic progress renderers layered over the base component.
 pub mod progress;
+/// Neomorphic radio renderers layered over the base component.
 pub mod radio;
+/// Neomorphic scrollarea renderers layered over the base component.
 pub mod scrollarea;
+/// Neomorphic select renderers layered over the base component.
 pub mod select;
+/// Neomorphic selectfield renderers layered over the base component.
 pub mod selectfield;
+/// Neomorphic separator renderers layered over the base component.
 pub mod separator;
+/// Neomorphic sidebar renderers layered over the base component.
 pub mod sidebar;
+/// Neomorphic skeleton renderers layered over the base component.
 pub mod skeleton;
+/// Neomorphic slidepager renderers layered over the base component.
 pub mod slidepager;
+/// Neomorphic slider renderers layered over the base component.
 pub mod slider;
+/// Neomorphic stack renderers layered over the base component.
 pub mod stack;
+/// Neomorphic starrating renderers layered over the base component.
 pub mod starrating;
+/// Neomorphic statcard renderers layered over the base component.
 pub mod statcard;
+/// Neomorphic statsbar renderers layered over the base component.
 pub mod statsbar;
+/// Neomorphic switch renderers layered over the base component.
 pub mod switch;
+/// Neomorphic switchfield renderers layered over the base component.
 pub mod switchfield;
+/// Neomorphic table renderers layered over the base component.
 pub mod table;
+/// Neomorphic tabs renderers layered over the base component.
 pub mod tabs;
+/// Neomorphic testimonialcard renderers layered over the base component.
 pub mod testimonialcard;
+/// Neomorphic testimonialcarousel renderers layered over the base component.
 pub mod testimonialcarousel;
+/// Neomorphic text renderers layered over the base component.
 pub mod text;
+/// Neomorphic textarea renderers layered over the base component.
 pub mod textarea;
+/// Neomorphic themetoggle renderers layered over the base component.
 pub mod themetoggle;
+/// Neomorphic timeago renderers layered over the base component.
 pub mod timeago;
+/// Neomorphic toast renderers layered over the base component.
 pub mod toast;
+/// Neomorphic tooltip renderers layered over the base component.
 pub mod tooltip;
+/// Neomorphic topnav renderers layered over the base component.
 pub mod topnav;
+/// Neomorphic uploadarea renderers layered over the base component.
 pub mod uploadarea;
+/// Neomorphic videocontainer renderers layered over the base component.
 pub mod videocontainer;
+/// Neomorphic videoplayer renderers layered over the base component.
 pub mod videoplayer;
 
 use crate::components::ComponentInfo;
 
 #[must_use]
+/// Collects the named renderers from this family's module registries in declaration order.
 pub fn all_components() -> Vec<ComponentInfo> {
     let mut components = Vec::new();
     components.extend_from_slice(accordion::COMPONENTS);
@@ -194,10 +290,12 @@ pub fn all_components() -> Vec<ComponentInfo> {
 }
 
 #[cfg(test)]
+/// Rendering and property contract checks for this module.
 mod tests {
     use super::*;
 
     #[test]
+    /// Verifies all components includes neomorphism registry entries.
     fn all_components_includes_neomorphism_registry_entries() {
         let components = all_components();
 

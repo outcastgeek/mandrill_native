@@ -1,4 +1,4 @@
-use mandrill_effect::{AsyncQueue, Effect, QueueCapacity, QueueError};
+use effect::{AsyncQueue, Effect, QueueCapacity, QueueError};
 use std::cell::Cell;
 
 struct Data(Cell<usize>);

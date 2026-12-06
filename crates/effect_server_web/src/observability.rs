@@ -11,6 +11,7 @@ use effect_otel::{HasOtel, NativeError, Propagation};
 use effect_server::{Request, Server};
 use std::sync::Arc;
 
+/// Prepared observation gate paired with the application's typed capacity mapper.
 type ObservationAdmission<E> = (
     Arc<PreparedProviderAdmission>,
     Arc<dyn Fn(PreparedAdmissionError) -> E + Send + Sync>,
@@ -24,31 +25,33 @@ pub struct Observability<E: Send + 'static, R: HasOtel + Send + Sync + 'static> 
     propagation: Propagation,
     /// Selected safe span metadata, terminal observation and typed error mapping.
     hooks: RequestHooks<E, R>,
+    /// Optional selected request-span admission gate and typed capacity mapper.
     admission: Option<ObservationAdmission<E>>,
 }
-impl<E: Send + 'static, R: HasOtel + Send + Sync + 'static> Clone for Observability<E, R> {
+impl<E: Send + 'static, R: HasOtel + Send + Sync + 'static> Observability<E, R> {
     /// Share immutable native selection/callbacks without creating another provider.
-    fn clone(&self) -> Self {
-        Self {
-            propagation: self.propagation.clone(),
-            hooks: self.hooks.clone(),
+    pub fn try_clone(&self) -> Result<Self, effect::memory::MemoryError> {
+        Ok(Self {
+            propagation: self.propagation.try_clone()?,
+            hooks: self.hooks.try_clone()?,
             admission: self.admission.clone(),
-        }
+        })
     }
 }
 impl<E: Send + 'static, R: HasOtel + Send + Sync + 'static> Observability<E, R> {
     /// Retain selected official propagation, safe metadata, signal routing and errors.
     pub fn new(
+        storage: &effect::EffectConstruction<R, E>,
         propagation: Propagation,
         metadata: impl Fn(&Request) -> RequestSpan + Send + Sync + 'static,
         observe: impl Fn(RequestObservation) -> Effect<(), E, R> + Send + Sync + 'static,
         errors: impl Fn(NativeError) -> E + Send + Sync + 'static,
-    ) -> Self {
-        Self {
+    ) -> Result<Self, effect::memory::MemoryError> {
+        Ok(Self {
             propagation,
-            hooks: RequestHooks::new(metadata, observe, errors),
+            hooks: RequestHooks::new(storage, metadata, observe, errors)?,
             admission: None,
-        }
+        })
     }
 
     /// Select prepared request-span controls before native extraction.
@@ -64,8 +67,11 @@ impl<E: Send + 'static, R: HasOtel + Send + Sync + 'static> Observability<E, R> 
     /// the parent and opens the same span before authentication/RequestBinding;
     /// request ownership, selected environment and joined async cleanup remain
     /// entirely with Server/Effect through body delivery and final observation.
-    #[must_use]
-    pub fn install(&self, server: Server<E, R>) -> Server<E, R> {
+    pub fn install(&self, server: Server<E, R>) -> Result<Server<E, R>, E> {
+        let propagation = self
+            .propagation
+            .try_clone()
+            .map_err(|error| self.hooks.map_error(NativeError::Memory(error)))?;
         let server = if let Some((control, on_capacity)) = self.admission.clone() {
             effect_server::server! {
                 source: server,
@@ -83,7 +89,8 @@ impl<E: Send + 'static, R: HasOtel + Send + Sync + 'static> Observability<E, R> 
             install_request_hooks;
             hooks: self.hooks,
             server: server,
-            propagation: self.propagation.clone(),
+            propagation: propagation,
         }
+        .map_err(|error| self.hooks.map_error(NativeError::Memory(error)))
     }
 }

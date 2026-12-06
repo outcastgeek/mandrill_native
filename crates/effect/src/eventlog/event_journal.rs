@@ -119,7 +119,7 @@ pub enum JournalReadViolation {
 ///
 /// # Returns
 /// Type: `Result<(), JournalReadViolation>`.
-pub(crate) fn validate_journal_read(
+pub fn validate_journal_read(
     read: &JournalRead,
     stream: &JournalStream,
     after: JournalCursor,
@@ -178,8 +178,9 @@ pub(super) fn validate_journal_positions(
     Ok(())
 }
 
-/// Append uses stream-local compare-and-set over the expected cursor. A
-/// provider must keep event-ID deduplication and sequence assignment atomic.
+/// Append uses stream-local compare-and-set over the expected cursor.
+///
+/// A provider must keep event-ID deduplication and sequence assignment atomic.
 /// Reads with `after` beyond the stream head return `CursorAhead`, including
 /// when the stream has never existed.
 pub trait EventJournal: Send + Sync + 'static {

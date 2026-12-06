@@ -78,6 +78,8 @@ impl RecordCodec<KeyDocument> for KeyDocumentCodec {
 }
 
 impl PreparedRecordCodec<KeyDocument> for KeyDocumentCodec {
+    /// Append the exact selected native text to admitted private record bytes;
+    /// buffer refusal remains a record-bound failure.
     fn encode_prepared(
         &self,
         value: &KeyDocument,
@@ -88,6 +90,7 @@ impl PreparedRecordCodec<KeyDocument> for KeyDocumentCodec {
             .map_err(|_| RecordError::Bound)
     }
 
+    /// Reuse this codec's version and native-value validation on borrowed bounded bytes.
     fn decode_prepared(
         &self,
         version: NonZeroU16,
@@ -172,7 +175,10 @@ impl KeyRepository {
     }
     /// Load acknowledged XML asynchronously, validate its native readable generation,
     /// then atomically publish it. Failure leaves the last good generation retained.
-    #[expect(clippy::result_large_err, reason = "retains owned SQL diagnostics without an extra heap allocation")]
+    #[expect(
+        clippy::result_large_err,
+        reason = "retains owned SQL diagnostics without an extra heap allocation"
+    )]
     pub async fn reload(&self, now: OffsetDateTime) -> Result<KeyRingSnapshot, RecordError> {
         let mut buffer = self.records.reserve_buffer()?;
         let _publication = self.publication.lock().await;
@@ -195,7 +201,10 @@ impl KeyRepository {
     }
     /// Create/conditionally replace a validated caller-supplied key document. Native
     /// XML is parsed before I/O; only acknowledged writes publish the new generation.
-    #[expect(clippy::result_large_err, reason = "retains owned SQL diagnostics without an extra heap allocation")]
+    #[expect(
+        clippy::result_large_err,
+        reason = "retains owned SQL diagnostics without an extra heap allocation"
+    )]
     pub async fn persist(
         &self,
         expected: Option<Uuid>,
@@ -263,6 +272,8 @@ impl RecordCodec<StoredTicket> for StoredTicketCodec {
 }
 
 impl PreparedRecordCodec<StoredTicket> for StoredTicketCodec {
+    /// Append the exact selected native text to admitted private record bytes;
+    /// buffer refusal remains a record-bound failure.
     fn encode_prepared(
         &self,
         value: &StoredTicket,
@@ -273,6 +284,7 @@ impl PreparedRecordCodec<StoredTicket> for StoredTicketCodec {
             .map_err(|_| RecordError::Bound)
     }
 
+    /// Reuse this codec's version and native-value validation on borrowed bounded bytes.
     fn decode_prepared(
         &self,
         version: NonZeroU16,
@@ -294,9 +306,9 @@ pub struct SessionRepository<T> {
 #[derive(Debug)]
 pub enum SessionError {
     /// Native algorithm/key/format availability or verification failure.
-    Ticket(TicketError),
+    Ticket(#[doc = "Original native ticket protection or verification failure."] TicketError),
     /// Durable session acknowledgment/codec failure including commit uncertainty.
-    Storage(RecordError),
+    Storage(#[doc = "Complete durable session storage or codec failure."] RecordError),
 }
 impl std::fmt::Display for SessionError {
     /// Keep ticket contents and database details out of public failure messages.
@@ -342,7 +354,10 @@ impl<T: AuthenticationTicketFormat + 'static> SessionRepository<T> {
     }
     /// Protect with the native serializer/algorithm, then acknowledge stored-session acceptance.
     /// Caller supplies expiry deliberately; protected native-ticket expiry is checked again on load.
-    #[expect(clippy::result_large_err, reason = "retains owned SQL diagnostics without an extra heap allocation")]
+    #[expect(
+        clippy::result_large_err,
+        reason = "retains owned SQL diagnostics without an extra heap allocation"
+    )]
     pub async fn store(
         &self,
         owner: &str,
@@ -374,14 +389,20 @@ impl<T: AuthenticationTicketFormat + 'static> SessionRepository<T> {
     }
     /// Load current unrevoked storage, then authenticate/decode/check native ticket expiry.
     /// This alone is not current-user eligibility; the trusted authentication workflow revalidates it.
-    #[expect(clippy::result_large_err, reason = "retains owned SQL diagnostics without an extra heap allocation")]
+    #[expect(
+        clippy::result_large_err,
+        reason = "retains owned SQL diagnostics without an extra heap allocation"
+    )]
     pub async fn load(
         &self,
         owner: &str,
         id: Uuid,
         now: OffsetDateTime,
     ) -> Result<Option<AuthenticationTicket>, SessionError> {
-        let mut buffer = self.records.reserve_buffer().map_err(SessionError::Storage)?;
+        let mut buffer = self
+            .records
+            .reserve_buffer()
+            .map_err(SessionError::Storage)?;
         let Some(record) = self
             .records
             .find_reserved(owner, id, now, buffer.as_mut())
@@ -396,7 +417,10 @@ impl<T: AuthenticationTicketFormat + 'static> SessionRepository<T> {
             .map_err(SessionError::Ticket)
     }
     /// Revoke exactly the stored revision and await acknowledgment before reporting logout.
-    #[expect(clippy::result_large_err, reason = "retains owned SQL diagnostics without an extra heap allocation")]
+    #[expect(
+        clippy::result_large_err,
+        reason = "retains owned SQL diagnostics without an extra heap allocation"
+    )]
     pub async fn revoke(
         &self,
         owner: &str,

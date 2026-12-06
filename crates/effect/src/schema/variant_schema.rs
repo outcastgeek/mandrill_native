@@ -22,6 +22,8 @@ use std::sync::Arc;
 ///
 /// # Returns
 /// Type: `Result<PureCodec<Result<A, E>, JsonValue>, SchemaIssue>`.
+/// # Errors
+/// Returns tagged-enum definition errors for invalid fields, tags or policy bounds.
 pub fn json_result<A: Send + 'static, E: Send + 'static>(
     success: PureCodec<A, JsonValue>,
     failure: PureCodec<E, JsonValue>,
@@ -63,6 +65,8 @@ pub fn json_result<A: Send + 'static, E: Send + 'static>(
 ///
 /// # Returns
 /// Type: `Result<PureCodec<Option<A>, JsonValue>, SchemaIssue>`.
+/// # Errors
+/// Returns tagged-enum definition errors for invalid fields, tags or policy bounds.
 pub fn json_option<A: Send + 'static>(
     value: PureCodec<A, JsonValue>,
     tag_field: impl Into<Arc<str>>,
@@ -79,7 +83,7 @@ pub fn json_option<A: Send + 'static>(
             |item: &Option<A>| {
                 if item.is_none() { Some(&()) } else { None }
             },
-            |_| None,
+            |()| None,
         )?
         .finish(policy)
 }

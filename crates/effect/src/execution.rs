@@ -13,8 +13,10 @@ use std::task::{Context, Poll};
 type TaskFuture = Pin<Box<dyn Future<Output = ()> + Send>>;
 
 /// Variants of task event used by execution.
-pub(crate) enum TaskEvent {
+pub enum TaskEvent {
+    /// The provider began polling the accepted task.
     Started,
+    /// Accepted task ownership was lost before normal settlement.
     Lost(Defect),
 }
 
@@ -24,8 +26,11 @@ enum TaskNotification {
     Prepared(ReservedOnce<PreparedTaskCompletion, ()>),
 }
 
-pub(crate) enum PreparedTaskCompletion {
+/// Terminal provider notification delivered through a prepared callback cell.
+pub enum PreparedTaskCompletion {
+    /// The scheduled task reached its normal terminal state.
     Ready,
+    /// Task ownership was lost before completion.
     Lost(Defect),
 }
 
@@ -82,7 +87,7 @@ impl ScheduledTask {
         }
     }
 
-    pub(crate) fn prepared(
+    pub(crate) const fn prepared(
         pending: PreparedUnitFuture,
         notification: ReservedOnce<PreparedTaskCompletion, ()>,
     ) -> Self {
@@ -95,13 +100,13 @@ impl ScheduledTask {
     }
 
     /// # Parameters
-    /// - `action` (`impl FnOnce() + Send + 'static`): State transition selected for this operation.
+    /// - `permit` (`CapacityPermit`): The single provider capacity token.
     ///
     /// # Returns
     /// Type: `Self`.
     pub(crate) fn with_permit(mut self, permit: CapacityPermit) -> Self {
         match &mut self.settlement {
-            TaskSettlement::Ordinary(settlement) => settlement.add(move || drop(permit)),
+            TaskSettlement::Ordinary(settlement) => settlement.set_permit(permit),
             TaskSettlement::Prepared(settlement) => {
                 *settlement = Some(permit);
             }
@@ -123,22 +128,28 @@ impl ScheduledTask {
     /// # Returns
     /// Type: `()`.
     fn fail(&mut self, defect: Defect) {
-        let mut retirement = std::mem::DropGuard::new(self, |task| task.publish_loss(defect));
-        drop(retirement.pending.take());
+        let mut failures = crate::defect::CleanupUnwinds::new();
+        let pending = self.pending.take();
+        failures.capture(|| drop(pending));
+        failures.capture(|| self.publish_loss(defect));
+        failures.finish();
     }
 
     fn publish_loss(&mut self, defect: Defect) {
-        self.release();
+        let mut failures = crate::defect::CleanupUnwinds::new();
+        failures.capture(|| self.release());
         if let Some(notification) = self.notification.take() {
             match notification {
                 TaskNotification::Ordinary(mut notification) => {
-                    notification(TaskEvent::Lost(defect))
+                    failures.capture(|| notification(TaskEvent::Lost(defect)));
+                    failures.capture(|| drop(notification));
                 }
                 TaskNotification::Prepared(notification) => {
-                    notification.call(PreparedTaskCompletion::Lost(defect))
+                    failures.capture(|| notification.call(PreparedTaskCompletion::Lost(defect)));
                 }
             }
         }
+        failures.finish();
     }
 }
 
@@ -194,6 +205,58 @@ impl Drop for ScheduledTask {
     }
 }
 
+#[cfg(test)]
+mod failure_cleanup_tests {
+    use super::*;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[test]
+    fn scheduled_task_drop_preserves_future_panic_and_publishes_loss_once() {
+        struct Pending(Arc<AtomicUsize>);
+        impl Future for Pending {
+            type Output = ();
+            fn poll(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<()> {
+                Poll::Pending
+            }
+        }
+        impl Drop for Pending {
+            fn drop(&mut self) {
+                self.0.fetch_add(1, Ordering::Relaxed);
+                std::panic::resume_unwind(Box::new("pending future destructor panic"));
+            }
+        }
+
+        let drops = Arc::new(AtomicUsize::new(0));
+        let losses = Arc::new(AtomicUsize::new(0));
+        let observed = Arc::clone(&losses);
+        let future_drops = Arc::clone(&drops);
+        let task = ScheduledTask::new(
+            move |_| Box::pin(Pending(future_drops)),
+            move |event| {
+                if let TaskEvent::Lost(defect) = event {
+                    assert_eq!(
+                        defect.message(),
+                        Defect::from(LibraryDefect::ScheduledTaskDropped).message()
+                    );
+                    observed.fetch_add(1, Ordering::Relaxed);
+                    std::panic::resume_unwind(Box::new("loss callback panic"));
+                }
+            },
+        );
+        let outcome = catch_unwind(AssertUnwindSafe(|| drop(task)));
+        assert_eq!(
+            outcome
+                .err()
+                .and_then(|payload| payload.downcast::<&str>().ok())
+                .as_deref(),
+            Some(&"pending future destructor panic")
+        );
+        assert_eq!(drops.load(Ordering::Relaxed), 1);
+        assert_eq!(losses.load(Ordering::Relaxed), 1);
+    }
+}
+
 /// Independently scheduled Effect tasks, supplied exclusively through R.
 ///
 /// A provider must drive tasks independently, including synchronous callbacks
@@ -204,7 +267,7 @@ impl Drop for ScheduledTask {
 /// and reports the infrastructure defect. Shutdown drops queued/running drivers
 /// so Effect can report loss, rather than leave an unresolved completion.
 ///
-/// The ScheduledTask completion guard plus its scope provide ownership/loss
+/// The `ScheduledTask` completion guard plus its scope provide ownership/loss
 /// observation; this contract is more than a fire-and-forget future submission.
 /// No runtime, pool, worker count, or admission policy is created by the core.
 pub trait TaskSpawner: Send + Sync + 'static {
@@ -213,6 +276,9 @@ pub trait TaskSpawner: Send + Sync + 'static {
     ///
     /// # Returns
     /// Type: `Result<(), Defect>`.
+    ///
+    /// # Errors
+    /// Returns the provider's infrastructure defect if scheduling is refused. Rejection must drop the task without polling user work.
     fn spawn(&self, task: ScheduledTask) -> Result<(), Defect>;
 }
 

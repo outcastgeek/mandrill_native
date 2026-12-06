@@ -1,6 +1,9 @@
 //! Serve an article catalogue through the real Web host and CMS definition services.
 //! The example owns its loopback request, response and graceful host drain.
 
+#[path = "../../effect/examples/support/program_memory.rs"]
+mod program_memory;
+
 use std::io::{self, Write};
 use std::num::NonZeroUsize;
 use std::sync::Arc;
@@ -105,6 +108,7 @@ fn native_failure(error: ServerError) -> PageError {
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let backing = program_memory::initialize(64 * 1024 * 1024)?;
     let runtime = Arc::new(
         tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
@@ -122,7 +126,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     });
     let root = Arc::new(CatalogueEnv {
         providers,
-        request: Request::from_native(http::Request::new(Body::empty()), Cancellation::new()),
+        request: Request::from_native(http::Request::new(Body::empty()), Cancellation::try_new()?),
     });
     let routes = router! { get("/articles", catalogue()); }?;
     let policy = server! {
@@ -148,8 +152,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         protocols: HttpProtocols::Http1,
         routes: |routes: Arc<Router<PageError, CatalogueEnv>>| (*routes).clone(),
     };
+    let control = program_memory::scoped(backing, "catalogue-host", |error| {
+        RenderingError::Consumer(CatalogueFailure::Web(WebError::Memory(error)))
+    })?;
     let execution = web! {
-        with_host; source: application,
+        with_host; source: application, storage: &control.storage, execution: &control.execution,
         body: |host: effect_server::ServerHost| effect_try_future! {
             once;
             body: move |_| async move {
@@ -162,10 +169,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             on_error: |error| RenderingError::Consumer(CatalogueFailure::Client(error)),
         },
     };
-    let outcome = runtime.block_on(
-        effect! { run_cancellable; program: &execution, environment: Arc::clone(&root), },
-    );
-    runtime.block_on(root.providers.tasks.stop().wait());
+    let outcome =
+        runtime.block_on(execution.run_cancellable_with_frames(Arc::clone(&root), control.frames));
+    runtime.block_on(root.providers.tasks.stop().wait())?;
     match outcome {
         Exit::Success(()) => Ok(()),
         other => Err(format!("catalogue host: {other:?}").into()),

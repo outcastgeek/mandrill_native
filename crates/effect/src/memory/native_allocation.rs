@@ -3,24 +3,38 @@ use std::alloc::Layout;
 use std::ptr::NonNull;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// Typed refusal from a native allocation domain without a fallback allocator.
 pub enum NativeRefusal {
+    /// The domain no longer admits allocations.
     Closed,
+    /// No physical allocation cell is available.
     Capacity,
+    /// The requested size or alignment is unsupported.
     Layout,
+    /// The backing owner cannot admit another retention.
     OwnerLimit,
+    /// A conflicting domain operation prevents admission.
     Busy,
+    /// Actual backing storage acquisition failed.
     Backing,
+    /// The domain cannot satisfy this allocation contract.
     Unsupported,
 }
 
-/// One exclusive initialized-byte allocation. The owner callback retains the
-/// entire backing and its metadata until physical retirement; no detached pointer
-/// is returned by a safe API. Container integrations must keep this object until
-/// their values and queued destruction descendants have finished.
+/// One exclusive initialized-byte allocation.
+///
+/// The owner callback retains the entire backing and its metadata until
+/// physical retirement; no detached pointer is returned by a safe API.
+/// Container integrations must keep this object until their values and queued
+/// destruction descendants have finished.
 pub struct NativeAllocation {
+    /// Non-null pointer into backing retained by this ownership capability.
     pointer: NonNull<u8>,
+    /// Checked size and alignment used for matching payload placement and deallocation.
     layout: Layout,
+    /// Retained ownership capability keeping control and backing live.
     owner: NonNull<()>,
+    /// Type-specific final release callback paired with the original owner.
     release: unsafe fn(NonNull<()>),
 }
 // SAFETY: from_owned_raw requires exclusive transferable payload storage and a
@@ -48,26 +62,30 @@ impl NativeAllocation {
         }
     }
     #[must_use]
-    pub fn layout(&self) -> Layout {
+    /// Return the size and alignment of this owned allocation.
+    pub const fn layout(&self) -> Layout {
         self.layout
     }
     /// Raw address for a container's private typed initialization. It does not
     /// transfer ownership or permit access after this allocation is released.
     #[must_use]
-    pub fn pointer(&self) -> NonNull<u8> {
+    pub const fn pointer(&self) -> NonNull<u8> {
         self.pointer
     }
     #[must_use]
-    pub fn as_slice(&self) -> &[u8] {
+    /// Borrow all initialized bytes while retaining allocation ownership.
+    pub const fn as_slice(&self) -> &[u8] {
         // SAFETY: initialized exclusive allocation, borrowed through live owner.
         unsafe { std::slice::from_raw_parts(self.pointer.as_ptr(), self.layout.size()) }
     }
-    pub fn as_mut_slice(&mut self) -> &mut [u8] {
+    /// Mutably borrow all initialized bytes through the exclusive allocation owner.
+    pub const fn as_mut_slice(&mut self) -> &mut [u8] {
         // SAFETY: unique allocation borrow; no mutable alias can escape it.
         unsafe { std::slice::from_raw_parts_mut(self.pointer.as_ptr(), self.layout.size()) }
     }
 }
 impl Drop for NativeAllocation {
+    /// Release this capability’s ownership, completing its guarded retirement before backing can be reused.
     fn drop(&mut self) {
         unsafe { (self.release)(self.owner) }
     }
@@ -80,5 +98,8 @@ impl Drop for NativeAllocation {
 /// all allocation metadata, without fallback. Implementations must distinguish
 /// closed/capacity/layout failure and keep accepted allocations valid after close.
 pub unsafe trait NativeDomain: Send + Sync {
+    ///
+    /// # Errors
+    /// Returns the actual closed, capacity, layout, busy, or backing refusal without falling back to another allocation domain.
     fn try_allocate(&self, layout: Layout) -> Result<NativeAllocation, NativeRefusal>;
 }

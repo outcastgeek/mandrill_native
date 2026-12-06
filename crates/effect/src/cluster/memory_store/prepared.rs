@@ -1,13 +1,14 @@
+//! Prepared cluster message storage, admission, and independently owned inspection snapshots.
+
 use super::{
     ActivationTable, InternalState, MemoryClusterMessageStore, MemoryState, MessageKey,
     ObserverState, Record, disposition, expiry, verify_claim,
 };
 use crate::cluster::{
     AcceptancePolicy, ClaimOptions, ClaimToken, ClusterAddress, ClusterObserverId,
-    ClusterRequestId, ClusterStoreError, MessageAcceptance, MessageClaim, MessageDisposition,
-    MessageScan, MessageStoreCapacity, ObserverCursor, PayloadConflictPolicy,
-    PreparedClusterActivationCapacity, ReplyKind, SavedChunk, SavedReply, StoreCompletion,
-    StoreMutation,
+    ClusterRequestId, ClusterStoreError, MessageAcceptance, MessageDisposition, MessageScan,
+    MessageStoreCapacity, ObserverCursor, PayloadConflictPolicy, PreparedClusterActivationCapacity,
+    ReplyKind, SavedChunk, SavedReply, StoreCompletion, StoreMutation,
 };
 use crate::memory::{
     Buffer, BufferView, Bytes, FixedVector, MemoryError, PreparedMemory, RegionId, SlotLease,
@@ -43,7 +44,7 @@ pub struct PreparedClusterStoreCapacity {
     pub bytes_per_payload: Bytes,
     /// Page slots in each of the claim and scan pools. The underlying
     /// history and cursor snapshot pools each share this count times
-    /// records_per_page across all prepared readers.
+    /// `records_per_page` across all prepared readers.
     pub snapshots: NonZeroUsize,
     /// Maximum items per prepared claim or scan.
     pub records_per_page: NonZeroUsize,
@@ -53,37 +54,35 @@ pub struct PreparedClusterStoreCapacity {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PreparedClusterStoreError {
     /// The existing cluster contract rejected this transition.
-    Store(ClusterStoreError),
+    Store(/** Rejection from the addressed cluster store's transition rules. */ ClusterStoreError),
     /// Physical storage or the selected run contract could not admit it.
-    Memory(MemoryError),
+    Memory(/** Admission refusal from the selected storage or its owner. */ MemoryError),
 }
 
 impl From<ClusterStoreError> for PreparedClusterStoreError {
+    /// Preserves the transition rejection as a store error.
     fn from(error: ClusterStoreError) -> Self {
         Self::Store(error)
     }
 }
 
-impl PreparedClusterStoreError {
-    pub(super) fn into_legacy(self) -> ClusterStoreError {
-        match self {
-            Self::Store(error) => error,
-            Self::Memory(_) => ClusterStoreError::CapacityExceeded,
-        }
-    }
-}
-
+/// Exclusive lease for a fixed buffer from the prepared store.
 type PreparedPayload = SlotLease<'static, Buffer<'static>>;
 
 /// Exclusive store-owned payload storage. Dropping an unused reservation
 /// returns it to its original store.
 pub struct PreparedClusterPayloadReservation {
+    /// Store identity checked before the reservation is accepted back.
     store: Arc<Mutex<MemoryState>>,
+    /// Checked-out buffer kept exclusive until publication.
     buffer: PreparedPayload,
 }
 
 impl PreparedClusterPayloadReservation {
     /// Append to the fixed backing without taking ownership of caller storage.
+    ///
+    /// # Errors
+    /// Returns actual byte-capacity or arithmetic refusal without partially appending input.
     pub fn extend_from_slice(&mut self, bytes: &[u8]) -> Result<(), MemoryError> {
         self.buffer.extend_from_slice(bytes)
     }
@@ -94,6 +93,7 @@ impl PreparedClusterPayloadReservation {
         self.buffer.capacity()
     }
 
+    /// Borrows the buffer while the reservation still owns it exclusively.
     pub(crate) fn buffer_mut(&mut self) -> &mut Buffer<'static> {
         &mut self.buffer
     }
@@ -113,12 +113,16 @@ pub struct PreparedAcceptedRequest {
     pub policy: AcceptancePolicy,
 }
 
+/// Stored bytes backed by either shared ordinary or selected regional ownership.
 pub(super) enum RetainedBytes {
-    Ordinary(Arc<[u8]>),
-    Prepared(BufferView<'static>),
+    /// Byte owner shared by ordinary store records.
+    Ordinary(/** Reference-counted allocation containing the stored bytes. */ Arc<[u8]>),
+    /// Regional byte owner retained independently of the originating reservation.
+    Prepared(/** Immutable view retaining the underlying buffer lease. */ BufferView<'static>),
 }
 
 impl RetainedBytes {
+    /// Retains the prepared bytes or rejects ordinary storage on a prepared path.
     fn view(&self) -> Result<BufferView<'static>, PreparedClusterStoreError> {
         match self {
             Self::Prepared(view) => view.try_clone().map_err(PreparedClusterStoreError::Memory),
@@ -128,6 +132,7 @@ impl RetainedBytes {
         }
     }
 
+    /// Retains native bytes for ordinary output, copying only regional views into native backing.
     pub(super) fn legacy(&self) -> Arc<[u8]> {
         match self {
             Self::Ordinary(bytes) => Arc::clone(bytes),
@@ -137,6 +142,7 @@ impl RetainedBytes {
 }
 
 impl AsRef<[u8]> for RetainedBytes {
+    /// Borrows the exact stored bytes from either storage representation.
     fn as_ref(&self) -> &[u8] {
         match self {
             Self::Ordinary(bytes) => bytes,
@@ -145,12 +151,16 @@ impl AsRef<[u8]> for RetainedBytes {
     }
 }
 
+/// Persisted fragment of a claimed request's reply history.
 pub(super) struct StoredChunk {
+    /// Contiguous reply position used to detect gaps and duplicates.
     pub(super) sequence: NonZeroU64,
+    /// Bytes retained until the fragment and its snapshots are retired.
     pub(super) payload: RetainedBytes,
 }
 
 impl StoredChunk {
+    /// Builds an ordinary chunk by retaining or materializing native payload bytes.
     pub(super) fn legacy(&self) -> SavedChunk {
         SavedChunk {
             sequence: self.sequence,
@@ -159,12 +169,16 @@ impl StoredChunk {
     }
 }
 
+/// Persisted terminal reply for a completed claim.
 pub(super) struct StoredReply {
+    /// Recorded classification of the terminal outcome.
     pub(super) kind: ReplyKind,
+    /// Retained terminal bytes used for observation and idempotent completion.
     pub(super) payload: RetainedBytes,
 }
 
 impl StoredReply {
+    /// Builds an ordinary reply from the retained outcome and payload.
     pub(super) fn legacy(&self) -> SavedReply {
         SavedReply {
             kind: self.kind,
@@ -172,10 +186,12 @@ impl StoredReply {
         }
     }
 
+    /// Compares the reply kind and bytes for an idempotent completion check.
     pub(super) fn matches(&self, kind: ReplyKind, payload: &[u8]) -> bool {
         self.kind == kind && self.payload.as_ref() == payload
     }
 
+    /// Retains the terminal bytes as a prepared reply without copying them.
     fn snapshot(&self) -> Result<PreparedClusterReply, PreparedClusterStoreError> {
         Ok(PreparedClusterReply {
             kind: self.kind,
@@ -184,18 +200,26 @@ impl StoredReply {
     }
 }
 
+/// Acceptance information paired with the stored request and deduplication bytes.
 pub(super) struct StoredRequest {
+    /// Destination, identity, acceptance time, and policy used by store transitions.
     pub(super) info: PreparedAcceptedRequest,
+    /// Retained bytes made available to subsequent claim attempts.
     pub(super) payload: RetainedBytes,
+    /// Retained idempotency bytes used when comparing duplicate requests.
     pub(super) key: Option<RetainedBytes>,
 }
 
+/// Ordered chunks retained across delivery attempts.
 pub(super) enum History {
-    Ordinary(Vec<StoredChunk>),
-    Prepared(PreparedChunkValues<StoredChunk>),
+    /// Ordinary history whose backing can grow on append.
+    Ordinary(/** Growable collection of accepted chunks. */ Vec<StoredChunk>),
+    /// Prepared history with a fixed chunk capacity.
+    Prepared(/** Leased slice backing admitted before the record is published. */ PreparedChunkValues<StoredChunk>),
 }
 
 impl History {
+    /// Appends a chunk or refuses it when the prepared history is full.
     pub(super) fn push(&mut self, value: StoredChunk) -> Result<(), ClusterStoreError> {
         match self {
             Self::Ordinary(values) => {
@@ -208,6 +232,7 @@ impl History {
         }
     }
 
+    /// Checks whether another chunk can be appended to the selected representation.
     pub(super) fn has_room(&self) -> bool {
         match self {
             Self::Ordinary(_) => true,
@@ -217,8 +242,10 @@ impl History {
 }
 
 impl std::ops::Deref for History {
+    /// Borrowed slice of stored chunks in sequence order.
     type Target = [StoredChunk];
 
+    /// Borrows the ordered history from its ordinary or prepared backing.
     fn deref(&self) -> &[StoredChunk] {
         match self {
             Self::Ordinary(values) => values,
@@ -227,12 +254,16 @@ impl std::ops::Deref for History {
     }
 }
 
+/// Acknowledgement cursors retained for readers of one message.
 pub(super) enum Observers {
-    Ordinary(BTreeMap<ClusterObserverId, ObserverState>),
-    Prepared(PreparedChunkValues<(ClusterObserverId, ObserverState)>),
+    /// Ordinary cursor table keyed by observer identity.
+    Ordinary(/** Sorted map retaining registered observer states. */ BTreeMap<ClusterObserverId, ObserverState>),
+    /// Prepared cursor table ordered by observer identity.
+    Prepared(/** Fixed backing holding identity and cursor pairs. */ PreparedChunkValues<(ClusterObserverId, ObserverState)>),
 }
 
 impl Observers {
+    /// Iterates cursor identities and acknowledgements in identifier order.
     pub(super) fn iter(&self) -> impl Iterator<Item = (&ClusterObserverId, &ObserverState)> {
         let (ordinary, prepared) = match self {
             Self::Ordinary(values) => (Some(values.iter()), None),
@@ -246,6 +277,7 @@ impl Observers {
         )
     }
 
+    /// Registers a fresh cursor or preserves the cursor already assigned to the observer.
     pub(super) fn insert(
         &mut self,
         observer: ClusterObserverId,
@@ -277,6 +309,7 @@ impl Observers {
         Ok(())
     }
 
+    /// Borrows the existing acknowledgement state for one observer mutably.
     pub(super) fn get_mut(&mut self, observer: &ClusterObserverId) -> Option<&mut ObserverState> {
         match self {
             Self::Ordinary(values) => values.get_mut(observer),
@@ -288,6 +321,7 @@ impl Observers {
         }
     }
 
+    /// Removes one observer and reports whether its cursor existed.
     pub(super) fn remove(&mut self, observer: &ClusterObserverId) -> bool {
         match self {
             Self::Ordinary(values) => values.remove(observer).is_some(),
@@ -300,6 +334,7 @@ impl Observers {
         }
     }
 
+    /// Releases every cursor when replacing an accepted record.
     pub(super) fn clear(&mut self) {
         match self {
             Self::Ordinary(values) => values.clear(),
@@ -310,14 +345,14 @@ impl Observers {
 
 /// Prepared entries are always stored in acceptance order, including replacements.
 pub(super) enum RecordIndex {
-    Ordinary(BTreeMap<MessageKey, Record>),
-    Prepared(FixedVector<'static, (MessageKey, Record)>),
+    /// Fixed-capacity index preserving acceptance order.
+    Prepared(/** Region-backed entries holding lookup keys and records. */ FixedVector<'static, (MessageKey, Record)>),
 }
 
 impl RecordIndex {
+    /// Finds a record by its address and request identity.
     pub(super) fn get(&self, key: &MessageKey) -> Option<&Record> {
         match self {
-            Self::Ordinary(values) => values.get(key),
             Self::Prepared(values) => values
                 .as_slice()
                 .iter()
@@ -326,9 +361,9 @@ impl RecordIndex {
         }
     }
 
+    /// Finds a record for a transition while preserving its index position.
     pub(super) fn get_mut(&mut self, key: &MessageKey) -> Option<&mut Record> {
         match self {
-            Self::Ordinary(values) => values.get_mut(key),
             Self::Prepared(values) => values
                 .as_mut_slice()
                 .iter_mut()
@@ -337,38 +372,29 @@ impl RecordIndex {
         }
     }
 
-    pub(super) fn len(&self) -> usize {
+    /// Returns the number of retained message records.
+    pub(super) const fn len(&self) -> usize {
         match self {
-            Self::Ordinary(values) => values.len(),
             Self::Prepared(values) => values.len(),
         }
     }
 
+    /// Iterates retained records in acceptance order.
     pub(super) fn iter(&self) -> impl Iterator<Item = (&MessageKey, &Record)> {
-        let (ordinary, prepared) = match self {
-            Self::Ordinary(values) => (Some(values.iter()), None),
-            Self::Prepared(values) => (None, Some(values.as_slice().iter())),
-        };
-        ordinary.into_iter().flatten().chain(
-            prepared
-                .into_iter()
-                .flatten()
-                .map(|(key, record)| (key, record)),
-        )
+        let Self::Prepared(values) = self;
+        values.as_slice().iter().map(|(key, record)| (key, record))
     }
 
+    /// Inserts a record after capacity was checked or replacement freed a slot.
     fn insert_reserved(&mut self, key: MessageKey, record: Record) {
         match self {
-            Self::Ordinary(values) => {
-                values.insert(key, record);
-            }
             Self::Prepared(values) => values.push_reserved((key, record)),
         }
     }
 
+    /// Moves a matching record out of the index.
     pub(super) fn remove(&mut self, key: &MessageKey) -> Option<Record> {
         match self {
-            Self::Ordinary(values) => values.remove(key),
             Self::Prepared(values) => values
                 .as_slice()
                 .iter()
@@ -378,26 +404,36 @@ impl RecordIndex {
         }
     }
 
+    /// Retains only records accepted by the supplied reclamation predicate.
     pub(super) fn retain(&mut self, mut keep: impl FnMut(&Record) -> bool) {
         match self {
-            Self::Ordinary(values) => values.retain(|_, record| keep(record)),
             Self::Prepared(values) => values.retain(|(_, record)| keep(record)),
         }
     }
 }
 
+/// Pre-provisioned storage pools shared by one prepared cluster store.
 pub(super) struct PreparedStorage {
+    /// Startup bounds governing admission and identity sizes.
     pub(super) capacity: PreparedClusterStoreCapacity,
+    /// Buffers shared by request, key, chunk and terminal payload owners.
     pub(super) payloads: SlotPool<'static, Buffer<'static>>,
+    /// Per-record reply history backing.
     histories: PreparedChunkPool<StoredChunk>,
+    /// Per-record acknowledgement cursor backing.
     observers: PreparedChunkPool<(ClusterObserverId, ObserverState)>,
+    /// Chunk snapshot slots shared by readers and claim pages.
     snapshot_chunks: PreparedChunkPool<PreparedClusterChunk>,
+    /// Cursor snapshot slots used by inspection pages.
     snapshot_cursors: PreparedChunkPool<ObserverCursor>,
+    /// Slots for bounded pages of staged delivery claims.
     claims: PreparedChunkPool<PreparedClusterClaim>,
+    /// Slots for bounded pages of inspection snapshots.
     scans: PreparedChunkPool<PreparedClusterSnapshot>,
 }
 
 impl PreparedClusterStoreCapacity {
+    /// Calculates the shared snapshot-item count, checking the page-size product.
     fn snapshot_records(self) -> Result<NonZeroUsize, MemoryError> {
         self.snapshots
             .checked_mul(self.records_per_page)
@@ -406,6 +442,9 @@ impl PreparedClusterStoreCapacity {
 
     /// Checked inline storage demand. Include region allocator headers and
     /// alignment padding when assigning total region capacity.
+    ///
+    /// # Errors
+    /// Returns an invalid-layout or arithmetic-overflow error if the requested backing cannot be represented.
     pub fn storage_bytes(self) -> Result<Bytes, MemoryError> {
         let snapshot_records = self.snapshot_records()?;
         let records = Layout::array::<(MessageKey, Record)>(self.records.get())
@@ -448,6 +487,7 @@ impl PreparedClusterStoreCapacity {
     }
 }
 
+/// Checks out one payload buffer and clears its previous contents.
 fn checkout_payload(
     pool: &SlotPool<'static, Buffer<'static>>,
 ) -> Result<PreparedPayload, MemoryError> {
@@ -456,6 +496,7 @@ fn checkout_payload(
     Ok(owned)
 }
 
+/// Moves ordinary bytes into selected backing when needed, otherwise retaining the source representation.
 fn retain_payload(
     pool: Option<&SlotPool<'static, Buffer<'static>>>,
     source: RetainedBytes,
@@ -473,6 +514,7 @@ fn retain_payload(
 }
 
 impl PreparedStorage {
+    /// Provisions every store pool in the selected region before accepting requests.
     fn prepare(
         memory: &PreparedMemory<'static>,
         region: RegionId,
@@ -525,6 +567,7 @@ impl PreparedStorage {
         })
     }
 
+    /// Checks the combined address and request identity against the per-record byte bound.
     fn identity_fits(&self, info: &PreparedAcceptedRequest) -> bool {
         info.address
             .identity_bytes()
@@ -532,6 +575,7 @@ impl PreparedStorage {
             .is_ok_and(|bytes| bytes.get() <= self.capacity.identity_bytes_per_record.get())
     }
 
+    /// Retains a prepared snapshot of the chunk suffix strictly newer than the cursor.
     fn chunks(
         &self,
         record: &Record,
@@ -556,6 +600,7 @@ impl PreparedStorage {
         Ok(chunks)
     }
 
+    /// Builds an independently retained snapshot of the request, history, state and cursors.
     fn snapshot(
         &self,
         record: &Record,
@@ -603,6 +648,7 @@ impl PreparedStorage {
     }
 }
 
+/// Checks deduplication and admits owners before inserting or replacing a pending record.
 pub(super) fn accept_bytes(
     state: &mut MemoryState,
     capacity: MessageStoreCapacity,
@@ -699,15 +745,17 @@ pub(super) fn accept_bytes(
     Ok(MessageAcceptance::Accepted { order })
 }
 
+/// Verifies an active claim fence and stores the next contiguous chunk or recognizes its duplicate.
 pub(super) fn save_chunk_bytes(
     state: &mut MemoryState,
-    token: ClaimToken,
+    token: impl std::borrow::Borrow<ClaimToken>,
     sequence: NonZeroU64,
     payload: RetainedBytes,
     now: UtcMillis,
 ) -> Result<StoreMutation, PreparedClusterStoreError> {
+    let token: &ClaimToken = std::borrow::Borrow::borrow(&token);
     let storage = state.prepared.as_ref().map(|storage| &storage.payloads);
-    let record = verify_claim(&mut state.records, &state.current_owner, &token, now)?;
+    let record = verify_claim(&mut state.records, &state.current_owner, token, now)?;
     let current = usize::try_from(sequence.get()).map_err(|_| ClusterStoreError::ChunkGap)?;
     if current <= record.chunks.len() {
         let recorded = record
@@ -736,6 +784,7 @@ pub(super) fn save_chunk_bytes(
     Ok(StoreMutation::Stored)
 }
 
+/// Verifies the claim fence and commits the terminal reply, recognizing exact completion retries.
 pub(super) fn complete_bytes(
     state: &mut MemoryState,
     token: ClaimToken,
@@ -809,6 +858,7 @@ pub struct PreparedClusterClaim {
     pub payload: BufferView<'static>,
     /// Original acceptance instant.
     pub accepted_at: UtcMillis,
+    /// History retained independently for the worker handling this claim.
     chunks: PreparedChunkValues<PreparedClusterChunk>,
 }
 
@@ -818,27 +868,10 @@ impl PreparedClusterClaim {
     pub fn chunks(&self) -> &[PreparedClusterChunk] {
         self.chunks.as_slice()
     }
-
-    fn into_legacy(self) -> MessageClaim {
-        MessageClaim {
-            token: self.token,
-            payload: Arc::from(self.payload.as_ref()),
-            accepted_at: self.accepted_at,
-            chunks: self
-                .chunks
-                .as_slice()
-                .iter()
-                .map(|chunk| SavedChunk {
-                    sequence: chunk.sequence,
-                    payload: Arc::from(chunk.payload.as_ref()),
-                })
-                .collect(),
-        }
-    }
 }
 
 /// Bounded, affine page of claims ordered by acceptance.
-pub struct PreparedClusterClaims(PreparedChunkValues<PreparedClusterClaim>);
+pub struct PreparedClusterClaims(/** Prepared slots owning the claims in this page. */ PreparedChunkValues<PreparedClusterClaim>);
 
 impl PreparedClusterClaims {
     /// Access this page without copying its payloads or history.
@@ -852,11 +885,20 @@ impl PreparedClusterClaims {
         self.0.pop_front()
     }
 
-    pub(super) fn into_legacy(mut self) -> Vec<MessageClaim> {
-        self.0
-            .take_items()
-            .map(PreparedClusterClaim::into_legacy)
-            .collect()
+    /// Move the funded page into an ordered dispatch queue without shifting
+    /// the remaining claims on each worker admission.
+    pub(crate) fn into_dispatch(mut self) -> (usize, impl Iterator<Item = PreparedClusterClaim>) {
+        let count = self.0.len();
+        self.0.as_mut_slice().reverse();
+        let claims = std::iter::from_fn(move || self.0.remove_at(self.0.len().checked_sub(1)?));
+        (count, claims)
+    }
+}
+
+impl AsRef<[PreparedClusterClaim]> for PreparedClusterClaims {
+    /// Borrows the claims in acceptance order without transferring any owners.
+    fn as_ref(&self) -> &[PreparedClusterClaim] {
+        self.as_slice()
     }
 }
 
@@ -866,6 +908,7 @@ pub struct PreparedClusterObservation {
     pub reply: Option<PreparedClusterReply>,
     /// Delivery state at observation.
     pub disposition: MessageDisposition,
+    /// Retained chunk suffix selected by the observation cursor.
     chunks: PreparedChunkValues<PreparedClusterChunk>,
 }
 
@@ -882,7 +925,7 @@ pub enum PreparedClusterMessageState {
     /// Awaiting a claim.
     Pending,
     /// Current fenced delivery attempt.
-    Claimed(ClaimToken),
+    Claimed(/** Fenced token of the worker currently holding the claim. */ ClaimToken),
     /// A retained terminal outcome.
     Completed {
         /// Recorded outcome.
@@ -913,7 +956,9 @@ pub struct PreparedClusterSnapshot {
     pub policy: AcceptancePolicy,
     /// Delivery state when this record was inspected.
     pub state: PreparedClusterMessageState,
+    /// History retained at the instant the record was inspected.
     chunks: PreparedChunkValues<PreparedClusterChunk>,
+    /// Acknowledgement cursors copied into the snapshot in identifier order.
     observers: PreparedChunkValues<ObserverCursor>,
 }
 
@@ -932,7 +977,7 @@ impl PreparedClusterSnapshot {
 }
 
 /// Bounded inspection page in acceptance order.
-pub struct PreparedClusterSnapshots(PreparedChunkValues<PreparedClusterSnapshot>);
+pub struct PreparedClusterSnapshots(/** Prepared slots owning the snapshots in this page. */ PreparedChunkValues<PreparedClusterSnapshot>);
 
 impl PreparedClusterSnapshots {
     /// Borrow the page without copying its snapshots.
@@ -942,28 +987,33 @@ impl PreparedClusterSnapshots {
     }
 }
 
+/// Checks address and state eligibility for adoption or lease-expiry recovery.
 fn claim_candidate(record: &Record, options: &ClaimOptions) -> bool {
-    record.request.info.address == options.owner.address
+    let addressed = record.request.info.address == options.owner.address;
+    addressed
         && match &record.state {
             InternalState::Pending => true,
             InternalState::Claimed(token) => {
-                token.owner != options.owner || options.now >= token.lease_until
+                let lease_expired = options.now >= token.lease_until;
+                token.owner != options.owner || lease_expired
             }
             InternalState::Completed { .. } | InternalState::DeadLetter { .. } => false,
         }
 }
 
+/// Stages a complete claim page before publishing claims or marking exhausted requests dead-lettered.
 pub(super) fn claim(
     state: &mut MemoryState,
-    options: ClaimOptions,
+    options: impl std::borrow::Borrow<ClaimOptions>,
 ) -> Result<PreparedClusterClaims, PreparedClusterStoreError> {
+    let options: &ClaimOptions = std::borrow::Borrow::borrow(&options);
     let storage = state
         .prepared
         .as_ref()
         .ok_or(PreparedClusterStoreError::Memory(
             MemoryError::UnsupportedRunContract,
         ))?;
-    super::validate_claim_options(&state.current_owner, &options)?;
+    super::validate_claim_options(&state.current_owner, options)?;
 
     // Stage every payload owner and sequence before applying any claim or
     // dead-letter transition. The index stays locked across both passes.
@@ -971,14 +1021,7 @@ pub(super) fn claim(
         .claims
         .try_checkout()
         .map_err(PreparedClusterStoreError::Memory)?;
-    let records = match &mut state.records {
-        RecordIndex::Prepared(records) => records,
-        RecordIndex::Ordinary(_) => {
-            return Err(PreparedClusterStoreError::Memory(
-                MemoryError::UnsupportedRunContract,
-            ));
-        }
-    };
+    let RecordIndex::Prepared(records) = &mut state.records;
     let mut next_generation = state.next_claim_generation;
     let cap = options.limit.get();
     if cap > claims.capacity() {
@@ -987,7 +1030,7 @@ pub(super) fn claim(
     for (_, record) in records
         .as_slice()
         .iter()
-        .filter(|(_, record)| claim_candidate(record, &options))
+        .filter(|(_, record)| claim_candidate(record, options))
         .take(cap)
     {
         let attempt = match record.attempts {
@@ -1020,7 +1063,7 @@ pub(super) fn claim(
     for (_, record) in records
         .as_mut_slice()
         .iter_mut()
-        .filter(|(_, record)| claim_candidate(record, &options))
+        .filter(|(_, record)| claim_candidate(record, options))
         .take(cap)
     {
         if let Some(attempts) = record.attempts
@@ -1036,12 +1079,14 @@ pub(super) fn claim(
     Ok(PreparedClusterClaims(claims))
 }
 
+/// Retains the requested history and reply before registering the observer's cursor.
 fn observe(
     state: &mut MemoryState,
-    key: MessageKey,
+    key: impl std::borrow::Borrow<MessageKey>,
     observer: ClusterObserverId,
     after: Option<NonZeroU64>,
 ) -> Result<PreparedClusterObservation, PreparedClusterStoreError> {
+    let key: &MessageKey = std::borrow::Borrow::borrow(&key);
     let storage = state
         .prepared
         .as_ref()
@@ -1050,7 +1095,7 @@ fn observe(
         ))?;
     let record = state
         .records
-        .get_mut(&key)
+        .get_mut(key)
         .ok_or(ClusterStoreError::MissingRequest)?;
     let chunks = storage.chunks(record, after)?;
     let reply = match &record.state {
@@ -1076,6 +1121,9 @@ impl MemoryClusterMessageStore {
     /// The legacy trait still works through its ordinary owned output types.
     /// Use the prepared methods to retain snapshots without copying bytes or
     /// allocating a native result collection.
+    ///
+    /// # Errors
+    /// Returns the actual layout, arithmetic, region-selection, or allocation refusal while preparing the selected backing.
     pub fn prepare(
         memory: &PreparedMemory<'static>,
         region: RegionId,
@@ -1098,6 +1146,9 @@ impl MemoryClusterMessageStore {
     }
 
     /// Reserve byte backing before invoking an encoder or provider callback.
+    ///
+    /// # Errors
+    /// Returns unsupported-contract refusal if this store has no prepared payload storage, or actual payload-slot admission refusal.
     pub fn reserve_prepared_payload(
         &self,
     ) -> Result<PreparedClusterPayloadReservation, MemoryError> {
@@ -1109,12 +1160,15 @@ impl MemoryClusterMessageStore {
             .prepared
             .as_ref()
             .ok_or(MemoryError::UnsupportedRunContract)?;
-        Ok(PreparedClusterPayloadReservation {
+        let reservation = PreparedClusterPayloadReservation {
             store: Arc::clone(&self.state),
             buffer: checkout_payload(&storage.payloads)?,
-        })
+        };
+        drop(state);
+        Ok(reservation)
     }
 
+    /// Verifies the reservation came from this store before publishing its shared bytes.
     fn take_payload(
         &self,
         payload: PreparedClusterPayloadReservation,
@@ -1130,6 +1184,9 @@ impl MemoryClusterMessageStore {
     }
 
     /// Commit a prepared request without copying its reserved payload.
+    ///
+    /// # Errors
+    /// Returns payload ownership or capacity refusal, or the selected request acceptance failure.
     pub fn accept_prepared_now(
         &self,
         request: PreparedAcceptedRequest,
@@ -1144,6 +1201,9 @@ impl MemoryClusterMessageStore {
     }
 
     /// Append a contiguous chunk under the exact activation and claim fence.
+    ///
+    /// # Errors
+    /// Returns payload ownership or capacity refusal, or the selected claim/chunk persistence failure.
     pub fn save_chunk_prepared_now(
         &self,
         token: ClaimToken,
@@ -1160,6 +1220,9 @@ impl MemoryClusterMessageStore {
     }
 
     /// Commit the prepared reply under the exact activation and claim fence.
+    ///
+    /// # Errors
+    /// Returns payload ownership or capacity refusal, or the selected claimed-request completion failure.
     pub fn complete_prepared_now(
         &self,
         token: ClaimToken,
@@ -1175,6 +1238,7 @@ impl MemoryClusterMessageStore {
         complete_bytes(&mut state, token, kind, payload, completed_at)
     }
 
+    /// Requires prepared storage and validates ownership and timing under the store lock.
     pub(in crate::cluster) fn check_prepared_claim_options(
         &self,
         options: &ClaimOptions,
@@ -1192,6 +1256,9 @@ impl MemoryClusterMessageStore {
     }
 
     /// Claim a bounded page, synchronously, for a prepared native runner.
+    ///
+    /// # Errors
+    /// Returns invalid claim options or actual prepared claim, snapshot, and ownership capacity refusal.
     pub fn claim_prepared_now(
         &self,
         options: ClaimOptions,
@@ -1212,6 +1279,9 @@ impl MemoryClusterMessageStore {
     }
 
     /// Retain observer history and the current typed terminal reply synchronously.
+    ///
+    /// # Errors
+    /// Returns actual prepared observation, snapshot, chunk, or ownership capacity refusal.
     pub fn observe_prepared_now(
         &self,
         address: ClusterAddress,

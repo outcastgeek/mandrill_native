@@ -4,14 +4,21 @@
 //! HTML. Media picker/panel rendering and request parsing belong to later media
 //! owners and use these values without redefining them.
 
-use std::sync::Arc;
+use std::fmt::Write as _;
+
 use crate::commands::InputBytes;
 use crate::validation::trim_unicode_whitespace;
+use std::sync::Arc;
 
 use effect_server::{ByteFormData, Request};
 
-use crate::attachments::{MediaAttachmentFormItem, MediaAttachmentManagerProps, MediaSurfaceMounts};
+use crate::attachments::{
+    MediaAttachmentFormItem, MediaAttachmentManagerProps, MediaSurfaceMounts,
+};
 use crate::queries::request_query_value;
+
+/// Normalize byte-preserving surface scope or role values.
+type SurfaceNormalizer = Arc<dyn Fn(&[u8]) -> InputBytes + Send + Sync>;
 
 use super::{MediaQuery, MediaSurfaceOptions, MediaSurfaceRequest, MountsResolver};
 
@@ -35,13 +42,13 @@ pub fn parse_media_surface_request(
         }
         query_bytes(request, key)
     };
-    let normalize = |raw: InputBytes, normalizer: Option<&Arc<dyn Fn(&[u8]) -> InputBytes + Send + Sync>>| {
-        match normalizer {
-            Some(normalizer) => normalizer(raw.trim().as_bytes()),
-            None => raw.trim().to_owned(),
-        }
-        .trim()
-        .to_owned()
+    let normalize = |raw: InputBytes, normalizer: Option<&SurfaceNormalizer>| {
+        normalizer
+            .map_or_else(
+                || raw.trim(),
+                |normalizer| normalizer(raw.trim().as_bytes()),
+            )
+            .trim()
     };
     MediaSurfaceRequest {
         scope: normalize(value("scope"), options.normalize_scope.as_ref()),
@@ -59,7 +66,8 @@ pub fn parse_media_surface_request(
 #[must_use]
 pub fn media_surface_is_inline(request: &Request, inline_surface: &str) -> bool {
     request_query_value(request, "surface")
-        .as_bytes().eq_ignore_ascii_case(inline_surface.trim().as_bytes())
+        .as_bytes()
+        .eq_ignore_ascii_case(inline_surface.trim().as_bytes())
 }
 
 /// Parse a media query from the request and an optional merged form.
@@ -80,7 +88,10 @@ pub fn media_query_from_request(
         }
         query_bytes(request, key)
     };
-    let page = value("page").to_str().ok().and_then(|value| value.parse::<i64>().ok())
+    let page = value("page")
+        .to_str()
+        .ok()
+        .and_then(|value| value.parse::<i64>().ok())
         .filter(|page| *page > 0)
         .unwrap_or(1);
     MediaQuery {
@@ -157,7 +168,13 @@ pub fn media_fragment_path(base_path: &str, params: &[(String, InputBytes)]) -> 
     params.sort_by(|left, right| left.0.cmp(&right.0));
     let query = params
         .into_iter()
-        .map(|(key, value)| format!("{}={}", encode(key.as_bytes()), encode(value.trim().as_bytes())))
+        .map(|(key, value)| {
+            format!(
+                "{}={}",
+                encode(key.as_bytes()),
+                encode(value.trim().as_bytes())
+            )
+        })
         .collect::<Vec<_>>()
         .join("&");
     if base_path.is_empty() {
@@ -167,6 +184,35 @@ pub fn media_fragment_path(base_path: &str, params: &[(String, InputBytes)]) -> 
     format!("{base_path}{separator}{query}")
 }
 
+/// The attachment destination shared by media create and picker links.
+#[derive(Clone, Copy)]
+pub struct MediaFragmentTarget<'a> {
+    /// Media attachment scope carried to fragment destinations.
+    pub scope: &'a [u8],
+    /// Target section element identity carried to fragment destinations.
+    pub section_id: &'a [u8],
+    /// Owning form element identity carried to fragment destinations.
+    pub owner_form_id: &'a [u8],
+    /// Owning content identity carried to fragment destinations.
+    pub owner_content_id: &'a [u8],
+    /// Optional attachment role included only when nonblank.
+    pub role: &'a [u8],
+}
+
+/// Resolved routes and mounts for an attachment manager.
+pub struct MediaAttachmentManagerOptions<'a> {
+    /// Optional resolver of default media mounts for a scope.
+    pub mounts_for_scope: Option<&'a MountsResolver>,
+    /// Base path used to build the manager's picker destination.
+    pub picker_base_path: &'a str,
+    /// Base path used to build the manager's inline creation destination.
+    pub create_base_path: &'a str,
+    /// Attachment mutation submission destination, trimmed when projected.
+    pub mutation_url: &'a str,
+    /// Surface selector included in the manager's creation destination.
+    pub inline_surface: &'a str,
+}
+
 /// Build the picker fragment target for a surface.
 #[must_use]
 pub fn media_create_fragment_path(
@@ -174,23 +220,28 @@ pub fn media_create_fragment_path(
     surface: impl AsRef<[u8]>,
     root_id: impl AsRef<[u8]>,
     picker_root_id: impl AsRef<[u8]>,
-    scope: impl AsRef<[u8]>,
-    section_id: impl AsRef<[u8]>,
-    owner_form_id: impl AsRef<[u8]>,
-    owner_content_id: impl AsRef<[u8]>,
-    role: impl AsRef<[u8]>,
+    target: MediaFragmentTarget<'_>,
 ) -> String {
     let mut params = vec![
         ("surface".to_owned(), InputBytes::from(surface.as_ref())),
         ("root_id".to_owned(), InputBytes::from(root_id.as_ref())),
-        ("picker_root_id".to_owned(), InputBytes::from(picker_root_id.as_ref())),
-        ("scope".to_owned(), InputBytes::from(scope.as_ref())),
-        ("target".to_owned(), InputBytes::from(section_id.as_ref())),
-        ("owner_form_id".to_owned(), InputBytes::from(owner_form_id.as_ref())),
-        ("owner_content_id".to_owned(), InputBytes::from(owner_content_id.as_ref())),
+        (
+            "picker_root_id".to_owned(),
+            InputBytes::from(picker_root_id.as_ref()),
+        ),
+        ("scope".to_owned(), InputBytes::from(target.scope)),
+        ("target".to_owned(), InputBytes::from(target.section_id)),
+        (
+            "owner_form_id".to_owned(),
+            InputBytes::from(target.owner_form_id),
+        ),
+        (
+            "owner_content_id".to_owned(),
+            InputBytes::from(target.owner_content_id),
+        ),
     ];
-    if !trim_unicode_whitespace(role.as_ref()).is_empty() {
-        params.push(("role".to_owned(), InputBytes::from(role.as_ref())));
+    if !trim_unicode_whitespace(target.role).is_empty() {
+        params.push(("role".to_owned(), InputBytes::from(target.role)));
     }
     media_fragment_path(base_path, &params)
 }
@@ -201,22 +252,27 @@ pub fn media_picker_fragment_path(
     base_path: &str,
     root_id: impl AsRef<[u8]>,
     create_root_id: impl AsRef<[u8]>,
-    scope: impl AsRef<[u8]>,
-    section_id: impl AsRef<[u8]>,
-    owner_form_id: impl AsRef<[u8]>,
-    owner_content_id: impl AsRef<[u8]>,
-    role: impl AsRef<[u8]>,
+    target: MediaFragmentTarget<'_>,
 ) -> String {
     let mut params = vec![
         ("root_id".to_owned(), InputBytes::from(root_id.as_ref())),
-        ("create_root_id".to_owned(), InputBytes::from(create_root_id.as_ref())),
-        ("scope".to_owned(), InputBytes::from(scope.as_ref())),
-        ("target".to_owned(), InputBytes::from(section_id.as_ref())),
-        ("owner_form_id".to_owned(), InputBytes::from(owner_form_id.as_ref())),
-        ("owner_content_id".to_owned(), InputBytes::from(owner_content_id.as_ref())),
+        (
+            "create_root_id".to_owned(),
+            InputBytes::from(create_root_id.as_ref()),
+        ),
+        ("scope".to_owned(), InputBytes::from(target.scope)),
+        ("target".to_owned(), InputBytes::from(target.section_id)),
+        (
+            "owner_form_id".to_owned(),
+            InputBytes::from(target.owner_form_id),
+        ),
+        (
+            "owner_content_id".to_owned(),
+            InputBytes::from(target.owner_content_id),
+        ),
     ];
-    if !trim_unicode_whitespace(role.as_ref()).is_empty() {
-        params.push(("role".to_owned(), InputBytes::from(role.as_ref())));
+    if !trim_unicode_whitespace(target.role).is_empty() {
+        params.push(("role".to_owned(), InputBytes::from(target.role)));
     }
     media_fragment_path(base_path, &params)
 }
@@ -229,37 +285,39 @@ pub fn build_media_attachment_manager_from_request(
     scope: &InputBytes,
     owner_content_id: &InputBytes,
     attachments: Vec<MediaAttachmentFormItem>,
-    mounts_for_scope: Option<&MountsResolver>,
-    picker_base_path: &str,
-    create_base_path: &str,
-    mutation_url: &str,
-    inline_surface: &str,
+    options: &MediaAttachmentManagerOptions<'_>,
 ) -> MediaAttachmentManagerProps {
-    let defaults = mounts_for_scope.map(|resolve| resolve(scope.as_bytes())).unwrap_or_default();
+    let &MediaAttachmentManagerOptions {
+        mounts_for_scope,
+        picker_base_path,
+        create_base_path,
+        mutation_url,
+        inline_surface,
+    } = options;
+    let defaults = mounts_for_scope.map_or_default(|resolve| resolve(scope.as_bytes()));
     let mounts = resolve_media_surface_mounts(Some(request), form, defaults);
+    let target = MediaFragmentTarget {
+        scope: scope.as_bytes(),
+        section_id: mounts.section_id.as_bytes(),
+        owner_form_id: mounts.owner_form_id.as_bytes(),
+        owner_content_id: owner_content_id.as_bytes(),
+        role: b"",
+    };
     MediaAttachmentManagerProps {
-        scope: scope.trim().to_owned(),
-        owner_content_id: owner_content_id.trim().to_owned(),
+        scope: scope.trim(),
+        owner_content_id: owner_content_id.trim(),
         picker_url: media_picker_fragment_path(
             picker_base_path,
             &mounts.picker_root_id,
             &mounts.create_root_id,
-            scope,
-            &mounts.section_id,
-            &mounts.owner_form_id,
-            owner_content_id,
-            "",
+            target,
         ),
         create_url: media_create_fragment_path(
             create_base_path,
             inline_surface,
             &mounts.create_root_id,
             &mounts.picker_root_id,
-            scope,
-            &mounts.section_id,
-            &mounts.owner_form_id,
-            owner_content_id,
-            "",
+            target,
         ),
         mounts,
         mutation_url: mutation_url.trim().to_owned(),
@@ -267,6 +325,7 @@ pub fn build_media_attachment_manager_from_request(
     }
 }
 
+/// Encode form query bytes using unreserved ASCII, plus for spaces, and uppercase percent escapes.
 fn encode(value: &[u8]) -> String {
     let mut encoded = String::new();
     for &byte in value {
@@ -275,15 +334,24 @@ fn encode(value: &[u8]) -> String {
                 encoded.push(byte as char);
             }
             b' ' => encoded.push('+'),
-            other => encoded.push_str(&format!("%{other:02X}")),
+            other => {
+                // Formatting a built-in integer into String cannot return fmt::Error.
+                let _ = write!(encoded, "%{other:02X}");
+            }
         }
     }
     encoded
 }
 
+/// Choose the first nonempty Unicode-trimmed byte value.
 fn first_non_blank(values: &[InputBytes]) -> InputBytes {
-    values.iter().map(InputBytes::trim).find(|v| !v.is_empty()).unwrap_or_default()
+    values
+        .iter()
+        .map(InputBytes::trim)
+        .find(|v| !v.is_empty())
+        .unwrap_or_default()
 }
+/// Read the canonical byte-preserving request query value for the selected key.
 fn query_bytes(request: &Request, key: &str) -> InputBytes {
     request_query_value(request, key)
 }

@@ -7,26 +7,42 @@
 //! for an observed cell to change. This is process-local synchronization, not
 //! a persistent database or a substitute for a workflow engine.
 
+/// Private transactional commit mechanics.
 mod internal;
+/// Bounded FIFO snapshots in the existing optimistic journal.
 mod prepared_queue;
+/// Typed regional payloads in the ordinary transaction domain and commit protocol.
 mod prepared_ref;
+/// Typed transactional composition, retry, and commit.
 mod transaction;
+/// Transactional ordered chunks.
 mod tx_chunk;
+/// Transactional one-shot completion and waiting.
 mod tx_deferred;
+/// Transactional keyed values.
 mod tx_hash_map;
+/// Transactional set membership.
 mod tx_hash_set;
+/// Transactional priority ordering and dequeue.
 mod tx_priority_queue;
+/// Publish-subscribe delivery after transaction commit.
 mod tx_pub_sub;
+/// Transactional FIFO enqueue and dequeue.
 mod tx_queue;
+/// Scoped reentrant transaction ownership.
 mod tx_reentrant_lock;
+/// Versioned transactional references.
 mod tx_ref;
+/// Transactional permit accounting.
 mod tx_semaphore;
+/// Committed snapshots and subscriptions.
 mod tx_subscription_ref;
+/// Value ownership requirements for transactional cells.
 mod tx_value;
 
-pub(crate) use transaction::TxStep;
 pub use prepared_queue::{PreparedTxQueue, PreparedTxQueueCapacity, PreparedTxQueueStorage};
 pub use prepared_ref::{PreparedTxRef, PreparedTxValue, PreparedTxValuePool};
+pub(crate) use transaction::TxStep;
 pub use transaction::{Transaction, TransactionError, TransactionPolicy};
 pub use tx_chunk::TxChunk;
 pub use tx_deferred::TxDeferred;

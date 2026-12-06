@@ -78,9 +78,9 @@ impl<V: Send + 'static> Records<V> {
         }
     }
 
-    pub(super) fn get(&self, id: &NonZeroU64) -> Option<&V> {
+    pub(super) fn get(&self, id: NonZeroU64) -> Option<&V> {
         match self {
-            Self::Ordinary(values) => values.get(id),
+            Self::Ordinary(values) => values.get(&id),
             Self::Prepared(values) => {
                 let (index, _) = position(values.lease.as_slice(), id);
                 index
@@ -90,9 +90,9 @@ impl<V: Send + 'static> Records<V> {
         }
     }
 
-    pub(super) fn get_mut(&mut self, id: &NonZeroU64) -> Option<&mut V> {
+    pub(super) fn get_mut(&mut self, id: NonZeroU64) -> Option<&mut V> {
         match self {
-            Self::Ordinary(values) => values.get_mut(id),
+            Self::Ordinary(values) => values.get_mut(&id),
             Self::Prepared(values) => {
                 let (index, _) = position(values.lease.as_slice(), id);
                 index
@@ -118,7 +118,7 @@ impl<V: Send + 'static> Records<V> {
                 values.insert(id, value);
             }
             Self::Prepared(values) => {
-                let (_, index) = position(values.lease.as_slice(), &id);
+                let (_, index) = position(values.lease.as_slice(), id);
                 values.lease.push_reserved((id, value));
                 if let Some(suffix) = values.lease.as_mut_slice().get_mut(index..) {
                     suffix.rotate_right(1);
@@ -127,9 +127,9 @@ impl<V: Send + 'static> Records<V> {
         }
     }
 
-    pub(super) fn remove(&mut self, id: &NonZeroU64) -> Option<V> {
+    pub(super) fn remove(&mut self, id: NonZeroU64) -> Option<V> {
         match self {
-            Self::Ordinary(values) => values.remove(id),
+            Self::Ordinary(values) => values.remove(&id),
             Self::Prepared(values) => {
                 let (index, _) = position(values.lease.as_slice(), id);
                 index
@@ -166,8 +166,8 @@ impl<V: Send + 'static> Records<V> {
     }
 }
 
-fn position<V>(values: &[(NonZeroU64, V)], id: &NonZeroU64) -> (Option<usize>, usize) {
-    match values.binary_search_by_key(id, |(id, _)| *id) {
+fn position<V>(values: &[(NonZeroU64, V)], id: NonZeroU64) -> (Option<usize>, usize) {
+    match values.binary_search_by_key(&id, |(id, _)| *id) {
         Ok(index) => (Some(index), index),
         Err(index) => (None, index),
     }

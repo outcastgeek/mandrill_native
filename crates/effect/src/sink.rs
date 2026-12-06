@@ -1,5 +1,6 @@
 //! Typed consumers for effectful stream elements.
 
+/// Prepared fold storage retaining accumulator ownership.
 mod prepared;
 pub use prepared::{PreparedFoldPool, PreparedFoldValue};
 
@@ -29,6 +30,7 @@ type Consume<A, B, E, R> = Arc<dyn Fn(StreamReader<A, E, R>) -> Effect<B, E, R> 
 /// - `E`: Domain-error type. Bound or type: `Send + 'static`.
 /// - `R`: Environment type. Bound or type: `Send + Sync + 'static`.
 pub struct Sink<A: Send + 'static, B: Send + 'static, E: Send + 'static, R: Send + Sync + 'static> {
+    /// Reusable callback consuming one scoped stream reader.
     consume: Consume<A, B, E, R>,
 }
 
@@ -84,14 +86,23 @@ impl<A: Send + 'static, B: Send + 'static, E: Send + 'static, R: Send + Sync + '
     /// # Returns
     /// Type: `Effect<B, E, R>`.
     /// Returns a lazy `Effect` with the declared success, error, and environment types.
-    pub fn run(&self, stream: Stream<A, E, R>) -> Effect<B, E, R> {
+    pub fn run(
+        &self,
+        storage: &crate::EffectConstruction<R, E>,
+        execution: &crate::PreparedScopedExecution<E>,
+        stream: Stream<A, E, R>,
+    ) -> Effect<B, E, R> {
+        let retained = match storage.try_clone() {
+            Ok(retained) => retained,
+            Err(error) => return Effect::construction_refused(storage, error),
+        };
         let sink = self.clone();
         effect_scope! {
-            body |scope| {
-            let sink = sink.clone();
-            let stream = stream.clone();
-            let reader = stream.open(scope)?;
-            (sink.consume)(reader)?
+            storage: storage, execution: execution,
+            body: move |scope| {
+                let sink = sink.clone();
+                crate::effect! { bind; storage: &retained, program: stream.open(scope),
+                    body: move |reader| (sink.consume)(reader), }
             },
         }
     }
@@ -117,7 +128,7 @@ impl<A: Send + 'static, B: Send + 'static, E: Send + 'static, R: Send + Sync + '
     ) -> Self {
         let initial = Arc::new(initial);
         let step = Arc::new(step);
-        Sink::new(move |reader| {
+        Self::new(move |reader| {
             let initial = Arc::clone(&initial);
             let step = Arc::clone(&step);
             Effect::new(move |env, context, finish| {
@@ -163,7 +174,9 @@ where
 {
     bind(reader.pull(), move |chunk| match chunk {
         Chunk::End => success(state),
-        Chunk::Values(values) => fold_chunk(reader, state, values.into_iter(), step),
+        values @ (Chunk::One(_) | Chunk::Values(_)) => {
+            fold_chunk(reader, state, values.into_iter(), step)
+        }
     })
 }
 
@@ -187,7 +200,7 @@ where
 fn fold_chunk<A, S, E, R, F>(
     reader: StreamReader<A, E, R>,
     state: S,
-    mut values: std::vec::IntoIter<A>,
+    mut values: <Chunk<A> as IntoIterator>::IntoIter,
     step: Arc<F>,
 ) -> workflow::Workflow<S, E, R>
 where

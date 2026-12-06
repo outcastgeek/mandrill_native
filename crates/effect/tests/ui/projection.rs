@@ -1,4 +1,4 @@
-use mandrill_effect::Effect;
+use effect::Effect;
 
 struct Config { port: u16 }
 struct Application;

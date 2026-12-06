@@ -153,14 +153,14 @@ impl<A: Send + 'static, E: Send + 'static> WorkflowActivity<A, E> {
         let body = Arc::new(body);
         {
             let __dsl_program = service! { env: |env: &R| env.workflow_engine(), };
-            effect! { let __dsl_program = __dsl_program.clone(); let body = body.clone(); let description = description.clone(); let encoded_input = encoded_input.clone(); let run = run.clone(); let engine = __dsl_program.clone()?; {
+            effect! { let __dsl_program = __dsl_program.clone(); let body = body.clone(); let description = description.clone(); let encoded_input = encoded_input.clone(); let run = run.clone(); let engine = __dsl_program?; {
                 let description = description.clone();
                 let body = Arc::clone(&body);
                 let encoded_input = Arc::clone(&encoded_input);
                 let activity = description.id.clone();
                 let run_for_record = run.clone();
                 { let __dsl_program = effect_provide_some! { program: effect_map_error! { program: engine
-                    .inspect_activity(run.clone(), activity.clone(), attempt), map: ActivityRunError::Engine, }, project: |_: &R| (), }; effect! { let __dsl_program = __dsl_program.clone(); let activity = activity.clone(); let body = body.clone(); let description = description.clone(); let encoded_input = encoded_input.clone(); let engine = engine.clone(); let run_for_record = run_for_record.clone(); let recorded = __dsl_program.clone()?; match recorded {
+                    .inspect_activity(run.clone(), activity.clone(), attempt), map: ActivityRunError::Engine, }, project: |_: &R| (), }; effect! { let __dsl_program = __dsl_program.clone(); let activity = activity.clone(); let body = body.clone(); let description = description.clone(); let encoded_input = encoded_input.clone(); let engine = engine.clone(); let run_for_record = run_for_record.clone(); let recorded = __dsl_program?; match recorded {
                         Some(recorded) if recorded.encoded_input != encoded_input => {
                             effect_try_sync! { once; body: { let __dsl_result = Err(ActivityRunError::RecordedActivityMismatch); move || __dsl_result }, on_error: ::core::convert::identity, }
                         }
@@ -173,7 +173,7 @@ impl<A: Send + 'static, E: Send + 'static> WorkflowActivity<A, E> {
                             let activity = activity.clone();
                             let run = run_for_record.clone();
                             let encoded_input = Arc::clone(&encoded_input);
-                            { let __dsl_program = effect_map_error! { program: body(), map: ActivityRunError::Body, }; effect! { let __dsl_program = __dsl_program.clone(); let activity = activity.clone(); let description = description.clone(); let encoded_input = encoded_input.clone(); let engine = engine.clone(); let run = run.clone(); let outcome = __dsl_program.clone()?; (move || {
+                            { let __dsl_program = effect_map_error! { program: body(), map: ActivityRunError::Body, }; effect! { let __dsl_program = __dsl_program.clone(); let activity = activity.clone(); let description = description.clone(); let encoded_input = encoded_input.clone(); let engine = engine.clone(); let run = run.clone(); let outcome = __dsl_program?; (move || {
                                     let encoded = match description.encode(&outcome) {
                                         Ok(encoded) => encoded,
                                         Err(error) => {
@@ -228,6 +228,8 @@ impl<A: Send + 'static, E: Send + 'static> WorkflowActivity<A, E> {
     ///
     /// # Returns
     /// Type: `Result<EncodedWorkflowOutcome, WorkflowCodecError>`.
+    /// # Errors
+    /// Returns schema encoding or JSON serialization/limit errors before producing a recorded outcome.
     pub fn encode(
         &self,
         outcome: &Result<A, E>,
@@ -263,6 +265,8 @@ impl<A: Send + 'static, E: Send + 'static> WorkflowActivity<A, E> {
     ///
     /// # Returns
     /// Type: `Result<Result<A, E>, WorkflowCodecError>`.
+    /// # Errors
+    /// Returns JSON decoding/limit or schema validation errors when reconstructing the recorded outcome.
     pub fn decode(
         &self,
         recorded: &EncodedWorkflowOutcome,

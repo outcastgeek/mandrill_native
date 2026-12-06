@@ -31,7 +31,10 @@ pub enum Retention {
     /// Equivalent active lookups share one loader; settled values are not retained.
     Coalescing,
     /// Retain at most the positive caller-selected number of settled entries.
-    Bounded(NonZeroUsize),
+    Bounded(
+        /// Configured positive cache bound.
+        NonZeroUsize,
+    ),
 }
 /// Caller-selected optional retention duration; None means no time expiry.
 #[derive(Clone, Copy)]
@@ -44,6 +47,9 @@ pub struct Retain {
 }
 impl Retain {
     /// Reject zero finite retention rather than treating it as an arbitrary quantum.
+    ///
+    /// # Errors
+    /// Returns a configuration error if a selected retention duration is zero.
     pub fn new(mode: Retention, ttl: Option<Duration>) -> Result<Self, WebError> {
         if ttl.is_some_and(|duration| duration.is_zero()) {
             return Err(WebError::Configuration("cache retention duration".into()));
@@ -154,24 +160,28 @@ impl<
                 let maximum = admission.maximum;
                 let on_full = admission.on_full;
                 effect! {
-                    let scope = scope.clone();
+                    let scope = scope.try_clone();
                     let loader = loader.clone();
                     let on_full = on_full.clone();
+                    let scope = crate::admission::retained(scope)?;
                     let owner = effect_sync! {
                         body { ProviderAdmission::new(AdmissionCapacity::Bounded(maximum)) },
                     }?;
-                    let release_owner = owner.clone();
+                    let release_owner = crate::admission::retained(owner.try_clone())?;
                     effect_finalizer! {
                         scope: scope,
-                        program: effect_future! {
-                            exit_with_context;
-                            body: move |_, _| {
-                                let drain = release_owner.stop();
-                                async move {
-                                    drain.wait().await;
-                                    Exit::Success(())
-                                }
+                        program: effect! {
+                            bind;
+                            program: effect_future! {
+                                once;
+                                body: move |_| async move {
+                                    match release_owner.stop_owned().wait().await {
+                                        Ok(()) => Exit::Success(()),
+                                        Err(error) => Exit::Die(effect::Defect::from(error)),
+                                    }
+                                },
                             },
+                            body: move |outcome| effect! { from_exit_once; exit: outcome, },
                         },
                     }?;
                     Self {
@@ -249,7 +259,9 @@ impl<
     /// Get/load one key and atomically classify its selected acquisition path.
     pub fn get_observed(&self, key: K) -> Effect<CacheLookup<A>, SharedValue<E>, R> {
         match self.origin.as_ref() {
-            Origin::Cached(cache) | Origin::PreparedIndependent(cache) => effect::cache! { cache: cache, get_observed: key, },
+            Origin::Cached(cache) | Origin::PreparedIndependent(cache) => {
+                effect::cache! { cache: cache, get_observed: key, }
+            }
             Origin::Disabled {
                 owner,
                 load,
@@ -261,7 +273,7 @@ impl<
                 effect_map! {
                     program: effect_map_error! {
                     program: independent(
-                    owner.clone(),
+                    owner,
                     move || load(key.clone()),
                     move |error| on_full(error),
                 ), map: SharedValue::new, }, map: |value| CacheLookup {
@@ -305,7 +317,9 @@ impl<
     pub fn invalidate(&self, key: K) -> Effect<(), SharedValue<E>, R> {
         match self.origin.as_ref() {
             Origin::Cached(cache) => effect::cache! { cache: cache, invalidate: key, },
-            Origin::Disabled { .. } | Origin::PreparedIndependent(_) => effect_sync! { body { () }, },
+            Origin::Disabled { .. } | Origin::PreparedIndependent(_) => {
+                effect_sync! { body { () }, }
+            }
         }
     }
     /// Replace through the same core owner; disabled mode deliberately retains nothing.
@@ -321,21 +335,33 @@ impl<
     pub fn clear(&self) -> Effect<(), SharedValue<E>, R> {
         match self.origin.as_ref() {
             Origin::Cached(cache) => effect::cache! { cache: cache, clear: (), },
-            Origin::Disabled { .. } | Origin::PreparedIndependent(_) => effect_sync! { body { () }, },
+            Origin::Disabled { .. } | Origin::PreparedIndependent(_) => {
+                effect_sync! { body { () }, }
+            }
         }
     }
     /// Close and join the selected core owner. No native task is detached on drop.
     pub fn shutdown(&self) -> Effect<(), SharedValue<E>, R> {
         match self.origin.as_ref() {
-            Origin::Cached(cache) | Origin::PreparedIndependent(cache) => effect_map! { program: effect::cache! { cache: cache, shutdown: (), }, map: |_| (), },
+            Origin::Cached(cache) | Origin::PreparedIndependent(cache) => {
+                effect_map! { program: effect::cache! { cache: cache, shutdown: (), }, map: |_| (), }
+            }
             Origin::Disabled { owner, .. } => {
-                let owner = owner.clone();
+                let owner = match owner.try_clone() {
+                    Ok(owner) => owner,
+                    Err(error) => return effect_die! { defect: effect::Defect::from(error), },
+                };
                 effect_future! {
                     exit_with_context; body: move |_, _| {
                     let drain = owner.stop();
                     async move {
-                        drain.wait().await;
-                        Exit::Success(())
+                        match drain {
+                            Ok(drain) => match drain.wait().await {
+                                Ok(()) => Exit::Success(()),
+                                Err(error) => Exit::Die(effect::Defect::from(error)),
+                            },
+                            Err(error) => Exit::Die(effect::Defect::from(error)),
+                        }
                     }
                 }, }
             }
@@ -354,8 +380,11 @@ pub struct PreparedDependentReadThroughStorage<
     A: Send + 'static,
     E: Send + 'static,
 > {
+    /// Existing core prepared dependency cache or its physical storage description.
     cache: PreparedDependencyStorage<K, D, A, E>,
+    /// Prepared dependency-identity writer slots admitted before selection.
     writers: Arc<PreparedDependencyPool<D>>,
+    /// Explicit maximum membership identities allowed for one loaded entry.
     maximum_dependencies: NonZeroUsize,
 }
 
@@ -363,6 +392,9 @@ impl<K: Send + Sync + 'static, D: Send + Sync + 'static, A: Send + 'static, E: S
     PreparedDependentReadThroughStorage<K, D, A, E>
 {
     /// Region bytes for cache records, values, and retained dependency identities.
+    ///
+    /// # Errors
+    /// Returns the actual layout or arithmetic refusal for cache, dependency values, or writer backing.
     pub fn storage_bytes(
         cache: PreparedCacheCapacity,
         values: NonZeroUsize,
@@ -375,6 +407,9 @@ impl<K: Send + Sync + 'static, D: Send + Sync + 'static, A: Send + 'static, E: S
     }
 
     /// Reserve storage before Web startup begins accepting requests.
+    ///
+    /// # Errors
+    /// Returns the actual layout, arithmetic, or regional allocation refusal while provisioning the cache.
     pub fn prepare(
         memory: &PreparedMemory<'static>,
         region: RegionId,
@@ -411,9 +446,13 @@ enum DependentOrigin<
     /// Existing cache/dependency index owns all coalescing/retained associations.
     Core(DependencyCache<K, D, A, E>),
     Prepared {
+        /// Existing core prepared dependency cache or its physical storage description.
         cache: PreparedDependencyCache<K, D, A, E>,
+        /// Whether loader execution uses independently selected admission.
         independent: bool,
+        /// Explicit maximum membership identities allowed for one loaded entry.
         maximum_dependencies: NonZeroUsize,
+        /// Prepared shared dependency-cache failure values for admission refusal.
         refusals: PreparedCacheRefusals<DependencyCacheError<E>>,
     },
     /// Independent producers retain no dependency metadata or settled values.
@@ -526,25 +565,29 @@ impl<
                 let maximum = admission.maximum;
                 let on_full = admission.on_full;
                 effect! {
-                    let scope = scope.clone();
+                    let scope = scope.try_clone();
                     let loader = loader.clone();
                     let on_full = on_full.clone();
                     let admission_error = admission_error.clone();
+                    let scope = crate::admission::retained(scope)?;
                     let owner = effect_sync! {
                         body { ProviderAdmission::new(AdmissionCapacity::Bounded(maximum)) },
                     }?;
-                    let release_owner = owner.clone();
+                    let release_owner = crate::admission::retained(owner.try_clone())?;
                     effect_finalizer! {
                         scope: scope,
-                        program: effect_future! {
-                            exit_with_context;
-                            body: move |_, _| {
-                                let drain = release_owner.stop();
-                                async move {
-                                    drain.wait().await;
-                                    Exit::Success(())
-                                }
+                        program: effect! {
+                            bind;
+                            program: effect_future! {
+                                once;
+                                body: move |_| async move {
+                                    match release_owner.stop_owned().wait().await {
+                                        Ok(()) => Exit::Success(()),
+                                        Err(error) => Exit::Die(effect::Defect::from(error)),
+                                    }
+                                },
                             },
+                            body: move |outcome| effect! { from_exit_once; exit: outcome, },
                         },
                     }?;
                     Self {
@@ -711,15 +754,18 @@ impl<
             prepared,
             move |key, writer| {
                 let select = select.clone();
-                let loaded = loader(key.clone());
-                let writer = effect_sync! { once; body: move || writer, };
+                let load_key = match key.try_clone() {
+                    Ok(key) => key,
+                    Err(error) => return effect_die! { defect: effect::Defect::from(error), },
+                };
+                let pending = loader(load_key);
+                let writer = effect_sync! { once; body: move || (writer, key), };
                 effect! {
                     let select = select.clone();
-                    let key = key.clone();
-                    let loaded = loaded.clone();
+                    let pending = pending.clone();
                     let writer = writer.clone();
-                    let mut writer = writer?;
-                    let value = loaded?;
+                    let (mut writer, key) = writer?;
+                    let value = pending?;
                     effect_sync! {
                         once;
                         body: move || {
@@ -760,7 +806,7 @@ impl<
                     bind;
                     program: effect::cache! { cache: cache, get_observed: key, },
                     body: move |lookup: CacheLookup<PreparedDependencyValue<A, D>>| {
-                        match lookup.value.with(|value| value.value.clone()) {
+                        match lookup.value.with(|value| value.value.try_clone()).and_then(|value| value.map_err(effect::Defect::from)) {
                             Ok(value) => effect_sync! { once; body: move || CacheLookup { value, observation: lookup.observation }, },
                             Err(defect) => effect_die! { defect: defect, },
                         }
@@ -782,7 +828,7 @@ impl<
                 bind;
                 program: effect_map_error! {
                     program: independent(
-                                   owner.clone(),
+                                   owner,
                                    move || load(key.clone()),
                                    move |error| on_full(error),
                                ), map: DependencyCacheError::Load, },
@@ -836,19 +882,26 @@ impl<
     ) -> Effect<Option<SharedValue<A>>, SharedValue<DependencyCacheError<E>>, R> {
         match self.origin.as_ref() {
             DependentOrigin::Core(cache) => effect::cache! { cache: cache, try_get: key, },
-            DependentOrigin::Prepared { cache, independent: false, .. } => {
+            DependentOrigin::Prepared {
+                cache,
+                independent: false,
+                ..
+            } => {
                 effect! {
                     bind;
                     program: effect::cache! { cache: cache, try_get: key, },
                     body: move |result: Option<SharedValue<PreparedDependencyValue<A, D>>>| {
-                        match result.map(|value| value.with(|value| value.value.clone())).transpose() {
+                        match result.map(|value| value.with(|value| value.value.try_clone()).and_then(|value| value.map_err(effect::Defect::from))).transpose() {
                             Ok(value) => effect_sync! { once; body: move || value, },
                             Err(defect) => effect_die! { defect: defect, },
                         }
                     },
                 }
             }
-            DependentOrigin::Disabled { .. } | DependentOrigin::Prepared { independent: true, .. } => {
+            DependentOrigin::Disabled { .. }
+            | DependentOrigin::Prepared {
+                independent: true, ..
+            } => {
                 effect_sync! { body { None }, }
             }
         }
@@ -861,11 +914,21 @@ impl<
         dependencies: Vec<D>,
     ) -> Effect<(), SharedValue<DependencyCacheError<E>>, R> {
         match self.origin.as_ref() {
-            DependentOrigin::Core(cache) => effect::cache! { cache: cache, set: key, value: value, dependencies: dependencies, },
-            DependentOrigin::Prepared { cache, independent, maximum_dependencies, refusals } => {
+            DependentOrigin::Core(cache) => {
+                effect::cache! { cache: cache, set: key, value: value, dependencies: dependencies, }
+            }
+            DependentOrigin::Prepared {
+                cache,
+                independent,
+                maximum_dependencies,
+                refusals,
+            } => {
                 let independent = *independent;
                 let maximum = maximum_dependencies.get();
-                let cache = cache.clone();
+                let cache = match cache.try_clone() {
+                    Ok(cache) => cache,
+                    Err(error) => return effect_die! { defect: effect::Defect::from(error), },
+                };
                 let refusals = refusals.clone();
                 effect! {
                     bind;
@@ -921,8 +984,15 @@ impl<
     pub fn invalidate(&self, key: K) -> Effect<(), SharedValue<DependencyCacheError<E>>, R> {
         match self.origin.as_ref() {
             DependentOrigin::Core(cache) => effect::cache! { cache: cache, invalidate: key, },
-            DependentOrigin::Prepared { cache, independent: false, .. } => effect::cache! { cache: cache, invalidate: key, },
-            DependentOrigin::Disabled { .. } | DependentOrigin::Prepared { independent: true, .. } => effect_sync! { body { () }, },
+            DependentOrigin::Prepared {
+                cache,
+                independent: false,
+                ..
+            } => effect::cache! { cache: cache, invalidate: key, },
+            DependentOrigin::Disabled { .. }
+            | DependentOrigin::Prepared {
+                independent: true, ..
+            } => effect_sync! { body { () }, },
         }
     }
     /// Core dependency invalidation conservatively fences/cancels/joins earlier
@@ -932,32 +1002,60 @@ impl<
         dependency: D,
     ) -> Effect<(), SharedValue<DependencyCacheError<E>>, R> {
         match self.origin.as_ref() {
-            DependentOrigin::Core(cache) => effect::cache! { cache: cache, invalidate_dependency: dependency, },
-            DependentOrigin::Prepared { cache, independent: false, .. } => effect::cache! { cache: cache, invalidate_dependency: dependency, },
-            DependentOrigin::Disabled { .. } | DependentOrigin::Prepared { independent: true, .. } => effect_sync! { body { () }, },
+            DependentOrigin::Core(cache) => {
+                effect::cache! { cache: cache, invalidate_dependency: dependency, }
+            }
+            DependentOrigin::Prepared {
+                cache,
+                independent: false,
+                ..
+            } => effect::cache! { cache: cache, invalidate_dependency: dependency, },
+            DependentOrigin::Disabled { .. }
+            | DependentOrigin::Prepared {
+                independent: true, ..
+            } => effect_sync! { body { () }, },
         }
     }
     /// Remove retained associations and fence/join earlier active core producers.
     pub fn clear(&self) -> Effect<(), SharedValue<DependencyCacheError<E>>, R> {
         match self.origin.as_ref() {
             DependentOrigin::Core(cache) => effect::cache! { cache: cache, clear: (), },
-            DependentOrigin::Prepared { cache, independent: false, .. } => effect::cache! { cache: cache, clear: (), },
-            DependentOrigin::Disabled { .. } | DependentOrigin::Prepared { independent: true, .. } => effect_sync! { body { () }, },
+            DependentOrigin::Prepared {
+                cache,
+                independent: false,
+                ..
+            } => effect::cache! { cache: cache, clear: (), },
+            DependentOrigin::Disabled { .. }
+            | DependentOrigin::Prepared {
+                independent: true, ..
+            } => effect_sync! { body { () }, },
         }
     }
     /// Close selected admission and join producer cleanup through the original owner.
     pub fn shutdown(&self) -> Effect<(), SharedValue<DependencyCacheError<E>>, R> {
         match self.origin.as_ref() {
-            DependentOrigin::Core(cache) => effect_map! { program: effect::cache! { cache: cache, shutdown: (), }, map: |_| (), },
-            DependentOrigin::Prepared { cache, .. } => effect_map! { program: effect::cache! { cache: cache, shutdown: (), }, map: |_| (), },
+            DependentOrigin::Core(cache) => {
+                effect_map! { program: effect::cache! { cache: cache, shutdown: (), }, map: |_| (), }
+            }
+            DependentOrigin::Prepared { cache, .. } => {
+                effect_map! { program: effect::cache! { cache: cache, shutdown: (), }, map: |_| (), }
+            }
             DependentOrigin::Disabled { owner, .. } => {
-                let owner = owner.clone();
+                let owner = match owner.try_clone() {
+                    Ok(owner) => owner,
+                    Err(error) => return effect_die! { defect: effect::Defect::from(error), },
+                };
                 effect_future! {
                     exit_with_context; body: move |_, _| {
                     let drain = owner.stop();
                     async move {
-                        drain.wait().await;
-                        Exit::Success(())
+                        match drain {
+                            Ok(drain) => match drain.wait().await {
+                                Ok(()) => Exit::Success(()),
+                                Err(error) => Exit::Die(effect::Defect::from(error)),
+                            },
+                            Err(error) => Exit::Die(effect::Defect::from(error)),
+                        }
                     }
                 }, }
             }

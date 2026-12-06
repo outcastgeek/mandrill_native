@@ -40,18 +40,17 @@ use crate::routing::{
     ManagementBreadcrumbBuilder, ManagementBreadcrumbVM, RouteSetForRequestResolver,
 };
 use crate::validation::{
-    Catalog, LookupOptions, ValidationLocalizationOptions, ValidationResult,
-    ValidationTranslation, clone_validation_issue, localize_validation_issues,
-    success_validation_result, validation_summary_message,
+    Catalog, LookupOptions, ValidationLocalizationOptions, ValidationResult, ValidationTranslation,
+    clone_validation_issue, localize_validation_issues, success_validation_result,
+    validation_summary_message,
 };
 
 use super::mode::{decide_mode, filter_submit_actions};
 use super::sections::{FormStatusVM, ResourceFormPageVM};
 
 /// Resolves the localized title for a definition and surface.
-pub type ResourceModeTitleResolver = Arc<
-    dyn Fn(&Request, &ResourceDefinition, &ResourceViewMode) -> String + Send + Sync + 'static,
->;
+pub type ResourceModeTitleResolver =
+    Arc<dyn Fn(&Request, &ResourceDefinition, &ResourceViewMode) -> String + Send + Sync + 'static>;
 
 /// Validates and may normalize a page before it is published.
 ///
@@ -114,9 +113,15 @@ impl<C, E> Default for Options<C, E> {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum FormPageError<E> {
     /// The requested kind is not registered.
-    Definition(UnknownResourceKind),
+    Definition(
+        /// Unknown resource kind returned by definition lookup.
+        UnknownResourceKind,
+    ),
     /// The consumer's page validator refused the page.
-    Consumer(E),
+    Consumer(
+        /// Original failure supplied by the page validator.
+        E,
+    ),
 }
 
 impl<E: fmt::Display> fmt::Display for FormPageError<E> {
@@ -186,7 +191,6 @@ where
     }
 
     /// Build a new-form page.
-    #[must_use]
     pub fn new_page(
         &self,
         context: Arc<C>,
@@ -198,12 +202,13 @@ where
             request,
             kind,
             &ResourceViewMode::new(RESOURCE_VIEW_MODE_NEW),
-            success_validation_result(crate::definitions::ResourceAction::new(RESOURCE_ACTION_CREATE)),
+            success_validation_result(crate::definitions::ResourceAction::new(
+                RESOURCE_ACTION_CREATE,
+            )),
         )
     }
 
     /// Build an edit-form page.
-    #[must_use]
     pub fn edit_page(
         &self,
         context: Arc<C>,
@@ -215,12 +220,13 @@ where
             request,
             kind,
             &ResourceViewMode::new(RESOURCE_VIEW_MODE_EDIT),
-            success_validation_result(crate::definitions::ResourceAction::new(RESOURCE_ACTION_UPDATE)),
+            success_validation_result(crate::definitions::ResourceAction::new(
+                RESOURCE_ACTION_UPDATE,
+            )),
         )
     }
 
     /// Rebuild the page from a validation outcome.
-    #[must_use]
     pub fn rehydrate(
         &self,
         context: Arc<C>,
@@ -233,7 +239,6 @@ where
     }
 
     /// Build the page for a surface.
-    #[must_use]
     pub fn page(
         &self,
         context: Arc<C>,
@@ -268,12 +273,13 @@ where
         let resources = Arc::clone(&self.resources);
         let commands = self.commands.clone();
         let options = self.options.clone();
-        let request = request.clone();
+        let request = match request.try_clone() {
+            Ok(request) => request,
+            Err(error) => return effect::effect_die! { defect: effect::Defect::from(error), },
+        };
         let kind = kind.clone();
         let mode = mode.clone();
-        let context = Arc::clone(&context);
         effect! {
-            let request = request.clone();
             let kind = kind.clone();
             let mode = mode.clone();
             let result = result.clone();
@@ -282,6 +288,7 @@ where
             let commands = commands.clone();
             let options = options.clone();
             let kind_for_definition = kind.clone();
+            let request = match request.try_clone() { Ok(request) => request, Err(error) => effect::effect_die! { defect: effect::Defect::from(error), }? };
             let definition = effect_try_sync! {
                 once;
                 body: move || {
@@ -304,18 +311,9 @@ where
                     effective.issues = options
                         .validation_path_catalog
                         .apply_all(&effective.issues, &lookup);
-                    let title = match options.resource_mode_title.as_ref() {
-                        Some(resolve) => resolve(&request, &definition, &mode),
-                        None => String::new(),
-                    };
-                    let breadcrumb = match options.breadcrumb.as_ref() {
-                        Some(resolve) => resolve(&request, &definition, &mode),
-                        None => ManagementBreadcrumbVM::default(),
-                    };
-                    let routes = match options.route_set_for_request.as_ref() {
-                        Some(resolve) => resolve(&request, &definition),
-                        None => ResourceRouteSet::default(),
-                    };
+                    let title = options.resource_mode_title.as_ref().map_or_else(String::new, |resolve| resolve(&request, &definition, &mode));
+                    let breadcrumb = options.breadcrumb.as_ref().map_or_else(ManagementBreadcrumbVM::default, |resolve| resolve(&request, &definition, &mode));
+                    let routes = options.route_set_for_request.as_ref().map_or_else(ResourceRouteSet::default, |resolve| resolve(&request, &definition));
                     let widgets = definition.widgets.to_vec();
                     let status = localized_form_status(
                         &*context,
@@ -362,14 +360,11 @@ pub fn localized_form_status<C: ValidationTranslation>(
     definition: &ResourceFormDefinition,
     translate_key: Option<TranslateKeyFunc<C>>,
 ) -> FormStatusVM {
-    let mut issues = Vec::new();
-    if !result.issues.is_empty() {
-        issues = result
-            .issues
-            .iter()
-            .map(|issue| clone_validation_issue(issue.clone()))
-            .collect();
-    }
+    let issues: Vec<_> = result
+        .issues
+        .iter()
+        .map(|issue| clone_validation_issue(issue.clone()))
+        .collect();
     let options = ValidationLocalizationOptions {
         resource: ResourceKind::default(),
         action: result.action.clone(),
@@ -377,10 +372,11 @@ pub fn localized_form_status<C: ValidationTranslation>(
         translate_key,
     };
     let localized = localize_validation_issues(context, &issues, &options);
-    let mut message = result.message.trim().to_owned();
-    if !issues.is_empty() {
-        message = validation_summary_message(context, &issues, &options);
-    }
+    let message = if issues.is_empty() {
+        result.message.trim().to_owned()
+    } else {
+        validation_summary_message(context, &issues, &options)
+    };
     FormStatusVM {
         code: result.code.clone(),
         message,

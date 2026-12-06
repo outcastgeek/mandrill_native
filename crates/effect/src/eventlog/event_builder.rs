@@ -60,9 +60,11 @@ pub struct EventBinaryFormats {
     pub limits: BinaryLimits,
 }
 
-/// The event payload, successful handler result and domain failure each
-/// retain their own schema and binary identity. A caller chooses those
-/// identities and resource limits; no Rust type name enters stored data.
+/// The event payload, successful handler result and domain failure each retain
+/// their own schema and binary identity.
+///
+/// A caller chooses those identities and resource limits; no Rust type name
+/// enters stored data.
 ///
 /// # Type parameters
 /// - `P`: Payload type.
@@ -184,6 +186,9 @@ impl<P: Send + 'static, A: Send + 'static, E: Send + 'static> EventDefinition<P,
     ///
     /// # Returns
     /// Type: `Result<EventEnvelope, EventCodecError>`.
+    ///
+    /// # Errors
+    /// Returns a binary codec error if payload or outcome encoding fails.
     pub fn envelope(
         &self,
         journal: EventJournalId,
@@ -225,6 +230,9 @@ impl<P: Send + 'static, A: Send + 'static, E: Send + 'static> EventDefinition<P,
     ///
     /// # Returns
     /// Type: `Result<P, EventCodecError>`.
+    ///
+    /// # Errors
+    /// Returns envelope identity/version validation failure or the payload decoder's binary codec error.
     pub fn decode_payload(&self, envelope: &EventEnvelope) -> Result<P, EventCodecError> {
         self.validate(envelope)?;
         self.payload_binary
@@ -244,6 +252,9 @@ impl<P: Send + 'static, A: Send + 'static, E: Send + 'static> EventDefinition<P,
     ///
     /// # Returns
     /// Type: `Result<Result<A, E>, EventCodecError>`.
+    ///
+    /// # Errors
+    /// Returns envelope validation failure, missing outcome, or the selected success/domain-error decoder's binary codec error.
     pub fn decode_outcome(
         &self,
         envelope: &EventEnvelope,

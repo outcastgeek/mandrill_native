@@ -3,49 +3,56 @@
 
 use crate::LibraryDefect;
 use crate::internal::runtime_storage::{Consume, Once, Settlement};
-use crate::memory::{FrameReservation, RuntimeFrame};
+use crate::memory::{FrameReservation, MemoryError, RuntimeFrame};
 
+/// Child execution ownership and outcome mapping within a resource scope.
+pub mod child;
 mod link;
-mod prepared;
+mod owner;
+/// Prepared scope admission, resource bindings, and close drivers.
+pub mod prepared;
 mod storage;
+mod typed_release;
 use crate::internal::notification::notify_all;
-use crate::internal::outcome;
 use crate::internal::runtime::{self, Finish, Step};
 use crate::{Defect, Effect, Exit, Release, ResourceBinding, ResourceValue};
 use event_listener::Event;
 use link::ScopeLink;
-pub(crate) use prepared::PreparedScopeEntry;
+pub use prepared::PreparedScopeEntry;
 pub use prepared::{
-    PreparedCheckpoint, PreparedCleanupDemand, PreparedCloseWait, PreparedFutureResourceBinding,
-    PreparedFutureResourcePlan, PreparedRelease, PreparedReleasePlan, PreparedResourceBinding,
-    PreparedResourceDemand, PreparedResourcePlan, PreparedResourceValue, PreparedScope,
-    PreparedScopeAdmissionError, PreparedScopeClose, PreparedScopeCloseDemand, PreparedScopeDemand,
-    PreparedScopeLimits, PreparedScopeOwner, PreparedScopePool,
+    AdmittedScopedAcquisition, PreparedCheckpoint, PreparedCleanupDemand, PreparedCloseWait,
+    PreparedFutureResourceBinding, PreparedFutureResourcePlan, PreparedRelease,
+    PreparedReleasePlan, PreparedResourceBinding, PreparedResourceDemand, PreparedResourcePlan,
+    PreparedResourceValue, PreparedScope, PreparedScopeAdmissionError, PreparedScopeClose,
+    PreparedScopeCloseDemand, PreparedScopeDemand, PreparedScopeLimits, PreparedScopeOwner,
+    PreparedScopePool,
 };
-use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
+#[cfg(test)]
+use std::sync::Mutex;
 
-pub(crate) struct UnitRetirement<E: Send + 'static> {
+/// Weak scope registration handle allowing a settled unit child to retire its finalizer.
+pub struct UnitRetirement<E: Send + 'static> {
     // A weak link prevents the Fiber retained by its finalizer from retaining
     // the scope. The cookie is compared only; the finalizer owns the Fiber
     // while it is present, so its address cannot be reused for another entry.
-    scope: std::sync::Weak<Inner<E>>,
+    /// Non-owning scope link avoiding a finalizer-to-fiber ownership cycle.
+    scope: owner::WeakOwner<E>,
+    /// Compared identity of the registered finalizer while its fiber remains owned.
     tag: usize,
 }
 impl<E: Send + 'static> UnitRetirement<E> {
+    /// Remove this child finalizer if scope close has not already claimed it.
     pub(crate) fn retire(self) {
         let Some(scope) = self.scope.upgrade() else {
             return;
         };
         let removed = {
-            let mut state = scope
-                .state
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if state.phase != Phase::Open {
-                None
-            } else {
+            let mut state = scope.inner().state.lock();
+            if state.phase == Phase::Open {
                 state.finalizers.remove_tag(self.tag)
+            } else {
+                None
             }
         };
         // Scope close may already have taken the entry. In that case its normal
@@ -56,20 +63,20 @@ impl<E: Send + 'static> UnitRetirement<E> {
         }
     }
 }
-pub(crate) use storage::FinalizerBatch;
+pub use storage::{FinalizerBatch, Registration};
 
 /// Typed registered used by scope.
 ///
 /// # Type parameters
 /// - `E`: Domain-error type. Bound or type: `Send + 'static`.
-pub(crate) struct Registered<E: Send + 'static> {
+pub struct Registered<E: Send + 'static> {
     operation: Option<Once<Finish<(), E>, Step>>,
     abandon: Option<Once<(), ()>>,
     retirement_tag: Option<usize>,
 }
 
 impl<E: Send + 'static> Registered<E> {
-    pub(crate) fn set_retirement_tag(&mut self, tag: usize) {
+    pub(crate) const fn set_retirement_tag(&mut self, tag: usize) {
         self.retirement_tag = Some(tag);
     }
     /// # Type parameters
@@ -241,8 +248,65 @@ struct State<E: Send + 'static> {
 ///
 /// # Type parameters
 /// - `E`: Domain-error type. Bound or type: `Send + 'static`.
+enum StateLock<T> {
+    #[cfg(test)]
+    System(Mutex<T>),
+    Prepared(crate::internal::destruction::MetadataLock<T>),
+}
+enum StateGuard<'a, T> {
+    #[cfg(test)]
+    System(std::sync::MutexGuard<'a, T>),
+    Prepared(crate::internal::destruction::MetadataGuard<'a, T>),
+}
+impl<T> StateLock<T> {
+    fn lock(&self) -> StateGuard<'_, T> {
+        match self {
+            #[cfg(test)]
+            Self::System(lock) => StateGuard::System(
+                lock.lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner),
+            ),
+            Self::Prepared(lock) => StateGuard::Prepared(lock.lock()),
+        }
+    }
+    #[cfg(test)]
+    fn get_mut(&mut self) -> &mut T {
+        match self {
+            Self::System(lock) => lock
+                .get_mut()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+            Self::Prepared(lock) => lock.get_mut(),
+        }
+    }
+    #[cfg(not(test))]
+    const fn get_mut(&mut self) -> &mut T {
+        match self {
+            Self::Prepared(lock) => lock.get_mut(),
+        }
+    }
+}
+impl<T> std::ops::Deref for StateGuard<'_, T> {
+    type Target = T;
+    fn deref(&self) -> &T {
+        match self {
+            #[cfg(test)]
+            Self::System(guard) => guard,
+            Self::Prepared(guard) => guard,
+        }
+    }
+}
+impl<T> std::ops::DerefMut for StateGuard<'_, T> {
+    fn deref_mut(&mut self) -> &mut T {
+        match self {
+            #[cfg(test)]
+            Self::System(guard) => guard,
+            Self::Prepared(guard) => guard,
+        }
+    }
+}
+
 struct Inner<E: Send + 'static> {
-    state: Mutex<State<E>>,
+    state: StateLock<State<E>>,
     changed: Event,
 }
 
@@ -256,44 +320,67 @@ pub enum ScopeCloseStatus {
     Failed,
 }
 
+type ScopeAuthority<'a, E> = (&'a crate::memory::FramePool<'static>, fn(MemoryError) -> E);
+type TaggedRelease<E, R> = Result<(Effect<(), E, R>, UnitRetirement<E>), MemoryError>;
+
 /// Per-run dynamic finalizers. Construct with `scoped`; the enclosing effect
 /// owns the canonical cleanup outcome. Cloning a handle does not extend scope.
 ///
 /// # Type parameters
 /// - `E`: Domain-error type. Bound or type: `Send + 'static`.
 pub struct Scope<E: Send + 'static> {
-    inner: Arc<Inner<E>>,
-}
-
-impl<E: Send + 'static> Clone for Scope<E> {
-    ///
-    /// # Returns
-    /// Type: `Self`.
-    fn clone(&self) -> Self {
-        Self {
-            inner: Arc::clone(&self.inner),
-        }
-    }
+    inner: owner::Owner<E>,
 }
 
 impl<E: Send + 'static> Scope<E> {
-    pub(crate) fn unit_retirement(&self, tag: usize) -> UnitRetirement<E> {
-        UnitRetirement {
-            scope: Arc::downgrade(&self.inner),
+    /// Retain the same scope generation with checked regional sharing.
+    ///
+    /// # Errors
+    ///
+    /// Returns a memory refusal if any retained ownership handle cannot be copied.
+    /// The original owner and its stored state remain unchanged.
+    pub fn try_clone(&self) -> Result<Self, crate::memory::MemoryError> {
+        Ok(Self {
+            inner: self.inner.try_clone()?,
+        })
+    }
+    /// View an existing prepared scope through the normal Scope interface. This
+    /// retains its real phase/entries and the caller's recipe/error authority.
+    ///
+    /// # Errors
+    ///
+    /// Returns a memory refusal if the selected recipe storage cannot be retained.
+    pub fn from_prepared<R: Send + Sync + 'static>(
+        scope: PreparedScope<E>,
+        storage: &crate::EffectConstruction<R, E>,
+    ) -> Result<Self, crate::memory::MemoryError> {
+        Ok(Self {
+            inner: owner::Owner::Prepared {
+                scope,
+                construction: owner::Construction {
+                    recipes: storage.recipes.try_clone()?,
+                    on_capacity: storage.on_capacity,
+                },
+            },
+        })
+    }
+    pub(crate) const fn prepared_handle(&self) -> Option<&PreparedScope<E>> {
+        self.inner.prepared()
+    }
+    pub(crate) fn authority(&self) -> Option<ScopeAuthority<'_, E>> {
+        self.inner
+            .construction()
+            .map(|construction| (&construction.recipes, construction.on_capacity))
+    }
+    pub(crate) fn unit_retirement(&self, tag: usize) -> Result<UnitRetirement<E>, MemoryError> {
+        Ok(UnitRetirement {
+            scope: self.inner.downgrade()?,
             tag,
-        }
+        })
     }
     /// # Type parameters
     /// - `E`: Domain-error type. Bound: `Send + 'static`.
-    ///
-    /// # Returns
-    /// Type: `Self`.
-    pub(crate) fn new() -> Self {
-        Self {
-            inner: Arc::new(Self::new_inner(FinalizerBatch::system())),
-        }
-    }
-    fn new_state(finalizers: FinalizerBatch<E>) -> State<E> {
+    const fn new_state(finalizers: FinalizerBatch<E>) -> State<E> {
         State {
             phase: Phase::Open,
             prepared_waiters: prepared::closed::Waiters::new(),
@@ -306,9 +393,19 @@ impl<E: Send + 'static> Scope<E> {
             status: ScopeCloseStatus::Clean,
         }
     }
+    #[cfg(test)]
     fn new_inner(finalizers: FinalizerBatch<E>) -> Inner<E> {
         Inner {
-            state: Mutex::new(Self::new_state(finalizers)),
+            state: StateLock::System(Mutex::new(Self::new_state(finalizers))),
+            changed: Event::new(),
+        }
+    }
+
+    const fn new_prepared_inner(finalizers: FinalizerBatch<E>) -> Inner<E> {
+        Inner {
+            state: StateLock::Prepared(crate::internal::destruction::MetadataLock::new(
+                Self::new_state(finalizers),
+            )),
             changed: Event::new(),
         }
     }
@@ -328,36 +425,70 @@ impl<E: Send + 'static> Scope<E> {
     /// Type: `Effect<A, E, R>`.
     /// Returns a lazy `Effect` with the declared success, error, and environment types.
     pub fn scoped<A, R>(
+        storage: &crate::EffectConstruction<R, E>,
+        execution: &crate::PreparedScopedExecution<E>,
         body: impl Fn(Self) -> Effect<A, E, R> + Send + Sync + 'static,
     ) -> Effect<A, E, R>
     where
         A: Send + 'static,
         R: Send + Sync + 'static,
     {
-        Effect::new(move |env, context, finish| {
-            let scope = Self::new();
-            let mut owner = OwnerGuard {
-                scope: scope.clone(),
-                settled: false,
+        let selected = match storage.try_clone() {
+            Ok(selected) => selected,
+            Err(error) => return Effect::construction_refused(storage, error),
+        };
+        let execution = match execution.try_clone() {
+            Ok(execution) => execution,
+            Err(error) => return Effect::construction_refused(storage, error),
+        };
+        let body = match storage.capture(body) {
+            Ok(body) => body,
+            Err(error) => return Effect::construction_refused(storage, error),
+        };
+        let on_capacity = storage.on_capacity;
+        // A scoped Effect is an interpreter edge, not a nested async driver.
+        // Admit the canonical close bundle before calling the body and hand its
+        // program straight back to the trampoline with that close continuation.
+        Effect::new_in(storage, move |environment, context, finish| {
+            let prepare = || {
+                let selected = selected.try_clone()?;
+                let execution = execution.try_clone()?;
+                let body = body.try_clone()?;
+                let context = context.with_run_frames(execution.frames.try_clone()?)?;
+                let panic = execution.reserve_panic()?;
+                let owner = execution.scopes.checkout()?;
+                let scope = owner.handle()?;
+                let pool = context.frames().ok_or(MemoryError::MissingRuntimeStorage)?;
+                let closing = owner.reserve_close_ordinary::<A>(pool, &context)?;
+                let after = pool.reserve()?;
+                Ok::<_, MemoryError>((selected, body, context, scope, closing, after, panic))
             };
-            let body_context = context.clone();
-            let after_body = runtime::continuation(move |result| {
-                let result = runtime::publish(result, &context);
-                let join_context = context.clone();
-                owner.scope.clone().join_close(
-                    result,
-                    runtime::continuation(move |result| {
-                        let cleanup = owner.scope.take_scoped_outcome();
-                        owner.settled = true;
-                        drop(owner);
-                        let result = runtime::publish(result, &join_context);
-                        runtime::finish(finish, outcome::append_cleanup(result, cleanup))
-                    }),
-                )
+            let (selected, body, context, scope, closing, after, panic) = match prepare() {
+                Ok(admitted) => admitted,
+                Err(error) => {
+                    return finish
+                        .call(runtime::capacity_failure(on_capacity, error))
+                        .unwrap_or(Step::Done);
+                }
+            };
+            let after = Once::prepared(after, move |outcome| {
+                closing
+                    .dispatch(outcome, runtime::prepared_graph::Continuation(finish))
+                    .0
             });
-            match catch_unwind(AssertUnwindSafe(|| body(scope))) {
-                Ok(program) => program.execute(env, body_context, after_body),
-                Err(panic) => runtime::finish(after_body, Exit::Die(Defect::from_panic(panic))),
+            let program = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let scope =
+                    crate::effect_scope! { from_prepared; scope: scope, storage: &selected, }?;
+                Ok::<_, MemoryError>((body.value())(scope))
+            }));
+            match program {
+                Ok(Ok(program)) => program.execute(environment, context, after),
+                Ok(Err(error)) => after
+                    .call(runtime::capacity_failure(on_capacity, error))
+                    .unwrap_or(Step::Done),
+                Err(payload) => after
+                    .call(Exit::Die(runtime::panic_defect(panic, payload)))
+                    .unwrap_or(Step::Done),
             }
         })
     }
@@ -368,14 +499,10 @@ impl<E: Send + 'static> Scope<E> {
     /// # Returns
     /// Type: `usize`.
     pub(crate) fn checkpoint(&self) -> usize {
-        let state = self
-            .inner
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let state = self.inner.state.lock();
         state
             .finalizers
-            .system_checkpoint()
+            .checkpoint_sequence()
             .unwrap_or_else(|| state.finalizers.len())
     }
     /// # Type parameters
@@ -388,11 +515,7 @@ impl<E: Send + 'static> Scope<E> {
     /// # Returns
     /// Type: `Result<Vec<Registered<E>>, Exit<A, E>>`.
     pub(crate) fn take_since<A>(&self, checkpoint: usize) -> Result<FinalizerBatch<E>, Exit<A, E>> {
-        let mut state = self
-            .inner
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut state = self.inner.state.lock();
         if state.phase != Phase::Open {
             return Err(Exit::Die(Defect::from(
                 LibraryDefect::ScopeRegistrationClosed,
@@ -403,52 +526,6 @@ impl<E: Send + 'static> Scope<E> {
             .system_suffix(checkpoint)
             .ok_or_else(|| Exit::Die(Defect::from(LibraryDefect::ScopeRegistrationClosed)))
     }
-    /// # Type parameters
-    /// - `A`: Application value type. Bounds: `Send + 'static`.
-    /// - `R`: Environment type. Bounds: `Send + Sync + 'static`.
-    /// - `E`: Domain-error type.
-    ///
-    /// # Parameters
-    /// - `body` (`crate::internal::workflow::Workflow<A, E, R>`): Application callback or effect executed inside the owning scope.
-    /// - `env` (`Arc<R>`): The environment supplying this operation's capabilities.
-    /// - `context` (`crate::internal::runtime::Context`): Execution context carrying cancellation, scope, and trace state.
-    /// - `finish` (`Finish<A, E>`): Continuation receiving the complete terminal outcome.
-    ///
-    /// # Returns
-    /// Type: `Step`.
-    pub(crate) fn execute_workflow<A: Send + 'static, R: Send + Sync + 'static>(
-        self,
-        body: crate::internal::workflow::Workflow<A, E, R>,
-        env: Arc<R>,
-        context: crate::internal::runtime::Context,
-        finish: Finish<A, E>,
-    ) -> Step {
-        let mut owner = OwnerGuard {
-            scope: self,
-            settled: false,
-        };
-        let body_context = context.clone();
-        body.execute(
-            env,
-            body_context,
-            runtime::continuation(move |result| {
-                let result = runtime::publish(result, &context);
-                owner.scope.clone().join_close(
-                    result,
-                    runtime::continuation(move |result| {
-                        let cleanup = owner.scope.take_outcome();
-                        owner.settled = true;
-                        drop(owner);
-                        runtime::finish(
-                            finish,
-                            outcome::append_cleanup(runtime::publish(result, &context), cleanup),
-                        )
-                    }),
-                )
-            }),
-        )
-    }
-
     /// Register a reusable finalizer, retaining the environment at registration.
     /// Registration after closing starts awaits this finalizer immediately and
     /// reports a defect, preserving any additional cleanup failures.
@@ -467,7 +544,7 @@ impl<E: Send + 'static> Scope<E> {
         &self,
         finalizer: Effect<(), E, R>,
     ) -> Effect<(), E, R> {
-        self.add_release(move || Release::from_effect(finalizer.clone()))
+        self.add_release_factory(move || Release::from_effect(finalizer.clone()))
     }
 
     /// Lazily register a factory for a fresh single-use release when scope cleanup runs.
@@ -476,24 +553,75 @@ impl<E: Send + 'static> Scope<E> {
     /// constructing the release becomes a retained cleanup defect. If registration
     /// finds the scope closed, the release runs immediately. Re-executing registration
     /// creates another finalizer; the release payload itself is not cloned.
-    pub fn add_release<R: Send + Sync + 'static>(
+    pub fn add_release_factory<R: Send + Sync + 'static>(
         &self,
         factory: impl Fn() -> Release<E, R> + Send + Sync + 'static,
     ) -> Effect<(), E, R> {
-        let scope = self.clone();
-        let factory = Arc::new(factory);
-        Effect::new(move |env, context, finish| {
-            let factory = Arc::clone(&factory);
-            let context = context.protected();
-            let finalizer =
-                Registered::new(
-                    move |finish| match catch_unwind(AssertUnwindSafe(|| factory())) {
-                        Ok(release) => release.execute(env, context, finish),
-                        Err(panic) => runtime::finish(finish, Exit::Die(Defect::from_panic(panic))),
-                    },
-                );
-            scope.register_or_release(finalizer, (), finish)
+        self.with_prepared_storage(|_, storage| {
+            typed_release::register_factory(self, storage, factory)
         })
+    }
+
+    fn with_prepared_storage<A: Send + 'static, R: Send + Sync + 'static>(
+        &self,
+        build: impl FnOnce(&PreparedScope<E>, &crate::EffectConstruction<R, E>) -> Effect<A, E, R>,
+    ) -> Effect<A, E, R> {
+        let (Some(scope), Some(construction)) = (self.prepared_handle(), self.inner.construction())
+        else {
+            return crate::effect_die! { defect: Defect::from(LibraryDefect::RuntimeStorageRefused), };
+        };
+        let storage = match crate::effect! {
+            construction;
+            pool: &construction.recipes,
+            on_capacity: construction.on_capacity,
+        } {
+            Ok(storage) => storage,
+            Err(error) => {
+                return crate::effect_fail! {
+                    pool: &construction.recipes, error: error, on_capacity: construction.on_capacity,
+                };
+            }
+        };
+        build(scope, &storage)
+    }
+
+    /// Register a concrete native cleanup future with all future, protected
+    /// context and rejection controls admitted before the scope accepts it.
+    /// Closed scopes run the owned cleanup immediately; full scopes retain a
+    /// distinct typed capacity failure alongside the cleanup outcome.
+    pub fn add_release<R, F, P>(
+        &self,
+        storage: &crate::EffectConstruction<R, E>,
+        cleanup: &crate::PreparedCleanupConfig<E>,
+        factory: F,
+    ) -> Effect<(), E, R>
+    where
+        R: Send + Sync + 'static,
+        P: std::future::Future<Output = Exit<(), E>> + Send + 'static,
+        F: Fn(Arc<R>, crate::NativeContext) -> P + Send + Sync + 'static,
+    {
+        typed_release::register(self, storage, cleanup, factory, None)
+    }
+
+    /// Internal affine child closure uses the same registered release engine,
+    /// with retirement after the already-admitted close has actually settled.
+    pub(crate) fn add_release_tagged<R, F, P>(
+        &self,
+        storage: &crate::EffectConstruction<R, E>,
+        cleanup: &crate::PreparedCleanupConfig<E>,
+        tag: usize,
+        factory: F,
+    ) -> TaggedRelease<E, R>
+    where
+        R: Send + Sync + 'static,
+        F: Fn(Arc<R>, crate::NativeContext) -> P + Send + Sync + 'static,
+        P: std::future::Future<Output = Exit<(), E>> + Send + 'static,
+    {
+        let retirement = self.unit_retirement(tag)?;
+        Ok((
+            typed_release::register(self, storage, cleanup, factory, Some(tag)),
+            retirement,
+        ))
     }
 
     /// Acquire into this scope with release declared before acquisition starts.
@@ -520,8 +648,45 @@ impl<E: Send + 'static> Scope<E> {
         T: Send + Sync + 'static,
         R: Send + Sync + 'static,
     {
-        ResourceBinding::new(acquisition, move |value, _| release(value))
-            .acquire_scoped(self.clone())
+        let mapper = self
+            .authority()
+            .map(|(_, mapper)| mapper)
+            .or_else(|| acquisition.capacity_mapper());
+        let scope = match self.try_clone() {
+            Ok(scope) => scope,
+            Err(error) => {
+                return mapper.map_or_else(
+                    || crate::effect_die! { defect: Defect::from(error), },
+                    |mapper| Effect::capacity_refused(error, mapper),
+                );
+            }
+        };
+        ResourceBinding::new(acquisition, move |value, _| release(value)).acquire_scoped(scope)
+    }
+
+    /// Reserve concrete cleanup and rejected-registration settlement before acquisition.
+    pub fn acquire_future<T, R, F, P>(
+        &self,
+        storage: &crate::EffectConstruction<R, E>,
+        cleanup: &crate::PreparedCleanupConfig<E>,
+        acquisition: Effect<T, E, R>,
+        release: F,
+    ) -> Effect<ResourceValue<T>, E, R>
+    where
+        T: Send + Sync + 'static,
+        R: Send + Sync + 'static,
+        F: for<'a> Fn(T, crate::PrimaryOutcomeRef<'a, E>, Arc<R>, crate::NativeContext) -> P
+            + Send
+            + Sync
+            + 'static,
+        P: std::future::Future<Output = Exit<(), E>> + Send + 'static,
+    {
+        let scope = match self.try_clone() {
+            Ok(scope) => scope,
+            Err(error) => return Effect::construction_refused(storage, error),
+        };
+        crate::effect_resource! { binding_future; storage: storage, acquire: acquisition, release: release, }
+            .acquire_scoped_with_storage(storage, cleanup, scope)
     }
 
     /// Close once and join the same drain from every concurrent caller.
@@ -537,109 +702,14 @@ impl<E: Send + 'static> Scope<E> {
     /// Type: `Effect<ScopeCloseStatus, E, R>`.
     /// Returns a lazy `Effect` with the declared success, error, and environment types.
     pub fn close<R: Send + Sync + 'static>(&self) -> Effect<ScopeCloseStatus, E, R> {
-        let scope = self.clone();
-        Effect::new(move |_, _, finish| {
-            let completed = scope.clone();
-            scope.clone().join_close(
-                Exit::Success(()),
-                runtime::continuation(move |_| {
-                    runtime::finish(finish, Exit::Success(completed.status()))
-                }),
-            )
-        })
-    }
-
-    /// Own an existing scope while a differently typed domain body executes, mapping only
-    /// its eventual cleanup channel. The guard is installed before body execution, and
-    /// abandonment follows the same owner path as `scoped`; cleanup is drained exactly once.
-    pub(crate) fn own_mapped<A, F, R>(
-        &self,
-        body: Effect<A, F, R>,
-        map: impl Fn(E) -> F + Send + Sync + 'static,
-    ) -> Effect<A, F, R>
-    where
-        A: Send + 'static,
-        F: Send + 'static,
-        R: Send + Sync + 'static,
-    {
-        let scope = self.clone();
-        let map = Arc::new(map);
-        Effect::new(move |env, context, finish| {
-            let mut owner = OwnerGuard {
-                scope: scope.clone(),
-                settled: false,
-            };
-            let map = Arc::clone(&map);
-            let body_context = context.clone();
-            body.clone().execute(
-                env,
-                body_context,
-                runtime::continuation(move |result| {
-                    let result = runtime::publish(result, &context);
-                    owner.scope.clone().join_close(
-                        Exit::Success(()),
-                        runtime::continuation(move |_| {
-                            let cleanup = owner.scope.take_outcome().map_error(|error| map(error));
-                            owner.settled = true;
-                            drop(owner);
-                            runtime::finish(
-                                finish,
-                                outcome::append_cleanup(
-                                    runtime::publish(result, &context),
-                                    cleanup,
-                                ),
-                            )
-                        }),
-                    )
-                }),
-            )
-        })
-    }
-
-    /// Transfer ownership to one registered finalizer, retaining an abandonment guard
-    /// from construction through protected settlement. Unlike `close`, this drains the
-    /// cleanup outcome rather than returning only an acknowledgement. Cloned settlement
-    /// descriptions coordinate one drain. Later/concurrent calls join actual settlement before
-    /// acknowledging; only the caller holding the owner consumes the non-Clone cleanup outcome.
-    pub(crate) fn close_owned<R: Send + Sync + 'static>(&self) -> Effect<(), E, R> {
-        self.close_owned_with_transfer(false)
+        self.with_prepared_storage(PreparedScope::close_with_storage)
     }
 
     /// Move cleanup to a native scoped body before its observer runs. That body
     /// must retain the full exit; its enclosing scoped owner acknowledges this
     /// explicit transfer instead of attempting to consume the same errors again.
     pub(crate) fn close_scoped_owned<R: Send + Sync + 'static>(&self) -> Effect<(), E, R> {
-        self.close_owned_with_transfer(true)
-    }
-
-    /// Reuse the canonical drain/abandonment guard for both ownership contracts.
-    fn close_owned_with_transfer<R: Send + Sync + 'static>(
-        &self,
-        transfer: bool,
-    ) -> Effect<(), E, R> {
-        let scope = self.clone();
-        let owner = Mutex::new(Some(OwnerGuard {
-            scope: self.clone(),
-            settled: false,
-        }));
-        Effect::new(move |_, _, finish| {
-            let guard = owner
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .take();
-            match guard {
-                Some(mut owner) => owner.scope.clone().join_close(
-                    Exit::Success(()),
-                    runtime::continuation(move |_| {
-                        let cleanup = owner.scope.take_outcome_transferring(transfer);
-                        owner.settled = true;
-                        drop(owner);
-                        runtime::finish(finish, cleanup)
-                    }),
-                ),
-                None => scope.clone().join_close(Exit::Success(()), finish),
-            }
-        })
+        self.with_prepared_storage(PreparedScope::close_owned_with_storage)
     }
 
     /// Observe settlement without taking execution ownership or closing it.
@@ -653,34 +723,34 @@ impl<E: Send + 'static> Scope<E> {
         Self::closed_inner(&self.inner).await
     }
     async fn closed_inner(inner: &Inner<E>) -> ScopeCloseStatus {
+        if let Some(status) = Self::closed_status(inner) {
+            return status;
+        }
         loop {
-            let changed = inner.changed.listen();
-            {
-                let state = inner
-                    .state
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                if state.phase == Phase::Closed {
-                    return state.status;
-                }
+            event_listener::listener!(inner.changed => changed);
+            if let Some(status) = Self::closed_status(inner) {
+                return status;
             }
             changed.await;
         }
     }
 
-    ///
-    /// # Returns
-    /// Type: `ScopeCloseStatus`.
-    /// Returns `ScopeCloseStatus`.
-    fn status(&self) -> ScopeCloseStatus {
-        Self::status_inner(&self.inner)
+    fn closed_status(inner: &Inner<E>) -> Option<ScopeCloseStatus> {
+        let state = inner.state.lock();
+        (state.phase == Phase::Closed).then_some(state.status)
     }
+
     fn status_inner(inner: &Inner<E>) -> ScopeCloseStatus {
-        inner
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .status
+        inner.state.lock().status
+    }
+
+    /// Reserve the returned cleanup tail before acquiring a scope-owned value.
+    pub(crate) fn reserve_registration_cleanup(
+        &self,
+    ) -> Result<crate::CleanupFailures<E>, MemoryError> {
+        self.prepared_handle()
+            .ok_or(MemoryError::MissingRuntimeStorage)?
+            .reserve_cleanup_buffer()
     }
 
     /// # Type parameters
@@ -690,6 +760,7 @@ impl<E: Send + 'static> Scope<E> {
     /// # Parameters
     /// - `finalizer` (`Registered<E>`): Cleanup description awaited after the primary outcome.
     /// - `value` (`A`): Value read, transformed, encoded, or stored by this operation.
+    /// - `rejection_tail`: Caller-owned cleanup storage admitted before acquiring the value.
     /// - `finish` (`Finish<A, E>`): Continuation receiving the complete terminal outcome.
     ///
     /// # Returns
@@ -698,26 +769,38 @@ impl<E: Send + 'static> Scope<E> {
         &self,
         finalizer: Registered<E>,
         value: A,
+        rejection_tail: crate::CleanupFailures<E>,
         finish: Finish<A, E>,
     ) -> Step {
-        match self.try_register(finalizer) {
-            Ok(()) => runtime::finish(finish, Exit::Success(value)),
-            Err(finalizer) => finalizer.execute_with(move |frame| {
-                runtime::continuation_retained(
-                    move |cleanup| {
-                        drop(value);
-                        runtime::finish(
-                            finish,
-                            outcome::append_cleanup(
-                                Exit::Die(Defect::from(LibraryDefect::ScopeRegistrationClosed)),
-                                cleanup,
-                            ),
-                        )
-                    },
-                    frame,
+        let (finalizer, primary) = match Self::register_inner(&self.inner, finalizer) {
+            Ok(()) => {
+                drop(rejection_tail);
+                return runtime::finish(finish, Exit::Success(value));
+            }
+            Err(RegistrationError::Closed(finalizer)) => (
+                finalizer,
+                Exit::Die(Defect::from(LibraryDefect::ScopeRegistrationClosed)),
+            ),
+            Err(RegistrationError::Full(finalizer)) => {
+                let mapper = self.authority().map(|(_, mapper)| mapper);
+                (
+                    finalizer,
+                    runtime::frame_capacity_failure(mapper, MemoryError::NoSlot),
                 )
-            }),
-        }
+            }
+        };
+        finalizer.execute_with(move |frame| {
+            runtime::continuation_retained(
+                move |cleanup| {
+                    drop(value);
+                    runtime::finish(
+                        finish,
+                        crate::cleanup_failures::append_reserved(primary, cleanup, rejection_tail),
+                    )
+                },
+                frame,
+            )
+        })
     }
 
     /// # Type parameters
@@ -737,15 +820,13 @@ impl<E: Send + 'static> Scope<E> {
         inner: &Inner<E>,
         finalizer: Registered<E>,
     ) -> Result<(), RegistrationError<E>> {
-        let mut state = inner
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut state = inner.state.lock();
         if state.phase == Phase::Open {
             if state
                 .finalizers
                 .available()
                 .is_some_and(|available| available <= state.reserved_entries)
+                || !state.finalizers.sequence_room(state.reserved_entries)
             {
                 return Err(RegistrationError::Full(finalizer));
             }
@@ -760,22 +841,6 @@ impl<E: Send + 'static> Scope<E> {
 
     ///
     /// # Type parameters
-    /// - `A`: Bounds: `Send + 'static`.
-    /// - `E`: Domain-error type.
-    ///
-    /// # Parameters
-    /// - `primary` (`Exit<A, E>`): The primary supplied to this operation.
-    /// - `finish` (`Finish<A, E>`): Continuation receiving the complete terminal outcome.
-    ///
-    /// # Returns
-    /// Type: `Step`.
-    /// Returns `Step`.
-    fn join_close<A: Send + 'static>(self, primary: Exit<A, E>, finish: Finish<A, E>) -> Step {
-        ScopeLink::System(self.inner).join_close(primary, finish)
-    }
-
-    ///
-    /// # Type parameters
     /// - `E`: Domain-error type.
     ///
     /// # Parameters
@@ -785,10 +850,7 @@ impl<E: Send + 'static> Scope<E> {
     /// Type: `()`.
     fn settle_inner(inner: &Inner<E>, outcome: Exit<(), E>) {
         let replaced = {
-            let mut state = inner
-                .state
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut state = inner.state.lock();
             state.status = if matches!(outcome, Exit::Success(())) {
                 ScopeCloseStatus::Clean
             } else {
@@ -799,7 +861,12 @@ impl<E: Send + 'static> Scope<E> {
             replaced
         };
         let _prepared = prepared::closed::NotifyOnDrop { inner };
-        notify_all(&inner.changed);
+        // Phase is persisted before this check. An ordinary listener racing
+        // registration must recheck Phase::Closed before waiting, so no empty
+        // Event needs to initialize its global notification storage here.
+        if inner.changed.total_listeners() != 0 {
+            notify_all(&inner.changed);
+        }
         // Recovery settlement can replace a prior user E after a wake unwinds.
         // Never destroy it under the phase gate; prepared notification remains
         // armed through its destructor as well as through existing Event wakes.
@@ -813,38 +880,22 @@ impl<E: Send + 'static> Scope<E> {
     /// # Returns
     /// Type: `Exit<(), E>`.
     /// Returns `Exit<(), E>`.
-    fn take_outcome(&self) -> Exit<(), E> {
-        self.take_outcome_transferring(false)
-    }
-
-    /// Consume an explicit early-transfer acknowledgement once; an absent ordinary
-    /// outcome still reports the original consumed-outcome defect.
-    fn take_scoped_outcome(&self) -> Exit<(), E> {
-        let mut state = self
-            .inner
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+    /// The canonical lexical owner acknowledges cleanup already transferred by
+    /// an explicit native close; it must not consume or append that exit twice.
+    fn take_scoped_outcome_inner(inner: &Inner<E>) -> Exit<(), E> {
+        let mut state = inner.state.lock();
         if std::mem::take(&mut state.scoped_outcome_transferred) {
             Exit::Success(())
         } else {
             state
                 .outcome
                 .take()
-                .unwrap_or_else(|| Exit::Die(Defect::from(LibraryDefect::ScopeOutcomeConsumed)))
+                .unwrap_or_else(|| Exit::Die(LibraryDefect::ScopeOutcomeConsumed.into()))
         }
     }
 
-    /// Mark transfer only when this owner actually moves a settled cleanup exit.
-    /// A failed second take never creates a scoped acknowledgement.
-    fn take_outcome_transferring(&self, transfer: bool) -> Exit<(), E> {
-        Self::take_outcome_inner(&self.inner, transfer)
-    }
     fn take_outcome_inner(inner: &Inner<E>, transfer: bool) -> Exit<(), E> {
-        let mut state = inner
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut state = inner.state.lock();
         match state.outcome.take() {
             Some(outcome) => {
                 state.scoped_outcome_transferred |= transfer;
@@ -854,12 +905,6 @@ impl<E: Send + 'static> Scope<E> {
         }
     }
 
-    ///
-    /// # Returns
-    /// Type: `()`.
-    fn abandon_open(&self) {
-        Self::abandon_inner(&self.inner);
-    }
     fn discard_inner(inner: &Inner<E>, work: FinalizerBatch<E>, reason: LibraryDefect) {
         // Captures invalidate outside the gate. Settling is an unwind guard,
         // not a statement skipped if a user resource destructor panics.
@@ -868,10 +913,7 @@ impl<E: Send + 'static> Scope<E> {
     }
     fn abandon_inner(inner: &Inner<E>) {
         let discarded = {
-            let mut state = inner
-                .state
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut state = inner.state.lock();
             if state.phase != Phase::Open {
                 return;
             }
@@ -889,26 +931,6 @@ struct LossSettlement<'a, E: Send + 'static> {
 impl<E: Send + 'static> Drop for LossSettlement<'_, E> {
     fn drop(&mut self) {
         Scope::<E>::settle_inner(self.inner, Exit::Die(Defect::from(self.reason)));
-    }
-}
-
-/// Typed owner guard used by scope.
-///
-/// # Type parameters
-/// - `E`: Domain-error type. Bound or type: `Send + 'static`.
-struct OwnerGuard<E: Send + 'static> {
-    scope: Scope<E>,
-    settled: bool,
-}
-
-impl<E: Send + 'static> Drop for OwnerGuard<E> {
-    ///
-    /// # Returns
-    /// Type: `()`.
-    fn drop(&mut self) {
-        if !self.settled {
-            self.scope.abandon_open();
-        }
     }
 }
 
@@ -961,47 +983,19 @@ fn drain_prepared<A: Send + 'static, E: Send + 'static>(
     mut cleanup: crate::PreparedCleanupAccumulator<(), E>,
     finish: Finish<A, E>,
 ) -> Step {
-    runtime::more(move || match guard.work.pop() {
-        Some(finalizer) => finalizer.execute_with(move |frame| {
-            runtime::continuation_retained(
-                move |result| {
-                    cleanup.append_cleanup(result);
-                    drain_prepared(guard, primary, cleanup, finish)
-                },
-                frame,
-            )
-        }),
-        None => {
+    runtime::more(move || {
+        if let Some(finalizer) = guard.work.pop() {
+            finalizer.execute_with(move |frame| {
+                runtime::continuation_retained(
+                    move |result| {
+                        cleanup.append_cleanup(result);
+                        drain_prepared(guard, primary, cleanup, finish)
+                    },
+                    frame,
+                )
+            })
+        } else {
             guard.scope.settle(cleanup.finish());
-            guard.settled = true;
-            drop(guard);
-            runtime::finish(finish, primary)
-        }
-    })
-}
-
-fn drain<A: Send + 'static, E: Send + 'static>(
-    mut guard: DrainGuard<E>,
-    primary: Exit<A, E>,
-    cleanup: Exit<(), E>,
-    finish: Finish<A, E>,
-) -> Step {
-    runtime::more(move || match guard.work.pop() {
-        Some(finalizer) => finalizer.execute_with(move |frame| {
-            runtime::continuation_retained(
-                move |result| {
-                    drain(
-                        guard,
-                        primary,
-                        outcome::append_cleanup(cleanup, result),
-                        finish,
-                    )
-                },
-                frame,
-            )
-        }),
-        None => {
-            guard.scope.settle(cleanup);
             guard.settled = true;
             drop(guard);
             runtime::finish(finish, primary)

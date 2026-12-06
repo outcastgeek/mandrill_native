@@ -65,6 +65,7 @@ pub enum PersistedAtomSave {
 }
 
 /// Source-atom snapshots use the same typed schema/version record as hydration.
+///
 /// Derived atoms recompute from sources. The local observation graph remains
 /// distinct from the backing store's authority and notification guarantees.
 ///
@@ -76,16 +77,21 @@ pub struct PersistedAtom<A: Send + Sync + 'static> {
     key: Arc<[u8]>,
 }
 
-impl<A: Send + Sync + 'static> Clone for PersistedAtom<A> {
+impl<A: Send + Sync + 'static> PersistedAtom<A> {
     ///
     /// # Returns
     /// Type: `Self`.
-    fn clone(&self) -> Self {
-        Self {
-            source: self.source.clone(),
+    ///
+    /// # Errors
+    ///
+    /// Returns a memory refusal if any retained ownership handle cannot be copied.
+    /// The original owner and its stored state remain unchanged.
+    pub fn try_clone(&self) -> Result<Self, crate::memory::MemoryError> {
+        Ok(Self {
+            source: self.source.try_clone()?,
             schema: self.schema.clone(),
             key: Arc::clone(&self.key),
-        }
+        })
     }
 }
 
@@ -101,6 +107,8 @@ impl<A: Send + Sync + 'static> PersistedAtom<A> {
     ///
     /// # Returns
     /// Type: `Result<Self, HydrationError>`.
+    /// # Errors
+    /// Returns `HydrationError::WrongAtom` if the source and hydration schema identify different atoms.
     pub fn new(source: AtomRef<A>, schema: HydrationSchema<A>) -> Result<Self, HydrationError> {
         if source.id() != schema.atom() {
             return Err(HydrationError::WrongAtom);
@@ -137,9 +145,18 @@ impl<A: Send + Sync + 'static> PersistedAtom<A> {
         R::Store: KeyValueStore<Error = Backend>,
         Backend: Send + 'static,
     {
-        let atom = self.clone();
+        let atom = match (self).try_clone() {
+            Ok(owner) => owner,
+            Err(error) => {
+                return crate::effect_fail! { error: PersistedAtomError::Hydration(
+                    HydrationError::Source(super::AtomRefError::Publication(
+                        crate::PubSubError::Memory(error)
+                    ))
+                ), };
+            }
+        };
         effect! {
-            let atom = atom.clone();
+            let checked_atom = (atom).try_clone().map_err(|error| PersistedAtomError::Hydration(HydrationError::Source(super::AtomRefError::Publication(crate::PubSubError::Memory(error))))); let atom = crate::effect_from_result! { once; result: checked_atom, }?;
             let store = service! { env |env: &R| { env.key_value_store() }, }?;
             let read = effect_provide_some! {
                 program: effect_map_error! {
@@ -198,11 +215,20 @@ impl<A: Send + Sync + 'static> PersistedAtom<A> {
         R::Store: ConditionalKeyValueStore<Error = Backend>,
         Backend: Send + 'static,
     {
-        let atom = self.clone();
+        let atom = match (self).try_clone() {
+            Ok(owner) => owner,
+            Err(error) => {
+                return crate::effect_fail! { error: PersistedAtomError::Hydration(
+                    HydrationError::Source(super::AtomRefError::Publication(
+                        crate::PubSubError::Memory(error)
+                    ))
+                ), };
+            }
+        };
         let exported = self.source.export(self.schema.clone());
         effect! {
-                let atom = atom.clone();
                 let exported = exported.clone();
+                let checked_atom = (atom).try_clone().map_err(|error| PersistedAtomError::Hydration(HydrationError::Source(super::AtomRefError::Publication(crate::PubSubError::Memory(error))))); let atom = crate::effect_from_result! { once; result: checked_atom, }?;
                 let bytes = effect_map_error! { program: exported, map: PersistedAtomError::Hydration, }?;
                 let value = std::sync::Mutex::new(Some(StoredValue { bytes, expires_at }));
                 let store = service! { env |env: &R| { env.key_value_store() }, }?;

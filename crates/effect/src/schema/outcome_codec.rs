@@ -14,7 +14,9 @@ use std::sync::Arc;
 /// reconstructible provider exception, even when its kind is preserved.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct StoredDefect {
+    /// Encoded JSON or schema-issue kind carried by this node.
     kind: DefectKind,
+    /// Retained textual diagnostic associated with a stored defect.
     message: Arc<str>,
 }
 
@@ -60,9 +62,9 @@ pub enum StoredPrimary<E> {
     /// The operation completed successfully.
     Succeeded,
     /// The operation completed with a failure. Contains `E`.
-    Failed(E),
+    Failed(/** Original expected application error preserved in the stored outcome. */ E),
     /// The operation ended in a defect outside its expected-error channel. Contains `StoredDefect`.
-    Defected(StoredDefect),
+    Defected(/** Structured stored defect preserving its kind and message. */ StoredDefect),
     /// The was was interrupted before settlement.
     WasInterrupted,
 }
@@ -74,9 +76,9 @@ pub enum StoredPrimary<E> {
 /// - `E`: Domain-error type.
 pub enum StoredCleanup<E> {
     /// The operation completed with a failure. Contains `E`.
-    Failed(E),
+    Failed(/** Original expected application error preserved in the stored outcome. */ E),
     /// The operation ended in a defect outside its expected-error channel. Contains `StoredDefect`.
-    Defected(StoredDefect),
+    Defected(/** Structured stored defect preserving its kind and message. */ StoredDefect),
     /// Execution was interrupted.
     Interrupted,
 }
@@ -96,7 +98,7 @@ pub struct StoredFinalization<E> {
 }
 
 /// Serializable *shape* of a full terminal Exit. The A/E fields are still
-/// typed application data; an OutcomeCodec supplies their actual encodings.
+/// typed application data; an `OutcomeCodec` supplies their actual encodings.
 #[derive(Debug, PartialEq, Eq)]
 ///
 /// # Type parameters
@@ -104,15 +106,15 @@ pub struct StoredFinalization<E> {
 /// - `E`: Domain-error type.
 pub enum StoredOutcome<A, E> {
     /// The operation succeeded. Carries `A`.
-    Success(A),
+    Success(/** Original successful application value preserved by the outcome codec. */ A),
     /// The operation failed with a typed error. Carries `E`.
-    Failure(E),
+    Failure(/** Original expected application error preserved by the outcome codec. */ E),
     /// An unexpected defect occurred. Carries `StoredDefect`.
-    Defect(StoredDefect),
+    Defect(/** Structured defect preserving its original kind and message. */ StoredDefect),
     /// Execution was interrupted.
     Interrupted,
     /// Cleanup failed after the primary operation settled. Contains `StoredFinalization<E>`.
-    FinalizationFailed(StoredFinalization<E>),
+    FinalizationFailed(/** Original primary result and ordered cleanup failures preserved together. */ StoredFinalization<E>),
 }
 
 impl<A, E> StoredOutcome<A, E> {
@@ -181,22 +183,39 @@ impl<E> StoredCleanup<E> {
 /// `first`, and `rest`. Unknown tags, versions, and fields are rejected.
 /// The protocol stores diagnostics, never a live panic or provider object.
 mod wire {
+    /// Current stored-outcome wire-format version checked during decoding.
     pub(super) const VERSION: u64 = 1;
+    /// Stable wire field or tag spelling used by the versioned stored-outcome codec.
     pub(super) const VERSION_FIELD: &str = "version";
+    /// Stable wire field or tag spelling used by the versioned stored-outcome codec.
     pub(super) const KIND: &str = "kind";
+    /// Stable wire field or tag spelling used by the versioned stored-outcome codec.
     pub(super) const VALUE: &str = "value";
+    /// Stable wire field or tag spelling used by the versioned stored-outcome codec.
     pub(super) const ERROR: &str = "error";
+    /// Stable wire field or tag spelling used by the versioned stored-outcome codec.
     pub(super) const DEFECT: &str = "defect";
+    /// Stable wire field or tag spelling used by the versioned stored-outcome codec.
     pub(super) const MESSAGE: &str = "message";
+    /// Stable wire field or tag spelling used by the versioned stored-outcome codec.
     pub(super) const PRIMARY: &str = "primary";
+    /// Stable wire field or tag spelling used by the versioned stored-outcome codec.
     pub(super) const FIRST: &str = "first";
+    /// Stable wire field or tag spelling used by the versioned stored-outcome codec.
     pub(super) const REST: &str = "rest";
+    /// Stable wire field or tag spelling used by the versioned stored-outcome codec.
     pub(super) const SUCCESS: &str = "success";
+    /// Stable wire field or tag spelling used by the versioned stored-outcome codec.
     pub(super) const FAILURE: &str = "failure";
+    /// Stable wire field or tag spelling used by the versioned stored-outcome codec.
     pub(super) const DEFECTED: &str = "defected";
+    /// Stable wire field or tag spelling used by the versioned stored-outcome codec.
     pub(super) const INTERRUPTED: &str = "interrupted";
+    /// Stable wire field or tag spelling used by the versioned stored-outcome codec.
     pub(super) const FINALIZATION_FAILED: &str = "finalization_failed";
+    /// Stable wire field or tag spelling used by the versioned stored-outcome codec.
     pub(super) const SUCCEEDED: &str = "succeeded";
+    /// Stable wire field or tag spelling used by the versioned stored-outcome codec.
     pub(super) const FAILED: &str = "failed";
 }
 
@@ -518,83 +537,7 @@ pub fn stored_outcome_codec<A: Send + 'static, E: Send + 'static>(
     let decode_success = success.clone();
     let decode_error = error.clone();
     codec! { pure; ast: SchemaAst::opaque(), decode: move |encoded| {
-        super::internal::parser::check_limits(encoded, &limits)?;
-        let object = object(encoded)?;
-        let version = field(object, wire::VERSION_FIELD)?;
-        let actual = version.as_u64();
-        if actual != Some(wire::VERSION) {
-            return Err(SchemaIssue::new(SchemaIssueKind::VersionMismatch {
-                expected: wire::VERSION,
-                actual,
-            }));
-        }
-        match tag(object)? {
-            wire::SUCCESS => {
-                exact_fields(object, &[wire::VERSION_FIELD, wire::KIND, wire::VALUE])?;
-                let value = decode_success
-                    .decode_ref(field(object, wire::VALUE)?)
-                    .map_err(|issue| issue.at(IssueSegment::Field(Arc::from(wire::VALUE))))?;
-                Ok(StoredOutcome::Success(value))
-            }
-            wire::FAILURE => {
-                exact_fields(object, &[wire::VERSION_FIELD, wire::KIND, wire::ERROR])?;
-                Ok(StoredOutcome::Failure(error_from_json(
-                    object,
-                    &decode_error,
-                )?))
-            }
-            wire::DEFECTED => {
-                exact_fields(object, &[wire::VERSION_FIELD, wire::KIND, wire::DEFECT])?;
-                Ok(StoredOutcome::Defect(defect_from_json(field(
-                    object,
-                    wire::DEFECT,
-                )?)?))
-            }
-            wire::INTERRUPTED => {
-                exact_fields(object, &[wire::VERSION_FIELD, wire::KIND])?;
-                Ok(StoredOutcome::Interrupted)
-            }
-            wire::FINALIZATION_FAILED => {
-                exact_fields(
-                    object,
-                    &[
-                        wire::VERSION_FIELD,
-                        wire::KIND,
-                        wire::PRIMARY,
-                        wire::FIRST,
-                        wire::REST,
-                    ],
-                )?;
-                let primary = primary_from_json(field(object, wire::PRIMARY)?, &decode_error)
-                    .map_err(|issue| {
-                    issue.at(IssueSegment::Field(Arc::from(wire::PRIMARY)))
-                })?;
-                let first = cleanup_from_json(field(object, wire::FIRST)?, &decode_error)
-                    .map_err(|issue| issue.at(IssueSegment::Field(Arc::from(wire::FIRST))))?;
-                let rest = field(object, wire::REST)?;
-                let JsonValue::Array(rest) = rest else {
-                    return Err(wrong_type(ValueKind::Sequence, rest)
-                        .at(IssueSegment::Field(Arc::from(wire::REST))));
-                };
-                let rest = rest
-                    .iter()
-                    .enumerate()
-                    .map(|(index, value)| {
-                        cleanup_from_json(value, &decode_error).map_err(|issue| {
-                            issue
-                                .at(IssueSegment::Index(index))
-                                .at(IssueSegment::Field(Arc::from(wire::REST)))
-                        })
-                    })
-                    .collect::<Result<Vec<_>, _>>()?;
-                Ok(StoredOutcome::FinalizationFailed(StoredFinalization {
-                    primary,
-                    first,
-                    rest,
-                }))
-            }
-            _ => Err(SchemaIssue::new(SchemaIssueKind::InvalidTag)),
-        }
+        decode_stored_outcome(encoded, limits, &decode_success, &decode_error)
     }, encode: move |outcome| {
         let mut encoded = match outcome {
             StoredOutcome::Success(value) => encoded_object(
@@ -650,4 +593,88 @@ pub fn stored_outcome_codec<A: Send + 'static, E: Send + 'static>(
         super::internal::parser::check_limits(&encoded, &limits)?;
         Ok(encoded)
     }, }
+}
+
+/// Decodes the versioned stored outcome while preserving success, expected error, defect, interruption, and finalization families.
+fn decode_stored_outcome<A: Send + 'static, E: Send + 'static>(
+    encoded: &JsonValue,
+    limits: ParseLimits,
+    decode_success: &PureCodec<A, JsonValue>,
+    decode_error: &PureCodec<E, JsonValue>,
+) -> Result<StoredOutcome<A, E>, SchemaIssue> {
+    super::internal::parser::check_limits(encoded, &limits)?;
+    let object = object(encoded)?;
+    let version = field(object, wire::VERSION_FIELD)?;
+    let actual = version.as_u64();
+    if actual != Some(wire::VERSION) {
+        return Err(SchemaIssue::new(SchemaIssueKind::VersionMismatch {
+            expected: wire::VERSION,
+            actual,
+        }));
+    }
+    match tag(object)? {
+        wire::SUCCESS => {
+            exact_fields(object, &[wire::VERSION_FIELD, wire::KIND, wire::VALUE])?;
+            let value = decode_success
+                .decode_ref(field(object, wire::VALUE)?)
+                .map_err(|issue| issue.at(IssueSegment::Field(Arc::from(wire::VALUE))))?;
+            Ok(StoredOutcome::Success(value))
+        }
+        wire::FAILURE => {
+            exact_fields(object, &[wire::VERSION_FIELD, wire::KIND, wire::ERROR])?;
+            Ok(StoredOutcome::Failure(error_from_json(
+                object,
+                decode_error,
+            )?))
+        }
+        wire::DEFECTED => {
+            exact_fields(object, &[wire::VERSION_FIELD, wire::KIND, wire::DEFECT])?;
+            Ok(StoredOutcome::Defect(defect_from_json(field(
+                object,
+                wire::DEFECT,
+            )?)?))
+        }
+        wire::INTERRUPTED => {
+            exact_fields(object, &[wire::VERSION_FIELD, wire::KIND])?;
+            Ok(StoredOutcome::Interrupted)
+        }
+        wire::FINALIZATION_FAILED => {
+            exact_fields(
+                object,
+                &[
+                    wire::VERSION_FIELD,
+                    wire::KIND,
+                    wire::PRIMARY,
+                    wire::FIRST,
+                    wire::REST,
+                ],
+            )?;
+            let primary = primary_from_json(field(object, wire::PRIMARY)?, decode_error)
+                .map_err(|issue| issue.at(IssueSegment::Field(Arc::from(wire::PRIMARY))))?;
+            let first = cleanup_from_json(field(object, wire::FIRST)?, decode_error)
+                .map_err(|issue| issue.at(IssueSegment::Field(Arc::from(wire::FIRST))))?;
+            let rest = field(object, wire::REST)?;
+            let JsonValue::Array(rest) = rest else {
+                return Err(wrong_type(ValueKind::Sequence, rest)
+                    .at(IssueSegment::Field(Arc::from(wire::REST))));
+            };
+            let rest = rest
+                .iter()
+                .enumerate()
+                .map(|(index, value)| {
+                    cleanup_from_json(value, decode_error).map_err(|issue| {
+                        issue
+                            .at(IssueSegment::Index(index))
+                            .at(IssueSegment::Field(Arc::from(wire::REST)))
+                    })
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok(StoredOutcome::FinalizationFailed(StoredFinalization {
+                primary,
+                first,
+                rest,
+            }))
+        }
+        _ => Err(SchemaIssue::new(SchemaIssueKind::InvalidTag)),
+    }
 }

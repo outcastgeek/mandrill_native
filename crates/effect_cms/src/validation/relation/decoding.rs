@@ -36,18 +36,9 @@ where
     R: Send + Sync + 'static,
 {
     let rows = clone_relation_rows(&input.rows);
-    let reject = |code: &str, cause: RelationValidationCause<E>| {
-        RelationRowsRejected::new(
-            clone_relation_rows(&rows),
-            vec![RelationRowIssue {
-                code: code.to_owned(),
-                ..RelationRowIssue::default()
-            }],
-            Some(cause),
-        )
-    };
+    let reject = |code: &str, cause| reject_relation_rows(&rows, code, cause);
 
-    let Some(request) = input.request.as_ref() else {
+    let Some(request) = input.request else {
         return Err(reject(
             "invalid_request",
             RelationValidationCause::Message(
@@ -128,8 +119,48 @@ where
         ));
     }
 
+    validate_rows(
+        &rows,
+        &descriptor,
+        definition.editor.order_field.as_str(),
+        &reject,
+    )?;
+
+    let value = Arc::new(RelationRowsValue::new(
+        request,
+        descriptor,
+        input.source_id,
+        input.revision,
+        input.operation,
+        input.save_mode,
+        rows,
+    ));
+    Ok(DecodedRelationRows { value })
+}
+
+fn reject_relation_rows<E>(
+    rows: &[super::rows::RelationRowInput],
+    code: &str,
+    cause: RelationValidationCause<E>,
+) -> RelationRowsRejected<E> {
+    RelationRowsRejected::new(
+        clone_relation_rows(rows),
+        vec![RelationRowIssue {
+            code: code.to_owned(),
+            ..RelationRowIssue::default()
+        }],
+        Some(cause),
+    )
+}
+
+fn validate_rows<E>(
+    rows: &[super::rows::RelationRowInput],
+    descriptor: &crate::definitions::ResourceRelationDescriptor,
+    order_field: &str,
+    reject: &impl Fn(&str, RelationValidationCause<E>) -> RelationRowsRejected<E>,
+) -> Result<(), RelationRowsRejected<E>> {
     let mut seen: BTreeSet<String> = BTreeSet::new();
-    for row in &rows {
+    for row in rows {
         if row.key.trim().is_empty() || !seen.insert(row.key.clone()) {
             return Err(reject(
                 "duplicate_row",
@@ -148,7 +179,7 @@ where
             ));
         }
         if row.selection.is_valid() {
-            if !row.selection.belongs_to(&descriptor) {
+            if !row.selection.belongs_to(descriptor) {
                 return Err(reject(
                     "invalid_target",
                     RelationValidationCause::Message(format!(
@@ -175,9 +206,7 @@ where
                 )),
             ));
         }
-        if row.operation == "reorder"
-            && (!row.has_position || definition.editor.order_field.as_str().is_empty())
-        {
+        if row.operation == "reorder" && (!row.has_position || order_field.is_empty()) {
             return Err(reject(
                 "invalid_order",
                 RelationValidationCause::Message(format!(
@@ -188,14 +217,5 @@ where
         }
     }
 
-    let value = Arc::new(RelationRowsValue::new(
-        request.clone(),
-        descriptor,
-        input.source_id,
-        input.revision,
-        input.operation,
-        input.save_mode,
-        rows,
-    ));
-    Ok(DecodedRelationRows { value })
+    Ok(())
 }

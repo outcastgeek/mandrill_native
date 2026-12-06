@@ -12,15 +12,22 @@ use std::collections::BTreeMap;
 use std::num::NonZeroUsize;
 use std::sync::Arc;
 
+/// Result of replaying one prepared journal page into a projection checkpoint.
 pub enum PreparedProjectionAdvance {
+    /// Existing projection already matches the replayed journal head.
     Current(PreparedProjectionSnapshot),
+    /// A newly folded state and checkpoint were published.
     Advanced {
+        /// Retained projection state after the successful checkpoint update.
         snapshot: PreparedProjectionSnapshot,
+        /// Whether another journal page remains after this checkpoint.
         has_more: bool,
     },
+    /// Concurrent checkpoint change prevented publishing the folded state.
     Conflict(Option<PreparedProjectionSnapshot>),
 }
 
+/// Journal, projection-store, replay validation, or application fold failure.
 pub type PreparedProjectionAdvanceError<E> =
     ProjectionAdvanceError<PreparedJournalError, PreparedProjectionError, E>;
 
@@ -41,6 +48,7 @@ pub struct PreparedProjection<E> {
 
 impl<E> PreparedProjection<E> {
     #[must_use]
+    /// Configure the projection identity, accepted event versions, and state-writing callbacks.
     pub fn new(
         key: ProjectionKey,
         version: ProjectionVersion,
@@ -62,6 +70,9 @@ impl<E> PreparedProjection<E> {
 
     /// Fold one validated page and atomically publish its checkpoint and bytes.
     /// The page and both scratch snapshots exist before the first fold.
+    ///
+    /// # Errors
+    /// Returns store or journal failure, projection-version mismatch, truncated history, cursor-ahead failure, selected fold failure, or prepared snapshot refusal.
     pub fn advance(
         &self,
         journal: &PreparedMemoryEventJournal,
@@ -119,23 +130,7 @@ impl<E> PreparedProjection<E> {
                 .map_err(ProjectionAdvanceError::Store)?;
             return Ok(PreparedProjectionAdvance::Current(snapshot));
         }
-        for entry in entries {
-            let key = (entry.header.group.clone(), entry.header.tag.clone());
-            let Some(&expected) = self.accepted.get(&key) else {
-                return Err(ProjectionAdvanceError::UnexpectedEvent {
-                    group: key.0,
-                    tag: key.1,
-                });
-            };
-            if expected != entry.header.version {
-                return Err(ProjectionAdvanceError::EventVersionMismatch {
-                    group: key.0,
-                    tag: key.1,
-                    expected,
-                    actual: entry.header.version,
-                });
-            }
-        }
+        self.validate_events(entries)?;
         let mut state = store.reserve_snapshot().map_err(prepared_memory)?;
         let mut next = store.reserve_snapshot().map_err(prepared_memory)?;
         if let Some(snapshot) = current {
@@ -172,8 +167,33 @@ impl<E> PreparedProjection<E> {
             }
         }
     }
+    fn validate_events(
+        &self,
+        entries: &[PreparedJournalEntry],
+    ) -> Result<(), PreparedProjectionAdvanceError<E>> {
+        for entry in entries {
+            let key = (entry.header.group.clone(), entry.header.tag.clone());
+            let Some(&expected) = self.accepted.get(&key) else {
+                return Err(ProjectionAdvanceError::UnexpectedEvent {
+                    group: key.0,
+                    tag: key.1,
+                });
+            };
+            if expected != entry.header.version {
+                return Err(ProjectionAdvanceError::EventVersionMismatch {
+                    group: key.0,
+                    tag: key.1,
+                    expected,
+                    actual: entry.header.version,
+                });
+            }
+        }
+        Ok(())
+    }
 }
 
-fn prepared_memory<E>(error: crate::memory::MemoryError) -> PreparedProjectionAdvanceError<E> {
+const fn prepared_memory<E>(
+    error: crate::memory::MemoryError,
+) -> PreparedProjectionAdvanceError<E> {
     ProjectionAdvanceError::Store(PreparedProjectionError::Memory(error))
 }

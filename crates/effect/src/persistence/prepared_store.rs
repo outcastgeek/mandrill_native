@@ -13,29 +13,41 @@ use std::sync::Mutex;
 /// Separate bounds for live records, retained byte blocks and ordered reads.
 #[derive(Clone, Copy, Debug)]
 pub struct PreparedStoreCapacity {
+    /// Maximum authoritative key-value records retained by the store.
     pub entries: NonZeroUsize,
     /// Includes resident keys and key copies retained by completed batches.
     pub key_slots: NonZeroUsize,
+    /// Maximum encoded bytes stored in each key slot.
     pub key_bytes: Bytes,
     /// Includes resident values, replacements and values retained by readers.
     pub value_slots: NonZeroUsize,
+    /// Maximum encoded bytes stored in each value slot.
     pub value_bytes: Bytes,
+    /// Maximum independently retained ordered batch results.
     pub batches: NonZeroUsize,
+    /// Maximum input positions retained in one batch result.
     pub keys_per_batch: NonZeroUsize,
 }
 
 /// The result retains the store's real encoded bytes after removal or expiry.
 pub struct PreparedStoredValue {
     bytes: BufferView<'static>,
+    /// Optional expiry instant retained with the encoded value.
     pub expires_at: Option<UtcMillis>,
 }
 
 impl PreparedStoredValue {
     #[must_use]
+    /// Borrow the retained encoded value bytes.
     pub fn bytes(&self) -> &[u8] {
         self.bytes.as_ref()
     }
 
+    ///
+    /// # Errors
+    ///
+    /// Returns a memory refusal if retained regional ownership cannot be copied.
+    /// The original owner and its stored value remain unchanged.
     pub fn try_clone(&self) -> Result<Self, MemoryError> {
         Ok(Self {
             bytes: self.bytes.try_clone()?,
@@ -44,8 +56,11 @@ impl PreparedStoredValue {
     }
 }
 
+/// Retained encoded value paired with its authoritative store revision.
 pub struct PreparedStoreEntry {
+    /// Encoded value owner and its optional expiry instant.
     pub value: PreparedStoredValue,
+    /// Revision observed when this entry was read.
     pub revision: StoreRevision,
 }
 
@@ -60,18 +75,24 @@ impl PreparedStoreEntry {
 
 /// Expiry is observable without removing or releasing authoritative bytes.
 pub enum PreparedStoreRead {
+    /// No authoritative record exists for the requested key.
     Missing,
+    /// The record exists but its expiry precedes or equals the read instant.
     Expired(PreparedStoreEntry),
+    /// The record exists and remains visible at the read instant.
     Found(PreparedStoreEntry),
 }
 
+/// One retained key and its corresponding result in an ordered batch.
 pub struct PreparedBatchReadItem {
     key: BufferView<'static>,
+    /// Read classification and retained entry for this input key.
     pub result: PreparedStoreRead,
 }
 
 impl PreparedBatchReadItem {
     #[must_use]
+    /// Borrow the retained encoded key for this batch position.
     pub fn key(&self) -> &[u8] {
         self.key.as_ref()
     }
@@ -82,6 +103,7 @@ pub struct PreparedStoreBatch(PreparedChunkValues<PreparedBatchReadItem>);
 
 impl PreparedStoreBatch {
     #[must_use]
+    /// Borrow batch positions in the same order as the requested keys.
     pub fn items(&self) -> &[PreparedBatchReadItem] {
         self.0.as_slice()
     }
@@ -90,7 +112,9 @@ impl PreparedStoreBatch {
 /// The selected memory store reports storage refusal separately from revision exhaustion.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PreparedStoreError {
+    /// Prepared storage admission, layout, or ownership refusal.
     Memory(MemoryError),
+    /// The next authoritative store revision cannot be represented.
     RevisionOverflow,
 }
 
@@ -152,7 +176,9 @@ fn expired(entry: &PreparedStoreEntry, now: UtcMillis) -> bool {
         .is_some_and(|deadline| now >= deadline)
 }
 
-/// Prepared, process-local encoded store. Operations use the actual preallocated
+/// Prepared, process-local encoded store.
+///
+/// Operations use the actual preallocated
 /// key/value and batch backing and can run inside an existing prepared native
 /// operation. The store does not claim restart recovery.
 pub struct PreparedMemoryKeyValueStore {
@@ -165,6 +191,11 @@ pub struct PreparedMemoryKeyValueStore {
 impl PreparedMemoryKeyValueStore {
     /// Payload and pool sizes, excluding partition allocator alignment and
     /// allocation headers.
+    ///
+    /// # Errors
+    ///
+    /// Returns arithmetic overflow or invalid layout if the selected capacities
+    /// cannot be represented.
     pub fn storage_bytes(capacity: PreparedStoreCapacity) -> Result<Bytes, MemoryError> {
         let records = Layout::array::<Record>(capacity.entries.get())
             .map_err(|_| MemoryError::InvalidLayout)?;
@@ -184,6 +215,11 @@ impl PreparedMemoryKeyValueStore {
             )?)
     }
 
+    ///
+    /// # Errors
+    ///
+    /// Propagates selected-region allocation, layout, pool and initial checkout
+    /// failures.
     pub fn prepare(
         memory: &PreparedMemory<'static>,
         region: RegionId,
@@ -209,6 +245,11 @@ impl PreparedMemoryKeyValueStore {
         })
     }
 
+    ///
+    /// # Errors
+    ///
+    /// Returns a memory refusal if retained regional ownership cannot be copied.
+    /// The original owner and its stored value remain unchanged.
     pub fn try_clone(&self) -> Result<Self, MemoryError> {
         Ok(Self {
             state: self.state.try_clone()?,
@@ -219,6 +260,11 @@ impl PreparedMemoryKeyValueStore {
     }
 
     /// Borrow the lookup key. Only the returned value retains storage.
+    ///
+    /// # Errors
+    ///
+    /// Returns a memory refusal if the stored value cannot be retained.
+    /// A missing or expired key remains a successful non-value read.
     pub fn get(&self, key: &[u8], now: UtcMillis) -> Result<PreparedStoreRead, MemoryError> {
         self.state
             .lock()
@@ -228,6 +274,12 @@ impl PreparedMemoryKeyValueStore {
 
     /// Read one consistent snapshot. The batch structure, copied request keys
     /// and retained values all have physical owners. Refusal publishes no batch.
+    ///
+    /// # Errors
+    ///
+    /// Returns a memory refusal if batch checkout, key copying or value retention
+    /// fails, or if the requested key count exceeds the batch capacity. No partial
+    /// batch is returned.
     pub fn get_many(
         &self,
         keys: &[&[u8]],
@@ -242,16 +294,31 @@ impl PreparedMemoryKeyValueStore {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         for &key in keys {
+            let copied_key = copy_bytes(&self.keys, key)?;
+            let result = match state.read(key, now) {
+                Ok(result) => result,
+                Err(error) => {
+                    drop(state);
+                    drop(copied_key);
+                    return Err(error);
+                }
+            };
             output.push_reserved(PreparedBatchReadItem {
-                key: copy_bytes(&self.keys, key)?,
-                result: state.read(key, now)?,
+                key: copied_key,
+                result,
             });
         }
+        drop(state);
         Ok(PreparedStoreBatch(output))
     }
 
     /// Commit a copied encoded record. On refusal, the entry and revision
     /// remain unchanged. Replacing an existing value reuses its original key.
+    ///
+    /// # Errors
+    ///
+    /// Returns revision overflow or a memory refusal if entry, key or value
+    /// capacity is unavailable. The stored entry and revision remain unchanged.
     pub fn put(
         &self,
         key: &[u8],
@@ -264,7 +331,9 @@ impl PreparedMemoryKeyValueStore {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             let index = state.find(key);
-            self.commit(&mut state, index, key, Some((bytes, expires_at)))?
+            let committed = self.commit(&mut state, index, key, Some((bytes, expires_at)));
+            drop(state);
+            committed?
         };
         drop(retired);
         Ok(revision)
@@ -272,6 +341,12 @@ impl PreparedMemoryKeyValueStore {
 
     /// Match the revision before reserving replacement bytes. A mismatch is a
     /// conflict even when the store has no replacement capacity.
+    ///
+    /// # Errors
+    ///
+    /// Returns revision overflow or a memory refusal if a matching replacement
+    /// cannot be admitted. A revision mismatch returns a successful conflict
+    /// before reserving replacement storage.
     pub fn compare_exchange(
         &self,
         key: &[u8],
@@ -290,7 +365,9 @@ impl PreparedMemoryKeyValueStore {
             if actual != expected {
                 return Ok(CompareExchange::Conflict { actual });
             }
-            self.commit(&mut state, index, key, replacement)?
+            let committed = self.commit(&mut state, index, key, replacement);
+            drop(state);
+            committed?
         };
         drop(retired);
         Ok(CompareExchange::Written(revision))

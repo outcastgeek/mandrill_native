@@ -15,9 +15,27 @@ use effect_server::Router;
 use super::contracts::AuthoringHandlerError;
 use super::runtime::AuthoringService;
 use crate::routing::{
-    AccessControl, ManagedRoute, ManagedRouteError, ManagedRouteMounter,
-    ManagedRouteRegistration, register,
+    AccessControl, ManagedRoute, ManagedRouteError, ManagedRouteMounter, ManagedRouteRegistration,
+    register,
 };
+
+/// Route registration and its optional synchronization fiber under the same effect.
+type AuthoringRouteStart<A, T, X, R> = effect::Effect<
+    (
+        crate::routing::RegisteredRoutes<AuthoringHandlerError<A, T>, R>,
+        Option<effect::Fiber<(), X>>,
+    ),
+    X,
+    R,
+>;
+/// Optional authoring router and registration, or the managed registration error.
+type AuthoringRouteRegistration<A, T, R> = Result<
+    (
+        Option<Router<AuthoringHandlerError<A, T>, R>>,
+        Option<ManagedRouteRegistration<AuthoringHandlerError<A, T>, R>>,
+    ),
+    ManagedRouteError,
+>;
 
 /// The managed-route category used by the source authoring route.
 pub const AUTHORING_ROUTE_CATEGORY: &str = "authoring";
@@ -66,7 +84,7 @@ where
     R: Send + Sync + 'static,
 {
     options: AuthoringRouteServiceOptions<A, T, R>,
-    routes: crate::routing::Service<AuthoringHandlerError<A,T>,R>,
+    routes: crate::routing::Service<AuthoringHandlerError<A, T>, R>,
 }
 
 impl<A, T, R> Clone for AuthoringRouteService<A, T, R>
@@ -92,29 +110,53 @@ where
     /// Construct the route service from its complete configuration.
     #[must_use]
     pub fn new(options: AuthoringRouteServiceOptions<A, T, R>) -> Self {
-        let routes=crate::routing::Service::new(crate::routing::Options { access:options.access.clone(), routes:Vec::new() });
+        let routes = crate::routing::Service::new(crate::routing::Options {
+            access: options.access.clone(),
+            routes: Vec::new(),
+        });
         Self { options, routes }
     }
 
     /// Register and start metadata synchronization under the application's existing scope.
     pub fn register_and_start_routes<X>(
-        &self, owner:&effect::Scope<X>,
-        router:Option<Router<AuthoringHandlerError<A,T>,R>>,
-        mounter:Option<&ManagedRouteMounter<AuthoringHandlerError<A,T>,R>>,
-    )->effect::Effect<(crate::routing::RegisteredRoutes<AuthoringHandlerError<A,T>,R>,Option<effect::Fiber<(),X>>),X,R>
-    where A:std::fmt::Display,T:std::fmt::Display,
-        X:From<crate::routing::ManagedStartError<AuthoringHandlerError<A,T>>>+Send+Sync+'static,
-        R:effect::HasClock+effect::HasConsole+effect::HasTaskSpawner,
+        &self,
+        execution: &crate::routing::RouteExecution<R, X>,
+        owner: &effect::Scope<X>,
+        router: Option<Router<AuthoringHandlerError<A, T>, R>>,
+        mounter: Option<&ManagedRouteMounter<AuthoringHandlerError<A, T>, R>>,
+    ) -> AuthoringRouteStart<A, T, X, R>
+    where
+        A: std::fmt::Display,
+        T: std::fmt::Display,
+        X: From<crate::routing::ManagedStartError<AuthoringHandlerError<A, T>>>
+            + Send
+            + Sync
+            + 'static,
+        R: effect::HasClock + effect::HasConsole + effect::HasTaskSpawner,
     {
-        let service=self.clone();let owner=owner.clone();let mounter=mounter.cloned();let has_router=router.is_some();
+        let authority = match (|| execution.storage.capture(execution.try_clone()?))() {
+            Ok(authority) => authority,
+            Err(error) => {
+                return effect::effect_from_result! { once; storage: &execution.storage, result: Err(execution.storage.capacity_error(error)), };
+            }
+        };
+        let service = self.clone();
+        let owner = match owner.try_clone() {
+            Ok(owner) => owner,
+            Err(error) => {
+                return effect::effect_from_result! { once; storage: &execution.storage, result: Err(execution.storage.capacity_error(error)), };
+            }
+        };
+        let mounter = mounter.cloned();
+        let has_router = router.is_some();
         effect::effect! {
             bind;
             program:effect::effect_try_sync! { once; body:move || {
-                let routes=has_router.then(|| service.translation_route()).flatten().into_iter().collect();
-                service.routes.with_routes(routes)
+                let registrations=has_router.then(|| service.translation_route()).flatten().into_iter().collect();
+                service.routes.with_routes(registrations)
             }, on_error: |error| X::from(crate::routing::ManagedStartError::Registration(error)), },
             body: move |routes| crate::cms! {
-                register_routes; service: routes, scope: &owner,
+                register_routes; service: routes, execution: authority.value(), scope: &owner,
                 router: router.clone(), mounter: mounter.as_ref(),
             },
         }
@@ -129,13 +171,7 @@ where
         &self,
         router: Option<Router<AuthoringHandlerError<A, T>, R>>,
         mounter: Option<&ManagedRouteMounter<AuthoringHandlerError<A, T>, R>>,
-    ) -> Result<
-        (
-            Option<Router<AuthoringHandlerError<A, T>, R>>,
-            Option<ManagedRouteRegistration<AuthoringHandlerError<A, T>, R>>,
-        ),
-        ManagedRouteError,
-    > {
+    ) -> AuthoringRouteRegistration<A, T, R> {
         if router.is_none() {
             return Ok((router, None));
         }
@@ -149,15 +185,19 @@ where
         if self.options.route_name.is_empty() || self.options.path.is_empty() {
             return None;
         }
-        let handler = self.options.authoring.as_ref()?.translate_localized_content();
+        let handler = self
+            .options
+            .authoring
+            .as_ref()?
+            .translate_localized_content();
         let mut route = ManagedRoute::new(
             self.options.route_name.as_str(),
             "POST",
             self.options.path.as_str(),
             handler,
         );
-        route.permissions = self.options.permissions.clone();
-        route.category = AUTHORING_ROUTE_CATEGORY.to_owned();
+        route.permissions.clone_from(&self.options.permissions);
+        AUTHORING_ROUTE_CATEGORY.clone_into(&mut route.category);
         Some(route)
     }
 }

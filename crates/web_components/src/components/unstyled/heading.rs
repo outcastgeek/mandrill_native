@@ -1,9 +1,12 @@
+//! Heading markup, configuration, and rendering helpers.
+
 #![allow(non_snake_case)]
 
 use crate::components::{ComponentInfo, shared};
 use maud::{Markup, html};
 use std::collections::BTreeMap;
 
+/// Registry entries identifying the renderers exported by this module.
 pub const COMPONENTS: &[ComponentInfo] = &[
     ComponentInfo {
         family: "unstyled",
@@ -58,18 +61,28 @@ pub const COMPONENTS: &[ComponentInfo] = &[
 ];
 
 #[derive(Clone, Debug, Eq, PartialEq)]
+/// Configuration for rendering heading markup.
 pub struct HeadingProps {
+    /// Level used when rendering this component.
     pub level: i32,
+    /// Size token used to choose dimensions, spacing, or typography.
     pub size: &'static str,
+    /// Weight used when rendering this component.
     pub weight: &'static str,
+    /// Whether to enable gradient for this component.
     pub gradient: bool,
+    /// Alignment token for content within the available space.
     pub align: &'static str,
+    /// Additional CSS classes merged into the rendered element's class list.
     pub class: String,
+    /// Additional named HTML attributes available to the renderer.
     pub attributes: BTreeMap<String, String>,
+    /// Accessible name supplied to assistive technology.
     pub aria_label: String,
 }
 
 impl Default for HeadingProps {
+    /// Creates the initial property values with `level = 1`, `weight = shared::TEXT_WEIGHT_BOLD`, `gradient = false`.
     fn default() -> Self {
         Self {
             level: 1,
@@ -86,57 +99,65 @@ impl Default for HeadingProps {
 
 impl HeadingProps {
     #[must_use]
+    /// Sets `level` and returns the updated properties.
     pub fn with_level(mut self, level: i32) -> Self {
         self.level = level.clamp(1, 6);
         self
     }
 
     #[must_use]
-    pub fn with_size(mut self, size: &'static str) -> Self {
+    /// Sets `size` and returns the updated properties. Size token used to choose dimensions, spacing, or typography.
+    pub const fn with_size(mut self, size: &'static str) -> Self {
         self.size = size;
         self
     }
 
     #[must_use]
-    pub fn with_weight(mut self, weight: &'static str) -> Self {
+    /// Sets `weight` and returns the updated properties.
+    pub const fn with_weight(mut self, weight: &'static str) -> Self {
         self.weight = weight;
         self
     }
 
     #[must_use]
+    /// Sets `gradient` and returns the updated properties.
     pub const fn with_gradient(mut self, gradient: bool) -> Self {
         self.gradient = gradient;
         self
     }
 
     #[must_use]
-    pub fn with_align(mut self, align: &'static str) -> Self {
+    /// Sets `align` and returns the updated properties. Alignment token for content within the available space.
+    pub const fn with_align(mut self, align: &'static str) -> Self {
         self.align = align;
         self
     }
 
     #[must_use]
+    /// Sets `class` and returns the updated properties. Additional CSS classes merged into the rendered element's class list.
     pub fn with_class(mut self, class: impl Into<String>) -> Self {
         self.class = class.into();
         self
     }
 
     #[must_use]
+    /// Adds or replaces one named attribute and returns the updated properties.
     pub fn with_attribute(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
         self.attributes.insert(name.into(), value.into());
         self
     }
 
     #[must_use]
+    /// Sets `aria_label` and returns the updated properties. Accessible name supplied to assistive technology.
     pub fn with_aria_label(mut self, aria_label: impl Into<String>) -> Self {
         self.aria_label = aria_label.into();
         self
     }
 
     #[must_use]
-    pub fn get_tag(&self) -> &'static str {
+    /// Returns tag for the current component configuration.
+    pub const fn get_tag(&self) -> &'static str {
         match self.level {
-            1 => "h1",
             2 => "h2",
             3 => "h3",
             4 => "h4",
@@ -147,6 +168,7 @@ impl HeadingProps {
     }
 
     #[must_use]
+    /// Computes classes from `size`, `weight`, `align`, `gradient`, `class`.
     pub fn build_classes(&self) -> String {
         let size_class = match self.size {
             shared::SIZE_XS => "text-xs",
@@ -154,7 +176,6 @@ impl HeadingProps {
             shared::SIZE_MD => "text-base",
             shared::SIZE_LG => "text-lg",
             shared::SIZE_XL => "text-xl",
-            "2xl" => "text-2xl",
             "3xl" => "text-3xl",
             "4xl" => "text-4xl",
             "5xl" => "text-5xl",
@@ -191,6 +212,7 @@ impl HeadingProps {
     }
 
     #[must_use]
+    /// Builds attributes from component configuration and supplied attribute values.
     pub fn build_attributes(&self) -> BTreeMap<String, String> {
         let mut attrs = self.attributes.clone();
         if !self.aria_label.is_empty() {
@@ -200,7 +222,13 @@ impl HeadingProps {
     }
 }
 
-fn render_heading_tag(tag: &str, props: &HeadingProps, children: Markup) -> Markup {
+/// Render heading tag for the component's rendered output.
+fn render_heading_tag(
+    tag: &str,
+    props: &HeadingProps,
+    children: impl std::borrow::Borrow<Markup>,
+) -> Markup {
+    let children = children.borrow();
     let attrs = props.build_attributes();
     let class = props.build_classes();
     match tag {
@@ -226,11 +254,13 @@ fn render_heading_tag(tag: &str, props: &HeadingProps, children: Markup) -> Mark
 }
 
 #[must_use]
+/// Renders heading markup.
 pub fn Heading(props: &HeadingProps, children: Markup) -> Markup {
     render_heading_tag(props.get_tag(), props, children)
 }
 
 #[must_use]
+/// Renders h1 markup.
 pub fn H1(
     size: &'static str,
     gradient: bool,
@@ -249,6 +279,7 @@ pub fn H1(
 }
 
 #[must_use]
+/// Renders h2 markup.
 pub fn H2(
     size: &'static str,
     gradient: bool,
@@ -267,6 +298,7 @@ pub fn H2(
 }
 
 #[must_use]
+/// Renders h3 markup.
 pub fn H3(
     size: &'static str,
     gradient: bool,
@@ -285,6 +317,7 @@ pub fn H3(
 }
 
 #[must_use]
+/// Renders h4 markup.
 pub fn H4(
     size: &'static str,
     gradient: bool,
@@ -303,6 +336,7 @@ pub fn H4(
 }
 
 #[must_use]
+/// Renders h5 markup.
 pub fn H5(
     size: &'static str,
     gradient: bool,
@@ -321,6 +355,7 @@ pub fn H5(
 }
 
 #[must_use]
+/// Renders h6 markup.
 pub fn H6(
     size: &'static str,
     gradient: bool,
@@ -339,24 +374,29 @@ pub fn H6(
 }
 
 #[must_use]
+/// Renders page title markup.
 pub fn PageTitle(gradient: bool, class: impl Into<String>, children: Markup) -> Markup {
     H1("4xl", gradient, class, children)
 }
 
 #[must_use]
+/// Renders section title markup.
 pub fn SectionTitle(gradient: bool, class: impl Into<String>, children: Markup) -> Markup {
     H2("3xl", gradient, class, children)
 }
 
 #[must_use]
+/// Renders subsection title markup.
 pub fn SubsectionTitle(gradient: bool, class: impl Into<String>, children: Markup) -> Markup {
     H3("2xl", gradient, class, children)
 }
 
 #[cfg(test)]
+/// Rendering and property contract checks for this module.
 mod tests {
     use super::*;
 
+    /// Supported levels exercised by the rendering contract checks.
     const LEVELS: &[(i32, &str)] = &[
         (0, "h1"),
         (1, "h1"),
@@ -367,6 +407,7 @@ mod tests {
         (6, "h6"),
         (7, "h6"),
     ];
+    /// Supported sizes exercised by the rendering contract checks.
     const SIZES: &[(&str, &str)] = &[
         (shared::SIZE_XS, "text-xs"),
         (shared::SIZE_SM, "text-sm"),
@@ -383,6 +424,7 @@ mod tests {
         ("9xl", "text-9xl"),
         ("unknown", "text-2xl"),
     ];
+    /// Supported weights exercised by the rendering contract checks.
     const WEIGHTS: &[(&str, &str)] = &[
         (shared::TEXT_WEIGHT_NORMAL, "font-normal"),
         (shared::TEXT_WEIGHT_MEDIUM, "font-medium"),
@@ -392,6 +434,7 @@ mod tests {
         ("black", "font-black"),
         ("unknown", "font-bold"),
     ];
+    /// Supported aligns exercised by the rendering contract checks.
     const ALIGNS: &[(&str, &str)] = &[
         ("left", "text-left"),
         ("center", "text-center"),
@@ -401,6 +444,7 @@ mod tests {
     ];
 
     #[test]
+    /// Verifies default props match go defaults.
     fn default_props_match_go_defaults() {
         let props = HeadingProps::default();
         assert_eq!(props.level, 1);
@@ -411,6 +455,7 @@ mod tests {
     }
 
     #[test]
+    /// Verifies get tag clamps builder levels and maps all tags.
     fn get_tag_clamps_builder_levels_and_maps_all_tags() {
         for &(input, expected) in LEVELS {
             assert_eq!(
@@ -429,6 +474,7 @@ mod tests {
     }
 
     #[test]
+    /// Verifies build classes covers all sizes weights aligns and gradient state.
     fn build_classes_covers_all_sizes_weights_aligns_and_gradient_state() {
         for &(size, size_class) in SIZES {
             for &(weight, weight_class) in WEIGHTS {
@@ -459,6 +505,7 @@ mod tests {
     }
 
     #[test]
+    /// Verifies build attributes adds aria label and preserves custom attributes.
     fn build_attributes_adds_aria_label_and_preserves_custom_attributes() {
         let attrs = HeadingProps::default()
             .with_aria_label("Visible label")
@@ -470,6 +517,7 @@ mod tests {
     }
 
     #[test]
+    /// Verifies heading renders every tag with escaped attributes and children.
     fn heading_renders_every_tag_with_escaped_attributes_and_children() {
         for level in 1..=6 {
             let props = HeadingProps::default()
@@ -489,6 +537,7 @@ mod tests {
     }
 
     #[test]
+    /// Verifies convenience headings render expected levels sizes weights and gradient.
     fn convenience_headings_render_expected_levels_sizes_weights_and_gradient() {
         let cases = [
             (

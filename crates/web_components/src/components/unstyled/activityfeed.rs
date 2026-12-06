@@ -1,13 +1,19 @@
+//! Activityfeed markup, configuration, and rendering helpers.
+
 #![allow(non_snake_case)]
 
 use crate::components::{ComponentInfo, shared};
 use maud::{Markup, html};
 use std::collections::BTreeMap;
 
+/// Token selecting connected (`connected`).
 pub const CONNECTED: &str = "connected";
+/// Token selecting connecting (`connecting`).
 pub const CONNECTING: &str = "connecting";
+/// Token selecting disconnected (`disconnected`).
 pub const DISCONNECTED: &str = "disconnected";
 
+/// Registry entries identifying the renderers exported by this module.
 pub const COMPONENTS: &[ComponentInfo] = &[
     ComponentInfo {
         family: "unstyled",
@@ -32,78 +38,102 @@ pub const COMPONENTS: &[ComponentInfo] = &[
 ];
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
+/// Configuration for rendering activity item markup.
 pub struct ActivityItemProps {
+    /// DOM identifier used to associate this element with labels and controls.
     pub id: String,
+    /// Username used when rendering this component.
     pub username: String,
+    /// Avatar initial used when rendering this component.
     pub avatar_initial: String,
+    /// Source URL used to load the avatar.
     pub avatar_src: String,
+    /// Action associated with the component or form submission.
     pub action: String,
+    /// Browsing context in which a link destination opens.
     pub target: String,
+    /// Timestamp used when rendering this component.
     pub timestamp: String,
+    /// Navigation destination emitted on the rendered link.
     pub href: String,
+    /// Icon used when rendering this component.
     pub icon: String,
+    /// Additional CSS classes merged into the rendered element's class list.
     pub class: String,
+    /// Additional named HTML attributes available to the renderer.
     pub attributes: BTreeMap<String, String>,
 }
 
 impl ActivityItemProps {
     #[must_use]
+    /// Sets `id` and returns the updated properties. DOM identifier used to associate this element with labels and controls.
     pub fn with_id(mut self, value: impl Into<String>) -> Self {
         self.id = value.into();
         self
     }
     #[must_use]
+    /// Sets `username` and returns the updated properties.
     pub fn with_username(mut self, value: impl Into<String>) -> Self {
         self.username = value.into();
         self
     }
     #[must_use]
+    /// Sets `avatar_initial` and returns the updated properties.
     pub fn with_avatar_initial(mut self, value: impl Into<String>) -> Self {
         self.avatar_initial = value.into();
         self
     }
     #[must_use]
+    /// Sets `avatar_src` and returns the updated properties.
     pub fn with_avatar_src(mut self, value: impl Into<String>) -> Self {
         self.avatar_src = value.into();
         self
     }
     #[must_use]
+    /// Sets `action` and returns the updated properties. Action associated with the component or form submission.
     pub fn with_action(mut self, value: impl Into<String>) -> Self {
         self.action = value.into();
         self
     }
     #[must_use]
+    /// Sets `target` and returns the updated properties. Browsing context in which a link destination opens.
     pub fn with_target(mut self, value: impl Into<String>) -> Self {
         self.target = value.into();
         self
     }
     #[must_use]
+    /// Sets `timestamp` and returns the updated properties.
     pub fn with_timestamp(mut self, value: impl Into<String>) -> Self {
         self.timestamp = value.into();
         self
     }
     #[must_use]
+    /// Sets `href` and returns the updated properties. Navigation destination emitted on the rendered link.
     pub fn with_href(mut self, value: impl Into<String>) -> Self {
         self.href = value.into();
         self
     }
     #[must_use]
+    /// Sets `icon` and returns the updated properties.
     pub fn with_icon(mut self, value: impl Into<String>) -> Self {
         self.icon = value.into();
         self
     }
     #[must_use]
+    /// Sets `class` and returns the updated properties. Additional CSS classes merged into the rendered element's class list.
     pub fn with_class(mut self, value: impl Into<String>) -> Self {
         self.class = value.into();
         self
     }
     #[must_use]
+    /// Adds or replaces one named attribute and returns the updated properties.
     pub fn with_attribute(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
         self.attributes.insert(name.into(), value.into());
         self
     }
 
     #[must_use]
+    /// Computes classes from `class`.
     pub fn build_classes(&self) -> String {
         shared::build_classes(&[
             "flex items-center gap-3 p-3 rounded-lg hover:bg-muted transition-colors duration-150",
@@ -112,11 +142,13 @@ impl ActivityItemProps {
     }
 
     #[must_use]
+    /// Builds attributes from component configuration and supplied attribute values.
     pub fn build_attributes(&self) -> BTreeMap<String, String> {
         self.attributes.clone()
     }
 
     #[must_use]
+    /// Returns avatar initial for the current component configuration.
     pub fn get_avatar_initial(&self) -> String {
         if !self.avatar_initial.is_empty() {
             self.avatar_initial.clone()
@@ -129,18 +161,28 @@ impl ActivityItemProps {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
+/// Configuration for rendering activity feed markup.
 pub struct ActivityFeedProps {
+    /// Title used when rendering this component.
     pub title: String,
+    /// Ordered items rendered by this component.
     pub items: Vec<ActivityItemProps>,
+    /// Online count used when rendering this component.
     pub online_count: i32,
+    /// Connection status used when rendering this component.
     pub connection_status: &'static str,
+    /// Whether to display typing indicator.
     pub show_typing_indicator: bool,
+    /// Empty message used when rendering this component.
     pub empty_message: String,
+    /// Additional CSS classes merged into the rendered element's class list.
     pub class: String,
+    /// Additional named HTML attributes available to the renderer.
     pub attributes: BTreeMap<String, String>,
 }
 
 impl Default for ActivityFeedProps {
+    /// Creates the initial property values with `online_count = 0`, `show_typing_indicator = false`.
     fn default() -> Self {
         Self {
             title: String::new(),
@@ -157,47 +199,56 @@ impl Default for ActivityFeedProps {
 
 impl ActivityFeedProps {
     #[must_use]
+    /// Sets `title` and returns the updated properties.
     pub fn with_title(mut self, value: impl Into<String>) -> Self {
         self.title = value.into();
         self
     }
     #[must_use]
+    /// Sets `items` and returns the updated properties.
     pub fn with_items(mut self, value: Vec<ActivityItemProps>) -> Self {
         self.items = value;
         self
     }
     #[must_use]
+    /// Sets `online_count` and returns the updated properties.
     pub const fn with_online_count(mut self, value: i32) -> Self {
         self.online_count = value;
         self
     }
     #[must_use]
+    /// Sets `connection_status` and returns the updated properties.
     pub const fn with_connection_status(mut self, value: &'static str) -> Self {
         self.connection_status = value;
         self
     }
     #[must_use]
+    /// Sets `show_typing_indicator` and returns the updated properties.
     pub const fn with_show_typing_indicator(mut self, value: bool) -> Self {
         self.show_typing_indicator = value;
         self
     }
     #[must_use]
+    /// Sets `empty_message` and returns the updated properties.
     pub fn with_empty_message(mut self, value: impl Into<String>) -> Self {
         self.empty_message = value.into();
         self
     }
     #[must_use]
+    /// Sets `class` and returns the updated properties. Additional CSS classes merged into the rendered element's class list.
     pub fn with_class(mut self, value: impl Into<String>) -> Self {
         self.class = value.into();
         self
     }
     #[must_use]
+    /// Adds or replaces one named attribute and returns the updated properties.
     pub fn with_attribute(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
         self.attributes.insert(name.into(), value.into());
         self
     }
 
     #[must_use]
+    /// Computes classes from `class`.
     pub fn build_classes(&self) -> String {
         shared::build_classes(&[
             "flex flex-col rounded-xl border border-border",
@@ -206,11 +257,13 @@ impl ActivityFeedProps {
     }
 
     #[must_use]
+    /// Builds attributes from component configuration and supplied attribute values.
     pub fn build_attributes(&self) -> BTreeMap<String, String> {
         self.attributes.clone()
     }
 
     #[must_use]
+    /// Returns connection status text for the current component configuration.
     pub fn get_connection_status_text(&self) -> &'static str {
         match self.connection_status {
             CONNECTED => "Connected",
@@ -222,6 +275,7 @@ impl ActivityFeedProps {
 }
 
 #[must_use]
+/// Format online count for the component's rendered output.
 pub fn formatOnlineCount(count: i32) -> String {
     if count == 1 {
         "1 online".to_string()
@@ -231,6 +285,7 @@ pub fn formatOnlineCount(count: i32) -> String {
 }
 
 #[must_use]
+/// Computes feed title for the component's markup or client-side bindings.
 pub fn feedTitle(props: &ActivityFeedProps) -> String {
     if props.title.is_empty() {
         "Activity".to_string()
@@ -240,6 +295,7 @@ pub fn feedTitle(props: &ActivityFeedProps) -> String {
 }
 
 #[must_use]
+/// Computes feed empty message for the component's markup or client-side bindings.
 pub fn feedEmptyMessage(props: &ActivityFeedProps) -> String {
     if props.empty_message.is_empty() {
         "Waiting for activity".to_string()
@@ -248,11 +304,13 @@ pub fn feedEmptyMessage(props: &ActivityFeedProps) -> String {
     }
 }
 
+/// Computes attr for the component's markup or client-side bindings.
 fn attr<'a>(attrs: &'a BTreeMap<String, String>, name: &str) -> Option<&'a str> {
     shared::attr_value(attrs, name)
 }
 
 #[must_use]
+/// Renders activity item markup. Emits client-side event bindings for its controls.
 pub fn ActivityItem(props: &ActivityItemProps) -> Markup {
     let attrs = props.build_attributes();
     if props.href.is_empty() {
@@ -282,6 +340,7 @@ pub fn ActivityItem(props: &ActivityItemProps) -> Markup {
 }
 
 #[must_use]
+/// Computes activity item content for the component's markup or client-side bindings.
 pub fn activityItemContent(props: &ActivityItemProps) -> Markup {
     html! {
         @if !props.icon.is_empty() {
@@ -313,7 +372,12 @@ pub fn activityItemContent(props: &ActivityItemProps) -> Markup {
 }
 
 #[must_use]
-pub fn ActivityFeed(props: &ActivityFeedProps, children: Markup) -> Markup {
+/// Renders activity feed markup. Emits client-side event bindings for its controls.
+pub fn ActivityFeed(
+    props: &ActivityFeedProps,
+    children: impl std::borrow::Borrow<Markup>,
+) -> Markup {
+    let children = children.borrow();
     let attrs = props.build_attributes();
     html! {
         div
@@ -365,6 +429,7 @@ pub fn ActivityFeed(props: &ActivityFeedProps, children: Markup) -> Markup {
 }
 
 #[must_use]
+/// Renders simple activity feed markup.
 pub fn SimpleActivityFeed(title: &str, items: Vec<ActivityItemProps>, class: &str) -> Markup {
     ActivityFeed(
         &ActivityFeedProps::default()
@@ -376,10 +441,12 @@ pub fn SimpleActivityFeed(title: &str, items: Vec<ActivityItemProps>, class: &st
 }
 
 #[cfg(test)]
+/// Rendering and property contract checks for this module.
 mod tests {
     use super::*;
 
     #[test]
+    /// Verifies item helpers cover defaults classes attrs and avatar initials.
     fn item_helpers_cover_defaults_classes_attrs_and_avatar_initials() {
         let props = ActivityItemProps::default();
         assert_eq!(props.get_avatar_initial(), "?");
@@ -415,6 +482,7 @@ mod tests {
     }
 
     #[test]
+    /// Verifies feed helpers cover status counts titles and attrs.
     fn feed_helpers_cover_status_counts_titles_and_attrs() {
         assert_eq!(formatOnlineCount(1), "1 online");
         assert_eq!(formatOnlineCount(3), "3 online");
@@ -462,6 +530,7 @@ mod tests {
     }
 
     #[test]
+    /// Verifies activity items render link plain avatar icon target and escape content.
     fn activity_items_render_link_plain_avatar_icon_target_and_escape_content() {
         let linked = ActivityItemProps::default()
             .with_id("a1")
@@ -497,6 +566,7 @@ mod tests {
     }
 
     #[test]
+    /// Verifies activity feed renders items empty state typing status and children.
     fn activity_feed_renders_items_empty_state_typing_status_and_children() {
         let item = ActivityItemProps::default()
             .with_username("Alice")

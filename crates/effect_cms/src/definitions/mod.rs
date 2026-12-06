@@ -55,13 +55,23 @@
 //! owner: they hold the declarations and the mechanics, while this module is the
 //! owner's deliberate public surface.
 
+/// Definition builders and the owner's management-route normalization.
 mod builders;
+/// Checked declaration payload demand before startup normalization.
 mod demand;
+/// The resource definition model: route sets, display, filters, list, form,
+/// detail, dashboard, SEO, sitemap and the aggregate definition.
 mod model;
+/// The concrete resource definition registry.
 mod registry;
+/// Relation declaration validation, in exact precedence.
 mod relation_validation;
+/// Relation declarations and their checked descriptor.
 mod relations;
+/// Shared collection handles that preserve the definition data-sharing contract.
 mod sharing;
+/// Resource-definition vocabulary: kinds, modes, actions, route slots, filter
+/// keys, section and field keys.
 mod vocabulary;
 
 pub use self::model::{
@@ -145,6 +155,10 @@ pub trait Registry {
 
     /// Visit a definition for read-only work. A consumer implementation may
     /// serve this from its own snapshot by overriding the compatibility default.
+    ///
+    /// # Errors
+    ///
+    /// Propagates a missing resource kind from the registry before invoking the visitor.
     fn visit_definition(
         &self,
         kind: &ResourceKind,
@@ -168,6 +182,10 @@ pub trait Registry {
     /// Visit definitions directly from retained storage for a selected prepared
     /// consumer. A registry that cannot borrow its definitions returns a typed
     /// refusal before invoking the visitor.
+    ///
+    /// # Errors
+    ///
+    /// Returns the registry's prepared-visit refusal; the default rejects this unsupported contract.
     fn visit_prepared_definitions(
         &self,
         _visit: &mut dyn FnMut(&ResourceDefinition) -> std::ops::ControlFlow<()>,
@@ -179,7 +197,7 @@ pub trait Registry {
 /// Compile-time witness that the concrete registry supplies the owner's lookup
 /// contract.
 const _: fn() = || {
-    fn assert_registry<T: Registry>() {}
+    const fn assert_registry<T: Registry>() {}
     assert_registry::<DefinitionRegistry>();
 };
 

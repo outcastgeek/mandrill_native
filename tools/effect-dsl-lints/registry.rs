@@ -14,6 +14,7 @@ pub fn facade(name: &str) -> bool {
             | "effect_cms"
     )
 }
+/// Trusted procedural macro export identities used to recognize reviewed generated spans.
 pub const MACROS: &[&str] = &[
     "memory",
     "memory_lease",
@@ -136,6 +137,7 @@ pub const MACROS: &[&str] = &[
 
 /// Public lowerings shared by the Effect block, callback and ownership macros.
 const EFFECT: &[&str] = &[
+    "construction_refused_from_pool",
     "new",
     "succeed",
     "fail",
@@ -144,7 +146,36 @@ const EFFECT: &[&str] = &[
     "from_result_once",
     "die",
     "sync",
+    "sync_with_storage",
+    "map_with_storage",
+    "flat_map_with_storage",
+    "try_sync_with_storage",
+    "try_sync_once_with_storage",
+    "sync_once_with_storage",
+    "service_with_storage",
+    "from_result_with_storage",
+    "from_result_once_with_storage",
+    "from_option_with_storage",
+    "from_option_once_with_storage",
+    "map_error_with_storage",
+    "catch_all_with_storage",
+    "either_with_storage",
+    "sandbox_with_storage",
+    "sleep_with_storage",
+    "clock_now",
+    "scoped_future_with_storage",
+    "fail_with_storage",
+    "die_with_storage",
+    "from_exit_once_with_storage",
+    "try_future_with_storage",
+    "from_future_with_storage",
+    "try_future_once_with_storage",
+    "from_future_once_with_storage",
+    "try_future_with_env_with_storage",
+    "from_future_with_env_with_storage",
+    "from_exit_future_with_context_with_storage",
     "sync_once",
+    "sync_exit_once",
     "try_sync",
     "try_sync_once",
     "from_future",
@@ -160,6 +191,7 @@ const EFFECT: &[&str] = &[
     "cpu_once_with_context",
     "try_cpu",
     "try_cpu_once",
+    "try_cpu_once_with_storage",
     "try_cpu_with_context",
     "blocking",
     "blocking_once",
@@ -167,6 +199,8 @@ const EFFECT: &[&str] = &[
     "blocking_once_with_context",
     "try_blocking",
     "try_blocking_once",
+    "try_blocking_with_storage",
+    "try_blocking_once_with_storage",
     "try_blocking_with_context",
     "from_exit_future",
     "from_exit_future_with_env",
@@ -193,11 +227,16 @@ const EFFECT: &[&str] = &[
     "provide",
     "race",
     "uninterruptible",
+    "uninterruptible_with_storage",
     "on_interrupt",
     "retry",
+    "retry_with_storage",
     "repeat",
+    "repeat_with_storage",
     "with_span",
+    "with_span_with_storage",
     "annotate",
+    "annotate_with_storage",
     "ensuring",
     "ensuring_with",
     "zip",
@@ -207,6 +246,7 @@ const EFFECT: &[&str] = &[
 /// Each row names the defining native owner and its macro-provided entry points.
 /// Receiver resolution handles renamed imports, re-exports and inherent UFCS.
 const OWNERS: &[(&str, &[&str])] = &[
+    ("EffectConstruction", &["from_environment", "from_pool", "retain_effect"]),
     ("Workflow", &["new", "from_exit"]),
     (
         "Transaction",
@@ -248,6 +288,7 @@ const OWNERS: &[(&str, &[&str])] = &[
             "new",
             "from_body",
             "from_pull",
+            "from_pull_future_with_storage",
             "from_iterable",
             "from_async_iterable",
             "from_async_iterable_effect",
@@ -259,11 +300,11 @@ const OWNERS: &[(&str, &[&str])] = &[
     ),
     ("Sink", &["for_each", "fold"]),
     ("PreparedStream", &["new", "from_iterable", "map", "rechunk", "collect", "fold"]),
-    ("ResourceBinding", &["new", "use_with"]),
+    ("ResourceBinding", &["new", "from_future_with_storage", "admit_scoped", "admit_scoped_in_context", "admit_in_prepared_context", "use_with", "use_with_storage"]),
     ("Release", &["from_effect", "sync", "try_sync", "new"]),
     (
         "Scope",
-        &["scoped", "acquire", "add_release", "add_finalizer"],
+        &["scoped", "from_prepared", "acquire", "acquire_future", "add_release", "add_release_factory", "add_finalizer"],
     ),
     (
         "Layer",
@@ -283,6 +324,7 @@ const OWNERS: &[(&str, &[&str])] = &[
     ("ConstructedGraphPlan", &["prepare"]),
     ("ConstructedGraph", &["admit", "admit_with_prepared_trace"]),
     ("PreparedGraph", &["admit", "admit_with_prepared_trace"]),
+    ("PreparedScopedExecution", &["try_new"]),
     ("PreparedScopePool", &["prepare", "scoped", "try_scoped", "admit_scoped"]),
     ("PreparedResourceBinding", &["acquire_scoped", "admit_acquire_scoped"]),
     ("PreparedFutureResourceBinding", &["acquire_scoped", "admit_acquire_scoped"]),
@@ -293,7 +335,7 @@ const OWNERS: &[(&str, &[&str])] = &[
     ("PreparedReleasePlan", &["new"]),
     ("Semaphore", &["acquire"]),
     ("PartitionedSemaphore", &["acquire", "acquire_with"]),
-    ("Schedule", &["unfold"]),
+    ("Schedule", &["unfold", "unfold_with_storage", "policy_in"]),
     ("AtomicRef", &["modify", "modify_in_place", "update"]),
     ("PreparedAtomicRef", &["modify_now", "modify_in_place_now", "update_now"]),
     ("PreparedSynchronizedRef", &["admit_write"]),
@@ -314,8 +356,8 @@ const OWNERS: &[(&str, &[&str])] = &[
     ),
     ("ServiceOperation", &["new", "try_sync", "try_future"]),
     ("ServiceResource", &["new"]),
-    ("ServiceBody", &["from_body"]),
-    ("Cache", &["make_with_options", "make_with_shared_key", "make_with_prepared_index", "make_prepared", "make_prepared_with_refusals", "make_prepared_independent"]),
+    ("ServiceBody", &["from_body", "select"]),
+    ("Cache", &["make_with_options", "make_with_shared_key", "make_with_storage", "make_borrowed_with_storage", "make_with_prepared_index", "make_prepared", "make_prepared_with_refusals", "make_prepared_independent"]),
     ("DependencyCache", &["make", "make_with_shared_key", "make_with_prepared_index"]),
     ("PreparedDependencyCache", &["make", "make_prepared", "make_prepared_with_refusals", "make_prepared_independent"]),
     ("HydrationSet", &["new", "insert"]),
@@ -343,7 +385,7 @@ const OWNERS: &[(&str, &[&str])] = &[
         &["from_handler", "new", "register", "with_schema"],
     ),
     ("RpcServerMiddleware", &["wrap"]),
-    ("RpcServiceMiddleware", &["new", "from_body"]),
+    ("RpcServiceMiddleware", &["new", "from_body", "serve_stream"]),
     ("RpcStreamMiddleware", &["wrap", "serve_stream"]),
     ("EventDefinition", &["new"]),
     ("AggregateEvent", &["new"]),
@@ -361,9 +403,9 @@ const OWNERS: &[(&str, &[&str])] = &[
     ),
     ("Projection", &["new"]),
     ("ProjectionCases", &["register", "new", "case", "finish"]),
-    ("Atom", &["new"]),
-    ("AtomRef", &["new"]),
-    ("ReactiveQuery", &["new"]),
+    ("Atom", &["new", "new_with_memory"]),
+    ("AtomRef", &["new", "new_with_memory"]),
+    ("ReactiveQuery", &["new", "new_with_memory"]),
     ("EffectStreamSource", &["new"]),
     ("EntityDefinition", &["new", "from_definition"]),
     (
@@ -467,7 +509,7 @@ const OWNERS: &[(&str, &[&str])] = &[
         ],
     ),
     ("MutationBuilder", &["new", "value", "update", "insert"]),
-    ("RowDecoder", &["from_program", "pure", "pure_with_env"]),
+    ("RowDecoder", &["from_program", "pure", "pure_with_env", "pure_in", "pure_with_env_in"]),
     ("PreparedEndpointPlan", &["from_graph"]),
     ("PreparedInputEndpointPlan", &["from_graph"]),
     (
@@ -826,6 +868,7 @@ fn native_owner(krate: &str, owner: &str) -> bool {
     let owners: &[&str] = match krate {
         "effect" => &[
             "program::Effect",
+            "program::EffectConstruction",
             "internal::workflow::Workflow",
             "internal::scoped_body::ScopedBody",
             "workflow::workflow_types::WorkflowDefinition",
@@ -856,6 +899,7 @@ fn native_owner(krate: &str, owner: &str) -> bool {
             "internal::runtime::prepared::graph::run::ConstructedGraphPlan",
             "internal::runtime::prepared::graph::run::ConstructedGraph",
             "internal::runtime::prepared::graph::scope_binding::ScopePermit",
+            "native_context::PreparedScopedExecution",
             "scope::prepared::pool::PreparedScopePool",
             "scope::prepared::resource::PreparedResourceBinding",
             "scope::prepared::resource::future::PreparedFutureResourceBinding",
@@ -997,6 +1041,7 @@ fn native_owner(krate: &str, owner: &str) -> bool {
     owners.contains(&owner.trim_prefix(&prefix))
 }
 
+/// Check a resolved native owner and method against the reviewed implementation-entry registry.
 pub fn implementation_entry(krate: &str, owner: &str, name: &str) -> bool {
     if !native_owner(krate, owner) {
         return false;
@@ -1016,31 +1061,45 @@ pub fn implementation_entry(krate: &str, owner: &str, name: &str) -> bool {
 /// Name the public DSL form for a resolved lowering, retaining useful mode hints.
 pub fn intended_dsl(owner: Option<&str>, method: &str) -> String {
     let owner = owner.and_then(|owner| owner.rsplit("::").next());
+    if owner == Some("PreparedScopedExecution") && method == "try_new" {
+        return "effect_scope! { prepare_execution; ... }".into();
+    }
+    if owner == Some("EffectConstruction") && method == "retain_effect" {
+        return "effect! { retain_construction; ... }".into();
+    }
+    if owner == Some("EffectConstruction") && matches!(method, "from_environment" | "from_pool") {
+        return "effect! { construction; ... }".into();
+    }
     if owner == Some("Effect") {
         let form = match method {
-            "fail" | "fail_with" => "effect_fail",
-            "from_result" | "from_result_once" => "effect_from_result",
-            "sync" | "sync_once" => "effect_sync",
-            "try_sync" | "try_sync_once" => "effect_try_sync",
+            "fail" | "fail_with" | "fail_with_storage" => "effect_fail",
+            "die" | "die_with_storage" => "effect_die",
+            "from_result" | "from_result_once" | "from_result_with_storage" | "from_result_once_with_storage" => "effect_from_result",
+            "sync" | "sync_once" | "sync_exit_once" | "sync_with_storage" | "sync_once_with_storage" => "effect_sync",
+            "try_sync" | "try_sync_once" | "try_sync_with_storage" | "try_sync_once_with_storage" => "effect_try_sync",
             "from_future"
             | "from_prepared_future"
+            | "from_future_with_storage"
+            | "from_future_once_with_storage"
             | "from_future_once"
             | "from_future_with_env"
+            | "from_future_with_env_with_storage"
+            | "from_exit_future_with_context_with_storage"
             | "from_exit_future_with_context"
             | "from_prepared_exit_future_with_context" => "effect_future",
-            "try_future" | "try_future_once" | "try_future_with_env" => "effect_try_future",
-            "map" => "effect_map",
-            "map_error" => "effect_map_error",
+            "try_future" | "try_future_with_storage" | "try_future_once_with_storage" | "try_future_once" | "try_future_with_env" | "try_future_with_env_with_storage" => "effect_try_future",
+            "map" | "map_with_storage" => "effect_map",
+            "map_error" | "map_error_with_storage" => "effect_map_error",
             "provide_some" | "provide_some_arc" => "effect_provide_some",
             "provide" => "effect_provided",
-            "sandbox" => "effect_sandbox",
-            "catch_all" => "effect_recover",
+            "sandbox" | "sandbox_with_storage" => "effect_sandbox",
+            "catch_all" | "catch_all_with_storage" => "effect_recover",
             "timeout" => "effect_timeout",
             "race" => "effect_race",
-            "retry" => "effect_retry",
-            "repeat" => "effect_repeat",
-            "service" => "service",
-            "with_span" | "annotate" => "span",
+            "retry" | "retry_with_storage" => "effect_retry",
+            "repeat" | "repeat_with_storage" => "effect_repeat",
+            "service" | "service_with_storage" => "service",
+            "with_span" | "with_span_with_storage" | "annotate" | "annotate_with_storage" => "span",
             "ensuring" | "ensuring_with" => "effect_resource",
             _ => "effect",
         };
@@ -1057,8 +1116,8 @@ pub fn intended_dsl(owner: Option<&str>, method: &str) -> String {
         }
         Some("Scope") => {
             return match method {
-                "acquire" => "effect_scope_acquire!",
-                "add_release" | "add_finalizer" => "effect_finalizer!",
+                "acquire" | "acquire_future" => "effect_scope_acquire!",
+                "add_release" | "add_release_factory" | "add_finalizer" => "effect_finalizer!",
                 _ => "effect_scope!",
             }
             .into();
@@ -1236,7 +1295,7 @@ pub const MACRO_OWNERS: &[(&str, &[&str])] = &[
     ("memory_vec", &["RegionAllocator"]),
     ("memory_write", &["Text", "SlotLease"]),
     ("effect_drop_guard", &["DropGuard"]),
-    ("effect", &["Effect", "Workflow", "@workflow"]),
+    ("effect", &["Effect", "EffectConstruction", "Workflow", "@workflow"]),
     ("schema", &["RecordBuilder", "NativeRecordBuilder", "PreparedRecordBuilder", "PreparedEffectRecordBuilder", "PreparedGenericRecordBacking", "PreparedTaggedEnumBuilder", "PureCodec", "PreparedJsonArrayCodec", "PreparedJsonMapCodec", "PreparedSequenceCodec", "PreparedObjectCodec", "PreparedBinaryCodec"]),
     ("schema_enum", &["TaggedEnumBuilder", "PureCodec"]),
     ("persistable", &["Persistable"]),
@@ -1248,6 +1307,7 @@ pub const MACRO_OWNERS: &[(&str, &[&str])] = &[
         "workflow",
         &[
             "Durable",
+            "DurableChild",
             "TypedWorkflowDefinition",
             "WorkflowDefinition",
             "WorkflowCompensation",
@@ -1278,7 +1338,7 @@ pub const MACRO_OWNERS: &[(&str, &[&str])] = &[
         "rpc_middleware",
         &["RpcServerMiddleware", "RpcServiceMiddleware"],
     ),
-    ("rpc_stream_middleware", &["RpcStreamMiddleware"]),
+    ("rpc_stream_middleware", &["RpcStreamMiddleware", "RpcServiceMiddleware"]),
     ("entity", &["EntityDefinition", "EntityDispatcher"]),
     ("reactive_source", &["AtomRef"]),
     ("reactive_derived", &["Atom", "AtomProgram"]),
@@ -1399,6 +1459,7 @@ pub const MACRO_OWNERS: &[(&str, &[&str])] = &[
             "Scope",
             "PreparedScope",
             "PreparedScopeOwner",
+            "PreparedScopedExecution",
             "PreparedScopePool",
             "PreparedCheckpoint",
         ],

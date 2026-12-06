@@ -1,3 +1,8 @@
+//! Connection targets, provider configuration, and redacted option diagnostics.
+//!
+//! Shared in-memory options retain lazy native database state; local file and
+//! remote sync settings are validated before reaching their respective builders.
+
 use std::{
     path::{Path, PathBuf},
     str::FromStr,
@@ -17,50 +22,81 @@ use url::Url;
 
 use crate::{connection::TursoConnection, driver::TursoDriver};
 
+/// Default maximum retained native statements per connection.
 const DEFAULT_STATEMENT_CACHE_CAPACITY: usize = 100;
+/// Default native busy-wait timeout applied before configured PRAGMAs.
 const DEFAULT_BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// Process-local sequence distinguishing independently created logical memory targets.
 static IN_MEMORY_DB_SEQ: AtomicUsize = AtomicUsize::new(0);
 
 /// Target database location for Turso connections
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum TursoDatabaseTarget {
-    Memory { name: Arc<str> },
-    File(PathBuf),
+    /// Named logical in-memory target; shared options retain its lazy native database state.
+    Memory {
+        /// Logical identity shared by cloned options for this in-memory target.
+        name: Arc<str>,
+    },
+    /// Local file target whose creation behavior is controlled by connection options.
+    File(
+        /// Local path passed to the native database builder.
+        PathBuf,
+    ),
 }
 
 /// Local database encryption settings
 #[derive(Clone, Eq, PartialEq)]
 pub struct TursoEncryptionOptions {
+    /// Local encryption cipher name passed to native initialization.
     cipher: String,
+    /// Secret local encryption key omitted from formatted option diagnostics.
     hexkey: String,
 }
 
 /// Remote sync connection settings
 #[derive(Clone)]
 pub struct TursoSyncOptions {
+    /// Remote sync endpoint, redacted in diagnostic formatting.
     remote_url: String,
+    /// Optional static remote authentication token omitted from diagnostics.
     auth_token: Option<String>,
     #[cfg(feature = "sync")]
+    /// Retained native token-refresh callback for remote authentication.
     auth_token_fn: Option<turso::sync::AuthTokenFn>,
+    /// Optional remote sync client identity.
     client_name: Option<String>,
+    /// Optional timeout for native sync long polling.
     long_poll_timeout: Option<Duration>,
+    /// Whether an empty local replica should bootstrap from the remote.
     bootstrap_if_empty: bool,
     #[cfg(feature = "sync")]
+    /// Optional native partial-sync selection and experimental settings.
     partial_sync_options: Option<turso::sync::PartialSyncOpts>,
     #[cfg(feature = "sync")]
+    /// Secret remote encryption configuration excluded from diagnostic formatting.
     remote_encryption: Option<TursoRemoteEncryption>,
+    /// Explicit logical MVCC pull override, or the native default when absent.
     logical_mvcc_pull: Option<bool>,
 }
 
 #[cfg(feature = "sync")]
 #[derive(Clone)]
-pub(crate) enum TursoRemoteEncryption {
+/// Remote encryption credentials passed to the native sync builder.
+/// Secret strings are excluded from the containing sync options' Debug output.
+pub enum TursoRemoteEncryption {
+    /// Remote key paired with an explicitly selected native encryption cipher.
     KeyAndCipher {
+        /// Secret encryption key passed only to native configuration and redaction.
         key: String,
+        /// Explicit remote encryption cipher selected for the key.
         cipher: turso::sync::RemoteEncryptionCipher,
     },
-    Key(String),
+    /// Remote key using the native builder's cipher selection.
+    Key(
+        /// Secret key supplied to the remote builder.
+        String,
+    ),
 }
 
 impl std::fmt::Debug for TursoEncryptionOptions {
@@ -103,6 +139,7 @@ impl std::fmt::Debug for TursoSyncOptions {
 
 #[cfg(feature = "sync")]
 impl TursoRemoteEncryption {
+    /// Borrow the encryption key for secret redaction regardless of cipher selection.
     pub(crate) fn key(&self) -> &str {
         match self {
             Self::KeyAndCipher { key, .. } | Self::Key(key) => key,
@@ -110,6 +147,7 @@ impl TursoRemoteEncryption {
     }
 }
 
+/// Remove userinfo and query contents from URL diagnostics; malformed URLs are fully redacted.
 fn redacted_remote_url(value: &str) -> String {
     let Ok(mut url) = Url::parse(value) else {
         return "<redacted-url>".to_owned();
@@ -127,6 +165,7 @@ fn redacted_remote_url(value: &str) -> String {
     url.to_string()
 }
 
+/// Detect URL userinfo or query data that cannot safely be displayed as a plain endpoint.
 fn remote_url_has_credentials(value: &str) -> bool {
     Url::parse(value).is_ok_and(|url| {
         !url.username().is_empty() || url.password().is_some() || url.query().is_some()
@@ -135,10 +174,17 @@ fn remote_url_has_credentials(value: &str) -> bool {
 
 /// Custom Turso IO backend
 #[derive(Clone)]
-pub struct TursoIo(Arc<dyn turso::core::IO>);
+pub struct TursoIo(
+    /// The custom native I/O backend retained across option clones.
+    Arc<dyn turso::core::IO>,
+);
 
 #[derive(Clone)]
-pub(crate) struct TursoNativeDatabase(turso::Database);
+/// Retained preconfigured native local database used instead of constructing a new one.
+pub struct TursoNativeDatabase(
+    /// The supplied native database reused for new connections.
+    turso::Database,
+);
 
 impl std::fmt::Debug for TursoNativeDatabase {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -148,7 +194,11 @@ impl std::fmt::Debug for TursoNativeDatabase {
 
 #[cfg(feature = "sync")]
 #[derive(Clone)]
-pub(crate) struct TursoNativeSyncDatabase(turso::sync::Database);
+/// Retained preconfigured sync database supplying both native connections and sync ownership.
+pub struct TursoNativeSyncDatabase(
+    /// The supplied native sync database shared by connections and sync operations.
+    turso::sync::Database,
+);
 
 #[cfg(feature = "sync")]
 impl std::fmt::Debug for TursoNativeSyncDatabase {
@@ -179,64 +229,128 @@ impl std::fmt::Debug for TursoIo {
 /// Experimental Turso builder features
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum TursoExperimentalFeature {
+    /// Enable native ATTACH support on the database builder.
     Attach,
+    /// Enable native custom type and domain support.
     CustomTypes,
+    /// Enable native generated column support.
     GeneratedColumns,
+    /// Enable experimental native index methods.
     IndexMethod,
+    /// Enable native materialized view support.
     MaterializedViews,
+    /// Enable native multiprocess WAL support.
     MultiprocessWal,
+    /// Enable the local builder's experimental MVCC passive checkpoint mode.
     MvccPassiveCheckpoint,
+    /// Enable experimental native VACUUM support.
     Vacuum,
+    /// Enable native WITHOUT ROWID table support.
     WithoutRowid,
 }
 
 /// Enabled experimental Turso builder features
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Copy, Default, Eq, PartialEq)]
 pub struct TursoExperimentalFeatures {
-    attach: bool,
-    custom_types: bool,
-    generated_columns: bool,
-    index_method: bool,
-    materialized_views: bool,
-    multiprocess_wal: bool,
-    mvcc_passive_checkpoint: bool,
-    vacuum: bool,
-    without_rowid: bool,
+    /// Bit set of explicitly enabled experimental native features.
+    mask: u16,
+}
+
+impl std::fmt::Debug for TursoExperimentalFeatures {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TursoExperimentalFeatures")
+            .field("attach", &self.is_enabled(TursoExperimentalFeature::Attach))
+            .field(
+                "custom_types",
+                &self.is_enabled(TursoExperimentalFeature::CustomTypes),
+            )
+            .field(
+                "generated_columns",
+                &self.is_enabled(TursoExperimentalFeature::GeneratedColumns),
+            )
+            .field(
+                "index_method",
+                &self.is_enabled(TursoExperimentalFeature::IndexMethod),
+            )
+            .field(
+                "materialized_views",
+                &self.is_enabled(TursoExperimentalFeature::MaterializedViews),
+            )
+            .field(
+                "multiprocess_wal",
+                &self.is_enabled(TursoExperimentalFeature::MultiprocessWal),
+            )
+            .field(
+                "mvcc_passive_checkpoint",
+                &self.is_enabled(TursoExperimentalFeature::MvccPassiveCheckpoint),
+            )
+            .field("vacuum", &self.is_enabled(TursoExperimentalFeature::Vacuum))
+            .field(
+                "without_rowid",
+                &self.is_enabled(TursoExperimentalFeature::WithoutRowid),
+            )
+            .finish()
+    }
 }
 
 /// Typed connection options for Turso databases
 #[derive(Clone, Debug)]
-pub struct TursoConnectOptions(Arc<TursoConnectOptionsInner>);
+pub struct TursoConnectOptions(
+    /// The copy-on-write shared configuration for future connections.
+    Arc<TursoConnectOptionsInner>,
+);
 
 #[derive(Clone, Debug)]
+/// Copy-on-write connection configuration, including retained native and shared-memory database owners.
 struct TursoConnectOptionsInner {
+    /// Local file or logical in-memory database selected by these options.
     target: TursoDatabaseTarget,
+    /// Exclusive read-only, existing read/write, or create-if-missing policy.
     open_mode: TursoOpenMode,
+    /// Shared/private cache policy controlling memory database reuse.
     cache_mode: TursoCacheMode,
+    /// Requested immutable mode validated against native builder support.
     immutable: bool,
+    /// Native lock contention timeout applied before configured PRAGMAs.
     busy_timeout: Duration,
+    /// Maximum prepared statements retained by each adapter connection.
     statement_cache_capacity: usize,
+    /// Optional named native IO implementation.
     vfs: Option<String>,
+    /// Retained caller-supplied native IO implementation.
     custom_io: Option<TursoIo>,
+    /// Local cipher/key configuration passed to the native database builder.
     encryption: Option<TursoEncryptionOptions>,
+    /// Optional remote sync configuration selecting the synchronized builder.
     sync: Option<TursoSyncOptions>,
+    /// Explicit native builder feature flags.
     experimental_features: TursoExperimentalFeatures,
+    /// Ordered connection-local PRAGMA overrides, with absent values skipped.
     pragmas: Vec<(String, Option<String>)>,
+    /// `SQLx` query logging and slow-statement thresholds.
     log_settings: LogSettings,
-    memory_state: Arc<TursoMemoryState>,
+    /// Shared lazy native database state for this logical in-memory target.
+    memory_state: Option<Arc<TursoMemoryState>>,
+    /// Optional preconfigured local native database retained instead of rebuilt.
     native_database: Option<TursoNativeDatabase>,
     #[cfg(feature = "sync")]
+    /// Optional preconfigured synchronized native database retained instead of rebuilt.
     native_sync_database: Option<TursoNativeSyncDatabase>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+/// Mutually exclusive read-only, existing read/write, and create-if-missing open policies.
 enum TursoOpenMode {
+    /// Open an existing writable database.
     ReadWrite,
+    /// Open a writable database and create it if absent.
     CreateIfMissing,
+    /// Open an existing database without write access.
     ReadOnly,
 }
 
 impl TursoOpenMode {
+    /// Toggle read-only mode while preserving an existing creation policy when read-only is disabled.
     fn from_read_only(read_only: bool, current: Self) -> Self {
         if read_only {
             return Self::ReadOnly;
@@ -249,6 +363,7 @@ impl TursoOpenMode {
         current
     }
 
+    /// Toggle file creation while preserving another active open policy when creation is disabled.
     fn from_create_if_missing(create_if_missing: bool, current: Self) -> Self {
         if create_if_missing {
             return Self::CreateIfMissing;
@@ -261,15 +376,18 @@ impl TursoOpenMode {
         current
     }
 
+    /// Observe whether the selected open mode permits reads only.
     fn is_read_only(self) -> bool {
         self == Self::ReadOnly
     }
 
+    /// Observe whether the selected open mode creates missing database files.
     fn create_if_missing(self) -> bool {
         self == Self::CreateIfMissing
     }
 
-    fn url_mode(self, target: &TursoDatabaseTarget) -> &'static str {
+    /// Render the selected open mode as its `SQLite`-compatible URL query value.
+    const fn url_mode(self, target: &TursoDatabaseTarget) -> &'static str {
         if matches!(target, TursoDatabaseTarget::Memory { .. }) {
             return "memory";
         }
@@ -283,13 +401,17 @@ impl TursoOpenMode {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+/// Shared versus private cache selection retained in typed connection options.
 enum TursoCacheMode {
+    /// Use a private cache for the connection options.
     Private,
+    /// Share cache state where the native database mode supports it.
     Shared,
 }
 
 impl TursoCacheMode {
-    fn from_shared(shared_cache: bool) -> Self {
+    /// Convert the public shared-cache flag into the internal mutually exclusive cache policy.
+    const fn from_shared(shared_cache: bool) -> Self {
         if shared_cache {
             Self::Shared
         } else {
@@ -297,11 +419,13 @@ impl TursoCacheMode {
         }
     }
 
+    /// Observe whether cloned memory options reuse the same native database state.
     fn is_shared(self) -> bool {
         self == Self::Shared
     }
 
-    fn url_value(self) -> &'static str {
+    /// Render the cache policy as its URL query value.
+    const fn url_value(self) -> &'static str {
         match self {
             Self::Private => "private",
             Self::Shared => "shared",
@@ -310,11 +434,14 @@ impl TursoCacheMode {
 }
 
 #[derive(Debug)]
-pub(crate) struct TursoMemoryState {
+/// Shared lazy database initialization state for options that select shared in-memory storage.
+pub struct TursoMemoryState {
+    /// Mutex-protected lazy native database retained by shared memory options.
     pub(crate) database: tokio::sync::Mutex<Option<turso::Database>>,
 }
 
 impl TursoMemoryState {
+    /// Create the shared in-memory state before any native database has been opened.
     fn new() -> Self {
         Self {
             database: tokio::sync::Mutex::new(None),
@@ -323,14 +450,14 @@ impl TursoMemoryState {
 }
 
 impl TursoConnectOptions {
-    /// Creates options with SQLx SQLite-compatible defaults
+    /// Creates options with `SQLx` `SQLite`-compatible defaults
     #[must_use]
     pub fn new() -> Self {
         Self::default()
     }
 
     /// Uses an already configured native Turso database as the source for all
-    /// connections created from these options, including SQLx pool connections.
+    /// connections created from these options, including `SQLx` pool connections.
     #[must_use]
     pub fn from_native_database(database: turso::Database) -> Self {
         let mut options = Self::default();
@@ -400,7 +527,7 @@ impl TursoConnectOptions {
         self.0.busy_timeout
     }
 
-    /// Returns the SQLx-facing statement cache capacity
+    /// Returns the `SQLx`-facing statement cache capacity
     #[must_use]
     pub fn get_statement_cache_capacity(&self) -> usize {
         self.0.statement_cache_capacity
@@ -453,36 +580,37 @@ impl TursoConnectOptions {
         &self.0.pragmas
     }
 
-    /// Returns SQLx statement logging settings
+    /// Returns `SQLx` statement logging settings
     #[must_use]
     pub fn log_settings(&self) -> &LogSettings {
         &self.0.log_settings
     }
 
-    pub(crate) fn secret_values(&self) -> Vec<&str> {
-        let mut secrets = Vec::new();
-        if let Some(encryption) = &self.0.encryption {
-            secrets.push(encryption.hexkey());
-        }
-        if let Some(sync) = &self.0.sync {
-            if let Some(auth_token) = sync.auth_token() {
-                secrets.push(auth_token);
-            }
-            if remote_url_has_credentials(sync.remote_url()) {
-                secrets.push(sync.remote_url());
-            }
+    /// Enumerate configured secret strings that must be removed from native error messages.
+    pub(crate) fn secret_values(&self) -> impl Iterator<Item = &str> {
+        let sync = self.0.sync.as_ref();
+        [
+            self.0
+                .encryption
+                .as_ref()
+                .map(TursoEncryptionOptions::hexkey),
+            sync.and_then(TursoSyncOptions::auth_token),
+            sync.map(TursoSyncOptions::remote_url)
+                .filter(|url| remote_url_has_credentials(url)),
             #[cfg(feature = "sync")]
-            if let Some(encryption) = sync.remote_encryption() {
-                secrets.push(encryption.key());
-            }
-        }
-        secrets
+            sync.and_then(TursoSyncOptions::remote_encryption)
+                .map(TursoRemoteEncryption::key),
+        ]
+        .into_iter()
+        .flatten()
     }
 
-    pub(crate) fn memory_state(&self) -> &Arc<TursoMemoryState> {
-        &self.0.memory_state
+    /// Borrow the shared initialization state when these options select memory storage.
+    pub(crate) fn memory_state(&self) -> Option<&TursoMemoryState> {
+        self.0.memory_state.as_deref()
     }
 
+    /// Retain the preconfigured local database, if one was supplied.
     pub(crate) fn native_database(&self) -> Option<turso::Database> {
         self.0
             .native_database
@@ -491,6 +619,7 @@ impl TursoConnectOptions {
     }
 
     #[cfg(feature = "sync")]
+    /// Retain the preconfigured sync database, if one was supplied.
     pub(crate) fn native_sync_database(&self) -> Option<turso::sync::Database> {
         self.0
             .native_sync_database
@@ -499,10 +628,12 @@ impl TursoConnectOptions {
     }
 
     /// Sets the target database file
+    #[must_use]
     pub fn filename(mut self, filename: impl AsRef<Path>) -> Self {
         let inner = Arc::make_mut(&mut self.0);
         inner.target = TursoDatabaseTarget::File(filename.as_ref().to_path_buf());
         inner.cache_mode = TursoCacheMode::Private;
+        inner.memory_state = None;
         self
     }
 
@@ -514,13 +645,14 @@ impl TursoConnectOptions {
         if in_memory {
             inner.target = new_memory_target();
             inner.cache_mode = TursoCacheMode::Shared;
-            inner.memory_state = Arc::new(TursoMemoryState::new());
+            inner.memory_state = Some(Arc::new(TursoMemoryState::new()));
             return self;
         }
 
         if matches!(inner.target, TursoDatabaseTarget::Memory { .. }) {
             inner.target = TursoDatabaseTarget::File(PathBuf::from(":memory:"));
             inner.cache_mode = TursoCacheMode::Private;
+            inner.memory_state = None;
         }
 
         self
@@ -563,7 +695,7 @@ impl TursoConnectOptions {
         self
     }
 
-    /// Sets the SQLx-facing statement cache capacity
+    /// Sets the `SQLx`-facing statement cache capacity
     #[must_use]
     pub fn statement_cache_capacity(mut self, statement_cache_capacity: usize) -> Self {
         Arc::make_mut(&mut self.0).statement_cache_capacity = statement_cache_capacity;
@@ -571,6 +703,7 @@ impl TursoConnectOptions {
     }
 
     /// Sets the VFS name
+    #[must_use]
     pub fn vfs(mut self, vfs: impl Into<String>) -> Self {
         let inner = Arc::make_mut(&mut self.0);
         inner.vfs = Some(vfs.into());
@@ -579,6 +712,7 @@ impl TursoConnectOptions {
     }
 
     /// Sets a custom IO backend
+    #[must_use]
     pub fn custom_io(mut self, io: Arc<dyn turso::core::IO>) -> Self {
         let inner = Arc::make_mut(&mut self.0);
         inner.custom_io = Some(TursoIo::new(io));
@@ -645,6 +779,7 @@ impl TursoConnectOptions {
     }
 
     /// Adds or replaces a PRAGMA value while preserving default ordering
+    #[must_use]
     pub fn pragma(mut self, key: impl Into<String>, value: impl Into<Option<String>>) -> Self {
         let key = key.into();
         let value = value.into();
@@ -680,10 +815,19 @@ impl TursoConnectOptions {
 
 impl Default for TursoConnectOptions {
     fn default() -> Self {
+        Self::for_target(new_memory_target(), TursoCacheMode::Shared)
+    }
+}
+
+impl TursoConnectOptions {
+    /// Initialize options for a target and couple memory targets to their lazy shared database state.
+    fn for_target(target: TursoDatabaseTarget, cache_mode: TursoCacheMode) -> Self {
+        let memory_state = matches!(&target, TursoDatabaseTarget::Memory { .. })
+            .then(|| Arc::new(TursoMemoryState::new()));
         Self(Arc::new(TursoConnectOptionsInner {
-            target: new_memory_target(),
+            target,
             open_mode: TursoOpenMode::ReadWrite,
-            cache_mode: TursoCacheMode::Shared,
+            cache_mode,
             immutable: false,
             busy_timeout: DEFAULT_BUSY_TIMEOUT,
             statement_cache_capacity: DEFAULT_STATEMENT_CACHE_CAPACITY,
@@ -694,7 +838,7 @@ impl Default for TursoConnectOptions {
             experimental_features: TursoExperimentalFeatures::default(),
             pragmas: default_pragmas(),
             log_settings: LogSettings::default(),
-            memory_state: Arc::new(TursoMemoryState::new()),
+            memory_state,
             native_database: None,
             #[cfg(feature = "sync")]
             native_sync_database: None,
@@ -754,19 +898,19 @@ impl ConnectOptions for TursoConnectOptions {
 }
 
 impl TursoConnectOptions {
+    /// Parse a database location and apply supported URL parameters before final validation.
     fn from_db_and_params(database: &str, params: Option<&str>) -> Result<Self, Error> {
-        let mut options = Self::default();
-
-        if database.is_empty() {
-            options = options.filename("");
-        } else if database == ":memory:" {
-            options = options.in_memory(true);
+        let mut options = if database == ":memory:" {
+            Self::default()
         } else {
             let decoded = percent_decode_str(database)
                 .decode_utf8()
                 .map_err(Error::config)?;
-            options = options.filename(PathBuf::from(decoded.as_ref()));
-        }
+            Self::for_target(
+                TursoDatabaseTarget::File(PathBuf::from(decoded.as_ref())),
+                TursoCacheMode::Private,
+            )
+        };
 
         if let Some(params) = params {
             options = options.apply_query_params(params)?;
@@ -775,6 +919,7 @@ impl TursoConnectOptions {
         Ok(options)
     }
 
+    /// Apply parsed URL settings to typed options, rejecting unknown or unsupported parameters.
     fn apply_query_params(mut self, params: &str) -> Result<Self, Error> {
         let mut encryption_cipher = self
             .0
@@ -803,15 +948,10 @@ impl TursoConnectOptions {
                     }
                     _ => return Err(config_error(format!("unknown value {value:?} for `mode`"))),
                 },
-                "cache" => match &*value {
-                    "private" => {
-                        self = self.shared_cache(false);
-                    }
-                    "shared" => {
-                        self = self.shared_cache(true);
-                    }
-                    _ => return Err(config_error(format!("unknown value {value:?} for `cache`"))),
-                },
+                "cache" => {
+                    let shared = parse_shared_cache(&value)?;
+                    self = self.shared_cache(shared);
+                }
                 "immutable" => match &*value {
                     "true" | "1" => {
                         self = self.immutable(true);
@@ -881,6 +1021,16 @@ impl TursoConnectOptions {
             }
         }
 
+        self.finish_query_params(encryption_cipher, encryption_hexkey, sync)
+    }
+
+    /// Validate option combinations after every URL parameter has been applied.
+    fn finish_query_params(
+        mut self,
+        encryption_cipher: Option<String>,
+        encryption_hexkey: Option<String>,
+        sync: Option<TursoSyncOptions>,
+    ) -> Result<Self, Error> {
         match (encryption_cipher, encryption_hexkey) {
             (Some(cipher), Some(hexkey)) => {
                 self = self.encryption_options(TursoEncryptionOptions::new(cipher, hexkey)?);
@@ -906,6 +1056,7 @@ impl TursoConnectOptions {
         Ok(self)
     }
 
+    /// Render typed connection settings into a URL, preserving configuration for `SQLx` URL hooks.
     fn build_url(&self) -> Url {
         let path = match &self.0.target {
             TursoDatabaseTarget::Memory { .. } => ":memory:".to_owned(),
@@ -1031,17 +1182,18 @@ impl TursoSyncOptions {
 
     /// Returns the sync long-poll timeout
     #[must_use]
-    pub fn long_poll_timeout(&self) -> Option<Duration> {
+    pub const fn long_poll_timeout(&self) -> Option<Duration> {
         self.long_poll_timeout
     }
 
     /// Returns whether empty local databases should be bootstrapped
     #[must_use]
-    pub fn bootstrap_if_empty(&self) -> bool {
+    pub const fn bootstrap_if_empty(&self) -> bool {
         self.bootstrap_if_empty
     }
 
     /// Sets the static sync auth token
+    #[must_use]
     pub fn with_auth_token(mut self, auth_token: impl Into<String>) -> Self {
         self.auth_token = Some(auth_token.into());
         #[cfg(feature = "sync")]
@@ -1061,11 +1213,13 @@ impl TursoSyncOptions {
     }
 
     #[cfg(feature = "sync")]
+    /// Retain the native token refresh callback for sync builder initialization.
     pub(crate) fn auth_token_fn(&self) -> Option<turso::sync::AuthTokenFn> {
         self.auth_token_fn.clone()
     }
 
     /// Sets the sync client name
+    #[must_use]
     pub fn with_client_name(mut self, client_name: impl Into<String>) -> Self {
         self.client_name = Some(client_name.into());
         self
@@ -1073,14 +1227,14 @@ impl TursoSyncOptions {
 
     /// Sets the sync long-poll timeout
     #[must_use]
-    pub fn with_long_poll_timeout(mut self, timeout: Duration) -> Self {
+    pub const fn with_long_poll_timeout(mut self, timeout: Duration) -> Self {
         self.long_poll_timeout = Some(timeout);
         self
     }
 
     /// Sets whether empty local databases should be bootstrapped
     #[must_use]
-    pub fn with_bootstrap_if_empty(mut self, bootstrap_if_empty: bool) -> Self {
+    pub const fn with_bootstrap_if_empty(mut self, bootstrap_if_empty: bool) -> Self {
         self.bootstrap_if_empty = bootstrap_if_empty;
         self
     }
@@ -1094,6 +1248,7 @@ impl TursoSyncOptions {
     }
 
     #[cfg(feature = "sync")]
+    /// Clone native partial-sync settings for the sync builder.
     pub(crate) fn partial_sync_options(&self) -> Option<turso::sync::PartialSyncOpts> {
         self.partial_sync_options.clone()
     }
@@ -1122,25 +1277,30 @@ impl TursoSyncOptions {
     }
 
     #[cfg(feature = "sync")]
-    pub(crate) fn remote_encryption(&self) -> Option<&TursoRemoteEncryption> {
+    /// Borrow the remote encryption configuration without exposing it in diagnostics.
+    pub(crate) const fn remote_encryption(&self) -> Option<&TursoRemoteEncryption> {
         self.remote_encryption.as_ref()
     }
 
     /// Selects logical-MVCC (`true`) or page-stream (`false`) pull protocol.
     #[must_use]
-    pub fn with_logical_mvcc_pull(mut self, enabled: bool) -> Self {
+    pub const fn with_logical_mvcc_pull(mut self, enabled: bool) -> Self {
         self.logical_mvcc_pull = Some(enabled);
         self
     }
 
     #[cfg(feature = "sync")]
-    pub(crate) fn logical_mvcc_pull(&self) -> Option<bool> {
+    /// Return the explicit logical MVCC pull override, preserving the native default when absent.
+    pub(crate) const fn logical_mvcc_pull(&self) -> Option<bool> {
         self.logical_mvcc_pull
     }
 }
 
 impl TursoEncryptionOptions {
     /// Creates local encryption settings
+    ///
+    /// # Errors
+    /// Returns a configuration error if the cipher or key is empty, or the key is not even-length hexadecimal.
     pub fn new(cipher: impl Into<String>, hexkey: impl Into<String>) -> Result<Self, Error> {
         let cipher = cipher.into();
         let hexkey = hexkey.into();
@@ -1174,6 +1334,7 @@ impl TursoEncryptionOptions {
         &self.hexkey
     }
 
+    /// Copy the local cipher and key into the native encryption builder representation.
     pub(crate) fn to_turso(&self) -> turso::EncryptionOpts {
         turso::EncryptionOpts {
             cipher: self.cipher.clone(),
@@ -1185,38 +1346,38 @@ impl TursoEncryptionOptions {
 impl TursoExperimentalFeatures {
     /// Returns whether an experimental feature is enabled
     #[must_use]
-    pub fn is_enabled(self, feature: TursoExperimentalFeature) -> bool {
+    pub const fn is_enabled(self, feature: TursoExperimentalFeature) -> bool {
+        self.mask & Self::bit(feature) != 0
+    }
+
+    /// Return this experimental feature's bit position in the option set.
+    const fn bit(feature: TursoExperimentalFeature) -> u16 {
         match feature {
-            TursoExperimentalFeature::Attach => self.attach,
-            TursoExperimentalFeature::CustomTypes => self.custom_types,
-            TursoExperimentalFeature::GeneratedColumns => self.generated_columns,
-            TursoExperimentalFeature::IndexMethod => self.index_method,
-            TursoExperimentalFeature::MaterializedViews => self.materialized_views,
-            TursoExperimentalFeature::MultiprocessWal => self.multiprocess_wal,
-            TursoExperimentalFeature::MvccPassiveCheckpoint => self.mvcc_passive_checkpoint,
-            TursoExperimentalFeature::Vacuum => self.vacuum,
-            TursoExperimentalFeature::WithoutRowid => self.without_rowid,
+            TursoExperimentalFeature::Attach => 1 << 0,
+            TursoExperimentalFeature::CustomTypes => 1 << 1,
+            TursoExperimentalFeature::GeneratedColumns => 1 << 2,
+            TursoExperimentalFeature::IndexMethod => 1 << 3,
+            TursoExperimentalFeature::MaterializedViews => 1 << 4,
+            TursoExperimentalFeature::MultiprocessWal => 1 << 5,
+            TursoExperimentalFeature::MvccPassiveCheckpoint => 1 << 6,
+            TursoExperimentalFeature::Vacuum => 1 << 7,
+            TursoExperimentalFeature::WithoutRowid => 1 << 8,
         }
     }
 
-    fn set(&mut self, feature: TursoExperimentalFeature, enabled: bool) {
-        match feature {
-            TursoExperimentalFeature::Attach => self.attach = enabled,
-            TursoExperimentalFeature::CustomTypes => self.custom_types = enabled,
-            TursoExperimentalFeature::GeneratedColumns => self.generated_columns = enabled,
-            TursoExperimentalFeature::IndexMethod => self.index_method = enabled,
-            TursoExperimentalFeature::MaterializedViews => self.materialized_views = enabled,
-            TursoExperimentalFeature::MultiprocessWal => self.multiprocess_wal = enabled,
-            TursoExperimentalFeature::MvccPassiveCheckpoint => {
-                self.mvcc_passive_checkpoint = enabled;
-            }
-            TursoExperimentalFeature::Vacuum => self.vacuum = enabled,
-            TursoExperimentalFeature::WithoutRowid => self.without_rowid = enabled,
+    /// Update one experimental feature bit without changing unrelated feature settings.
+    const fn set(&mut self, feature: TursoExperimentalFeature, enabled: bool) {
+        let bit = Self::bit(feature);
+        if enabled {
+            self.mask |= bit;
+        } else {
+            self.mask &= !bit;
         }
     }
 
+    /// Serialize enabled experimental feature names for connection URL round trips.
     fn to_query_value(self) -> String {
-        [
+        let flags = [
             (TursoExperimentalFeature::Attach, "attach"),
             (TursoExperimentalFeature::CustomTypes, "custom_types"),
             (
@@ -1237,12 +1398,20 @@ impl TursoExperimentalFeatures {
             (TursoExperimentalFeature::WithoutRowid, "without_rowid"),
         ]
         .into_iter()
-        .filter_map(|(feature, value)| self.is_enabled(feature).then_some(value))
-        .collect::<Vec<_>>()
-        .join(",")
+        .filter_map(|(feature, value)| self.is_enabled(feature).then_some(value));
+        let capacity: usize = flags.clone().map(|flag| flag.len() + 1).sum();
+        let mut text = String::with_capacity(capacity.saturating_sub(1));
+        for flag in flags {
+            if !text.is_empty() {
+                text.push(',');
+            }
+            text.push_str(flag);
+        }
+        text
     }
 }
 
+/// Create a distinct process-local memory target identity for independent option construction.
 fn new_memory_target() -> TursoDatabaseTarget {
     let seqno = IN_MEMORY_DB_SEQ.fetch_add(1, Ordering::Relaxed);
     TursoDatabaseTarget::Memory {
@@ -1250,6 +1419,7 @@ fn new_memory_target() -> TursoDatabaseTarget {
     }
 }
 
+/// Build the adapter's `SQLite`-compatible default connection PRAGMA configuration.
 fn default_pragmas() -> Vec<(String, Option<String>)> {
     [
         ("key", None),
@@ -1274,14 +1444,26 @@ fn default_pragmas() -> Vec<(String, Option<String>)> {
     .collect()
 }
 
+/// Wrap option validation text in the `SQLx` configuration error boundary.
 fn config_error(message: impl Into<String>) -> Error {
     Error::Configuration(message.into().into())
 }
 
+/// Normalize configured PRAGMA values for consistent option comparison and URL rendering.
 fn normalized_pragma_value(value: &str) -> &str {
     value.trim_matches(|ch| matches!(ch, '\'' | '"'))
 }
 
+/// Parse the `SQLite`-compatible shared/private cache URL policy.
+fn parse_shared_cache(value: &str) -> Result<bool, Error> {
+    match value {
+        "private" => Ok(false),
+        "shared" => Ok(true),
+        _ => Err(config_error(format!("unknown value {value:?} for `cache`"))),
+    }
+}
+
+/// Parse a supported boolean URL value or return a configuration error.
 fn parse_bool(name: &str, value: &str) -> Result<bool, Error> {
     match value {
         "true" | "1" => Ok(true),
@@ -1292,6 +1474,7 @@ fn parse_bool(name: &str, value: &str) -> Result<bool, Error> {
     }
 }
 
+/// Resolve a supported experimental feature URL name into its typed flag.
 fn parse_experimental_feature(feature: &str) -> Result<TursoExperimentalFeature, Error> {
     match feature {
         "attach" => Ok(TursoExperimentalFeature::Attach),
@@ -1309,6 +1492,7 @@ fn parse_experimental_feature(feature: &str) -> Result<TursoExperimentalFeature,
 }
 
 #[cfg(test)]
+/// URL parsing, builder option validation, shared targets, and secret-redacted diagnostics.
 mod tests {
     use super::{
         TursoConnectOptions, TursoDatabaseTarget, TursoEncryptionOptions, TursoExperimentalFeature,
@@ -1322,6 +1506,7 @@ mod tests {
     use url::Url;
 
     #[test]
+    /// Verify shared-cache semantics selected by memory URLs.
     fn parses_memory_urls_with_shared_cache() -> sqlx_core::Result<()> {
         let options = TursoConnectOptions::from_str("turso::memory:")?;
         assert!(options.is_in_memory());
@@ -1339,6 +1524,7 @@ mod tests {
     }
 
     #[test]
+    /// Verify file paths and connection modes selected by URL options.
     fn parses_file_urls_and_modes() -> sqlx_core::Result<()> {
         let options = TursoConnectOptions::from_str("turso:data.db?mode=ro")?;
         assert_eq!(options.get_filename(), Some(Path::new("data.db")));
@@ -1348,14 +1534,18 @@ mod tests {
         let options = TursoConnectOptions::from_str("turso://data.db?mode=rwc")?;
         assert_eq!(options.get_filename(), Some(Path::new("data.db")));
         assert!(options.get_create_if_missing());
+        assert!(options.memory_state().is_none());
 
         let options = TursoConnectOptions::from_str("turso:///tmp/data.db")?;
         assert_eq!(options.get_filename(), Some(Path::new("/tmp/data.db")));
+        assert!(options.memory_state().is_none());
+        assert!(options.in_memory(true).memory_state().is_some());
 
         Ok(())
     }
 
     #[test]
+    /// Verify that cloned and adjusted configuration retains its memory database identity.
     fn preserves_memory_identity_across_clones_and_builders() -> sqlx_core::Result<()> {
         let options = TursoConnectOptions::new().in_memory(true);
         let clone = options.clone().statement_cache_capacity(4);
@@ -1371,6 +1561,7 @@ mod tests {
     }
 
     #[test]
+    /// Verify that selecting a new in-memory database resets the shared identity.
     fn in_memory_resets_memory_identity() -> sqlx_core::Result<()> {
         let options = TursoConnectOptions::new();
         let reset = options.clone().in_memory(true);
@@ -1386,6 +1577,7 @@ mod tests {
     }
 
     #[test]
+    /// Verify SQLite-compatible configuration defaults and pragma application.
     fn applies_sqlite_compatible_defaults_and_pragmas() {
         let options = TursoConnectOptions::new();
         assert_eq!(options.get_statement_cache_capacity(), 100);
@@ -1411,6 +1603,7 @@ mod tests {
     }
 
     #[test]
+    /// Verify rejection of unsupported connection URL schemes and options.
     fn rejects_unsupported_schemes_and_options() {
         assert!(TursoConnectOptions::from_str("sqlite://data.db").is_err());
         assert!(TursoConnectOptions::from_str("turso://data.db?mode=bad").is_err());
@@ -1422,6 +1615,7 @@ mod tests {
     }
 
     #[test]
+    /// Verify round-trip handling through the standard `SQLx` URL hooks.
     fn implements_sqlx_connect_options_url_hooks() -> sqlx_core::Result<()> {
         let url = Url::parse("turso://data.db?mode=ro&cache=shared").map_err(Error::config)?;
         let options = <TursoConnectOptions as ConnectOptions>::from_url(&url)?;
@@ -1438,6 +1632,7 @@ mod tests {
     }
 
     #[test]
+    /// Verify parsing of encryption, MVCC and experimental options.
     fn parses_encryption_mvcc_and_experimental_options() -> sqlx_core::Result<()> {
         let options = TursoConnectOptions::from_str(
             "turso://data.db?encryption_cipher=aegis256&encryption_hexkey=b1bb&journal_mode=mvcc&experimental=attach,index_method,views",
@@ -1469,6 +1664,7 @@ mod tests {
     }
 
     #[test]
+    /// Verify that sync configuration parsing needs no native connection.
     fn parses_sync_options_without_connecting() -> sqlx_core::Result<()> {
         let options = TursoConnectOptions::from_str(
             "turso://local.db?sync_remote_url=https%3A%2F%2Fexample.turso.io&sync_auth_token=secret&sync_client_name=sqlx-turso&sync_long_poll_timeout_ms=250&sync_bootstrap_if_empty=false",
@@ -1487,6 +1683,7 @@ mod tests {
     }
 
     #[tokio::test]
+    /// Verify runtime connection to an in-memory database.
     async fn connect_opens_memory_database() -> sqlx_core::Result<()> {
         let options = TursoConnectOptions::from_str("turso::memory:")?;
         let mut connection = options.connect().await?;
@@ -1498,6 +1695,7 @@ mod tests {
     }
 
     #[tokio::test]
+    /// Verify file creation when explicitly enabled by configuration.
     async fn connect_opens_file_database_with_create_if_missing() -> sqlx_core::Result<()> {
         let path =
             std::env::temp_dir().join(format!("sqlx-turso-connect-{}.db", std::process::id()));
@@ -1517,6 +1715,7 @@ mod tests {
     }
 
     #[tokio::test]
+    /// Verify a missing database is refused in local read-write mode.
     async fn read_write_file_mode_rejects_missing_database() -> sqlx_core::Result<()> {
         let path =
             std::env::temp_dir().join(format!("sqlx-turso-missing-{}.db", std::process::id()));
@@ -1538,6 +1737,7 @@ mod tests {
 
     #[cfg(feature = "sync")]
     #[tokio::test]
+    /// Verify a missing replica file is refused in sync read-write mode.
     async fn sync_read_write_file_mode_rejects_missing_database() -> sqlx_core::Result<()> {
         let path =
             std::env::temp_dir().join(format!("sqlx-turso-sync-missing-{}.db", std::process::id()));
@@ -1566,6 +1766,7 @@ mod tests {
     }
 
     #[tokio::test]
+    /// Verify that private memory caches do not expose each other's rows.
     async fn private_memory_cache_uses_distinct_databases() -> sqlx_core::Result<()> {
         let options = TursoConnectOptions::new()
             .in_memory(true)
@@ -1594,6 +1795,7 @@ mod tests {
     }
 
     #[tokio::test]
+    /// Verify that a read-only connection can fetch rows and refuses writes.
     async fn read_only_connection_reads_and_rejects_writes() -> sqlx_core::Result<()> {
         let path =
             std::env::temp_dir().join(format!("sqlx-turso-read-only-{}.db", std::process::id()));
@@ -1634,6 +1836,7 @@ mod tests {
     }
 
     #[test]
+    /// Verify redaction of credentials and encryption keys in diagnostics.
     fn debug_output_redacts_credentials_and_encryption_keys() -> sqlx_core::Result<()> {
         let token = "test-auth-token-that-must-not-leak";
         let url_user = "embedded-user-that-must-not-leak";
@@ -1662,6 +1865,7 @@ mod tests {
 
     #[cfg(not(feature = "sync"))]
     #[tokio::test]
+    /// Verify that sync configuration cannot silently connect when the feature is absent.
     async fn connect_rejects_sync_without_feature() -> sqlx_core::Result<()> {
         let options = TursoConnectOptions::new()
             .with_sync_options(super::TursoSyncOptions::new("https://example.turso.io"));
@@ -1684,6 +1888,7 @@ mod tests {
     }
 
     #[tokio::test]
+    /// Verify encryption settings reach the native connection configuration.
     async fn connect_maps_encryption_options() -> sqlx_core::Result<()> {
         let path =
             std::env::temp_dir().join(format!("sqlx-turso-encrypted-{}.db", std::process::id()));
@@ -1726,6 +1931,7 @@ mod tests {
     }
 
     #[tokio::test]
+    /// Verify that native initialization honors MVCC and experimental settings.
     async fn connect_applies_mvcc_and_experimental_options() -> sqlx_core::Result<()> {
         let path = std::env::temp_dir().join(format!("sqlx-turso-mvcc-{}.db", std::process::id()));
         let _ = std::fs::remove_file(&path);

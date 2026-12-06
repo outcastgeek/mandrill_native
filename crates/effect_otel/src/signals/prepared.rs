@@ -9,24 +9,36 @@ use std::alloc::Layout;
 use std::num::NonZeroUsize;
 use std::sync::Arc;
 
+/// Native-word byte width used for packed metadata length prefixes.
 const WORD: usize = std::mem::size_of::<usize>();
+/// Packed signal type tag distinguishing this native scalar or array representation.
 const BOOL: u8 = 0;
+/// Packed signal type tag distinguishing this native scalar or array representation.
 const I64: u8 = 1;
+/// Packed signal type tag distinguishing this native scalar or array representation.
 const F64: u8 = 2;
+/// Packed signal type tag distinguishing this native scalar or array representation.
 const STRING: u8 = 3;
+/// Packed signal type tag distinguishing this native scalar or array representation.
 const BOOL_ARRAY: u8 = 4;
+/// Packed signal type tag distinguishing this native scalar or array representation.
 const I64_ARRAY: u8 = 5;
+/// Packed signal type tag distinguishing this native scalar or array representation.
 const F64_ARRAY: u8 = 6;
+/// Packed signal type tag distinguishing this native scalar or array representation.
 const STRING_ARRAY: u8 = 7;
 
+/// Application callback redacting Effect annotations into checked prepared signal storage.
 type AnnotationRedactor =
     dyn Fn(&Annotations, &mut PreparedSpanAnnotations<'_>) -> Result<(), Defect> + Send + Sync;
+/// Application callback redacting native attributes into checked prepared signal storage.
 type AttributeRedactor =
     dyn Fn(&[KeyValue], &mut PreparedAttributeWriter<'_>) -> Result<(), Defect> + Send + Sync;
 
 /// Explicit prepared span and transient native-signal staging limits.
 #[derive(Clone, Copy, Debug)]
 pub struct PreparedOtelSignalCapacity {
+    /// Physical tracing span and metadata capacities.
     pub tracing: PreparedTracingCapacity,
     /// Concurrent redaction and native handoffs for span options, events, and attributes.
     pub records: NonZeroUsize,
@@ -42,6 +54,10 @@ pub struct PreparedOtelSignalCapacity {
 
 impl PreparedOtelSignalCapacity {
     /// Regional span and record payload, excluding allocator overhead and native SDK copies.
+    ///
+    /// # Errors
+    /// Returns an invalid-layout or arithmetic-overflow error if tracing and
+    /// packed signal backing cannot be represented.
     pub fn storage_bytes(self) -> Result<Bytes, MemoryError> {
         let layout =
             Layout::array::<u8>(self.record_bytes.get()).map_err(|_| MemoryError::InvalidLayout)?;
@@ -57,12 +73,15 @@ impl PreparedOtelSignalCapacity {
 /// Caller redaction writes approved output into each physically admitted record.
 #[derive(Clone)]
 pub struct PreparedOtelRedaction {
+    /// Packed redacted span annotations borrowed from retained metadata.
     pub(super) annotations: Arc<AnnotationRedactor>,
+    /// Native attributes retained for an admitted metric series or telemetry record.
     attributes: Arc<AttributeRedactor>,
 }
 
 impl PreparedOtelRedaction {
     #[must_use]
+    /// Construct the configured local fixture or adapter with its required retained resources.
     pub fn new(
         annotations: impl Fn(&Annotations, &mut PreparedSpanAnnotations<'_>) -> Result<(), Defect>
         + Send
@@ -80,13 +99,18 @@ impl PreparedOtelRedaction {
     }
 }
 
+/// Prepared signal-record pool retaining fixed per-record text and attribute capacities.
 pub(super) struct PreparedSignals {
+    /// Explicit capacity envelope controlling this record’s storage admission.
     capacity: PreparedOtelSignalCapacity,
+    /// Prepared payload slots available to this adapter.
     slots: SlotPool<'static, Buffer<'static>>,
+    /// Application-selected callback redacting metadata before native publication.
     pub(super) redact: PreparedOtelRedaction,
 }
 
 impl PreparedSignals {
+    /// Provision the selected typed backing and control storage before publishing the adapter.
     pub(super) fn prepare(
         memory: &PreparedMemory<'static>,
         region: RegionId,
@@ -101,6 +125,7 @@ impl PreparedSignals {
         })
     }
 
+    /// Stage the supplied labels or signal metadata in the selected bounded record before publication.
     pub(super) fn stage<'a>(
         &self,
         name: &str,
@@ -171,24 +196,36 @@ impl PreparedSignals {
 
 /// A checked destination for the selected typed attribute redactor.
 pub struct PreparedAttributeWriter<'a> {
+    /// Bounded backing receiving encoded or redacted metadata.
     buffer: &'a mut Buffer<'static>,
+    /// Unconsumed byte allowance in the selected native ingress envelope.
     remaining: usize,
+    /// First retained staging failure, preventing later partial publication.
     failure: Option<MemoryError>,
 }
 
 impl PreparedAttributeWriter<'_> {
     /// Copy approved native typed data into the admitted record without cloning
     /// the SDK's owned strings or vectors.
+    ///
+    /// # Errors
+    /// Returns the first recorded refusal, or the actual attribute-count,
+    /// arithmetic, or byte-capacity refusal while encoding the value.
     pub fn push(&mut self, value: &KeyValue) -> Result<(), MemoryError> {
         self.push_value(value.key.as_str(), Borrowed::Native(&value.value))
     }
 
     /// Write a borrowed redacted string, including replacements produced from
-    /// static policy, without making a native KeyValue first.
+    /// static policy, without making a native `KeyValue` first.
+    ///
+    /// # Errors
+    /// Returns the first recorded refusal, or the actual attribute-count,
+    /// arithmetic, or byte-capacity refusal while encoding the key and value.
     pub fn push_string(&mut self, key: &str, value: &str) -> Result<(), MemoryError> {
         self.push_value(key, Borrowed::String(value))
     }
 
+    /// Append an attribute to the staged record while retaining any prior capacity failure.
     fn push_value(&mut self, key: &str, value: Borrowed<'_>) -> Result<(), MemoryError> {
         if let Some(error) = self.failure {
             return Err(error);
@@ -200,6 +237,7 @@ impl PreparedAttributeWriter<'_> {
         result
     }
 
+    /// Check attribute limits and encode one key and value into the bounded record.
     fn push_checked(&mut self, key: &str, value: Borrowed<'_>) -> Result<(), MemoryError> {
         if self.remaining == 0 {
             return Err(MemoryError::CollectionReservationFailed);
@@ -219,11 +257,14 @@ impl PreparedAttributeWriter<'_> {
     }
 }
 
+/// Retained packed signal name and redacted attribute groups ready for native emission.
 pub(super) struct SignalRecord {
+    /// Bounded backing receiving encoded or redacted metadata.
     buffer: BufferLease<'static>,
 }
 
 impl SignalRecord {
+    /// Decode the retained signal name and expose its packed attribute groups.
     pub(super) fn parts(&self) -> Result<(&str, Groups<'_>), NativeError> {
         let mut bytes = self.buffer.as_slice();
         let name = read_text(&mut bytes)?;
@@ -231,9 +272,11 @@ impl SignalRecord {
     }
 }
 
-pub(super) struct Groups<'a>(&'a [u8]);
+/// Cursor over length-prefixed attribute groups in a prepared signal record.
+pub(super) struct Groups<'a>(#[doc = "Remaining packed record bytes consumed by this decoding cursor."] &'a [u8]);
 
 impl<'a> Groups<'a> {
+    /// Take the next packed attribute group after validating its stored length.
     pub(super) fn next(&mut self) -> Result<Attributes<'a>, NativeError> {
         let length = usize::from_ne_bytes(take(&mut self.0)?);
         let (group, remaining) = self.0.split_at_checked(length).ok_or_else(invalid)?;
@@ -242,9 +285,11 @@ impl<'a> Groups<'a> {
     }
 }
 
-pub(super) struct Attributes<'a>(&'a [u8]);
+/// Cursor over one packed group of redacted native attributes.
+pub(super) struct Attributes<'a>(#[doc = "Remaining packed record bytes consumed by this decoding cursor."] &'a [u8]);
 
 impl Attributes<'_> {
+    /// Decode each packed attribute and emit it through the supplied native callback.
     pub(super) fn for_each(mut self, mut emit: impl FnMut(KeyValue)) -> Result<(), NativeError> {
         while !self.0.is_empty() {
             let key = read_text(&mut self.0)?;
@@ -264,15 +309,20 @@ impl Attributes<'_> {
 }
 
 #[derive(Clone, Copy)]
+/// Borrowed annotation or native attribute value encoded without taking payload ownership.
 enum Borrowed<'a> {
-    Native(&'a Value),
-    String(&'a str),
+    /// Retain the original native value without conversion to display text.
+    Native(#[doc = "Borrowed native attribute value encoded without cloning its source payload."] &'a Value),
+    /// Borrow an annotation string for checked signal encoding.
+    String(#[doc = "Borrowed annotation text encoded into the prepared signal record."] &'a str),
 }
 
-fn length_prefixed(text: &str) -> Result<Bytes, MemoryError> {
+/// Compute the encoded text demand including its native-word length prefix.
+const fn length_prefixed(text: &str) -> Result<Bytes, MemoryError> {
     Bytes::new(WORD).checked_add(Bytes::new(text.len()))
 }
 
+/// Calculate the checked encoded byte demand for one attribute key and value.
 fn attribute_bytes(key: &str, value: Borrowed<'_>) -> Result<Bytes, MemoryError> {
     let size = match value {
         Borrowed::String(text) => length_prefixed(text)?,
@@ -299,15 +349,18 @@ fn attribute_bytes(key: &str, value: Borrowed<'_>) -> Result<Bytes, MemoryError>
         .checked_add(size)
 }
 
+/// Calculate array payload demand with checked element-count arithmetic.
 fn array_bytes(count: usize) -> Result<Bytes, MemoryError> {
     Bytes::new(WORD).checked_add(Bytes::new(8).checked_mul(count)?)
 }
 
+/// Append a length-prefixed UTF-8 string to the selected packed record.
 fn append_text(buffer: &mut Buffer<'_>, text: &str) -> Result<(), MemoryError> {
     buffer.extend_from_slice(&text.len().to_ne_bytes())?;
     buffer.extend_from_slice(text.as_bytes())
 }
 
+/// Encode a borrowed scalar or array value into bounded signal storage.
 fn encode(buffer: &mut Buffer<'_>, value: Borrowed<'_>) -> Result<(), MemoryError> {
     let tag = match value {
         Borrowed::String(_) | Borrowed::Native(Value::String(_)) => STRING,
@@ -348,6 +401,7 @@ fn encode(buffer: &mut Buffer<'_>, value: Borrowed<'_>) -> Result<(), MemoryErro
     }
 }
 
+/// Encode the array length and each element through its supplied element writer.
 fn write_array<T>(
     buffer: &mut Buffer<'_>,
     values: &[T],
@@ -360,12 +414,14 @@ fn write_array<T>(
     Ok(())
 }
 
+/// Consume a fixed-width prefix or return an invalid-record error for truncated input.
 fn take<const N: usize>(bytes: &mut &[u8]) -> Result<[u8; N], NativeError> {
     let (content, rest) = bytes.split_first_chunk::<N>().ok_or_else(invalid)?;
     *bytes = rest;
     Ok(*content)
 }
 
+/// Decode a length-prefixed UTF-8 string, rejecting invalid length or text.
 fn read_text<'a>(bytes: &mut &'a [u8]) -> Result<&'a str, NativeError> {
     let size = usize::from_ne_bytes(take(bytes)?);
     let (text, rest) = bytes.split_at_checked(size).ok_or_else(invalid)?;
@@ -373,6 +429,7 @@ fn read_text<'a>(bytes: &mut &'a [u8]) -> Result<&'a str, NativeError> {
     str::from_utf8(text).map_err(|_| invalid())
 }
 
+/// Decode the next typed native attribute value from a packed signal record.
 fn decode(bytes: &mut &[u8]) -> Result<Value, NativeError> {
     let [tag] = take(bytes)?;
     match tag {
@@ -400,6 +457,7 @@ fn decode(bytes: &mut &[u8]) -> Result<Value, NativeError> {
     }
 }
 
+/// Decode a checked array count and collect values through its element decoder.
 fn read_array<T>(
     bytes: &mut &[u8],
     read: impl Fn(&mut &[u8]) -> Result<T, NativeError>,
@@ -415,10 +473,12 @@ fn read_array<T>(
     Ok(values)
 }
 
+/// Translate prepared signal storage refusal into the native telemetry error boundary.
 pub(super) fn fail(_: MemoryError) -> NativeError {
     NativeError::Native(Defect::from(LibraryDefect::ProviderCapacityFull))
 }
 
+/// Create the native error returned for malformed packed signal storage.
 fn invalid() -> NativeError {
     NativeError::Native(Defect::new("invalid prepared telemetry record"))
 }

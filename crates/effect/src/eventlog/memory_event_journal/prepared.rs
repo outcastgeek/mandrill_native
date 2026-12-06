@@ -49,6 +49,9 @@ impl PreparedMemoryJournalCapacity {
 
     /// Checked regional payload/control footprint before allocator headers and alignment.
     /// Native identity roots and retention authority state are specified separately.
+    ///
+    /// # Errors
+    /// Returns an invalid-layout or arithmetic-overflow error if the requested backing cannot be represented.
     pub fn storage_bytes(self) -> Result<Bytes, MemoryError> {
         let streams = self.journal.streams.get();
         let stream_entries = layout::<PreparedJournalEntry>(self.journal.entries_per_stream.get())?
@@ -76,17 +79,25 @@ fn layout<T>(count: usize) -> Result<Bytes, MemoryError> {
 /// The stable identity and metadata accompanying an admitted event payload.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PreparedEventHeader {
+    /// Stable journal identity selecting the event stream namespace.
     pub journal: EventJournalId,
+    /// Aggregate identity selecting a stream within the journal.
     pub aggregate: AggregateId,
+    /// Stable event identity used for duplicate detection.
     pub id: EventId,
+    /// Event group identifying the domain of the encoded payload.
     pub group: EventGroupId,
+    /// Event tag selecting the payload interpretation.
     pub tag: EventTag,
+    /// Version of the event payload schema.
     pub version: EventVersion,
+    /// Event occurrence time recorded with the accepted payload.
     pub occurred_at: UtcMillis,
 }
 
 impl PreparedEventHeader {
     #[must_use]
+    /// Build the journal-and-aggregate stream identity from this header.
     pub fn stream(&self) -> JournalStream {
         JournalStream {
             journal: self.journal.clone(),
@@ -133,11 +144,17 @@ impl PreparedEventAppend {
     }
 
     /// Append encoded payload bytes within the reserved capacity.
+    ///
+    /// # Errors
+    /// Returns the actual payload byte-capacity or arithmetic refusal before appending bytes.
     pub fn extend_payload(&mut self, bytes: &[u8]) -> Result<(), MemoryError> {
         self.payload_mut().extend_from_slice(bytes)
     }
 
     /// Append encoded result bytes within the reserved outcome capacity.
+    ///
+    /// # Errors
+    /// Returns unsupported-contract refusal if no outcome was admitted, or the actual outcome byte-capacity or arithmetic refusal.
     pub fn extend_outcome(&mut self, bytes: &[u8]) -> Result<(), MemoryError> {
         self.outcome_mut()
             .ok_or(MemoryError::UnsupportedRunContract)?
@@ -153,7 +170,9 @@ impl PreparedEventAppend {
 
 /// A recorded result retaining its actual encoded backing.
 pub struct PreparedEncodedEventOutcome {
+    /// Success or domain-error role of the recorded outcome bytes.
     pub kind: EventOutcomeKind,
+    /// Retained encoded bytes backed by a prepared payload slot.
     pub payload: BufferView<'static>,
 }
 
@@ -178,9 +197,13 @@ impl PreparedEncodedEventOutcome {
 
 /// One retained journal entry, including checked aliases of its encoded bytes.
 pub struct PreparedJournalEntry {
+    /// Contiguous nonzero position assigned when the journal commits the entry.
     pub sequence: NonZeroU64,
+    /// Stable event identity and metadata associated with these encoded bytes.
     pub header: PreparedEventHeader,
+    /// Retained encoded bytes backed by a prepared payload slot.
     pub payload: BufferView<'static>,
+    /// Optional recorded handler outcome retained for duplicate replay.
     pub outcome: Option<PreparedEncodedEventOutcome>,
 }
 
@@ -198,6 +221,9 @@ impl std::fmt::Debug for PreparedJournalEntry {
 
 impl PreparedJournalEntry {
     /// Retain the same physical payload and outcome independently of the entry or page.
+    ///
+    /// # Errors
+    /// Returns the actual ownership refusal if the existing regional controls cannot be retained.
     pub fn try_clone(&self) -> Result<Self, MemoryError> {
         Ok(Self {
             sequence: self.sequence,
@@ -230,25 +256,38 @@ impl PreparedJournalEntry {
 /// A complete decision at the prepared local append linearization point.
 #[derive(Debug)]
 pub enum PreparedAppendDecision {
+    /// A new event was appended and its retained entry is returned.
     Committed(PreparedJournalEntry),
+    /// The same event identity and contents were already committed.
     Duplicate(PreparedJournalEntry),
+    /// The event identity exists with different metadata or encoded contents.
     ConflictingEventId,
+    /// A deduplication tombstone exists for the already compacted event.
     CompactedEventId,
-    StaleCursor { actual: JournalCursor },
+    /// The expected append cursor differs from the authoritative stream cursor.
+    StaleCursor {
+        /// Authoritative stream cursor observed at the append decision.
+        actual: JournalCursor
+    },
 }
 
 /// Stable event inspection using the same retained byte owner as replay.
 #[derive(Debug)]
 pub enum PreparedEventInspection {
+    /// The event remains retained and its encoded entry can be inspected.
     Present(PreparedJournalEntry),
+    /// Only the compacted event identity remains in the deduplication index.
     Compacted,
+    /// The event identity is absent from retained entries and tombstones.
     Missing,
 }
 
 /// Local journal validation and prepared storage failures remain distinct.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PreparedJournalError {
+    /// Journal validation, capacity, identity, or index failure.
     Journal(MemoryJournalError),
+    /// Prepared physical storage or retained-ownership admission failure.
     Memory(MemoryError),
 }
 
@@ -267,7 +306,9 @@ impl From<MemoryError> for PreparedJournalError {
 /// A leased replay page whose payloads remain valid across compaction.
 pub struct PreparedJournalRead {
     entries: PreparedChunkValues<PreparedJournalEntry>,
+    /// Cursor from which the next replay page should continue.
     pub next: JournalCursor,
+    /// Whether entries remain after this retained page.
     pub has_more: bool,
 }
 
@@ -281,14 +322,24 @@ impl PreparedJournalRead {
 
 /// Replay retains the same ahead-of-head and truncated-history distinctions.
 pub enum PreparedJournalReadOutcome {
+    /// A valid retained replay page was produced.
     Complete(PreparedJournalRead),
-    HistoryTruncated { first_available: JournalCursor },
-    CursorAhead { head: JournalCursor },
+    /// The requested history precedes the first retained journal position.
+    HistoryTruncated {
+        /// First position still available for replay after compaction.
+        first_available: JournalCursor
+    },
+    /// The requested cursor lies beyond the authoritative journal head.
+    CursorAhead {
+        /// Authoritative journal head preceding the requested cursor.
+        head: JournalCursor
+    },
 }
 
 #[derive(Clone, Copy)]
 enum Location {
     Retained(NonZeroU64),
+    /// Only the compacted event identity remains in the deduplication index.
     Compacted,
 }
 
@@ -377,6 +428,9 @@ pub struct PreparedMemoryEventJournal {
 
 impl PreparedMemoryEventJournal {
     /// Provision every journal record and byte/page owner before starting work.
+    ///
+    /// # Errors
+    /// Returns the actual layout, arithmetic, region-selection, or allocation refusal while preparing the selected backing.
     pub fn prepare(
         memory: &PreparedMemory<'static>,
         region: RegionId,
@@ -436,6 +490,9 @@ impl PreparedMemoryEventJournal {
     }
 
     /// Admit the request and optional outcome storage before invoking an encoder.
+    ///
+    /// # Errors
+    /// Returns actual payload or outcome slot admission refusal before invoking an encoder.
     pub fn reserve_append(
         &self,
         with_outcome: bool,
@@ -450,6 +507,9 @@ impl PreparedMemoryEventJournal {
     }
 
     /// Append only after ownership, cursor, identity, and all destination checks succeed.
+    ///
+    /// # Errors
+    /// Returns owner/outcome contract mismatch, journal identity/cursor/index failure, or actual prepared capacity refusal.
     pub fn append_prepared(
         &self,
         header: PreparedEventHeader,
@@ -474,7 +534,7 @@ impl PreparedMemoryEventJournal {
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        match state.position(&key) {
+        let decision = match state.position(&key) {
             Ok(position) => {
                 let (_, stream) = state
                     .streams
@@ -514,10 +574,15 @@ impl PreparedMemoryEventJournal {
                 }
                 Ok(decision)
             }
-        }
+        };
+        drop(state);
+        decision
     }
 
     /// Inspect by stable event identity before replaying or invoking a handler.
+    ///
+    /// # Errors
+    /// Returns actual journal lookup, identity, or retained-owner refusal while inspecting the selected event.
     pub fn inspect_prepared(
         &self,
         key: &JournalStream,
@@ -530,13 +595,15 @@ impl PreparedMemoryEventJournal {
         let Some(stream) = state.get(key) else {
             return Ok(PreparedEventInspection::Missing);
         };
-        Ok(match stream.location(event) {
+        let inspection = match stream.location(event) {
             None => PreparedEventInspection::Missing,
             Some(Location::Compacted) => PreparedEventInspection::Compacted,
             Some(Location::Retained(sequence)) => {
                 PreparedEventInspection::Present(stream.entry(sequence)?.try_clone()?)
             }
-        })
+        };
+        drop(state);
+        Ok(inspection)
     }
 
     /// Read the current head without materializing a page.
@@ -546,12 +613,17 @@ impl PreparedMemoryEventJournal {
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        state
+        let cursor = state
             .get(key)
-            .map_or(JournalCursor::new(0), |stream| stream.cursor)
+            .map_or(JournalCursor::new(0), |stream| stream.cursor);
+        drop(state);
+        cursor
     }
 
     /// Lease a contiguous page. The page and its encoded bytes may outlive the store.
+    ///
+    /// # Errors
+    /// Returns journal cursor/history failure or actual page and retained-entry capacity refusal.
     pub fn read_prepared(
         &self,
         key: &JournalStream,
@@ -583,9 +655,13 @@ impl PreparedMemoryEventJournal {
             let start = records.partition_point(|entry| entry.sequence.get() <= after.value());
             records.split_at(start).1
         });
-        for entry in remaining.iter().take(limit.get()) {
+        let copied = remaining.iter().take(limit.get()).try_for_each(|entry| {
             entries.push_reserved(entry.try_clone()?);
-        }
+            Ok::<_, MemoryError>(())
+        });
+        let has_more = remaining.len() > limit.get();
+        drop(state);
+        copied?;
         let next = entries
             .as_slice()
             .last()
@@ -593,15 +669,19 @@ impl PreparedMemoryEventJournal {
         Ok(PreparedJournalReadOutcome::Complete(PreparedJournalRead {
             entries,
             next,
-            has_more: remaining.len() > limit.get(),
+            has_more,
         }))
     }
 
     /// Compact under the same authority and lock order as the ordinary journal.
+    ///
+    /// # Errors
+    /// Returns wrong retention authority, retention-policy refusal, journal index failure, or actual prepared ownership refusal.
     pub fn compact_prepared(
         &self,
-        permit: CompactionPermit,
+        permit: impl std::borrow::Borrow<CompactionPermit>,
     ) -> Result<CompactionOutcome, PreparedJournalError> {
+        let permit: &CompactionPermit = std::borrow::Borrow::borrow(&permit);
         if !Arc::ptr_eq(&permit.state, &self.retention.state) {
             return Err(MemoryJournalError::WrongRetentionAuthority.into());
         }
@@ -619,11 +699,14 @@ impl PreparedMemoryEventJournal {
         let Some(stream) = state.get_mut(&permit.stream) else {
             return Ok(CompactionOutcome::NoChange);
         };
-        compact_stream(
+        let outcome = compact_stream(
             stream,
             permit.through,
             self.capacity.journal.tombstones_per_stream,
-        )
+        );
+        drop(state);
+        drop(retention);
+        outcome
     }
 }
 
