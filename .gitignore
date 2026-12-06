@@ -4,7 +4,10 @@ zig-pkg/
 .lake/
 target/
 node_modules/
-
 .sqlx/
 scratch/
 .idea/
+.pixi/
+/dist/
+.jj
+

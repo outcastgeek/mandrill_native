@@ -1,0 +1,293 @@
+"""A coalescing readiness notification for one Effect driver."""
+
+from std.builtin._coroutine import AnyCoroutine, _suspend_async
+from std.runtime._asyncrt import _async_execute
+from std.utils.lock import BlockingSpinLock, BlockingScopedLock
+from ..memory.storage import (
+    PreparedMemory,
+    MemoryError,
+    SharedSlot,
+    SlotLease,
+    ReturnWaker,
+)
+from ..core.capture import UnsafeAuditedCapture
+
+
+def _schedule_resume(handle: AnyCoroutine):
+    """Return native execution to the upstream queue instead of resuming inline.
+    """
+    _async_execute[NoneType](handle, desired_worker_id=-1)
+
+
+struct _WakeCell(Movable, UnsafeAuditedCapture):
+    var gate: BlockingSpinLock
+    var ready: Bool
+    var waiter: Optional[AnyCoroutine]
+    var cancelled: Bool
+    var closed: Bool
+    var forward: Optional[Pointer[_ForwardWake, MutUntrackedOrigin]]
+
+    @staticmethod
+    def audit_capture():
+        # Closed native readiness metadata, same proof as _RunWake: the await
+        # borrow keeps a coroutine frame live, and intrusive forwarding links
+        # are owned by registrations that unlink under this gate before drop.
+        pass
+
+    def __init__(out self):
+        self.gate = BlockingSpinLock()
+        self.ready = False
+        self.waiter = None
+        self.cancelled = False
+        self.closed = False
+        self.forward = None
+
+
+@fieldwise_init
+struct _RunWake(Movable, UnsafeAuditedCapture):
+    var _owner: SharedSlot[_WakeCell]
+
+    @staticmethod
+    def audit_capture():
+        # Owning metadata only. Every intrusive link is retained by a
+        # registration that unlinks under this same cell's gate before drop.
+        pass
+
+    @staticmethod
+    def prepare(memory: PreparedMemory) raises MemoryError -> Self:
+        return Self(memory.reserve[_WakeCell]().initialize(_WakeCell()).share())
+
+    def try_clone(self) raises MemoryError -> Self:
+        return Self(self._owner.try_clone())
+
+    def same_channel(self, other: Self) -> Bool:
+        return (
+            self._owner._unsafe_mut_pointer()
+            == other._owner._unsafe_mut_pointer()
+        )
+
+    def _signal(self, cancel: Bool) -> Bool:
+        var result = _publish_signal(self._owner._unsafe_mut_pointer(), cancel)
+        # Finish every access to the producer before native execution resumes.
+        _ = self._owner
+        if cancel and result[0]:
+            self._notify_forwarders()
+        if case .some(handle) = result[1]:
+            _schedule_resume(handle)
+        return result[0]
+
+    def return_waker(self) raises MemoryError -> ReturnWaker:
+        """Checked alias of this readiness cell; no new cell or native allocation.
+        """
+        return ReturnWaker.from_shared[_WakeCell, _notify_return_cell](
+            self._owner.try_clone()
+        )
+
+    def _notify_forwarders(self):
+        # Request/closure status is published before scheduling any driver.
+        # Each detach transfers its preheld target owner; there is
+        # no allocation or fallible retain while notification is in progress.
+        var cell = self._owner._unsafe_mut_pointer()
+        while True:
+            var target: Optional[Self]
+            with BlockingScopedLock(cell[].gate):
+                if not cell[].forward:
+                    break
+                target = _detach_forward(cell, cell[].forward.value())
+            if case .some(ref selected) = target:
+                selected.notify()
+        _ = self._owner
+
+    def forward_to(
+        self, target: Self, memory: PreparedMemory
+    ) raises MemoryError -> Optional[_WakeForwardRegistration]:
+        """Forward request/closure readiness to an independent driver channel.
+        """
+        if self.same_channel(target):
+            return None
+        var source = self.try_clone()
+        var retained = target.try_clone()
+        var record = memory.reserve[_ForwardWake]().initialize(
+            _ForwardWake(retained^)
+        )
+        var cell = self._owner._unsafe_mut_pointer()
+        var pointer = Pointer[_ForwardWake, MutUntrackedOrigin](
+            unsafe_from_address=record.address()
+        )
+        var already_ready: Bool
+        with BlockingScopedLock(cell[].gate):
+            already_ready = cell[].cancelled or cell[].closed
+            if not already_ready:
+                pointer[].next = cell[].forward
+                if case .some(next) = cell[].forward:
+                    next[].previous = pointer
+                pointer[].linked = True
+                cell[].forward = pointer
+        _ = self._owner
+        if already_ready:
+            var pending_target: Optional[
+                _RunWake
+            ] = record.value().target.take()
+            if pending_target:
+                pending_target.value().notify()
+        return _WakeForwardRegistration(source^, record^)
+
+    def notify(self):
+        _ = self._signal(False)
+
+    def request_cancel(self) -> Bool:
+        return self._signal(True)
+
+    def cancellation_requested(self) -> Bool:
+        var cell = self._owner._unsafe_mut_pointer()
+        var requested: Bool
+        with BlockingScopedLock(cell[].gate):
+            requested = cell[].cancelled
+        _ = self._owner
+        return requested
+
+    def is_closed(self) -> Bool:
+        var cell = self._owner._unsafe_mut_pointer()
+        var closed: Bool
+        with BlockingScopedLock(cell[].gate):
+            closed = cell[].closed
+        _ = self._owner
+        return closed
+
+    def close(self):
+        var cell = self._owner._unsafe_mut_pointer()
+        var waiter: Optional[AnyCoroutine]
+        with BlockingScopedLock(cell[].gate):
+            cell[].closed = True
+            waiter = cell[].waiter
+            cell[].waiter = None
+        _ = self._owner
+        # Closure is readiness, not a cancellation request. Notify targets so
+        # their owners can inspect this source's terminal status independently.
+        self._notify_forwarders()
+        if case .some(handle) = waiter:
+            _schedule_resume(handle)
+
+    def _take_ready(self) -> Bool:
+        var cell = self._owner._unsafe_mut_pointer()
+        var ready: Bool
+        with BlockingScopedLock(cell[].gate):
+            ready = cell[].ready or cell[].closed
+            if ready:
+                cell[].ready = False
+        _ = self._owner
+        return ready
+
+    @inline(.always)
+    def _register(self, handle: AnyCoroutine):
+        var cell = self._owner._unsafe_mut_pointer()
+        var ready: Bool
+        with BlockingScopedLock(cell[].gate):
+            ready = cell[].ready or cell[].closed
+            if ready:
+                cell[].ready = False
+            else:
+                cell[].waiter = handle
+        _ = self._owner
+        if ready:
+            _schedule_resume(handle)
+
+    @inline(.always)
+    def __await__(mut self) -> Bool:
+        if self._take_ready():
+            return True
+
+        @inline(.always)
+        def register(handle: AnyCoroutine) {self}:
+            self._register(handle)
+
+        _suspend_async(register)
+        return True
+
+
+def _publish_signal(
+    cell: Pointer[_WakeCell, MutUntrackedOrigin], cancel: Bool
+) -> Tuple[Bool, Optional[AnyCoroutine]]:
+    var waiter: Optional[AnyCoroutine] = None
+    var changed = False
+    with BlockingScopedLock(cell[].gate):
+        if not cell[].closed and not (cancel and cell[].cancelled):
+            changed = True
+            if cancel:
+                cell[].cancelled = True
+            cell[].ready = True
+            waiter = cell[].waiter
+            cell[].waiter = None
+            if waiter:
+                cell[].ready = False
+    return (changed, waiter)
+
+
+def _notify_return_cell(cell: _WakeCell):
+    # The constructor-paired ReturnWaker retains this exact cell through the
+    # callback. Mutation is interior metadata synchronization under its gate.
+    var pointer = Pointer[_WakeCell, MutUntrackedOrigin](
+        unsafe_from_address=Int(Pointer(to=cell))
+    )
+    var result = _publish_signal(pointer, False)
+    if case .some(handle) = result[1]:
+        _schedule_resume(handle)
+
+
+struct _ForwardWake(Movable):
+    var previous: Optional[Pointer[Self, MutUntrackedOrigin]]
+    var next: Optional[Pointer[Self, MutUntrackedOrigin]]
+    var linked: Bool
+    var target: Optional[_RunWake]
+
+    def __init__(out self, var target: _RunWake):
+        self.previous = None
+        self.next = None
+        self.linked = False
+        self.target = target^
+
+
+def _detach_forward(
+    cell: Pointer[_WakeCell, MutUntrackedOrigin],
+    record: Pointer[_ForwardWake, MutUntrackedOrigin],
+) -> Optional[_RunWake]:
+    # Caller holds the source gate. The registration owns the record until
+    # unlink completes; no pointer to it is used after the gate is released.
+    if not record[].linked:
+        return None
+    if case .some(previous) = record[].previous:
+        previous[].next = record[].next
+    else:
+        cell[].forward = record[].next
+    if case .some(next) = record[].next:
+        next[].previous = record[].previous
+    record[].previous = None
+    record[].next = None
+    record[].linked = False
+    if record[].target:
+        return record[].target.take()
+    return None
+
+
+@fieldwise_init
+struct _WakeForwardRegistration(Movable, UnsafeAuditedCapture):
+    var source: _RunWake
+    var record: SlotLease[_ForwardWake]
+
+    @staticmethod
+    def audit_capture():
+        # Constructor-paired owned registration. Its only raw pointers are
+        # metadata links synchronized by the retained source's gate.
+        pass
+
+    def __deinit__(deinit self):
+        var cell = self.source._owner._unsafe_mut_pointer()
+        var pointer = Pointer[_ForwardWake, MutUntrackedOrigin](
+            unsafe_from_address=self.record.address()
+        )
+        var target: Optional[_RunWake]
+        with BlockingScopedLock(cell[].gate):
+            target = _detach_forward(cell, pointer)
+        _ = target^
+        _ = self.record^
+        _ = self.source^

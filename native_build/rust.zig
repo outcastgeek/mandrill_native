@@ -72,10 +72,32 @@ pub fn createWithSupport(b: *std.Build, target: std.Build.ResolvedTarget, optimi
         .support_dir = support_dir,
         .target = target,
         .optimize = optimize,
-        .cargo_exe = b.option([]const u8, "cargo", "Path to Cargo") orelse "cargo",
-        .rustup_exe = b.option([]const u8, "rustup", "Path to rustup") orelse "rustup",
-        .android_ndk = b.option([]const u8, "android-ndk", "Android NDK root used by Rust and Zig"),
-        .android_api = b.option(u16, "android-api", "Android API level (minimum 24)") orelse 24,
+        .cargo_exe = sharedStringOption(b, "cargo", "Path to Cargo") orelse "cargo",
+        .rustup_exe = sharedStringOption(b, "rustup", "Path to rustup") orelse "rustup",
+        .android_ndk = sharedStringOption(b, "android-ndk", "Android NDK root used by Rust and Zig"),
+        .android_api = sharedU16Option(b, "android-api", "Android API level (minimum 24)") orelse 24,
+    };
+}
+
+fn sharedStringOption(b: *std.Build, name: []const u8, description: []const u8) ?[]const u8 {
+    if (!b.available_options_map.contains(name)) {
+        return b.option([]const u8, name, description);
+    }
+    const provided = b.user_input_options.get(name) orelse return null;
+    return switch (provided) {
+        .scalar => |value| value,
+        else => null,
+    };
+}
+
+fn sharedU16Option(b: *std.Build, name: []const u8, description: []const u8) ?u16 {
+    if (!b.available_options_map.contains(name)) {
+        return b.option(u16, name, description);
+    }
+    const provided = b.user_input_options.get(name) orelse return null;
+    return switch (provided) {
+        .scalar => |value| std.fmt.parseInt(u16, value, 10) catch null,
+        else => null,
     };
 }
 

@@ -1,0 +1,21 @@
+# Typed persisted records
+
+`Persistable[I, A, E, D]` ties an input's canonical `StableKey[D]` to a versioned codec for the complete `StoredOutcome[A, E]`. It retains no store, clock, executor, or application environment. Inputs and success/domain values may be move-only.
+
+Construct it with `new(namespace, version, key_segments, success, error, limits, memory)`, or use `with_policy` with `RecordPolicy.new(version, limits)`. The key callback borrows `I` and returns owned `PreparedKeySegments`; `key(input)` passes those segments through the canonical stable-key encoder. Original key-validation and physical-retention failures remain distinct in `PreparedKeyError`.
+
+`RecordVersion.new(text, memory)` rejects text that is empty after Unicode whitespace trimming. The stored text is otherwise preserved. This application-selected compatibility identity is separate from stable-key identity and from the nested stored-outcome wire version.
+
+`encode(outcome)` borrows the complete outcome and returns immutable, caller-funded `EncodedBytes`. The outer JSON record has exactly `record_version` and `outcome`; the latter uses the existing version-one stored-outcome codec, including defects, interruption, and ordered finalization failures. Encoding applies the caller's `ParseLimits`. Ordinary encoding uses the canonical growing JSON document and writer; it does not require an unrelated prepared parser pool.
+
+`decode(bytes)` strictly parses JSON with duplicate-field rejection, checks the outer object and unknown fields, checks `record_version`, then decodes `outcome`. Missing fields, malformed JSON, representation limits, and nested outcome failures are `PersistedRecordError.Codec` retaining the original `SchemaIssue`. A different version, including a non-string version field, is `VersionMismatch`. Unknown-field errors retain the field detail and path. `take_codec()` consumes a codec error without dropping its original issue; on another arm it returns the complete error through its typed failure channel.
+
+The concrete [persistable consumer](../tests/persistence/persistable.mojo) compiled and linked with `-O1`, specializing canonical key construction, move-only success/domain values, encode/decode, version mismatch, unknown fields, and checked descriptor retention. Its assertions have not been executed. Runtime test/example/binary execution remains deferred under the whole-goal gate.
+
+## Durable result-store selection
+
+`read_durable`, `read_many_durable`, `write_durable`, `remove_durable`, and `compare_exchange_durable` forward to the same typed result-store algorithms. They select `R.DurableStore` through `HasDurableKeyValueStore`, including when an application also exposes an ordinary store. They run in the original caller `R`: a static access selector borrows the chosen provider only to start its owning native operation. No environment is cloned, no borrowed provider escapes, and no second store is created.
+
+Each function takes explicit `EffectConstruction[PersistenceError[R.DurableStore.Error], R]`. Read and write input factories remain cold and reusable. `read_many_durable` receives a factory returning an owned `PreparedValues[I]` and preserves per-slot results in input order; a factory's physical `MemoryError` follows the normal refusal channel. Writes retain complete stored outcomes; backend mutation failures preserve the original backend cause as uncertain acknowledgement. The one-shot compare-exchange request also requires the actual durable provider to implement `ConditionalKeyValueStore`; durability alone does not imply conditional-write authority.
+
+Durability is the external provider's acknowledged-state recovery contract. None of the volatile memory store types acquires that capability through these adapters. The concrete [durable result-store consumer](../tests/persistence/durable_result_store.mojo) supplies an injectable external-provider capability fixture and calls all five functions through their public entrypoints. It is a type/compilation proof, not a disk-recovery test. Narrow compiler fixtures reject [a volatile-only environment](../tests/compiler/fail/persistence_durable_volatile.mojo) and [a durable provider without conditional writes](../tests/compiler/fail/persistence_durable_conditional.mojo).

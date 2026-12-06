@@ -1,0 +1,17 @@
+# Transaction memory
+
+`TransactionDomain.new(capacity, memory)` uses caller-selected growing storage and a logical cell bound. It has no prepared journal/read/write/retry quotas. `TransactionDomain.prepare(control, cells, values, journals, capacity)` preserves four explicit allocation authorities and creates physical prepared metadata inventories before returning.
+
+`TransactionDomain.storage_bytes(PreparedTransactionCapacity(...))` reports the aggregate startup region geometry for domain control, cells, journal backing rows and their record regions, cleanup controls, observed-read backing, and retry registrations. Arithmetic is checked and all five capacity fields must be positive. This is selected-region demand, not a claim about allocator-rounded native slabs. Application `T` payload bytes and separate prepared value pools are excluded; callers fund those using the actual value type and selected value authority.
+
+Prepared cells occupy a dedicated `capacity.cells` region funded by the `cells` input. `_Cell[T]` contains retained owners and fixed metadata; compilation proves its size and alignment equal the geometry used for `_Cell[NoneType]`. Admission preserves the original input on failure. Logical cell capacity and identity exhaustion are checked before the physical cell reservation under the same domain gate; value admission precedes that gate, and application construction/destruction does not run inside it.
+
+Each prepared journal checks out one of `capacity.journals` backing instances. Every instance has enough fixed-width slots for `capacity.reads` entries and their typed visit records. Visits retain the cell, version, immutable snapshot and optional staged owner; the write limit remains independently enforced even though staged ownership resides in the visit. Static size/alignment checks cover each concrete visit type. Record owners retire before the backing lease returns. Ordinary journals retain the existing growing allocation path.
+
+Prepared cleanup uses startup control cells. `reserve_cleanup()` returns `None` for an ordinary domain; for a prepared domain it reserves a cleanup control and journal before protected acquisition. `ReleaseJournal.take()` transfers that journal once and reports `MemoryError.Closed` after consumption. Checked aliases share the same one-shot control. `Journal.recycle()` clears records and resets counts, context and epoch while retaining the exact backing lease for another release attempt.
+
+Retry observations use a separate `capacity.retry_waiters` backing pool. `Journal.reserve_observed()` retains only read-cell owners and versions, without cloning committed payload snapshots or staged writes. The atomic retry path can release its attempt journal before parking. Retry registrations occupy another startup region with the same waiter count. Their owning native operation unlinks registrations before retirement; wake decisions use the existing domain gate and native wake list.
+
+All prepared regions and nested plans are charged to the supplied authorities. There is no uncharged fallback from exhausted prepared inventories to ordinary storage. Escaped value handles retain their original value-pool ownership, including a pool supplied from another selected region.
+
+The implementation is checked by compile/link consumers only during this phase. Test, example, harness and binary execution remains deferred under the whole-goal gate.

@@ -1,0 +1,58 @@
+[workspace]
+authors = ["outcastgeek <outcastgeek+git@gmail.com>"]
+channels = ["https://conda.modular.com/max", "conda-forge"]
+name = "mojo_hello"
+# `platforms` specifies the HOST machines where Pixi resolves Conda packages
+# (the Modular channel only publishes `mojo` and `max` compilers for `osx-arm64`,
+# `linux-aarch64`, and `linux-64`). It does NOT restrict what target OSes or CPU
+# architectures our binaries can be cross-compiled for—`mojo build --target-triple`
+# and `zig cc -target` are multi-target cross-compilers that emit macOS, iOS,
+# Linux, Android, and Windows binaries from any of these three host platforms.
+platforms = ["osx-arm64", "linux-aarch64", "linux-64"]
+version = "0.1.0"
+
+[dependencies]
+max = ">=26.7.0,<27"
+mojo = ">=1.2.0,<2"
+zig = ">=0.17.1,<0.18"
+
+[tasks]
+clean = { cmd = "rm -rf dist .zig-cache zig-out", description = "Clean build artifacts and Zig cache" }
+fmt = { cmd = "mojo format mpkgs", description = "Format all the Mojo files" }
+list = { cmd = "zig build list", description = "List registered apps, targets, and target groups" }
+
+# ============================================================================
+# Parameterized Build & Pure QEMU Execution Tasks (Powered by build.zig)
+# To add a new executable: add its name once to `apps` in build.zig.
+# ============================================================================
+build = { cmd = "zig build -p dist -Dapp={{ app }} -Dtarget-name={{ target }}", args = [
+  { arg = "app", default = "all" },
+  { arg = "target", default = "all" },
+], description = "Build one or all apps for one target, group, or all targets (parallel + cached)" }
+
+package = { cmd = "zig build -p dist packages -Dlibrary={{ library }}", args = [
+  { arg = "library", default = "all" },
+], description = "Build portable Mojo packages" }
+
+build-libraries = { cmd = "zig build -p dist libraries -Dlibrary={{ library }} -Dtarget-name={{ target }}", args = [
+  { arg = "library", default = "all" },
+  { arg = "target", default = "all" },
+], description = "Build native static libraries" }
+
+run-qemu = { cmd = "zig build run-qemu -p dist -Dapp={{ app }} -Dtarget-name={{ target }}", args = [
+  { arg = "app", default = "all" },
+  { arg = "target", default = "all" },
+], description = "Build and run one or all apps via pure QEMU / native" }
+
+# One-time setup tasks for pure QEMU guest images (auto-invoked by run-qemu)
+qemu-setup-aarch64 = { cmd = "zig build qemu-setup-aarch64", description = "Provision pure qemu-system-aarch64 guest image" }
+qemu-setup-x86_64 = { cmd = "zig build qemu-setup-x86_64", description = "Provision pure qemu-system-x86_64 guest image" }
+
+# Convenience aliases
+build-all = { cmd = "zig build -p dist packages libraries install", description = "Build all Mojo packages, static libraries, and executables" }
+build-macos = { depends-on = [{ task = "build", args = ["all", "macos"] }] }
+build-ios = { depends-on = [{ task = "build", args = ["all", "ios"] }] }
+build-linux = { depends-on = [{ task = "build", args = ["all", "linux"] }] }
+build-android = { depends-on = [{ task = "build", args = ["all", "android"] }] }
+build-windows = { depends-on = [{ task = "build", args = ["all", "windows"] }] }
+run-qemu-all = { depends-on = [{ task = "run-qemu", args = ["all", "all"] }] }
