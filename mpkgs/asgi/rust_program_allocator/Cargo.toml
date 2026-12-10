@@ -1,0 +1,31 @@
+[package]
+name = "asgi-rust-program-allocator"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100.0"
+publish = false
+
+[lib]
+name = "asgi_rust_program_allocator"
+crate-type = ["staticlib"]
+
+[dependencies]
+effect = { path = "../../../crates/effect" }
+native-interop = { path = "../../../crates/native_interop" }
+
+[lints.rust]
+warnings = { level = "deny", priority = -1 }
+dead_code = "deny"
+unused_imports = "deny"
+unused_must_use = "deny"
+
+[lints.clippy]
+all = { level = "deny", priority = -1 }
+pedantic = { level = "deny", priority = -1 }
+nursery = { level = "deny", priority = -1 }
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+
+# Optional standalone executable-root opt-in shim; never linked by libraries.
+[workspace]

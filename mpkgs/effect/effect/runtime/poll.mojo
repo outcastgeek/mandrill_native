@@ -6,6 +6,7 @@ from ..memory.storage import (
     ErasedLease,
     MemoryError,
     PreparedMemory,
+    ReturnWaker,
     SharedErasedLease,
 )
 from ..memory._step_frames import _PreparedStepFrames
@@ -313,6 +314,14 @@ struct RunContext(Movable):
         if not listener or not listener.value().same_channel(wake):
             listener = wake.try_clone()
         self._wake_armed = True
+
+    def arm_return_waker(mut self) raises MemoryError -> Optional[ReturnWaker]:
+        """Arm readiness and return a checked ReturnWaker aliasing this driver's wake channel.
+        """
+        if not self._wake:
+            return None
+        self._wake_armed = True
+        return self._wake.value().return_waker()
 
     def _inherit_readiness(mut self, child: Self):
         if child._wake_armed and child._wake and self._wake:

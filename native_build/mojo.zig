@@ -44,6 +44,12 @@ pub const Library = struct {
     abi_consumer: ?[]const u8 = null,
     /// Optional C header (relative to src_dir) tracked as an input for abi_consumer.
     abi_header: ?[]const u8 = null,
+    /// Registered .mojoc packages this library imports.
+    imports: []const []const u8 = &.{},
+    /// Native link inputs (e.g. Rust staticlib archives) required by shared library & ABI checks.
+    link: []const Link = &.{},
+    /// If supplied, only build native libraries for these targets.
+    targets: ?[]const []const u8 = null,
 };
 
 pub const ProjectConfig = struct {
@@ -89,6 +95,7 @@ pub const default_targets = [_]TargetSpec{
 pub fn configure(b: *std.Build, config: ProjectConfig) void {
     const app_filter = b.option([]const u8, "app", "App name or 'all' (default: all)") orelse "all";
     const target_filter = b.option([]const u8, "target-name", "Target name, group (macos/ios/linux/android/windows), or 'all' (default: all)") orelse "all";
+    const target_accelerator = b.option([]const u8, "target-accelerator", "Optional Mojo --target-accelerator value (e.g. 'none')");
 
     const lib_filter = b.option([]const u8, "library", "Library name or 'all'") orelse "all";
     const pkgs_step = b.step("packages", "Precompile portable Mojo packages");
@@ -97,9 +104,10 @@ pub fn configure(b: *std.Build, config: ProjectConfig) void {
     const check_static_step = b.step("check-libraries-static", "Compile and link library ABI consumers against static archives");
     const check_shared_step = b.step("check-libraries-shared", "Compile and link library ABI consumers against shared libraries");
     const pkgs = b.allocator.alloc(std.Build.LazyPath, config.libs.len) catch @panic("out of memory");
+    const precompile_cmds = b.allocator.alloc(*std.Build.Step.Run, config.libs.len) catch @panic("out of memory");
     var matched_lib = false;
 
-    for (config.libs, pkgs) |lib, *pkg| {
+    for (config.libs, pkgs, precompile_cmds) |lib, *pkg, *cmd_slot| {
         const name = lib.name;
         const src_dir = b.path(lib.src_dir);
         const pkg_dir = src_dir.path(b, std.fs.path.basename(lib.src_dir));
@@ -108,10 +116,21 @@ pub fn configure(b: *std.Build, config: ProjectConfig) void {
         trackMojoSources(b, precompile, pkg_dir);
         precompile.addArg("-o");
         pkg.* = precompile.addOutputFileArg(b.fmt("{s}.mojoc", .{name}));
+        cmd_slot.* = precompile;
+    }
 
-        if (!matches(lib_filter, name)) continue;
+    for (config.libs, pkgs, precompile_cmds) |lib, pkg, precompile| {
+        for (lib.imports) |import| {
+            if (libraryIndex(config.libs, import)) |index| {
+                addPackageImport(precompile, pkgs[index]);
+            } else {
+                const fail = b.addFail(b.fmt("Library '{s}' imports unknown Mojo package '{s}'", .{ lib.name, import }));
+                precompile.step.dependOn(&fail.step);
+            }
+        }
+        if (!matches(lib_filter, lib.name)) continue;
         matched_lib = true;
-        const install_pkg = b.addInstallFile(pkg.*, b.fmt("mojo/{s}.mojoc", .{name}));
+        const install_pkg = b.addInstallFile(pkg, b.fmt("mojo/{s}.mojoc", .{lib.name}));
         pkgs_step.dependOn(&install_pkg.step);
     }
 
@@ -214,22 +233,27 @@ pub fn configure(b: *std.Build, config: ProjectConfig) void {
 
         for (config.libs, artifacts) |lib, *artifact| {
             if (!matches(lib_filter, lib.name)) continue;
-            const archive = artifact.staticArchive(b, spec, target, lib);
+            if (lib.targets) |targets| {
+                for (targets) |supported| {
+                    if (std.mem.eql(u8, supported, spec.name)) break;
+                } else continue;
+            }
+            const archive = artifact.staticArchive(b, spec, target, lib, config.libs, pkgs, target_accelerator);
             const archive_name = b.fmt("{s}{s}{s}", .{
                 target.result.libPrefix(), lib.name, target.result.staticLibSuffix(),
             });
             const install_archive = b.addInstallFile(archive, b.fmt("{s}/{s}", .{ spec.name, archive_name }));
             libraries_step.dependOn(&install_archive.step);
 
-            const shared = artifact.sharedLibrary(b, spec, target.result.os.tag, lib, config.rt_shim);
+            const shared = artifact.sharedLibrary(b, spec, target.result.os.tag, lib, config.libs, pkgs, config.rt_shim, target_accelerator);
             const install_shared = b.addInstallFile(shared.runtime, b.fmt("{s}/{s}", .{ spec.name, shared.filename }));
             shared_libraries_step.dependOn(&install_shared.step);
 
             if (lib.abi_consumer != null) {
-                const check_static = artifact.abiConsumerCheck(b, spec, target.result.os.tag, lib, config.rt_shim, archive, null, "static");
+                const check_static = artifact.abiConsumerCheck(b, spec, target.result.os.tag, lib, config.rt_shim, archive, null, "static", target_accelerator);
                 check_static_step.dependOn(&check_static.step);
                 const runtime_dir: ?std.Build.LazyPath = if (target.result.os.tag == .windows) null else shared.runtime.dirname();
-                const check_shared = artifact.abiConsumerCheck(b, spec, target.result.os.tag, lib, config.rt_shim, shared.link_file, runtime_dir, "shared");
+                const check_shared = artifact.abiConsumerCheck(b, spec, target.result.os.tag, lib, config.rt_shim, shared.link_file, runtime_dir, "shared", target_accelerator);
                 check_shared_step.dependOn(&check_shared.step);
             }
         }
@@ -247,6 +271,7 @@ pub fn configure(b: *std.Build, config: ProjectConfig) void {
             // 1. Compile the project's main.mojo to an object file.
             const src_dir = b.path(app.src_dir);
             const mojo_cmd = b.addSystemCommand(&.{ "mojo", "build" });
+            if (target_accelerator) |accel| mojo_cmd.addArgs(&.{ "--target-accelerator", accel });
             mojo_cmd.addFileArg(src_dir.path(b, "main.mojo"));
             trackMojoSources(b, mojo_cmd, src_dir);
             for (app.imports) |import| {
@@ -272,7 +297,7 @@ pub fn configure(b: *std.Build, config: ProjectConfig) void {
             }
             var runtime_steps: std.ArrayList(*std.Build.Step) = .empty;
             defer runtime_steps.deinit(b.allocator);
-            addNativeLinks(b, cc_cmd, config, app, spec, target, artifacts, &runtime_files, &runtime_steps);
+            addNativeLinks(b, cc_cmd, config, pkgs, app, spec, target, artifacts, &runtime_files, &runtime_steps, target_accelerator);
             cc_cmd.addArg("-o");
             const bin_file = cc_cmd.addOutputFileArg(b.fmt("{s}_{s}{s}", .{ spec.name, name, spec.ext }));
 
@@ -337,14 +362,31 @@ const NativeArtifacts = struct {
     archive: ?std.Build.LazyPath = null,
     shared: ?SharedArtifact = null,
 
-    fn nativeObject(self: *NativeArtifacts, b: *std.Build, spec: TargetSpec, lib: Library) std.Build.LazyPath {
+    fn nativeObject(
+        self: *NativeArtifacts,
+        b: *std.Build,
+        spec: TargetSpec,
+        lib: Library,
+        all_libs: []const Library,
+        pkgs: []const std.Build.LazyPath,
+        target_accelerator: ?[]const u8,
+    ) std.Build.LazyPath {
         if (self.object) |object| return object;
         const src_dir = b.path(lib.src_dir);
         const pkg_dir = src_dir.path(b, std.fs.path.basename(lib.src_dir));
         const compile = b.addSystemCommand(&.{ "mojo", "build" });
+        if (target_accelerator) |accel| compile.addArgs(&.{ "--target-accelerator", accel });
         compile.addFileArg(src_dir.path(b, "native.mojo"));
         compile.addArg("-I");
         compile.addDirectoryArg(src_dir);
+        for (lib.imports) |import| {
+            if (libraryIndex(all_libs, import)) |index| {
+                addPackageImport(compile, pkgs[index]);
+            } else {
+                const fail = b.addFail(b.fmt("Library '{s}' imports unknown Mojo package '{s}'", .{ lib.name, import }));
+                compile.step.dependOn(&fail.step);
+            }
+        }
         trackMojoSources(b, compile, pkg_dir);
         compile.addArgs(&.{ "--target-triple", spec.mojo_triple, "--emit", "object", "-o" });
         const object = compile.addOutputFileArg(b.fmt("{s}.o", .{lib.name}));
@@ -352,10 +394,19 @@ const NativeArtifacts = struct {
         return object;
     }
 
-    fn staticArchive(self: *NativeArtifacts, b: *std.Build, spec: TargetSpec, target: std.Build.ResolvedTarget, lib: Library) std.Build.LazyPath {
+    fn staticArchive(
+        self: *NativeArtifacts,
+        b: *std.Build,
+        spec: TargetSpec,
+        target: std.Build.ResolvedTarget,
+        lib: Library,
+        all_libs: []const Library,
+        pkgs: []const std.Build.LazyPath,
+        target_accelerator: ?[]const u8,
+    ) std.Build.LazyPath {
         if (self.archive) |archive| return archive;
         const module = b.createModule(.{ .target = target });
-        module.addObjectFile(self.nativeObject(b, spec, lib));
+        module.addObjectFile(self.nativeObject(b, spec, lib, all_libs, pkgs, target_accelerator));
         const archive = b.addLibrary(.{
             .name = lib.name,
             .linkage = .static,
@@ -365,14 +416,25 @@ const NativeArtifacts = struct {
         return archive;
     }
 
-    fn sharedLibrary(self: *NativeArtifacts, b: *std.Build, spec: TargetSpec, os: std.Target.Os.Tag, lib: Library, rt_shim: []const u8) SharedArtifact {
+    fn sharedLibrary(
+        self: *NativeArtifacts,
+        b: *std.Build,
+        spec: TargetSpec,
+        os: std.Target.Os.Tag,
+        lib: Library,
+        all_libs: []const Library,
+        pkgs: []const std.Build.LazyPath,
+        rt_shim: []const u8,
+        target_accelerator: ?[]const u8,
+    ) SharedArtifact {
         if (self.shared) |shared| return shared;
         const filename = if (os == .windows)
             b.fmt("{s}.dll", .{lib.name})
         else
             b.fmt("lib{s}.{s}", .{ lib.name, if (os.isDarwin()) "dylib" else "so" });
         const cc = b.addSystemCommand(&.{ b.graph.zig_exe, "cc", "-target", spec.zig_triple, "-shared" });
-        cc.addFileArg(self.nativeObject(b, spec, lib));
+        cc.addFileArg(self.nativeObject(b, spec, lib, all_libs, pkgs, target_accelerator));
+        addLibraryNativeLinks(b, cc, lib, spec, os);
         if (lib.use_rt_shim) {
             // The executable supplies its own shim. Keep the shared library's copy private.
             cc.addArg("-fvisibility=hidden");
@@ -407,11 +469,13 @@ const NativeArtifacts = struct {
         artifact: std.Build.LazyPath,
         runtime_dir: ?std.Build.LazyPath,
         kind: []const u8,
+        target_accelerator: ?[]const u8,
     ) *std.Build.Step.Run {
         _ = self;
         const src_dir = b.path(lib.src_dir);
         const consumer_src = src_dir.path(b, lib.abi_consumer.?);
         const compile = b.addSystemCommand(&.{ "mojo", "build", "--num-threads", "1", "-O1" });
+        if (target_accelerator) |accel| compile.addArgs(&.{ "--target-accelerator", accel });
         compile.addFileArg(consumer_src);
         if (lib.abi_header) |header| compile.addFileInput(src_dir.path(b, header));
         compile.addArgs(&.{ "--target-triple", spec.mojo_triple, "--emit", "object", "-o" });
@@ -420,6 +484,9 @@ const NativeArtifacts = struct {
         const cc = b.addSystemCommand(&.{ b.graph.zig_exe, "cc", "-target", spec.zig_triple });
         cc.addFileArg(obj);
         cc.addFileArg(artifact);
+        if (std.mem.eql(u8, kind, "static")) {
+            addLibraryNativeLinks(b, cc, lib, spec, os);
+        }
         if (lib.use_rt_shim) {
             cc.addFileArg(b.path(rt_shim));
         } else {
@@ -438,6 +505,43 @@ const NativeArtifacts = struct {
         return cc;
     }
 };
+
+fn addLibraryNativeLinks(
+    b: *std.Build,
+    cc: *std.Build.Step.Run,
+    lib: Library,
+    spec: TargetSpec,
+    os: std.Target.Os.Tag,
+) void {
+    var added_native = false;
+    for (lib.link) |link| switch (link) {
+        .prebuilt => |files| {
+            for (files) |file| {
+                if (!std.mem.eql(u8, file.target, spec.name)) continue;
+                cc.addFileArg(b.path(file.file));
+                added_native = true;
+                break;
+            }
+        },
+        .generated => |files| {
+            for (files) |file| {
+                if (!std.mem.eql(u8, file.target, spec.name)) continue;
+                cc.addFileArg(file.file);
+                added_native = true;
+                break;
+            }
+        },
+        .static, .shared => {},
+    };
+    if (added_native) {
+        switch (os) {
+            .macos => cc.addArgs(&.{ "-lc", "-liconv" }),
+            .linux => cc.addArgs(&.{ "-lc", "-lm", "-lpthread", "-ldl", "-lunwind" }),
+            .windows => cc.addArgs(&.{ "-lkernel32", "-lws2_32", "-luserenv", "-lntdll", "-lbcrypt", "-lunwind", "-lc" }),
+            else => cc.addArg("-lc"),
+        }
+    }
+}
 
 fn addMojoRuntimeLinkFlags(b: *std.Build, cc: *std.Build.Step.Run, os: std.Target.Os.Tag) void {
     const prefix = b.graph.environ_map.get("CONDA_PREFIX") orelse {
@@ -469,12 +573,14 @@ fn addNativeLinks(
     b: *std.Build,
     cc: *std.Build.Step.Run,
     config: ProjectConfig,
+    pkgs: []const std.Build.LazyPath,
     app: App,
     spec: TargetSpec,
     target: std.Build.ResolvedTarget,
     artifacts: []NativeArtifacts,
     runtime_files: *RuntimeFiles,
     runtime_steps: *std.ArrayList(*std.Build.Step),
+    target_accelerator: ?[]const u8,
 ) void {
     const os = target.result.os.tag;
     for (app.link) |link| switch (link) {
@@ -487,9 +593,9 @@ fn addNativeLinks(
             const artifact = &artifacts[index];
             const lib = config.libs[index];
             if (link == .static) {
-                cc.addFileArg(artifact.staticArchive(b, spec, target, lib));
+                cc.addFileArg(artifact.staticArchive(b, spec, target, lib, config.libs, pkgs, target_accelerator));
             } else {
-                const shared = artifact.sharedLibrary(b, spec, os, lib, config.rt_shim);
+                const shared = artifact.sharedLibrary(b, spec, os, lib, config.libs, pkgs, config.rt_shim, target_accelerator);
                 cc.addFileArg(shared.link_file);
                 stageRuntimeFile(b, runtime_files, runtime_steps, spec, shared.runtime, shared.filename);
             }

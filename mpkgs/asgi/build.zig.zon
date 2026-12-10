@@ -1,0 +1,10 @@
+.{
+    .name = .mojo_asgi_build,
+    .fingerprint = 0x83d7e61ad68cd8df,
+    .version = "0.1.0",
+    .minimum_zig_version = "0.17.1",
+    .dependencies = .{
+        .native_build = .{ .path = "../../native_build" },
+    },
+    .paths = .{ "build.zig", "build.zig.zon", "rust", "rust_program_allocator" },
+}

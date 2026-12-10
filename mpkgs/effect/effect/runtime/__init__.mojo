@@ -22,6 +22,7 @@ from .cancellation import (
     PreparedCancellationWait,
 )
 from .async_run import (
+    RawEffectOperation,
     RunCancellation,
     RunDriver,
     RunObserver,
@@ -29,6 +30,7 @@ from .async_run import (
     drive_run,
     observe_run,
     start_effect,
+    start_raw_effect,
     with_scoped_run,
 )
 from .max_cpu import (

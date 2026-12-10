@@ -1,0 +1,453 @@
+"""Capture-safe ASGI 3.0 scope, header, extension, event, connection, and host handles."""
+
+from std.collections import Array
+from std.ffi import c_size_t
+from effect import MemoryError, PreparedMemory, SharedSlot
+from effect.core.capture import UnsafeAuditedCapture
+from .bytes import AsgiBytes
+from .errors import AsgiError
+from .ffi import (
+    ASGI_EVENT_HTTP_DISCONNECT,
+    ASGI_EVENT_HTTP_REQUEST,
+    ASGI_EVENT_LIFESPAN_SHUTDOWN,
+    ASGI_EVENT_LIFESPAN_STARTUP,
+    ASGI_EVENT_WS_CONNECT,
+    ASGI_EVENT_WS_DISCONNECT,
+    ASGI_EVENT_WS_RECEIVE_BYTES,
+    ASGI_EVENT_WS_RECEIVE_TEXT,
+    ASGI_OK,
+    ASGI_SCOPE_HTTP,
+    ASGI_SCOPE_LIFESPAN,
+    ASGI_SCOPE_WEBSOCKET,
+    CAsgiBoundAddr,
+    CAsgiExtensionEntry,
+    CAsgiHeaderPair,
+    CAsgiReceiveEvent,
+    CAsgiScopeHeaderView,
+    CAsgiSlice,
+    ffi_extensions_add_demo_tag,
+    ffi_extensions_destroy,
+    ffi_extensions_new,
+    ffi_host_request_shutdown,
+    ffi_invocation_extension_find,
+    ffi_invocation_header_at,
+    ffi_invocation_is_committed,
+    ffi_invocation_scope_info,
+)
+
+
+def _slice_equals_static(slice: CAsgiSlice, expected: StaticString) -> Bool:
+    var raw = expected.as_bytes()
+    if Int(slice.len) != len(raw):
+        return False
+    if len(raw) == 0:
+        return True
+    if slice.data == c_size_t(0):
+        return False
+    var ptr = Pointer[UInt8, ImmUntrackedOrigin](
+        unsafe_from_address=Int(slice.data)
+    )
+    for i in range(len(raw)):
+        if ptr[unsafe_offset=i] != raw[i]:
+            return False
+    return True
+
+
+def _slice_starts_with_static(slice: CAsgiSlice, prefix: StaticString) -> Bool:
+    var raw = prefix.as_bytes()
+    if Int(slice.len) < len(raw):
+        return False
+    if len(raw) == 0:
+        return True
+    if slice.data == c_size_t(0):
+        return False
+    var ptr = Pointer[UInt8, ImmUntrackedOrigin](
+        unsafe_from_address=Int(slice.data)
+    )
+    for i in range(len(raw)):
+        if ptr[unsafe_offset=i] != raw[i]:
+            return False
+    return True
+
+
+def _slice_to_string(slice: CAsgiSlice) -> String:
+    var n = Int(slice.len)
+    if n <= 0 or slice.data == c_size_t(0):
+        return String("")
+    var ptr = Pointer[UInt8, ImmUntrackedOrigin](
+        unsafe_from_address=Int(slice.data)
+    )
+    var out = String()
+    for i in range(n):
+        out += chr(Int(ptr[unsafe_offset=i]))
+    return out^
+
+
+# ---------------------------------------------------------------------------
+# 1. Extension Hook Registry (Mojo -> Rust `AsgiExtensionHook` seam)
+# ---------------------------------------------------------------------------
+
+
+struct _ExtensionListOwner(Movable, UnsafeAuditedCapture):
+    var handle: c_size_t
+
+    @staticmethod
+    def audit_capture():
+        pass
+
+    def __init__(out self, handle: c_size_t):
+        self.handle = handle
+
+    def __deinit__(deinit self):
+        if self.handle != c_size_t(0):
+            ffi_extensions_destroy(self.handle)
+
+
+struct AsgiExtensions(Movable, UnsafeAuditedCapture):
+    """Composable Rust-side `AsgiExtensionHook` registry attached prior to `with_host`/`run`.
+    """
+
+    var _owner: SharedSlot[_ExtensionListOwner]
+
+    @staticmethod
+    def audit_capture():
+        pass
+
+    def __init__(out self, var owner: SharedSlot[_ExtensionListOwner]):
+        self._owner = owner^
+
+    @staticmethod
+    def create(memory: PreparedMemory) raises MemoryError -> Self:
+        var raw = ffi_extensions_new()
+        var slot = (
+            memory.reserve[_ExtensionListOwner]()
+            .initialize(_ExtensionListOwner(raw))
+            .share()
+        )
+        return Self(slot^)
+
+    def try_clone(self) raises MemoryError -> Self:
+        return Self(self._owner.try_clone())
+
+    def add_demo_header_tag(
+        self,
+        extension_id: UInt64,
+        header_name: StaticString,
+        static_tag: StaticString,
+    ):
+        """Attach the built-in demo extension hook (tags response header + projects scope entry).
+        """
+        ffi_extensions_add_demo_tag(
+            self._owner.value().handle,
+            extension_id,
+            CAsgiSlice.from_static(header_name),
+            CAsgiSlice.from_static(static_tag),
+        )
+
+    def raw_handle(self) -> c_size_t:
+        return self._owner.value().handle
+
+
+# ---------------------------------------------------------------------------
+# 2. Capture-safe Request-Lifetime Scope Inspection (0 copies)
+# ---------------------------------------------------------------------------
+
+
+@fieldwise_init
+struct AsgiHeaderView(
+    Copyable, ImplicitlyCopyable, Movable, UnsafeAuditedCapture
+):
+    var name: CAsgiSlice
+    var value: CAsgiSlice
+
+    @staticmethod
+    def audit_capture():
+        pass
+
+    def name_equals(self, expected: StaticString) -> Bool:
+        return _slice_equals_static(self.name, expected)
+
+    def value_equals(self, expected: StaticString) -> Bool:
+        return _slice_equals_static(self.value, expected)
+
+    def name_string(self) -> String:
+        return _slice_to_string(self.name)
+
+    def value_string(self) -> String:
+        return _slice_to_string(self.value)
+
+
+@fieldwise_init
+struct AsgiExtensionView(
+    Copyable, ImplicitlyCopyable, Movable, UnsafeAuditedCapture
+):
+    var extension_id: UInt64
+    var data: CAsgiSlice
+    var opaque_handle: c_size_t
+
+    @staticmethod
+    def audit_capture():
+        pass
+
+    def data_equals(self, expected: StaticString) -> Bool:
+        return _slice_equals_static(self.data, expected)
+
+    def data_string(self) -> String:
+        return _slice_to_string(self.data)
+
+
+@fieldwise_init
+struct AsgiScope(Copyable, ImplicitlyCopyable, Movable, UnsafeAuditedCapture):
+    """Capture-safe invocation-scoped handle reading immutable Rust `ScopeMetadata` zero-copy.
+    """
+
+    var _invocation: c_size_t
+    var _kind: UInt8
+
+    @staticmethod
+    def audit_capture():
+        # Handle is valid strictly while the enclosing Mojo invocation driver lives.
+        pass
+
+    def invocation_handle(self) -> c_size_t:
+        return self._invocation
+
+    def kind(self) -> UInt8:
+        return self._kind
+
+    def is_http(self) -> Bool:
+        return self._kind == ASGI_SCOPE_HTTP
+
+    def is_websocket(self) -> Bool:
+        return self._kind == ASGI_SCOPE_WEBSOCKET
+
+    def is_lifespan(self) -> Bool:
+        return self._kind == ASGI_SCOPE_LIFESPAN
+
+    def _header_view(self) -> CAsgiScopeHeaderView:
+        var info = CAsgiScopeHeaderView.zeroed()
+        _ = ffi_invocation_scope_info(self._invocation, info)
+        return info
+
+    def http_version_code(self) -> UInt8:
+        return self._header_view().http_version_code
+
+    def is_tls(self) -> Bool:
+        return self._header_view().is_tls != UInt8(0)
+
+    def client_port(self) -> UInt16:
+        return self._header_view().client_port
+
+    def server_port(self) -> UInt16:
+        return self._header_view().server_port
+
+    def method_equals(self, expected: StaticString) -> Bool:
+        return _slice_equals_static(self._header_view().method, expected)
+
+    def path_equals(self, expected: StaticString) -> Bool:
+        return _slice_equals_static(self._header_view().path, expected)
+
+    def path_starts_with(self, prefix: StaticString) -> Bool:
+        return _slice_starts_with_static(self._header_view().path, prefix)
+
+    def query_equals(self, expected: StaticString) -> Bool:
+        return _slice_equals_static(self._header_view().query_string, expected)
+
+    def method_string(self) -> String:
+        return _slice_to_string(self._header_view().method)
+
+    def path_string(self) -> String:
+        return _slice_to_string(self._header_view().path)
+
+    def query_string(self) -> String:
+        return _slice_to_string(self._header_view().query_string)
+
+    def header_count(self) -> Int:
+        return Int(self._header_view().header_count)
+
+    def extension_count(self) -> Int:
+        return Int(self._header_view().extension_count)
+
+    def header_at(self, idx: Int) -> Optional[AsgiHeaderView]:
+        if idx < 0:
+            return None
+        var pair = CAsgiHeaderPair.empty()
+        if (
+            ffi_invocation_header_at(self._invocation, c_size_t(idx), pair)
+            != ASGI_OK
+        ):
+            return None
+        return AsgiHeaderView(pair.name, pair.value)
+
+    def find_header(self, name: StaticString) -> Optional[AsgiHeaderView]:
+        var n = self.header_count()
+        for i in range(n):
+            var maybe = self.header_at(i)
+            if case .some(hdr) = maybe:
+                if hdr.name_equals(name):
+                    return hdr
+        return None
+
+    def find_extension(
+        self, extension_id: UInt64
+    ) -> Optional[AsgiExtensionView]:
+        var entry = CAsgiExtensionEntry.empty()
+        if (
+            ffi_invocation_extension_find(self._invocation, extension_id, entry)
+            != ASGI_OK
+        ):
+            return None
+        return AsgiExtensionView(
+            entry.extension_id, entry.data, entry.opaque_handle
+        )
+
+    def is_committed(self) -> Bool:
+        return ffi_invocation_is_committed(self._invocation)
+
+
+# ---------------------------------------------------------------------------
+# 3. Inbound ASGI Event & Connection
+# ---------------------------------------------------------------------------
+
+
+struct AsgiEvent(Movable, UnsafeAuditedCapture):
+    """Typed inbound ASGI 3.0 event owning any zero-copy payload lease."""
+
+    var kind: UInt8
+    var more_body: Bool
+    var close_code: UInt16
+    var payload: AsgiBytes
+
+    @staticmethod
+    def audit_capture():
+        pass
+
+    def __init__(
+        out self,
+        kind: UInt8,
+        more_body: Bool,
+        close_code: UInt16,
+        var payload: AsgiBytes,
+    ):
+        self.kind = kind
+        self.more_body = more_body
+        self.close_code = close_code
+        self.payload = payload^
+
+    @staticmethod
+    def from_c(raw: CAsgiReceiveEvent) -> Self:
+        return Self(
+            raw.kind,
+            raw.more_body != UInt8(0),
+            raw.close_code,
+            AsgiBytes.from_foreign(raw.payload),
+        )
+
+    def is_http_request(self) -> Bool:
+        return self.kind == ASGI_EVENT_HTTP_REQUEST
+
+    def is_http_disconnect(self) -> Bool:
+        return self.kind == ASGI_EVENT_HTTP_DISCONNECT
+
+    def is_ws_connect(self) -> Bool:
+        return self.kind == ASGI_EVENT_WS_CONNECT
+
+    def is_ws_text(self) -> Bool:
+        return self.kind == ASGI_EVENT_WS_RECEIVE_TEXT
+
+    def is_ws_bytes(self) -> Bool:
+        return self.kind == ASGI_EVENT_WS_RECEIVE_BYTES
+
+    def is_ws_disconnect(self) -> Bool:
+        return self.kind == ASGI_EVENT_WS_DISCONNECT
+
+    def is_lifespan_startup(self) -> Bool:
+        return self.kind == ASGI_EVENT_LIFESPAN_STARTUP
+
+    def is_lifespan_shutdown(self) -> Bool:
+        return self.kind == ASGI_EVENT_LIFESPAN_SHUTDOWN
+
+    def take_payload(deinit self) -> AsgiBytes:
+        return self.payload^
+
+
+@fieldwise_init
+struct AsgiConnection(
+    Copyable, ImplicitlyCopyable, Movable, UnsafeAuditedCapture
+):
+    """Bound per-invocation ASGI scope and bridge handle carried in consumer's `R`.
+    """
+
+    var _scope: AsgiScope
+
+    @staticmethod
+    def audit_capture():
+        pass
+
+    @staticmethod
+    def from_raw(invocation: c_size_t, scope_kind: UInt8) -> Self:
+        return Self(AsgiScope(invocation, scope_kind))
+
+    def scope(self) -> AsgiScope:
+        return self._scope
+
+    def invocation_handle(self) -> c_size_t:
+        return self._scope.invocation_handle()
+
+
+# ---------------------------------------------------------------------------
+# 4. Bound Host Address & Running Host Handle
+# ---------------------------------------------------------------------------
+
+
+@fieldwise_init
+struct AsgiBoundAddress(Copyable, Movable, UnsafeAuditedCapture):
+    var _ip: Array[UInt8, 64]
+    var _ip_len: Int
+    var _port: UInt16
+
+    @staticmethod
+    def audit_capture():
+        pass
+
+    @staticmethod
+    def from_c(raw: CAsgiBoundAddr) -> Self:
+        var clamped = Int(raw.ip_len)
+        if clamped > 64:
+            clamped = 64
+        return Self(raw.ip_bytes.copy(), clamped, raw.port)
+
+    def port(self) -> UInt16:
+        return self._port
+
+    def ip_string(self) -> String:
+        var out = String()
+        for i in range(self._ip_len):
+            out += chr(Int(self._ip[i]))
+        return out^
+
+    def address_string(self) -> String:
+        return self.ip_string() + ":" + String(Int(self._port))
+
+
+@fieldwise_init
+struct AsgiHost(Copyable, Movable, UnsafeAuditedCapture):
+    """Bound server handle supplied to `use_host(host)` inside `AsgiServer.with_host`.
+    """
+
+    var _raw_host: c_size_t
+    var _addr: AsgiBoundAddress
+
+    @staticmethod
+    def audit_capture():
+        pass
+
+    def address(self) -> AsgiBoundAddress:
+        return self._addr.copy()
+
+    def port(self) -> UInt16:
+        return self._addr.port()
+
+    def request_shutdown(self):
+        if self._raw_host != c_size_t(0):
+            ffi_host_request_shutdown(self._raw_host)

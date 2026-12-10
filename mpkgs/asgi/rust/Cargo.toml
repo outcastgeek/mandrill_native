@@ -1,0 +1,60 @@
+[package]
+name = "asgi-server-core"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100.0"
+publish = false
+
+[lib]
+name = "asgi_server"
+crate-type = ["rlib", "staticlib"]
+
+[dependencies]
+effect = { path = "../../../crates/effect" }
+effect-macros = { path = "../../../crates/effect_macros" }
+effect-tokio = { path = "../../../crates/effect_tokio" }
+effect-server = { path = "../../../crates/effect_server", features = ["http1", "http2", "websocket"] }
+native-interop = { path = "../../../crates/native_interop" }
+axum = { version = "0.8.9", default-features = false, features = ["tokio", "http1", "http2", "ws"] }
+bytes = "1.12.1"
+futures-core = "0.3.34"
+futures-util = { version = "0.3.34", default-features = false, features = ["std", "async-await", "sink"] }
+http = "1.5.0"
+http-body = "1.1.0"
+http-body-util = "0.1.5"
+percent-encoding = "2.3.2"
+tokio = { version = "1.54.1", features = ["macros", "rt-multi-thread", "net", "sync", "time", "io-util", "signal"] }
+tower = { version = "0.5.3", default-features = false, features = ["util"] }
+
+[dev-dependencies]
+hyper = { version = "1.12.0", default-features = false, features = ["client", "http1", "http2"] }
+hyper-util = { version = "0.1.21", default-features = false, features = ["tokio"] }
+
+[lints.rust]
+warnings = { level = "deny", priority = -1 }
+dead_code = "deny"
+unused_imports = "deny"
+unused_must_use = "deny"
+unused_variables = "deny"
+
+[lints.clippy]
+all = { level = "deny", priority = -1 }
+pedantic = { level = "deny", priority = -1 }
+nursery = { level = "deny", priority = -1 }
+indexing_slicing = "deny"
+fallible_impl_from = "deny"
+wildcard_enum_match_arm = "deny"
+unneeded_field_pattern = "deny"
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+print_stdout = "deny"
+print_stderr = "deny"
+dbg_macro = "deny"
+todo = "deny"
+unimplemented = "deny"
+unreachable = "deny"
+disallowed_methods = "deny"
+
+# Standalone package outside the root Cargo workspace so crates/* stay 100% untouched.
+[workspace]

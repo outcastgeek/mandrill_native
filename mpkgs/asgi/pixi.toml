@@ -1,0 +1,28 @@
+[workspace]
+name = "asgi"
+channels = ["https://conda.modular.com/max-nightly/", "conda-forge"]
+platforms = ["osx-arm64", "linux-aarch64", "linux-64"]
+
+[dependencies]
+mojo = "==1.3.0.dev2026120405"
+max-core = "==26.8.0.dev2026120405"
+zig = ">=0.17.1,<0.18"
+
+[tasks]
+package-effect = { cmd = "zig build -j1 -p dist packages -Dlibrary=effect", cwd = "../.." }
+package = { cmd = "zig build -j1 -p dist packages -Dlibrary=asgi", cwd = "../..", depends-on = ["package-effect"] }
+build-server-backend = { cmd = "zig build -j1 -p dist asgi-server-backend -Dtarget={{ target }}", args = [{ arg = "target", default = "native" }], description = "Compile the selected target's Rust ASGI Effect server static archive" }
+build-program-allocator = { cmd = "zig build -j1 -p dist asgi-program-allocator -Dtarget={{ target }}", args = [{ arg = "target", default = "native" }], description = "Compile the optional executable-only Rust ProgramAllocator shim" }
+build = { cmd = "zig build -p dist libraries -j1 -Dlibrary=asgi -Dtarget-name={{ target }}", cwd = "../..", args = [{ arg = "target", default = "macos-arm64" }], depends-on = ["package-effect"] }
+build-shared = { cmd = "zig build -p dist shared-libraries -j1 -Dlibrary=asgi -Dtarget-name={{ target }}", cwd = "../..", args = [{ arg = "target", default = "macos-arm64" }], depends-on = ["package-effect"] }
+check-native-static = { cmd = "zig build -p dist check-libraries-static -j1 -Dlibrary=asgi -Dtarget-name={{ target }}", cwd = "../..", args = [{ arg = "target", default = "macos-arm64" }], depends-on = ["package-effect"] }
+check-native-shared = { cmd = "zig build -p dist check-libraries-shared -j1 -Dlibrary=asgi -Dtarget-name={{ target }}", cwd = "../..", args = [{ arg = "target", default = "macos-arm64" }], depends-on = ["package-effect"] }
+check-sources = { cmd = "zig build check-sources -j1", depends-on = ["package"] }
+check-examples = { cmd = "zig build check-examples -j1", depends-on = ["package"] }
+check-negative = { cmd = "zig build check-negative -j1", depends-on = ["package"] }
+build-unit-tests = { cmd = "zig build build-unit-tests -j1", depends-on = ["package"] }
+build-gateway = { cmd = "zig build build-gateway -j1", depends-on = ["package"] }
+test-validation = { cmd = "python3 tests/validation/test_asgi_server.py zig-out/bin/gateway", depends-on = ["build-gateway"] }
+benchmark = { cmd = "python3 tests/validation/benchmark.py zig-out/bin/gateway 8 200", depends-on = ["build-gateway"] }
+test-rust = { cmd = "cargo test --offline --manifest-path mpkgs/asgi/rust/Cargo.toml", cwd = "../.." }
+test-rust-clippy = { cmd = "cargo clippy --offline --manifest-path mpkgs/asgi/rust/Cargo.toml --all-targets", cwd = "../.." }

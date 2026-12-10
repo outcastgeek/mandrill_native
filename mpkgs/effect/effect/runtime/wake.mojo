@@ -23,6 +23,7 @@ struct _WakeCell(Movable, UnsafeAuditedCapture):
     var gate: BlockingSpinLock
     var ready: Bool
     var waiter: Optional[AnyCoroutine]
+    var external_waker: Optional[ReturnWaker]
     var cancelled: Bool
     var closed: Bool
     var forward: Optional[Pointer[_ForwardWake, MutUntrackedOrigin]]
@@ -30,14 +31,15 @@ struct _WakeCell(Movable, UnsafeAuditedCapture):
     @staticmethod
     def audit_capture():
         # Closed native readiness metadata, same proof as _RunWake: the await
-        # borrow keeps a coroutine frame live, and intrusive forwarding links
-        # are owned by registrations that unlink under this gate before drop.
+        # borrow keeps a coroutine frame live, external_waker owns a checked
+        # ReturnWaker, and intrusive forwarding links unlink under this gate.
         pass
 
     def __init__(out self):
         self.gate = BlockingSpinLock()
         self.ready = False
         self.waiter = None
+        self.external_waker = None
         self.cancelled = False
         self.closed = False
         self.forward = None
@@ -67,14 +69,19 @@ struct _RunWake(Movable, UnsafeAuditedCapture):
         )
 
     def _signal(self, cancel: Bool) -> Bool:
-        var result = _publish_signal(self._owner._unsafe_mut_pointer(), cancel)
+        var changed, waiter, external = _publish_signal(
+            self._owner._unsafe_mut_pointer(), cancel
+        )
         # Finish every access to the producer before native execution resumes.
         _ = self._owner
-        if cancel and result[0]:
+        if cancel and changed:
             self._notify_forwarders()
-        if case .some(handle) = result[1]:
+        if case .some(handle) = waiter:
             _schedule_resume(handle)
-        return result[0]
+        if case .some(ref target) = external:
+            target.notify()
+        _ = external^
+        return changed
 
     def return_waker(self) raises MemoryError -> ReturnWaker:
         """Checked alias of this readiness cell; no new cell or native allocation.
@@ -157,16 +164,43 @@ struct _RunWake(Movable, UnsafeAuditedCapture):
     def close(self):
         var cell = self._owner._unsafe_mut_pointer()
         var waiter: Optional[AnyCoroutine]
+        var external: Optional[ReturnWaker] = None
         with BlockingScopedLock(cell[].gate):
             cell[].closed = True
             waiter = cell[].waiter
             cell[].waiter = None
+            if cell[].external_waker:
+                external = cell[].external_waker.take()
         _ = self._owner
         # Closure is readiness, not a cancellation request. Notify targets so
         # their owners can inspect this source's terminal status independently.
         self._notify_forwarders()
         if case .some(handle) = waiter:
             _schedule_resume(handle)
+        if case .some(ref target) = external:
+            target.notify()
+        _ = external^
+
+    def register_waker(self, var waker: ReturnWaker):
+        """Register an external ReturnWaker without allocating or holding locks across notify.
+        """
+        var cell = self._owner._unsafe_mut_pointer()
+        var fire: Optional[ReturnWaker] = None
+        var previous: Optional[ReturnWaker] = None
+        with BlockingScopedLock(cell[].gate):
+            var ready = cell[].ready or cell[].closed
+            if ready:
+                cell[].ready = False
+                fire = waker^
+            else:
+                if cell[].external_waker:
+                    previous = cell[].external_waker.take()
+                cell[].external_waker = waker^
+        _ = self._owner
+        _ = previous^
+        if case .some(ref target) = fire:
+            target.notify()
+        _ = fire^
 
     def _take_ready(self) -> Bool:
         var cell = self._owner._unsafe_mut_pointer()
@@ -207,8 +241,9 @@ struct _RunWake(Movable, UnsafeAuditedCapture):
 
 def _publish_signal(
     cell: Pointer[_WakeCell, MutUntrackedOrigin], cancel: Bool
-) -> Tuple[Bool, Optional[AnyCoroutine]]:
+) -> Tuple[Bool, Optional[AnyCoroutine], Optional[ReturnWaker]]:
     var waiter: Optional[AnyCoroutine] = None
+    var external: Optional[ReturnWaker] = None
     var changed = False
     with BlockingScopedLock(cell[].gate):
         if not cell[].closed and not (cancel and cell[].cancelled):
@@ -218,9 +253,11 @@ def _publish_signal(
             cell[].ready = True
             waiter = cell[].waiter
             cell[].waiter = None
-            if waiter:
+            if cell[].external_waker:
+                external = cell[].external_waker.take()
+            if waiter or external:
                 cell[].ready = False
-    return (changed, waiter)
+    return (changed, waiter, external^)
 
 
 def _notify_return_cell(cell: _WakeCell):
@@ -229,9 +266,12 @@ def _notify_return_cell(cell: _WakeCell):
     var pointer = Pointer[_WakeCell, MutUntrackedOrigin](
         unsafe_from_address=Int(Pointer(to=cell))
     )
-    var result = _publish_signal(pointer, False)
-    if case .some(handle) = result[1]:
+    var _, waiter, external = _publish_signal(pointer, False)
+    if case .some(handle) = waiter:
         _schedule_resume(handle)
+    if case .some(ref target) = external:
+        target.notify()
+    _ = external^
 
 
 struct _ForwardWake(Movable):

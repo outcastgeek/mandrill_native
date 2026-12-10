@@ -1,0 +1,1117 @@
+//! `asgi_server` (`rlib` + `staticlib`): Effect-based cross-platform Rust ASGI 3.0 server
+//! built purely on top of untouched `crates/effect`, `crates/effect_tokio`, `crates/effect_server`,
+//! and `crates/native_interop`.
+//!
+//! ZERO `#[global_allocator]` lives here. Consumer owns the root memory budget and carves a
+//! dedicated Rust segment + disjoint partitions passed via `AsgiAllocatorVTable` and
+//! `AsgiRustSegmentBudget`.
+
+pub mod abi;
+pub mod bytes_bridge;
+pub mod demand;
+pub mod driver_future;
+pub mod extension_hooks;
+pub mod host_runner;
+pub mod http_bridge;
+pub mod lifespan_bridge;
+pub mod memory_bridge;
+pub mod server;
+pub mod tokio_runtime;
+pub mod wake_bridge;
+pub mod ws_bridge;
+
+use crate::abi::{
+    AsgiAllocatorVTable, AsgiAppVTable, AsgiBlockingJobFn, AsgiBoundAddr, AsgiDriverCancelFn,
+    AsgiDriverDestroyFn, AsgiDriverInstallWakerFn, AsgiDriverPollFn, AsgiExtensionEntry,
+    AsgiForeignBytes, AsgiHeaderPair, AsgiHostCapacities, AsgiMojoOwnedBytes, AsgiReceiveEvent,
+    AsgiRustDemand, AsgiRustMemoryReport, AsgiRustSegmentBudget, AsgiScopeHeaderView, AsgiSlice,
+    AsgiStatus, AsgiTokioConfig, AsgiWakeFn,
+};
+use crate::bytes_bridge::release_foreign_bytes;
+use crate::demand::compute_rust_demand;
+use crate::extension_hooks::{AsgiExtensionList, DemoHeaderTagHook};
+use crate::host_runner::{AsgiRustHost, run_mojo_effect_blocking};
+use crate::http_bridge::{AsgiInvocation, InvocationBody};
+use crate::memory_bridge::snapshot_rust_memory;
+use crate::tokio_runtime::{AsgiRustBlocking, AsgiRustRuntime, AsgiRustTimer};
+use native_interop::catch_ffi;
+use std::ffi::c_void;
+use std::net::SocketAddr;
+use std::sync::Arc;
+
+// ---------------------------------------------------------------------------
+// 1. Checked demand query
+// ---------------------------------------------------------------------------
+
+/// Compute exact lower-bound Rust partition floors for caller capacities.
+///
+/// # Safety
+/// All pointer arguments must be non-null and properly aligned for their respective C structs.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn asgi_rust_demand(
+    tokio_cfg: *const AsgiTokioConfig,
+    cap: *const AsgiHostCapacities,
+    out_demand: *mut AsgiRustDemand,
+) -> i32 {
+    catch_ffi(|| {
+        if tokio_cfg.is_null() || cap.is_null() || out_demand.is_null() {
+            return Ok(AsgiStatus::Invalid.as_i32());
+        }
+        // SAFETY: validated non-null C-ABI pointers.
+        let (tcfg, hcap) = unsafe { (&*tokio_cfg, &*cap) };
+        match compute_rust_demand(tcfg, hcap) {
+            Ok(demand) => {
+                // SAFETY: caller supplied writable `out_demand`.
+                unsafe { out_demand.write(demand) };
+                Ok(AsgiStatus::Ok.as_i32())
+            }
+            Err(err) => Ok(AsgiStatus::from_memory(err).as_i32()),
+        }
+    })
+    .unwrap_or_else(|| AsgiStatus::Defect.as_i32())
+}
+
+// ---------------------------------------------------------------------------
+// 2. Caller-owned regional effect_tokio runtime + dedicated Rust memory root
+// ---------------------------------------------------------------------------
+
+/// Create a caller-owned regional Tokio runtime inside the consumer's dedicated Rust segment.
+///
+/// # Safety
+/// `rust_segment_allocator`, `budget`, and `tokio_cfg` must be valid non-null pointers.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn asgi_tokio_runtime_create(
+    rust_segment_allocator: *const AsgiAllocatorVTable,
+    budget: *const AsgiRustSegmentBudget,
+    tokio_cfg: *const AsgiTokioConfig,
+    out_status: *mut i32,
+) -> *mut AsgiRustRuntime {
+    let write_status = |st: AsgiStatus| {
+        if !out_status.is_null() {
+            // SAFETY: caller supplied writable `out_status`.
+            unsafe { out_status.write(st.as_i32()) };
+        }
+    };
+    catch_ffi(|| {
+        if rust_segment_allocator.is_null() || budget.is_null() || tokio_cfg.is_null() {
+            write_status(AsgiStatus::Invalid);
+            return Ok(core::ptr::null_mut());
+        }
+        // SAFETY: validated non-null pointers.
+        let (vtable, seg_budget, tcfg) = unsafe { (*rust_segment_allocator, *budget, *tokio_cfg) };
+        match AsgiRustRuntime::create(vtable, seg_budget, tcfg) {
+            Ok(rt) => {
+                write_status(AsgiStatus::Ok);
+                Ok(Box::into_raw(Box::new(rt)))
+            }
+            Err(status) => {
+                write_status(status);
+                Ok(core::ptr::null_mut())
+            }
+        }
+    })
+    .unwrap_or_else(|| {
+        write_status(AsgiStatus::Defect);
+        core::ptr::null_mut()
+    })
+}
+
+/// Snapshot unified per-partition memory usage for the Rust segment.
+///
+/// # Safety
+/// `rt` and `out_report` must be valid non-null pointers.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn asgi_tokio_runtime_memory_report(
+    rt: *const AsgiRustRuntime,
+    out_report: *mut AsgiRustMemoryReport,
+) -> i32 {
+    catch_ffi(|| {
+        if rt.is_null() || out_report.is_null() {
+            return Ok(AsgiStatus::Invalid.as_i32());
+        }
+        // SAFETY: validated non-null pointers.
+        let runtime = unsafe { &*rt };
+        match snapshot_rust_memory(&runtime.memory) {
+            Ok(report) => {
+                // SAFETY: caller supplied writable `out_report`.
+                unsafe { out_report.write(report) };
+                Ok(AsgiStatus::Ok.as_i32())
+            }
+            Err(err) => Ok(AsgiStatus::from_memory(err).as_i32()),
+        }
+    })
+    .unwrap_or_else(|| AsgiStatus::Defect.as_i32())
+}
+
+/// Request host-wide cooperative cancellation on `rt`.
+///
+/// # Safety
+/// `rt` must be null or a live pointer returned by `asgi_tokio_runtime_create`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn asgi_tokio_runtime_request_cancel(rt: *mut AsgiRustRuntime) {
+    let _ = catch_ffi(|| {
+        if !rt.is_null() {
+            // SAFETY: caller guarantees `rt` is live.
+            unsafe { (*rt).request_cancel() };
+        }
+        Ok(())
+    });
+}
+
+/// Query whether host cancellation has been requested (`1` = yes, `0` = no).
+///
+/// # Safety
+/// `rt` must be null or a live pointer returned by `asgi_tokio_runtime_create`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn asgi_tokio_runtime_is_cancelled(rt: *const AsgiRustRuntime) -> i32 {
+    catch_ffi(|| {
+        if rt.is_null() {
+            return Ok(0);
+        }
+        // SAFETY: caller guarantees `rt` is live.
+        Ok(i32::from(unsafe { (*rt).is_cancelled() }))
+    })
+    .unwrap_or(0)
+}
+
+/// Drain `effect_tokio` providers and destroy `AsgiRustRuntime`.
+///
+/// # Safety
+/// `rt` must be null or a unique pointer returned by `asgi_tokio_runtime_create`, freed once.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn asgi_tokio_runtime_destroy(rt: *mut AsgiRustRuntime) {
+    let _ = catch_ffi(|| {
+        if !rt.is_null() {
+            // SAFETY: caller transfers sole ownership for final destruction.
+            let runtime = unsafe { Box::from_raw(rt) };
+            drop(runtime);
+        }
+        Ok(())
+    });
+}
+
+// ---------------------------------------------------------------------------
+// 3. Outer Mojo Effect blocking runner on effect_tokio (0% idle CPU)
+// ---------------------------------------------------------------------------
+
+/// Drive an outer Mojo `Effect` driver to settlement on `rt`'s Tokio reactor at 0% idle CPU.
+///
+/// # Safety
+/// `rt` and `mojo_driver` must be valid non-null pointers paired with the supplied callbacks.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn asgi_run_mojo_effect_blocking(
+    rt: *mut AsgiRustRuntime,
+    mojo_driver: *mut c_void,
+    poll_fn: AsgiDriverPollFn,
+    cancel_fn: AsgiDriverCancelFn,
+    destroy_fn: AsgiDriverDestroyFn,
+    install_waker_fn: AsgiDriverInstallWakerFn,
+) -> i32 {
+    catch_ffi(|| {
+        if rt.is_null() || mojo_driver.is_null() {
+            return Ok(AsgiStatus::Invalid.as_i32());
+        }
+        // SAFETY: caller guarantees `rt` is live for the duration of `block_on`.
+        let runtime = unsafe { &*rt };
+        Ok(run_mojo_effect_blocking(
+            runtime,
+            mojo_driver,
+            poll_fn,
+            cancel_fn,
+            destroy_fn,
+            install_waker_fn,
+        )
+        .as_i32())
+    })
+    .unwrap_or_else(|| AsgiStatus::Defect.as_i32())
+}
+
+// ---------------------------------------------------------------------------
+// 4. effect_tokio timer & blocking pool bridges
+// ---------------------------------------------------------------------------
+
+/// Start a non-blocking Tokio timer waking Mojo via `mojo_wake_fn(mojo_wake_ctx)`.
+///
+/// # Safety
+/// `rt` must be valid and non-null.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn asgi_tokio_sleep_start(
+    rt: *mut AsgiRustRuntime,
+    duration_ms: u64,
+    mojo_wake_ctx: *mut c_void,
+    mojo_wake_fn: AsgiWakeFn,
+    out_status: *mut i32,
+) -> *mut AsgiRustTimer {
+    let write_status = |st: AsgiStatus| {
+        if !out_status.is_null() {
+            // SAFETY: caller supplied writable `out_status`.
+            unsafe { out_status.write(st.as_i32()) };
+        }
+    };
+    catch_ffi(|| {
+        if rt.is_null() {
+            write_status(AsgiStatus::Invalid);
+            return Ok(core::ptr::null_mut());
+        }
+        // SAFETY: caller guarantees `rt` is live.
+        let runtime = unsafe { &*rt };
+        let timer = AsgiRustTimer::start(runtime, duration_ms, mojo_wake_ctx, mojo_wake_fn);
+        write_status(AsgiStatus::Ok);
+        Ok(Box::into_raw(Box::new(timer)))
+    })
+    .unwrap_or_else(|| {
+        write_status(AsgiStatus::Defect);
+        core::ptr::null_mut()
+    })
+}
+
+/// Poll an `AsgiRustTimer` (`Ok` = elapsed, `Pending`, `Cancelled`).
+///
+/// # Safety
+/// `timer` must be non-null and live.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn asgi_tokio_sleep_poll(timer: *mut AsgiRustTimer) -> i32 {
+    catch_ffi(|| {
+        if timer.is_null() {
+            return Ok(AsgiStatus::Invalid.as_i32());
+        }
+        // SAFETY: caller guarantees `timer` is live.
+        Ok(unsafe { &*timer }.poll_status().as_i32())
+    })
+    .unwrap_or_else(|| AsgiStatus::Defect.as_i32())
+}
+
+/// Cancel an in-flight `AsgiRustTimer`.
+///
+/// # Safety
+/// `timer` must be null or live.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn asgi_tokio_sleep_cancel(timer: *mut AsgiRustTimer) {
+    let _ = catch_ffi(|| {
+        if !timer.is_null() {
+            // SAFETY: caller guarantees exclusive access to `timer`.
+            unsafe { (*timer).cancel() };
+        }
+        Ok(())
+    });
+}
+
+/// Destroy an `AsgiRustTimer`.
+///
+/// # Safety
+/// `timer` must be null or a unique pointer returned by `asgi_tokio_sleep_start`, freed once.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn asgi_tokio_sleep_destroy(timer: *mut AsgiRustTimer) {
+    let _ = catch_ffi(|| {
+        if !timer.is_null() {
+            // SAFETY: caller transfers sole ownership.
+            drop(unsafe { Box::from_raw(timer) });
+        }
+        Ok(())
+    });
+}
+
+/// Spawn a blocking callback on `effect_tokio`'s blocking thread pool.
+///
+/// # Safety
+/// `rt` must be valid and non-null.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn asgi_tokio_blocking_start(
+    rt: *mut AsgiRustRuntime,
+    job_ctx: *mut c_void,
+    job_fn: AsgiBlockingJobFn,
+    mojo_wake_ctx: *mut c_void,
+    mojo_wake_fn: AsgiWakeFn,
+    out_status: *mut i32,
+) -> *mut AsgiRustBlocking {
+    let write_status = |st: AsgiStatus| {
+        if !out_status.is_null() {
+            // SAFETY: caller supplied writable `out_status`.
+            unsafe { out_status.write(st.as_i32()) };
+        }
+    };
+    catch_ffi(|| {
+        if rt.is_null() {
+            write_status(AsgiStatus::Invalid);
+            return Ok(core::ptr::null_mut());
+        }
+        // SAFETY: caller guarantees `rt` is live.
+        let runtime = unsafe { &*rt };
+        let job = AsgiRustBlocking::start(runtime, job_ctx, job_fn, mojo_wake_ctx, mojo_wake_fn);
+        write_status(AsgiStatus::Ok);
+        Ok(Box::into_raw(Box::new(job)))
+    })
+    .unwrap_or_else(|| {
+        write_status(AsgiStatus::Defect);
+        core::ptr::null_mut()
+    })
+}
+
+/// Poll an `AsgiRustBlocking` job (`Ok` writes `*out_job_result`, or `Pending`).
+///
+/// # Safety
+/// `job` and `out_job_result` must be non-null and valid.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn asgi_tokio_blocking_poll(
+    job: *mut AsgiRustBlocking,
+    out_job_result: *mut i32,
+) -> i32 {
+    catch_ffi(|| {
+        if job.is_null() || out_job_result.is_null() {
+            return Ok(AsgiStatus::Invalid.as_i32());
+        }
+        // SAFETY: caller guarantees `job` is live.
+        unsafe { &*job }.poll_result().map_or_else(
+            || Ok(AsgiStatus::Pending.as_i32()),
+            |val| {
+                // SAFETY: caller supplied writable `out_job_result`.
+                unsafe { out_job_result.write(val) };
+                Ok(AsgiStatus::Ok.as_i32())
+            },
+        )
+    })
+    .unwrap_or_else(|| AsgiStatus::Defect.as_i32())
+}
+
+/// Destroy an `AsgiRustBlocking` handle.
+///
+/// # Safety
+/// `job` must be null or a unique pointer returned by `asgi_tokio_blocking_start`, freed once.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn asgi_tokio_blocking_destroy(job: *mut AsgiRustBlocking) {
+    let _ = catch_ffi(|| {
+        if !job.is_null() {
+            // SAFETY: caller transfers sole ownership.
+            drop(unsafe { Box::from_raw(job) });
+        }
+        Ok(())
+    });
+}
+
+// ---------------------------------------------------------------------------
+// 5. Extension hook registry
+// ---------------------------------------------------------------------------
+
+/// Create an empty `AsgiExtensionList` handle.
+#[unsafe(no_mangle)]
+pub extern "C" fn asgi_extensions_new() -> *mut AsgiExtensionList {
+    catch_ffi(|| Ok(Box::into_raw(Box::new(AsgiExtensionList::new()))))
+        .unwrap_or(core::ptr::null_mut())
+}
+
+/// Attach a demo response-header + scope-extension hook for testing/exercising the extension seam.
+///
+/// # Safety
+/// `list` must be null or a valid mutable pointer returned by `asgi_extensions_new`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn asgi_extensions_add_demo_tag(
+    list: *mut AsgiExtensionList,
+    extension_id: u64,
+    header_name: *const AsgiSlice,
+    static_tag: *const AsgiSlice,
+) {
+    let _ = catch_ffi(|| {
+        if list.is_null() || header_name.is_null() || static_tag.is_null() {
+            return Ok(());
+        }
+        // SAFETY: caller passed valid non-null pointers to slices and `list`.
+        let (Some(name), Some(tag)) =
+            (unsafe { (*header_name).as_bytes() }, unsafe { (*static_tag).as_bytes() })
+        else {
+            return Ok(());
+        };
+        if let Some(hook) = DemoHeaderTagHook::new(extension_id, name, tag) {
+            // SAFETY: exclusive mutable access to `list`.
+            unsafe { (*list).push(Arc::new(hook)) };
+        }
+        Ok(())
+    });
+}
+
+/// Destroy an `AsgiExtensionList`.
+///
+/// # Safety
+/// `list` must be null or a unique pointer returned by `asgi_extensions_new`, freed once.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn asgi_extensions_destroy(list: *mut AsgiExtensionList) {
+    let _ = catch_ffi(|| {
+        if !list.is_null() {
+            // SAFETY: caller transfers sole ownership.
+            drop(unsafe { Box::from_raw(list) });
+        }
+        Ok(())
+    });
+}
+
+// ---------------------------------------------------------------------------
+// 6. Non-blocking AsgiRustHost lifecycle
+// ---------------------------------------------------------------------------
+
+/// Start an `AsgiRustHost` asynchronously on `rt`.
+///
+/// # Safety
+/// `rt`, `capacities`, and `app` must be valid non-null pointers. `extensions` may be null.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn asgi_host_start(
+    rt: *mut AsgiRustRuntime,
+    capacities: *const AsgiHostCapacities,
+    app: *const AsgiAppVTable,
+    bind_addr: *const AsgiSlice,
+    extensions: *const AsgiExtensionList,
+    mojo_wake_ctx: *mut c_void,
+    mojo_wake_fn: AsgiWakeFn,
+    out_status: *mut i32,
+) -> *mut AsgiRustHost {
+    let write_status = |st: AsgiStatus| {
+        if !out_status.is_null() {
+            // SAFETY: caller supplied writable `out_status`.
+            unsafe { out_status.write(st.as_i32()) };
+        }
+    };
+    catch_ffi(|| {
+        if rt.is_null() || capacities.is_null() || app.is_null() || bind_addr.is_null() {
+            write_status(AsgiStatus::Invalid);
+            return Ok(core::ptr::null_mut());
+        }
+        // SAFETY: validated non-null pointers and slice.
+        let (runtime, cap, vtable, addr_bytes) = unsafe {
+            (
+                &*rt,
+                *capacities,
+                *app,
+                (*bind_addr).as_bytes(),
+            )
+        };
+        let Some(addr_bytes) = addr_bytes else {
+            write_status(AsgiStatus::Invalid);
+            return Ok(core::ptr::null_mut());
+        };
+        let Ok(addr_str) = core::str::from_utf8(addr_bytes) else {
+            write_status(AsgiStatus::Config);
+            return Ok(core::ptr::null_mut());
+        };
+        let Ok(parsed_addr) = addr_str.parse::<SocketAddr>() else {
+            write_status(AsgiStatus::Config);
+            return Ok(core::ptr::null_mut());
+        };
+        let ext_list = if extensions.is_null() {
+            AsgiExtensionList::new()
+        } else {
+            // SAFETY: caller supplied valid `AsgiExtensionList`.
+            unsafe { (*extensions).clone() }
+        };
+
+        match AsgiRustHost::start(
+            runtime,
+            cap,
+            vtable,
+            parsed_addr,
+            &ext_list,
+            mojo_wake_ctx,
+            mojo_wake_fn,
+        ) {
+            Ok(host) => {
+                write_status(AsgiStatus::Ok);
+                Ok(Box::into_raw(Box::new(host)))
+            }
+            Err(status) => {
+                write_status(status);
+                Ok(core::ptr::null_mut())
+            }
+        }
+    })
+    .unwrap_or_else(|| {
+        write_status(AsgiStatus::Defect);
+        core::ptr::null_mut()
+    })
+}
+
+/// Poll whether `AsgiRustHost` has bound its listener (and completed lifespan startup).
+///
+/// # Safety
+/// `host` and `out_addr` must be valid non-null pointers.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn asgi_host_poll_ready(
+    host: *mut AsgiRustHost,
+    out_addr: *mut AsgiBoundAddr,
+) -> i32 {
+    catch_ffi(|| {
+        if host.is_null() || out_addr.is_null() {
+            return Ok(AsgiStatus::Invalid.as_i32());
+        }
+        // SAFETY: validated non-null pointers.
+        let mut addr = AsgiBoundAddr::default();
+        let status = unsafe { &*host }.poll_ready(&mut addr);
+        if status == AsgiStatus::Ok {
+            // SAFETY: caller supplied writable `out_addr`.
+            unsafe { out_addr.write(addr) };
+        }
+        Ok(status.as_i32())
+    })
+    .unwrap_or_else(|| AsgiStatus::Defect.as_i32())
+}
+
+/// Initiate graceful drain + lifespan shutdown on `host`.
+///
+/// # Safety
+/// `host` must be null or live.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn asgi_host_request_shutdown(host: *mut AsgiRustHost) {
+    let _ = catch_ffi(|| {
+        if !host.is_null() {
+            // SAFETY: caller guarantees `host` is live.
+            unsafe { (*host).request_shutdown() };
+        }
+        Ok(())
+    });
+}
+
+/// Poll whether graceful drain + lifespan shutdown has finished.
+///
+/// # Safety
+/// `host` must be valid and non-null.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn asgi_host_poll_shutdown(
+    host: *mut AsgiRustHost,
+    mojo_wake_ctx: *mut c_void,
+    mojo_wake_fn: AsgiWakeFn,
+) -> i32 {
+    catch_ffi(|| {
+        if host.is_null() {
+            return Ok(AsgiStatus::Invalid.as_i32());
+        }
+        // SAFETY: caller guarantees `host` is live.
+        Ok(unsafe { &*host }
+            .poll_shutdown(mojo_wake_ctx, mojo_wake_fn)
+            .as_i32())
+    })
+    .unwrap_or_else(|| AsgiStatus::Defect.as_i32())
+}
+
+/// Destroy an `AsgiRustHost`.
+///
+/// # Safety
+/// `host` must be null or a unique pointer returned by `asgi_host_start`, freed once.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn asgi_host_destroy(host: *mut AsgiRustHost) {
+    let _ = catch_ffi(|| {
+        if !host.is_null() {
+            // SAFETY: caller transfers sole ownership.
+            drop(unsafe { Box::from_raw(host) });
+        }
+        Ok(())
+    });
+}
+
+// ---------------------------------------------------------------------------
+// 7. Request-lifetime zero-copy Scope inspection
+// ---------------------------------------------------------------------------
+
+/// Read immutable scope metadata for a live invocation.
+///
+/// # Safety
+/// `rust_invocation` and `out_info` must be valid non-null pointers.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn asgi_invocation_scope_info(
+    rust_invocation: *mut c_void,
+    out_info: *mut AsgiScopeHeaderView,
+) -> i32 {
+    catch_ffi(|| {
+        if rust_invocation.is_null() || out_info.is_null() {
+            return Ok(AsgiStatus::Invalid.as_i32());
+        }
+        // SAFETY: `rust_invocation` is a live `&AsgiInvocation`.
+        let inv = unsafe { &*rust_invocation.cast::<AsgiInvocation>() };
+        // SAFETY: caller supplied writable `out_info`.
+        unsafe { out_info.write(inv.scope.header_view()) };
+        Ok(AsgiStatus::Ok.as_i32())
+    })
+    .unwrap_or_else(|| AsgiStatus::Defect.as_i32())
+}
+
+/// Read the `idx`-th request header pair zero-copy.
+///
+/// # Safety
+/// `rust_invocation` and `out_pair` must be valid non-null pointers.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn asgi_invocation_header_at(
+    rust_invocation: *mut c_void,
+    idx: usize,
+    out_pair: *mut AsgiHeaderPair,
+) -> i32 {
+    catch_ffi(|| {
+        if rust_invocation.is_null() || out_pair.is_null() {
+            return Ok(AsgiStatus::Invalid.as_i32());
+        }
+        // SAFETY: `rust_invocation` is a live `&AsgiInvocation`.
+        let inv = unsafe { &*rust_invocation.cast::<AsgiInvocation>() };
+        inv.scope.header_at(idx).map_or_else(
+            || Ok(AsgiStatus::Invalid.as_i32()),
+            |pair| {
+                // SAFETY: caller supplied writable `out_pair`.
+                unsafe { out_pair.write(pair) };
+                Ok(AsgiStatus::Ok.as_i32())
+            },
+        )
+    })
+    .unwrap_or_else(|| AsgiStatus::Defect.as_i32())
+}
+
+/// Look up a projected `AsgiExtensionHook` entry by `extension_id`.
+///
+/// # Safety
+/// `rust_invocation` and `out_entry` must be valid non-null pointers.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn asgi_invocation_extension_find(
+    rust_invocation: *mut c_void,
+    extension_id: u64,
+    out_entry: *mut AsgiExtensionEntry,
+) -> i32 {
+    catch_ffi(|| {
+        if rust_invocation.is_null() || out_entry.is_null() {
+            return Ok(AsgiStatus::Invalid.as_i32());
+        }
+        // SAFETY: `rust_invocation` is a live `&AsgiInvocation`.
+        let inv = unsafe { &*rust_invocation.cast::<AsgiInvocation>() };
+        inv.scope.extension_find(extension_id).map_or_else(
+            || Ok(AsgiStatus::Invalid.as_i32()),
+            |entry| {
+                // SAFETY: caller supplied writable `out_entry`.
+                unsafe { out_entry.write(entry) };
+                Ok(AsgiStatus::Ok.as_i32())
+            },
+        )
+    })
+    .unwrap_or_else(|| AsgiStatus::Defect.as_i32())
+}
+
+/// Query whether response head / accept / startup has already been committed (`1` = yes, `0` = no).
+///
+/// # Safety
+/// `rust_invocation` must be null or a live `&AsgiInvocation`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn asgi_invocation_is_committed(rust_invocation: *mut c_void) -> i32 {
+    catch_ffi(|| {
+        if rust_invocation.is_null() {
+            return Ok(0);
+        }
+        // SAFETY: `rust_invocation` is a live `&AsgiInvocation`.
+        let inv = unsafe { &*rust_invocation.cast::<AsgiInvocation>() };
+        Ok(i32::from(inv.is_committed()))
+    })
+    .unwrap_or(0)
+}
+
+// ---------------------------------------------------------------------------
+// 8. ASGI receive/send & zero-copy fast-path operations
+// ---------------------------------------------------------------------------
+
+/// Non-blocking pull of the next ASGI event.
+///
+/// # Safety
+/// `rust_invocation` and `out_event` must be valid non-null pointers.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn asgi_bridge_try_receive(
+    rust_invocation: *mut c_void,
+    out_event: *mut AsgiReceiveEvent,
+) -> i32 {
+    catch_ffi(|| {
+        if rust_invocation.is_null() || out_event.is_null() {
+            return Ok(AsgiStatus::Invalid.as_i32());
+        }
+        // SAFETY: `rust_invocation` is a live `&AsgiInvocation`.
+        let inv = unsafe { &*rust_invocation.cast::<AsgiInvocation>() };
+        let mut event = AsgiReceiveEvent::default();
+        let status = inv.try_receive(&mut event);
+        // SAFETY: caller supplied writable `out_event`.
+        unsafe { out_event.write(event) };
+        Ok(status.as_i32())
+    })
+    .unwrap_or_else(|| AsgiStatus::Defect.as_i32())
+}
+
+/// Send `http.response.start`.
+///
+/// # Safety
+/// `rust_invocation` must be valid; `headers` must be valid for `header_count` entries when > 0.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn asgi_bridge_send_http_start(
+    rust_invocation: *mut c_void,
+    status: u16,
+    headers: *const AsgiHeaderPair,
+    header_count: usize,
+    has_trailers: u8,
+) -> i32 {
+    catch_ffi(|| {
+        if rust_invocation.is_null() {
+            return Ok(AsgiStatus::Invalid.as_i32());
+        }
+        // SAFETY: `rust_invocation` is a live `&AsgiInvocation`.
+        let inv = unsafe { &*rust_invocation.cast::<AsgiInvocation>() };
+        let st = match &inv.body {
+            InvocationBody::Http(h) => unsafe {
+                h.send_http_start(status, headers, header_count, has_trailers != 0)
+            },
+            InvocationBody::WebSocket(_) | InvocationBody::Lifespan(_) => AsgiStatus::Protocol,
+        };
+        Ok(st.as_i32())
+    })
+    .unwrap_or_else(|| AsgiStatus::Defect.as_i32())
+}
+
+/// Send an HTTP body chunk owned by Mojo (`AsgiPayloadSegment` -> `Bytes::from_owner`).
+/// On `ASGI_PENDING`, ownership of `bytes` is NOT taken — Mojo keeps it and retries on wakeup.
+///
+/// # Safety
+/// `rust_invocation` must be valid; `bytes` must contain a valid Mojo release callback.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn asgi_bridge_send_http_body_owned(
+    rust_invocation: *mut c_void,
+    bytes: *const AsgiMojoOwnedBytes,
+    more_body: u8,
+) -> i32 {
+    catch_ffi(|| {
+        if rust_invocation.is_null() || bytes.is_null() {
+            return Ok(AsgiStatus::Invalid.as_i32());
+        }
+        // SAFETY: `rust_invocation` and `bytes` are validated non-null pointers.
+        let (inv, raw_bytes) = unsafe { (&*rust_invocation.cast::<AsgiInvocation>(), *bytes) };
+        let st = match &inv.body {
+            InvocationBody::Http(h) => h.send_http_body_owned(raw_bytes, more_body != 0),
+            InvocationBody::WebSocket(_) | InvocationBody::Lifespan(_) => AsgiStatus::Protocol,
+        };
+        Ok(st.as_i32())
+    })
+    .unwrap_or_else(|| AsgiStatus::Defect.as_i32())
+}
+
+/// Send a `'static` HTTP body chunk zero-copy (`Bytes::from_static`).
+///
+/// # Safety
+/// `rust_invocation` must be valid; `static_bytes` must reference `'static` immutable memory.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn asgi_bridge_send_http_body_static(
+    rust_invocation: *mut c_void,
+    static_bytes: *const AsgiSlice,
+    more_body: u8,
+) -> i32 {
+    catch_ffi(|| {
+        if rust_invocation.is_null() || static_bytes.is_null() {
+            return Ok(AsgiStatus::Invalid.as_i32());
+        }
+        // SAFETY: validated non-null pointers.
+        let (inv, slice) = unsafe { (&*rust_invocation.cast::<AsgiInvocation>(), *static_bytes) };
+        let st = match &inv.body {
+            InvocationBody::Http(h) => unsafe {
+                h.send_http_body_static(slice, more_body != 0)
+            },
+            InvocationBody::WebSocket(_) | InvocationBody::Lifespan(_) => AsgiStatus::Protocol,
+        };
+        Ok(st.as_i32())
+    })
+    .unwrap_or_else(|| AsgiStatus::Defect.as_i32())
+}
+
+/// Send a Rust-leased `AsgiForeignBytes` HTTP body chunk zero-copy passthrough (e.g. `/echo`).
+/// On `ASGI_PENDING`, ownership of `foreign_bytes` is NOT taken.
+///
+/// # Safety
+/// `rust_invocation` and `foreign_bytes.lease_handle` must be valid.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn asgi_bridge_send_http_body_foreign(
+    rust_invocation: *mut c_void,
+    foreign_bytes: *const AsgiForeignBytes,
+    more_body: u8,
+) -> i32 {
+    catch_ffi(|| {
+        if rust_invocation.is_null() || foreign_bytes.is_null() {
+            return Ok(AsgiStatus::Invalid.as_i32());
+        }
+        // SAFETY: validated non-null pointers.
+        let (inv, raw_foreign) =
+            unsafe { (&*rust_invocation.cast::<AsgiInvocation>(), *foreign_bytes) };
+        let st = match &inv.body {
+            InvocationBody::Http(h) => unsafe {
+                h.send_http_body_foreign(raw_foreign, more_body != 0)
+            },
+            InvocationBody::WebSocket(_) | InvocationBody::Lifespan(_) => AsgiStatus::Protocol,
+        };
+        Ok(st.as_i32())
+    })
+    .unwrap_or_else(|| AsgiStatus::Defect.as_i32())
+}
+
+/// Send HTTP trailers after body completion when `has_trailers == 1`.
+///
+/// # Safety
+/// `rust_invocation` must be valid; `headers` valid for `header_count` entries when > 0.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn asgi_bridge_send_http_trailers(
+    rust_invocation: *mut c_void,
+    headers: *const AsgiHeaderPair,
+    header_count: usize,
+    more_trailers: u8,
+) -> i32 {
+    catch_ffi(|| {
+        if rust_invocation.is_null() {
+            return Ok(AsgiStatus::Invalid.as_i32());
+        }
+        // SAFETY: `rust_invocation` is a live `&AsgiInvocation`.
+        let inv = unsafe { &*rust_invocation.cast::<AsgiInvocation>() };
+        let st = match &inv.body {
+            InvocationBody::Http(h) => unsafe {
+                h.send_http_trailers(headers, header_count, more_trailers != 0)
+            },
+            InvocationBody::WebSocket(_) | InvocationBody::Lifespan(_) => AsgiStatus::Protocol,
+        };
+        Ok(st.as_i32())
+    })
+    .unwrap_or_else(|| AsgiStatus::Defect.as_i32())
+}
+
+/// Atomic single-shot fast-path committing status + headers + owned Mojo body in 1 FFI call.
+///
+/// # Safety
+/// `rust_invocation`, `headers` (when `header_count > 0`), and `bytes` must be valid.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn asgi_bridge_send_http_complete_owned(
+    rust_invocation: *mut c_void,
+    status: u16,
+    headers: *const AsgiHeaderPair,
+    header_count: usize,
+    bytes: *const AsgiMojoOwnedBytes,
+) -> i32 {
+    catch_ffi(|| {
+        if rust_invocation.is_null() || bytes.is_null() {
+            return Ok(AsgiStatus::Invalid.as_i32());
+        }
+        // SAFETY: validated non-null pointers.
+        let (inv, raw_bytes) = unsafe { (&*rust_invocation.cast::<AsgiInvocation>(), *bytes) };
+        let st = match &inv.body {
+            InvocationBody::Http(h) => unsafe {
+                h.send_http_complete_owned(status, headers, header_count, raw_bytes)
+            },
+            InvocationBody::WebSocket(_) | InvocationBody::Lifespan(_) => AsgiStatus::Protocol,
+        };
+        Ok(st.as_i32())
+    })
+    .unwrap_or_else(|| AsgiStatus::Defect.as_i32())
+}
+
+/// Atomic single-shot fast-path committing status + headers + static body in 1 FFI call.
+///
+/// # Safety
+/// `rust_invocation`, `headers` (when `header_count > 0`), and `'static` `static_bytes` must be valid.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn asgi_bridge_send_http_complete_static(
+    rust_invocation: *mut c_void,
+    status: u16,
+    headers: *const AsgiHeaderPair,
+    header_count: usize,
+    static_bytes: *const AsgiSlice,
+) -> i32 {
+    catch_ffi(|| {
+        if rust_invocation.is_null() || static_bytes.is_null() {
+            return Ok(AsgiStatus::Invalid.as_i32());
+        }
+        // SAFETY: validated non-null pointers.
+        let (inv, slice) = unsafe { (&*rust_invocation.cast::<AsgiInvocation>(), *static_bytes) };
+        let st = match &inv.body {
+            InvocationBody::Http(h) => unsafe {
+                h.send_http_complete_static(status, headers, header_count, slice)
+            },
+            InvocationBody::WebSocket(_) | InvocationBody::Lifespan(_) => AsgiStatus::Protocol,
+        };
+        Ok(st.as_i32())
+    })
+    .unwrap_or_else(|| AsgiStatus::Defect.as_i32())
+}
+
+/// Accept a WebSocket upgrade with optional subprotocol and extra headers.
+///
+/// # Safety
+/// `rust_invocation`, `subprotocol`, and `headers` (when `header_count > 0`) must be valid.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn asgi_bridge_send_ws_accept(
+    rust_invocation: *mut c_void,
+    subprotocol: *const AsgiSlice,
+    headers: *const AsgiHeaderPair,
+    header_count: usize,
+) -> i32 {
+    catch_ffi(|| {
+        if rust_invocation.is_null() {
+            return Ok(AsgiStatus::Invalid.as_i32());
+        }
+        let sub_slice = if subprotocol.is_null() {
+            AsgiSlice::empty()
+        } else {
+            // SAFETY: caller supplied non-null `subprotocol`.
+            unsafe { *subprotocol }
+        };
+        // SAFETY: `rust_invocation` is a live `&AsgiInvocation`.
+        let inv = unsafe { &*rust_invocation.cast::<AsgiInvocation>() };
+        let st = match &inv.body {
+            InvocationBody::WebSocket(ws) => unsafe {
+                ws.send_ws_accept(sub_slice, headers, header_count)
+            },
+            InvocationBody::Http(_) | InvocationBody::Lifespan(_) => AsgiStatus::Protocol,
+        };
+        Ok(st.as_i32())
+    })
+    .unwrap_or_else(|| AsgiStatus::Defect.as_i32())
+}
+
+/// Send a WebSocket text or binary frame from Mojo-owned bytes.
+///
+/// # Safety
+/// `rust_invocation` and `bytes` must be valid.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn asgi_bridge_send_ws_frame_owned(
+    rust_invocation: *mut c_void,
+    is_text: u8,
+    bytes: *const AsgiMojoOwnedBytes,
+) -> i32 {
+    catch_ffi(|| {
+        if rust_invocation.is_null() || bytes.is_null() {
+            return Ok(AsgiStatus::Invalid.as_i32());
+        }
+        // SAFETY: validated non-null pointers.
+        let (inv, raw_bytes) = unsafe { (&*rust_invocation.cast::<AsgiInvocation>(), *bytes) };
+        let st = match &inv.body {
+            InvocationBody::WebSocket(ws) => ws.send_ws_frame_owned(is_text != 0, raw_bytes),
+            InvocationBody::Http(_) | InvocationBody::Lifespan(_) => AsgiStatus::Protocol,
+        };
+        Ok(st.as_i32())
+    })
+    .unwrap_or_else(|| AsgiStatus::Defect.as_i32())
+}
+
+/// Send a WebSocket text or binary frame from `'static` bytes.
+///
+/// # Safety
+/// `rust_invocation` and `'static` `static_bytes` must be valid.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn asgi_bridge_send_ws_frame_static(
+    rust_invocation: *mut c_void,
+    is_text: u8,
+    static_bytes: *const AsgiSlice,
+) -> i32 {
+    catch_ffi(|| {
+        if rust_invocation.is_null() || static_bytes.is_null() {
+            return Ok(AsgiStatus::Invalid.as_i32());
+        }
+        // SAFETY: validated non-null pointers.
+        let (inv, slice) = unsafe { (&*rust_invocation.cast::<AsgiInvocation>(), *static_bytes) };
+        let st = match &inv.body {
+            InvocationBody::WebSocket(ws) => unsafe {
+                ws.send_ws_frame_static(is_text != 0, slice)
+            },
+            InvocationBody::Http(_) | InvocationBody::Lifespan(_) => AsgiStatus::Protocol,
+        };
+        Ok(st.as_i32())
+    })
+    .unwrap_or_else(|| AsgiStatus::Defect.as_i32())
+}
+
+/// Send a WebSocket text or binary frame from a Rust-leased `AsgiForeignBytes` passthrough.
+///
+/// # Safety
+/// `rust_invocation` and `foreign_bytes` must be valid.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn asgi_bridge_send_ws_frame_foreign(
+    rust_invocation: *mut c_void,
+    is_text: u8,
+    foreign_bytes: *const AsgiForeignBytes,
+) -> i32 {
+    catch_ffi(|| {
+        if rust_invocation.is_null() || foreign_bytes.is_null() {
+            return Ok(AsgiStatus::Invalid.as_i32());
+        }
+        // SAFETY: validated non-null pointers.
+        let (inv, raw_foreign) =
+            unsafe { (&*rust_invocation.cast::<AsgiInvocation>(), *foreign_bytes) };
+        let st = match &inv.body {
+            InvocationBody::WebSocket(ws) => unsafe {
+                ws.send_ws_frame_foreign(is_text != 0, raw_foreign)
+            },
+            InvocationBody::Http(_) | InvocationBody::Lifespan(_) => AsgiStatus::Protocol,
+        };
+        Ok(st.as_i32())
+    })
+    .unwrap_or_else(|| AsgiStatus::Defect.as_i32())
+}
+
+/// Close (or deny before accept) a WebSocket session.
+///
+/// # Safety
+/// `rust_invocation` and `reason` must be valid.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn asgi_bridge_send_ws_close(
+    rust_invocation: *mut c_void,
+    code: u16,
+    reason: *const AsgiSlice,
+) -> i32 {
+    catch_ffi(|| {
+        if rust_invocation.is_null() {
+            return Ok(AsgiStatus::Invalid.as_i32());
+        }
+        let reason_slice = if reason.is_null() {
+            AsgiSlice::empty()
+        } else {
+            // SAFETY: caller supplied non-null `reason`.
+            unsafe { *reason }
+        };
+        // SAFETY: `rust_invocation` is a live `&AsgiInvocation`.
+        let inv = unsafe { &*rust_invocation.cast::<AsgiInvocation>() };
+        let st = match &inv.body {
+            InvocationBody::WebSocket(ws) => ws.send_ws_close(code, reason_slice),
+            InvocationBody::Http(_) | InvocationBody::Lifespan(_) => AsgiStatus::Protocol,
+        };
+        Ok(st.as_i32())
+    })
+    .unwrap_or_else(|| AsgiStatus::Defect.as_i32())
+}
+
+/// Send a Lifespan reply (`startup.complete`, `startup.failed`, `shutdown.complete`, `shutdown.failed`).
+///
+/// # Safety
+/// `rust_invocation` and `message` must be valid.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn asgi_bridge_send_lifespan(
+    rust_invocation: *mut c_void,
+    event_kind: u8,
+    message: *const AsgiSlice,
+) -> i32 {
+    catch_ffi(|| {
+        if rust_invocation.is_null() {
+            return Ok(AsgiStatus::Invalid.as_i32());
+        }
+        let msg_slice = if message.is_null() {
+            AsgiSlice::empty()
+        } else {
+            // SAFETY: caller supplied non-null `message`.
+            unsafe { *message }
+        };
+        // SAFETY: `rust_invocation` is a live `&AsgiInvocation`.
+        let inv = unsafe { &*rust_invocation.cast::<AsgiInvocation>() };
+        let st = match &inv.body {
+            InvocationBody::Lifespan(ls) => ls.send_lifespan(event_kind, msg_slice),
+            InvocationBody::Http(_) | InvocationBody::WebSocket(_) => AsgiStatus::Protocol,
+        };
+        Ok(st.as_i32())
+    })
+    .unwrap_or_else(|| AsgiStatus::Defect.as_i32())
+}
+
+/// Release a leased `AsgiForeignBytes` handle back to the consumer's `asgi.bridge` partition.
+///
+/// # Safety
+/// `lease_handle` must be null or a unique live handle returned by `asgi_bridge_try_receive`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn asgi_foreign_bytes_release(lease_handle: *mut c_void) {
+    let _ = catch_ffi(|| {
+        // SAFETY: caller releases sole remaining handle.
+        unsafe { release_foreign_bytes(lease_handle) };
+        Ok(())
+    });
+}

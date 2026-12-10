@@ -49,6 +49,7 @@ from .memory.cleanup import (
 )
 
 from .runtime.async_run import (
+    RawEffectOperation,
     RunCancellation,
     RunDriver,
     RunObserver,
@@ -56,6 +57,7 @@ from .runtime.async_run import (
     drive_run,
     observe_run,
     start_effect,
+    start_raw_effect,
     with_scoped_run,
 )
 from .time.clock import MonotonicClock, clock_now

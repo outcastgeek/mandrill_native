@@ -15,12 +15,15 @@ from ..memory.storage import (
     SlotLease,
     SharedSlot,
     Reservation,
+    ReturnWaker,
     MemoryError,
 )
+from ..memory.frames import RunFrames
 from ..core.outcome import (
     Outcome,
     FailurePolicy,
     FailureReason,
+    Refusal,
     Defect,
     LibraryDefect,
     classify,
@@ -281,6 +284,33 @@ struct RunDriver[Op: PendingOperation](Movable):
             raise MemoryError(MemoryError.InvalidLayout)
         return context._cancellation.value().try_clone()
 
+    def register_waker(mut self, var waker: ReturnWaker) -> Bool:
+        """Register an external ReturnWaker on this driver's readiness channel.
+        """
+        if self._settled or not self._context:
+            _ = waker^
+            return False
+        ref context = self._context.value().value()
+        if case .some(ref wake) = context._wake:
+            wake.register_waker(waker^)
+            return True
+        _ = waker^
+        return False
+
+    def wake_armed(self) -> Bool:
+        """Report whether the last pending poll armed this driver's wake channel.
+        """
+        if self._settled or not self._context:
+            return False
+        return self._context.value().value()._wake_armed
+
+    def native_suspended(self) -> Bool:
+        """Report whether the last pending poll suspended on a leaf PendingOperation.
+        """
+        if self._settled or not self._context:
+            return False
+        return self._context.value().value()._native_suspension
+
     @inline(.always)
     def __await__(mut self) -> Bool:
         """Await readiness after a pending poll. False means continue polling.
@@ -313,6 +343,7 @@ struct RunDriver[Op: PendingOperation](Movable):
         self._started = True
         ref context = self._context.value().value()
         context._wake_armed = False
+        context._native_suspension = False
         if context.polls < Int.max:
             context.polls += 1
         if case .some(ref pending) = self._pending:
@@ -424,6 +455,7 @@ def with_scoped_run[
 
 from ..core.computation import (
     Effect,
+    Exit,
     HasMemory,
     _GraphState,
     _classify_capacity,
@@ -595,6 +627,146 @@ def start_effect[
     """Infer A/E/R and admit any requested driver readiness through R."""
     return EffectOperation[A, R, Policy].start(
         recipe^, environment^, policy^, wake=wake
+    )
+
+
+struct RawEffectOperation[
+    Value: Movable & Deinitable,
+    Domain: Movable & Deinitable,
+    Env: HasMemory & Deinitable,
+](ComposedOperation):
+    """Cold owned recipe/R/cursor preserving unclassified raw Exit[A, E].
+
+    Mirrors Rust `crates/effect::owned_run`: expected E, Defect, Interrupted,
+    Refused, and FinalizationFailed remain distinct on FailureReason[E] without
+    requiring a flattening FailurePolicy.
+    """
+
+    comptime A = Self.Value
+    comptime E = FailureReason[Self.Domain]
+    var recipe: Effect[Self.A, Self.Domain, Self.Env]
+    var environment: Self.Env
+    var _state: Optional[_GraphState[Self.A, Self.Domain, Self.Env]]
+
+    def __init__(
+        out self,
+        var recipe: Effect[Self.A, Self.Domain, Self.Env],
+        var environment: Self.Env,
+        *,
+        var prepared_memory: PreparedMemory,
+        var prepared_environment: PreparedMemory,
+    ):
+        self.recipe = recipe^
+        self.environment = environment^
+        self._state = _GraphState[Self.A, Self.Domain, Self.Env](
+            prepared_memory^, environment_memory=prepared_environment^
+        )
+
+    def __deinit__(deinit self):
+        # Cursor retains internal references into recipe/R; retire it first.
+        _ = self._state^
+
+    def poll(
+        mut self, mut context: RunContext
+    ) -> Optional[Exit[Self.A, Self.Domain]]:
+        if case .some(ref state) = self._state:
+            return state._unsafe_poll(self.recipe, self.environment, context)
+        return Exit[Self.A, Self.Domain].failure(self.driver_lost())
+
+    def cancelled(self) -> Self.E:
+        return Self.E.interrupted()
+
+    def request_interrupt(mut self):
+        if case .some(ref state) = self._state:
+            state._request_interrupt()
+
+    def driver_lost(self) -> Self.E:
+        return Self.E.defected(
+            Defect.library(LibraryDefect.RunDriverDropped, code=1)
+        )
+
+    def settle_driver_loss(mut self) -> Self.E:
+        if case .some(ref state) = self._state:
+            var reason = state._unsafe_settle_driver_loss(
+                self.recipe, self.environment
+            )
+            if case .some(var failure) = reason^:
+                return failure^
+        return self.driver_lost()
+
+    @staticmethod
+    def start(
+        var recipe: Effect[Self.A, Self.Domain, Self.Env],
+        var environment: Self.Env,
+        *,
+        wake: Bool = False,
+        var frames: Optional[RunFrames] = None,
+    ) -> Outcome[
+        Tuple[RunDriver[Self], RunObserver[Self.A, FailureReason[Self.Domain]]],
+        FailureReason[Self.Domain],
+    ]:
+        """Admit through R before invoking business work; retain raw refusal."""
+        comptime Start = Outcome[
+            Tuple[
+                RunDriver[Self],
+                RunObserver[Self.A, FailureReason[Self.Domain]],
+            ],
+            FailureReason[Self.Domain],
+        ]
+        if recipe._refusal:
+            return Start.failure(
+                FailureReason[Self.Domain].refused(
+                    Refusal.from_memory(recipe._refusal.value())
+                )
+            )
+        var admission: _RunAdmission[Self]
+        var runtime = RunContext()
+        var admitted_memory: PreparedMemory
+        var admitted_environment: PreparedMemory
+        try:
+            ref memory = environment.memory()
+            admission = _RunAdmission[Self].prepare(memory)
+            if case .some(ref selected_frames) = frames:
+                selected_frames._configure_context(runtime)
+            if wake:
+                runtime._wake = _RunWake.prepare(memory)
+                runtime._enable_cancellation(memory)
+            admitted_memory = memory.try_clone()
+            admitted_environment = memory.try_clone()
+        except refusal:
+            return Start.failure(
+                FailureReason[Self.Domain].refused(Refusal.from_memory(refusal))
+            )
+        var operation = Self(
+            recipe^,
+            environment^,
+            prepared_memory=admitted_memory^,
+            prepared_environment=admitted_environment^,
+        )
+        return Start.success(admission^.start(operation^, runtime^))
+
+
+def start_raw_effect[
+    A: Movable & Deinitable,
+    E: Movable & Deinitable,
+    R: HasMemory & Deinitable,
+    //,
+](
+    var recipe: Effect[A, E, R],
+    var environment: R,
+    *,
+    wake: Bool = False,
+    var frames: Optional[RunFrames] = None,
+) -> Outcome[
+    Tuple[
+        RunDriver[RawEffectOperation[A, E, R]],
+        RunObserver[A, FailureReason[E]],
+    ],
+    FailureReason[E],
+]:
+    """Infer A/E/R and start a driver preserving raw Exit[A, E] outcomes."""
+    return RawEffectOperation[A, E, R].start(
+        recipe^, environment^, wake=wake, frames=frames^
     )
 
 
